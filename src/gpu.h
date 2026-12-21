@@ -409,6 +409,14 @@ bool   gpu_train_mvt(model_t *m, const gguf_tensor *w, const float *dy,
 // the result is gpu_train_mvt's bit for bit with one transfer fewer
 bool   gpu_train_mvt0(model_t *m, const gguf_tensor *w, const float *dy,
                       float *dx, int n_in, int n_out, int nb);
+// the transposed products the device completed in this run (failures excluded), never reset: a caller tells where
+// one call ran from the difference across it. 0 without a training device
+long   gpu_train_mvt_done(model_t *m);
+// NemoChonk's routed experts in Metal training: y[r][o] = W[o] . xq[r] for an MXFP4 slice on rows of canonical Q8
+// blocks (n_in / 32 a row), the engine's CPU order to the bit, the clamped ReLU^2 applied when act; the slice takes a
+// budgeted slot of its own. false: not here or failed, and the caller computes it on the CPU
+bool   gpu_train_nc_mxfp4(model_t *m, const gguf_tensor *w, const void *xq, int rows, float *y, int n_in, int n_out,
+                          bool act);
 // R8.19: y[t][j] = sum_i W[j][i] x[t][i] (+ bias[j]) for t < nb on the same
 // context, rows x_stride / y_stride apart: a batch-invariant product (column
 // t's value does not depend on the other columns of the call), the training
@@ -418,6 +426,13 @@ bool   gpu_train_mvt0(model_t *m, const gguf_tensor *w, const float *dy,
 bool   gpu_train_mm(model_t *m, const gguf_tensor *w, const float *x,
                     int x_stride, float *y, int y_stride, int n_in, int n_out,
                     const float *bias, int nb);
+#ifdef RUNNER_GPU_METAL
+// Gemma 4's backward recomputes its per-layer embeddings over the whole
+// window. The CPU uses the dequantized float tile there for wide batches.
+bool   gpu_train_ple_mm(model_t *m, const gguf_tensor *w, const float *x,
+                        int x_stride, float *y, int y_stride, int n_in, int n_out,
+                        const float *bias, int nb);
+#endif
 // R8.24.1: up to GPU_MM_PARTS of those products of ONE input x in one round
 // trip (x sent once, one sync); each part is gpu_train_mm's product bit for
 // bit, the weights taken up in the parts' order. Returns the parts computed,
@@ -642,6 +657,30 @@ void   gpu_train_dn_reset(model_t *m);
 void   gpu_train_placement(model_t *m, int *on_dev, size_t *dev_bytes,
                            int *on_cpu, size_t *cpu_bytes, size_t *budget,
                            bool *budget_set);
+// Inkling 2 Mini's --train-gpu (Metal; elsewhere these decline): place a float32 matrix of the reference route,
+// the slot or -1 (left on the CPU, counted); count tensors that train on the CPU by design; the two products in the
+// host loops' exact arithmetic, y [T][n_out] (stride ys) from x [T][n_in] (stride xs) over rows row0.. of the slot,
+// and dx_out = dx_in + W^T dy, each with a flag per output the caller recomputes on the host. 0, or -1 (the call
+// wrote nothing the caller reads; the tensor is then on the CPU for the rest of the run).
+int    gpu_train_ink2_place(model_t *m, const float *data, size_t floats, const char *name);
+void   gpu_train_count_cpu(model_t *m, int n, size_t bytes);
+void   gpu_train_ink2_demote(model_t *m, int slot);   // a host staging failure: the slot's tensor is the CPU's
+// Inkling's experts under --train-gpu (Metal; elsewhere they decline): the slots' bound (the budget left after the
+// matrices, and the host cache's bound); an expert's rows product or its transposed chain (every term, from dx_in) on
+// its slot (keyed by layer, stack, expert; uploaded from W on a miss): 0 done (flags per output, the host recomputes
+// the flagged), 1 declined (the host computes it), -1 failed (nothing written; the device experts are then off for
+// the run); the caller's own staging failure turns them off too (gpu_train_ink2_experts_off); the counts
+int    gpu_train_ink2_expert_rows(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                                  const float *x, float *y, unsigned char *flags);
+int    gpu_train_ink2_expert_mvT(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                                 const float *dy, const float *dx_in, float *dx_out, unsigned char *flags);
+void   gpu_train_ink2_expert_cap(model_t *m, size_t bound);
+void   gpu_train_ink2_experts_off(model_t *m);
+void   gpu_train_ink2_expert_stats(model_t *m, long *uploads, long *evictions, size_t *peak, size_t *cap, bool *off);
+int    gpu_train_ink2_rows(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *x,
+                           size_t xs, float *y, size_t ys, unsigned char *flags);
+int    gpu_train_ink2_mvT(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *dy,
+                          const float *dx_in, float *dx_out, unsigned char *flags);
 
 // D2 on the device (R8.7.2): place the loaded adapter's A/B in VRAM for every
 // GPU-resident layer, so an offloaded projection gets the same y += scale*B(Ax)
@@ -800,20 +839,45 @@ typedef struct gpu_ink2 gpu_ink2;
 unsigned long gpu_metal_product_dispatches(void);
 unsigned long gpu_metal_qwen4_attn_dispatches(void);
 unsigned long gpu_metal_qwen4_dn_dispatches(void);
+unsigned long gpu_metal_mtp_runs(unsigned long *rows, unsigned long *failed);   // the device head's runs in this process
+size_t     gpu_metal_mtp_workspace_bytes(int n_embd, int n_vocab, int n_batch);   // its buffers, per slot
 typedef struct {
     size_t project_x, project_y, dn_x, dn_y, query_row, heads;
 } gpu_qwen4_scratch_shape;
 gpu_qwen4_scratch_shape gpu_qwen4_metal_scratch_shape(const model_t *m, const gguf_file *g);
 size_t     gpu_qwen4_metal_scratch_bytes(gpu_qwen4_scratch_shape shape, int ctx, int batch);
 bool       gpu_qwen4_metal_requested(const model_t *m);
-bool       gpu_qwen4_metal_bind(model_t *m);
+bool       gpu_qwen4_metal_bind(model_t *m, bool ordered);
 bool       gpu_qwen4_metal_dn_ready(const model_t *m);
-const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const float *alpha);
+// By default pass the beta and alpha projections for the device to compute the gates.
+// In CPU order (k_dn_recur_cpu), pass the host-computed gates instead: beta and decay per
+// (row, head) (model.c dn_gates) and rcp = 1/sqrtf(sk). The rows' outputs before the gated norm, or NULL.
+const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const float *beta, const float *decay,
+                                float rcp);
 const char *gpu_qwen4_metal_detail(const model_t *m);
 // 1 computed, 0 declined before dispatch, -1 execution error.
 int        gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale);
+// The exact attention (RUNNER_QWEN4_METAL_CPU_ORDER=1): the scores and values on the device in the CPU's order,
+// each row's softmax by softmax_row on the host, in place over the row's [head][key] probabilities (keys apart),
+// whose positions are map[1..map[0]]. 1 computed, 0 declined as gpu_qwen4_metal_attn declines, -1 failed.
+int        gpu_qwen4_metal_attn_exact(model_t *m, int layer, int pos, int n, int out_stride, float scale,
+                                     void (*softmax_row)(void *ctx, int b, const uint32_t *map, float *probs,
+                                                         int keys),
+                                     void *ctx);
+unsigned long gpu_metal_qwen4_attn_exact_tiles(void);
 int        gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
                              int ni, int no, const float *bias, int cols);
+// RUNNER_QWEN4_METAL_CPU_ORDER: the same product in the CPU's own order for the call (`batched`: mv_rows'
+// dequantize-then-f32 order, else the native dot). 1 computed, 0 declined as gpu_qwen4_metal_mm declines, -1 an
+// execution error, -2 no kernel holds that order for this type, -4 a row wider than its int32 row stride: never
+// computed another way.
+int        gpu_qwen4_metal_mm_ordered(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
+                                     int ni, int no, const float *bias, int cols, bool batched);
+struct gpu_ink2_lora_pair;
+// An adapter delta on the products route: y (T rows ys apart) += scale * B (A x) (x T rows xs apart) with the pair's
+// A and B, in lora_apply's chains output for output (k_ink2_lora_a / k_ink2_lora_b). False: nothing written.
+bool       gpu_qwen4_metal_lora(model_t *m, const struct gpu_ink2_lora_pair *p, int r, float scale, int n_out,
+                                int n_in, int T, const float *x, int xs, float *y, int ys);
 #endif
 
 gpu_ink2  *gpu_ink2_bind(void);
@@ -837,6 +901,18 @@ size_t     gpu_ink2_lin_out_bytes(gpu_ink2 *h);
 // one batch-1 matvec launch per column (each column's sums in that kernel's fixed order whatever T is), the rows back.
 // x is T rows n_in apart, y T rows n_out apart (contiguous; the caller gathers). type: the tensor's ggml type,
 // row_bytes its row stride. scale other than 1 only for NVFP4 (the kernel's own factor). False: a device failure.
+// Inkling's adapter delta on the device (Metal; elsewhere NULL and false). A pair is one instance's A and B for one
+// projection, owned by the pair (both made or neither, freed together), never a tensor of the shared handle;
+// gpu_ink2_lora: y [T][n_out] += scale * B (A x) in the host's chains. gpu_ink2_lora_pairs_live: the pairs alive in
+// the process (TEST-ONLY, the cleanup check).
+typedef struct gpu_ink2_lora_pair gpu_ink2_lora_pair;
+bool       gpu_ink2_lora_ok(const gpu_ink2 *h);
+gpu_ink2_lora_pair *gpu_ink2_lora_pair_new(gpu_ink2 *h, const float *a, size_t na, const float *b, size_t nb);
+void       gpu_ink2_lora_pair_free(gpu_ink2_lora_pair *p);
+size_t     gpu_ink2_lora_pair_bytes(const gpu_ink2_lora_pair *p);
+long       gpu_ink2_lora_pairs_live(void);
+bool       gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale, int n_out, int n_in, int T,
+                         const float *x, float *y);
 bool       gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, int n_out, int n_in, int T,
                         const float *x, float *y, float scale);
 // G2b step 1: one application's expert body on the device, the router's choice given (chosen [T][E] 0/1, wt [T][E]):
@@ -1156,6 +1232,27 @@ enum {
 gpu_nc *gpu_nc_open(void);
 void    gpu_nc_close(gpu_nc *g);
 bool    gpu_nc_activate(gpu_nc *g);
+#ifdef RUNNER_GPU_METAL
+// the bytes of NemoChonk device memory live in this process, the Metal runtime's own buffers included (Metal tracks
+// them; -1 where not tracked), and the sizes of those runtime buffers, which fit charges with the arenas
+long long gpu_nc_live_bytes(void);
+#define GPU_NC_METAL_ZERO_BYTES 65536u   // the zeroed stand-in bound for a NULL nullable argument
+#define GPU_NC_METAL_ERR_BYTES  16u      // the error word kernels report out-of-range data in
+#else
+static inline long long gpu_nc_live_bytes(void) { return -1; }
+#endif
+#ifndef RUNNER_GPU_CUDA
+// an adapter's delta on the device, y[T][n_out] += s * B (A x) through scratch t[T][r] (model.c lora_apply's chains),
+// queued with the engine's kernels; every operand a live buffer's span. Metal only: elsewhere false (the host serves)
+bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt, int r, int n_in,
+                       int n_out, int T, float s);
+#else
+static inline bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt, int r,
+                                     int n_in, int n_out, int T, float s) {
+    (void)g; (void)dx; (void)dy; (void)dA; (void)dB; (void)dt; (void)r; (void)n_in; (void)n_out; (void)T; (void)s;
+    return false;
+}
+#endif
 bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes);
 void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr);
 void   *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out);

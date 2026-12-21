@@ -185,10 +185,13 @@ int template_detect(const char *meta_tmpl, tokenizer *tok) {
         if (strstr(meta_tmpl, "<|channel|>") && strstr(meta_tmpl, "<|return|>"))
             return TMPL_HARMONY;
         // muse-glimmer: the atem tool-call syntax and the <|start|>role
-        // <|message|> framing appear in no other family's template
+        // <|message|> framing appear in no other family's template. 1.5's
+        // rewrite (TMPL_MUSE15) is the one with a reasoning_effort map and a
+        // commentary recipient.
         if (strstr(meta_tmpl, "atem:function_calls") ||
             (strstr(meta_tmpl, "<|start|>") && strstr(meta_tmpl, "<|eot|>")))
-            return TMPL_MUSE;
+            return strstr(meta_tmpl, "reasoning_effort_map") && strstr(meta_tmpl, "to=commentary")
+                   ? TMPL_MUSE15 : TMPL_MUSE;
         if (strstr(meta_tmpl, "<|start_of_role|>"))
             return strstr(meta_tmpl, "<tool_call>") &&
                    strstr(meta_tmpl, "<tool_response>") ? TMPL_GRANITE4
@@ -371,6 +374,7 @@ static const struct { int tmpl; const char *name; bool flag; } TEMPLATE_NAMES[] 
     { TMPL_QWEN4, "qwen4", true },
     { TMPL_INKLING2, "inkling2", true },
     { TMPL_MUSE, "muse", true },
+    { TMPL_MUSE15, "muse15", true },
     { TMPL_HARMONY, "harmony", true },
     { TMPL_GRANITE, "granite", true },
     { TMPL_GRANITE4, "granite4", true },
@@ -812,20 +816,24 @@ static bool name_in(const char *name, const char *const *list) {
 static bool renderer_honours(int tmpl, int surface, const char *key) {
     static const char *const thinking[] = {
         "apertus", "apertus15", "chatml-think", "gemma4", "gemma4-mainline", "gemma4-bolt", "granite42", "harmony",
-        "hermes4", "inkling2", "k2-horizon", "mellum", "mimo", "minicpm5", "minicpmv", "muse",
+        "hermes4", "inkling2", "k2-horizon", "mellum", "mimo", "minicpm5", "minicpmv", "muse", "muse15",
         "nemotron", "nemotron35", "ornith", "qwen35", "qwen35-nothink", "qwen36",
-        "qwen38", "spark", "spark25", NULL };
-    static const char *const preserve[] = { "lfm2", "lfm2-24b", "qwen36", "qwen38", NULL };
+        "qwen38", "qwen4", "spark", "spark25", NULL };
+    static const char *const preserve[] = { "lfm2", "lfm2-24b", "qwen36", "qwen38", "qwen4", NULL };
     static const char *const effort[] = {
-        "granite42", "inkling2", "k2-horizon", "mistral-v15", "muse", "qwen38", "spark", NULL };
+        "granite42", "inkling2", "k2-horizon", "mistral-v15", "muse", "muse15", "qwen38", "qwen4", "spark", NULL };
     const char *name = template_name(tmpl);
-    if (!strcmp(key, "enable_thinking")) return name_in(name, thinking);
+    if (!strcmp(key, "enable_thinking")) return (tmpl != TMPL_QWEN4 || surface != KWARG_MESSAGES) && name_in(name, thinking);
     if (!strcmp(key, "preserve_thinking"))
         return surface == KWARG_CHAT && name_in(name, preserve);
     if (!strcmp(key, "reasoning_effort"))
         return surface != KWARG_MESSAGES && name_in(name, effort);
     if (!strcmp(key, "reasoning_strength"))
         return surface != KWARG_MESSAGES && !strcmp(name, "muse");
+    // Muse-Glimmer-1.5's date and declaration switches reach its renderer from the chat surface only
+    // (chat_msg.kwargs); elsewhere they are refused as unrendered
+    if (!strcmp(key, "current_date") || !strcmp(key, "cutoff_date") || !strcmp(key, "deferred_render_mode"))
+        return surface == KWARG_CHAT && tmpl == TMPL_MUSE15;
     return false;
 }
 
@@ -922,6 +930,103 @@ int req_k2h_effort(struct jv *req, const char **why) {
 
 #include "template_inkling.h"
 
+// Missing fields return -2. Invalid levels return -1. Only the template variables
+// use Jinja's default('xhigh', true) for false or empty values.
+static int m15_effort_of(const jv *v, bool template_var) {
+    if (!v || v->type == J_NULL) return -2;
+    if (template_var && ((v->type == J_BOOL && !v->b) || (v->type == J_NUM && v->num == 0) ||
+                         (v->type == J_STR && !v->str[0]) ||
+                         ((v->type == J_ARR || v->type == J_OBJ) && v->n == 0)))
+        return THINK_EFFORT_XHIGH;
+    const char *s = v->type == J_STR ? v->str : "";
+    return !strcmp(s, "xhigh") ? THINK_EFFORT_XHIGH : !strcmp(s, "high") ? MUSE15_EFFORT_HIGH
+         : !strcmp(s, "medium") ? THINK_EFFORT_MEDIUM : !strcmp(s, "low") ? THINK_EFFORT_LOW : -1;
+}
+
+// The four API spellings must agree. Validate the date and deferral options
+// here as well so the response can identify the unsupported field.
+static int req_muse15_effort(struct jv *req, const char **why) {
+    jv *kw = req ? jv_get((jv *)req, "chat_template_kwargs") : NULL;
+    if (kw && kw->type == J_OBJ) {
+        static const char *const dates[] = { "current_date", "cutoff_date" };
+        for (int i = 0; i < 2; i++) {
+            jv *d = jv_get(kw, dates[i]);
+            if (d && d->type != J_NULL && d->type != J_STR) {
+                *why = i ? "chat_template_kwargs.cutoff_date must be a string for this model's template"
+                         : "chat_template_kwargs.current_date must be a string for this model's template";
+                return -1;
+            }
+        }
+        jv *mode = jv_get(kw, "deferred_render_mode");
+        const char *ms = mode && mode->type != J_NULL ? jv_str(mode, NULL) : "tool_name_and_description";
+        if (!ms || (strcmp(ms, "tool_name_and_description") && strcmp(ms, "tool_name_only"))) {
+            *why = "chat_template_kwargs.deferred_render_mode must be one of tool_name_and_description, "
+                   "tool_name_only for this model's template";
+            return -1;
+        }
+    }
+    static const struct { const char *obj, *key, *name; bool var; } SP[] = {
+        { "chat_template_kwargs", "reasoning_effort", "chat_template_kwargs.reasoning_effort", true },
+        { NULL, "reasoning_effort", "reasoning_effort", true },
+        { "reasoning", "effort", "reasoning.effort", false },
+        { "output_config", "effort", "output_config.effort", false },
+    };
+    static _Thread_local char msg[224];
+    int got = -2;
+    const char *first = NULL;
+    for (size_t i = 0; req && i < sizeof SP / sizeof *SP; i++) {
+        jv *o = SP[i].obj ? jv_get((jv *)req, SP[i].obj) : (jv *)req;
+        if (!o || o->type != J_OBJ) continue;
+        int e = m15_effort_of(jv_get(o, SP[i].key), SP[i].var);
+        if (e == -2) continue;
+        if (e == -1) {
+            snprintf(msg, sizeof msg, "Unsupported %s for this model's template. Expected one of: low, medium, "
+                     "high, xhigh.", SP[i].name);
+            *why = msg;
+            return -1;
+        }
+        if (got != -2 && e != got) {
+            snprintf(msg, sizeof msg, "%s and %s ask for different reasoning efforts; send one, or the same level "
+                     "in both", first, SP[i].name);
+            *why = msg;
+            return -1;
+        }
+        got = e;
+        if (!first) first = SP[i].name;
+    }
+    return got == -2 ? THINK_EFFORT_XHIGH : got;
+}
+
+// Two JSON values as the same switch setting: the same type and the same boolean, string or number
+static bool switch_same(const jv *a, const jv *b) {
+    if (a->type != b->type) return false;
+    if (a->type == J_BOOL) return a->b == b->b;
+    if (a->type == J_STR) return !strcmp(a->str, b->str);
+    if (a->type == J_NUM) return a->num == b->num;
+    return false;
+}
+
+// Qwen4's three switches, each at the top level or in chat_template_kwargs: the two places set to different values
+// are refused, as Muse-Glimmer-1.5's conflicting levels are (each switch's type is checked where the request is
+// read, enable_thinking and preserve_thinking a boolean or null). NULL when the request is consistent.
+static const char *qwen4_switch_conflict(struct jv *req) {
+    static _Thread_local char msg[192];
+    static const char *const keys[] = { "enable_thinking", "reasoning_effort", "preserve_thinking" };
+    jv *kw = req ? jv_get((jv *)req, "chat_template_kwargs") : NULL;
+    if (kw && kw->type != J_OBJ) kw = NULL;
+    for (size_t i = 0; req && i < sizeof keys / sizeof *keys; i++) {
+        jv *a = kw ? jv_get(kw, keys[i]) : NULL, *b = jv_get((jv *)req, keys[i]);
+        if (a && a->type == J_NULL) a = NULL;
+        if (b && b->type == J_NULL) b = NULL;
+        if (a && b && !switch_same(a, b)) {
+            snprintf(msg, sizeof msg, "chat_template_kwargs.%s and %s differ; send one, or the same value in both",
+                     keys[i], keys[i]);
+            return msg;
+        }
+    }
+    return NULL;
+}
+
 int req_template_effort(int tmpl, struct jv *req, const char **why) {
     *why = NULL;
     if (tmpl == TMPL_MISTRAL_V15) {
@@ -950,6 +1055,7 @@ int req_template_effort(int tmpl, struct jv *req, const char **why) {
         // to the effective effort; a pair it maps to nothing is its conflict
         // (thinking off with an effort, or on with "off"), refused as it
         // refuses it
+        if ((*why = qwen4_switch_conflict(req))) return -1;
         jv *kw = req ? jv_get((jv *)req, "chat_template_kwargs") : NULL;
         jv *v  = kw ? jv_get(kw, "reasoning_effort") : NULL;
         if (!v || v->type == J_NULL) v = req ? jv_get((jv *)req, "reasoning_effort") : NULL;
@@ -999,6 +1105,7 @@ int req_template_effort(int tmpl, struct jv *req, const char **why) {
         const char *e = v ? jv_str(v, NULL) : NULL;
         return e && !strcmp(e, "low") ? THINK_EFFORT_LOW : 0;
     }
+    if (tmpl == TMPL_MUSE15) return req_muse15_effort(req, why);
     if (tmpl == TMPL_MUSE) {
         // the reference's `reasoning_strength` kwarg (low, medium, high;
         // absent renders "high"); `reasoning_effort` is accepted as the
@@ -1286,6 +1393,395 @@ static void muse_render_tool_defs(const jv *tools, sbuf *b) {
         "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
         "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n"
         "</atem:invoke>\n</atem:function_calls>");
+}
+
+// ---- TMPL_MUSE15: Muse-Glimmer-1.5's chat_template.jinja (meta-models/Muse-Glimmer-1.5-30B@4bc2b405), read as
+// written. Caller text goes through the template's esc() family; the template's own text is marked raw.
+
+// Python truthiness of a JSON value, as the template's `if x` / `x or y` read it.
+static bool m15_truthy(const jv *v) {
+    if (!v) return false;
+    switch (v->type) {
+    case J_NULL: return false;
+    case J_BOOL: return v->b;
+    case J_NUM:  return v->num != 0;
+    case J_STR:  return v->str && v->str[0];
+    case J_ARR:
+    case J_OBJ:  return v->n > 0;
+    }
+    return false;
+}
+
+// esc() (level 0): "<|" to "< |" (every special token is "<|...|>"), "<image>" and "<video>" split. esc_header()
+// (1) also turns \r and \n into spaces; esc_attr() (2) then entity-escapes & " ' < >. One pass is the template's
+// chain of replaces: no replacement writes a sequence an earlier or later one matches.
+static void m15_esc_n(sbuf *b, const char *s, size_t n, int level) {
+    for (size_t i = 0; i < n; i++) {
+        const char *rep = NULL;
+        size_t skip = 1;
+        if (s[i] == '<' && i + 1 < n && s[i + 1] == '|') { rep = "< |"; skip = 2; }
+        else if (s[i] == '<' && n - i >= 7 && !memcmp(s + i, "<image>", 7)) { rep = "< image>"; skip = 7; }
+        else if (s[i] == '<' && n - i >= 7 && !memcmp(s + i, "<video>", 7)) { rep = "< video>"; skip = 7; }
+        else if (level >= 1 && (s[i] == '\r' || s[i] == '\n')) rep = " ";
+        if (level >= 2) {
+            // esc_attr reads esc_header's output: the "< " a replacement wrote is entity-escaped too
+            const char *src = rep ? rep : s + i;
+            size_t sn = rep ? strlen(rep) : 1;
+            for (size_t k = 0; k < sn; k++) {
+                switch (src[k]) {
+                case '&':  sb_lit(b, "&amp;"); break;
+                case '"':  sb_lit(b, "&quot;"); break;
+                case '\'': sb_lit(b, "&#39;"); break;
+                case '<':  sb_lit(b, "&lt;"); break;
+                case '>':  sb_lit(b, "&gt;"); break;
+                default:   sb_put(b, src + k, 1);
+                }
+            }
+        } else if (rep) {
+            sb_put(b, rep, strlen(rep));
+        } else {
+            sb_put(b, s + i, 1);
+        }
+        i += skip - 1;
+    }
+}
+
+static void m15_esc(sbuf *b, const char *s, int level) {
+    if (s) m15_esc_n(b, s, strlen(s), level);
+}
+
+// Caller text that may carry template-owned runs (a flattened history turn): the raw runs pass through, every
+// caller run is escaped. esc() is idempotent, so text another builder escaped already is unchanged.
+static void m15_esc_runs(sbuf *b, const char *s) {
+    if (!s) return;
+    while (*s) {
+        if (*s == PROMPT_RAW_OPEN) {
+            const char *e = strchr(s, PROMPT_RAW_CLOSE);
+            size_t n = e ? (size_t)(e - s) + 1 : strlen(s);
+            sb_put(b, s, n);
+            s += n;
+            continue;
+        }
+        const char *e = strchr(s, PROMPT_RAW_OPEN);
+        size_t n = e ? (size_t)(e - s) : strlen(s);
+        m15_esc_n(b, s, n, 0);
+        s += n;
+    }
+}
+
+// `value | tojson`, then esc() of it
+static void m15_tojson_esc(sbuf *b, const jv *v) {
+    sbuf j = {0};
+    jv_dump_tojson(v, &j);
+    if (j.failed) { b->failed = true; free(j.s); return; }
+    m15_esc_n(b, j.s ? j.s : "", j.n, 0);
+    free(j.s);
+}
+
+// render_content: a string escaped; a part list writes <|patch|> per image part, <|video|> per video part and each
+// text part escaped. A text-only file has no media encoder, so a media part is refused rather than written as a
+// placeholder nothing fills; so is any shape the template itself cannot iterate.
+static void m15_content(sbuf *b, const jv *c, bool *bad) {
+    if (!c || c->type == J_NULL) return;
+    if (c->type == J_STR) { m15_esc(b, c->str, 0); return; }
+    if (c->type != J_ARR) { *bad = true; return; }
+    for (int i = 0; i < c->n; i++) {
+        const jv *p = c->items[i];
+        if (p->type != J_OBJ) { *bad = true; return; }
+        const char *t = jv_str(jv_get((jv *)p, "type"), "");
+        if (!strcmp(t, "text") || !strcmp(t, "input_text") || !strcmp(t, "output_text")) {
+            const jv *tx = jv_get((jv *)p, "text");
+            if (tx && tx->type != J_STR) { *bad = true; return; }
+            m15_esc(b, tx ? tx->str : "", 0);
+        } else if (!strcmp(t, "image") || !strcmp(t, "input_image") || !strcmp(t, "image_url") ||
+                   !strcmp(t, "video") || !strcmp(t, "input_video") || !strcmp(t, "video_url")) {
+            *bad = true;
+            return;
+        }
+        // any other part type renders nothing, as in the template
+    }
+}
+
+// The arguments of a call as the template wants them, a mapping: the OpenAI wire carries a JSON string, which is
+// parsed (the template's own advice). NULL: not an object. *owned is set when the caller must free it.
+static const jv *m15_call_args(const jv *fn, jv **owned) {
+    *owned = NULL;
+    const jv *a = jv_get((jv *)fn, "arguments");
+    if (a && a->type == J_STR) {
+        *owned = json_parse(a->str, strlen(a->str));
+        a = *owned;
+    }
+    return a && a->type == J_OBJ ? a : NULL;
+}
+
+// The typed APIs already validated the argument object. A failure to parse
+// it during replay must never replace a call's arguments with an empty map.
+bool muse15_render_call(sbuf *b, const char *name, const jv *args) {
+    if (!name || !args || args->type != J_OBJ) return false;
+    pl_lit(b, "<atem:function_calls>\n<atem:invoke name=\"");
+    m15_esc(b, name, 2);
+    pl_lit(b, "\">\n");
+    for (int k = 0; k < args->n; k++) {
+        const jv *v = args->items[k];
+        pl_lit(b, "<atem:parameter name=\"");
+        m15_esc(b, args->keys[k], 2);
+        pl_lit(b, "\">");
+        if (v->type == J_BOOL) pl_lit(b, v->b ? "true" : "false");
+        else if (v->type == J_NULL) pl_lit(b, "null");
+        else if (v->type == J_OBJ || v->type == J_ARR) m15_tojson_esc(b, v);
+        else if (v->type == J_STR) m15_esc(b, v->str, 0);
+        else m15_tojson_esc(b, v);   // a number: Python's str() and json.dumps agree
+        pl_lit(b, "</atem:parameter>\n");
+    }
+    pl_lit(b, "</atem:invoke>\n</atem:function_calls>");
+    return !b->failed;
+}
+
+static bool m15_atem(sbuf *b, const jv *tc) {
+    const jv *fn = tc && tc->type == J_OBJ ? jv_get((jv *)tc, "function") : NULL;
+    const char *name = fn ? jv_str(jv_get((jv *)fn, "name"), NULL) : NULL;
+    jv *owned = NULL;
+    const jv *args = fn ? m15_call_args(fn, &owned) : NULL;
+    bool ok = muse15_render_call(b, name, args);
+    jv_free(owned);
+    return ok;
+}
+
+// `x is defined and x`: the member's own flag
+static bool m15_flag(const jv *o, const char *key) {
+    return o && o->type == J_OBJ && m15_truthy(jv_get((jv *)o, key));
+}
+
+// `x is sameas false`
+static bool m15_is_false(const jv *o, const char *key) {
+    const jv *v = o && o->type == J_OBJ ? jv_get((jv *)o, key) : NULL;
+    return v && v->type == J_BOOL && !v->b;
+}
+
+// fn_line: one function as the training renderer prints it
+static bool m15_fn_line(sbuf *b, const char *name, const jv *fn, bool deferred, bool name_only) {
+    const jv *d = jv_get((jv *)fn, "description");
+    const char *desc = m15_truthy(d) && d->type == J_STR ? d->str : NULL;
+    if (m15_truthy(d) && d->type != J_STR) return false;
+    jv dname = { .type = J_STR, .str = (char *)name };
+    if (deferred) {
+        sbuf ds = {0};
+        if (!name_only) { sb_lit(&ds, desc ? desc : ""); sb_lit(&ds, " "); }
+        sb_lit(&ds, "[deferred: use tool_search to load full schema]");
+        if (ds.failed) { free(ds.s); return false; }
+        jv dd = { .type = J_STR, .str = ds.s };
+        pl_lit(b, "\n{\"name\": ");
+        m15_tojson_esc(b, &dname);
+        pl_lit(b, ", \"description\": ");
+        m15_tojson_esc(b, &dd);
+        pl_lit(b, ", \"defer_loading\": true}");
+        free(ds.s);
+        return true;
+    }
+    jv dd = { .type = J_STR, .str = (char *)(desc ? desc : "") };
+    pl_lit(b, "\n{\"name\": ");
+    m15_tojson_esc(b, &dname);
+    pl_lit(b, ", \"description\": ");
+    m15_tojson_esc(b, &dd);
+    pl_lit(b, ", \"parameters\": ");
+    const jv *p = jv_get((jv *)fn, "parameters");
+    if (!m15_truthy(p) && !(p && p->type == J_OBJ)) p = NULL;   // falsy: the template's {}
+    if (!p || (p->type == J_OBJ && p->n == 0)) {
+        pl_lit(b, "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}");
+    } else if (p->type == J_OBJ && !jv_get((jv *)p, "additionalProperties")) {
+        sbuf j = {0};
+        jv_dump_tojson(p, &j);
+        if (j.failed || j.n < 2) { free(j.s); return false; }
+        m15_esc_n(b, j.s, j.n - 1, 0);   // (p | tojson)[:-1]
+        pl_lit(b, ", \"additionalProperties\": false}");
+        free(j.s);
+    } else {
+        m15_tojson_esc(b, p);
+    }
+    pl_lit(b, "}");
+    return true;
+}
+
+// render_tool_defs, function tools and namespace tools alike. `name_only`: deferred_render_mode is tool_name_only.
+static bool m15_tool_defs(sbuf *b, const jv *tools, bool name_only) {
+    pl_lit(b,
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+        "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+        "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+        "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n"
+        "...\n</atem:invoke>\n</atem:function_calls>\n\n"
+        "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+        "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is "
+        "parsed with regular expressions.\n"
+        "Here are the functions available in JSONSchema format:\n");
+    sbuf meta = {0}, fns = {0};
+    bool loose = false, ok = true;
+    for (int i = 0; ok && i < tools->n; i++) {
+        const jv *tool = tools->items[i];
+        if (tool->type != J_OBJ) { ok = false; break; }
+        const char *type = jv_str(jv_get((jv *)tool, "type"), "");
+        if (!strcmp(type, "namespace")) {
+            const char *ns = jv_str(jv_get((jv *)tool, "name"), NULL);
+            if (!ns) { ok = false; break; }
+            bool ns_deferred = m15_flag(tool, "defer_loading");
+            const jv *dv = jv_get((jv *)tool, "description");
+            if (m15_truthy(dv) && dv->type != J_STR) { ok = false; break; }
+            const char *ns_desc = m15_truthy(dv) ? dv->str : "";
+            const jv *members = jv_get((jv *)tool, "tools");
+            if (m15_truthy(members) && members->type != J_ARR) { ok = false; break; }
+            int nm = m15_truthy(members) ? members->n : 0;
+            bool ft = false, ff = false;
+            for (int k = 0; k < nm; k++) {
+                const jv *m = members->items[k];
+                const jv *mf = m->type == J_OBJ && jv_get((jv *)m, "function") ? jv_get((jv *)m, "function") : m;
+                if (m15_is_false(mf, "defer_loading")) ff = true; else ft = true;
+            }
+            sbuf desc = {0};
+            if (ns_deferred && name_only) {
+                sb_lit(&desc, "[deferred: use tool_search to load descriptions and schemas]");
+            } else if (ns_deferred) {
+                if (*ns_desc) { sb_lit(&desc, ns_desc); sb_lit(&desc, " "); }
+                sb_lit(&desc, "[deferred: use tool_search to discover functions]");
+            } else {
+                sb_lit(&desc, ns_desc);
+            }
+            jv nsv = { .type = J_STR, .str = (char *)ns };
+            jv dsv = { .type = J_STR, .str = desc.s ? desc.s : (char *)"" };
+            pl_lit(&meta, "\n{\"name\": ");
+            m15_tojson_esc(&meta, &nsv);
+            pl_lit(&meta, ", \"description\": ");
+            m15_tojson_esc(&meta, &dsv);
+            pl_lit(&meta, ns_deferred ? ", \"has_deferred_functions\": true}" : "}");
+            if (desc.failed) ok = false;
+            free(desc.s);
+            for (int k = 0; ok && k < nm; k++) {
+                const jv *m = members->items[k];
+                const jv *mf = m->type == J_OBJ && jv_get((jv *)m, "function") ? jv_get((jv *)m, "function") : m;
+                const char *mn = mf->type == J_OBJ ? jv_str(jv_get((jv *)mf, "name"), NULL) : NULL;
+                if (!mn) { ok = false; break; }
+                bool eager = ft && ff && m15_is_false(mf, "defer_loading");
+                if (ns_deferred && !eager && !name_only) continue;
+                sbuf full = {0};
+                sb_lit(&full, ns); sb_lit(&full, "."); sb_lit(&full, mn);
+                if (full.failed) { free(full.s); ok = false; break; }
+                ok = m15_fn_line(&fns, full.s, mf, ns_deferred ? !eager : m15_flag(mf, "defer_loading"),
+                                 name_only);
+                free(full.s);
+            }
+        } else {
+            const jv *fn = jv_get((jv *)tool, "function") ? jv_get((jv *)tool, "function") : tool;
+            const char *name = fn->type == J_OBJ ? jv_str(jv_get((jv *)fn, "name"), NULL) : NULL;
+            if (!name) { ok = false; break; }
+            if (!loose) pl_lit(&meta, "\n{\"name\": \"\", \"description\": \"\"}");
+            loose = true;
+            ok = m15_fn_line(&fns, name, fn, m15_flag(fn, "defer_loading"), name_only);
+        }
+    }
+    if (ok && !meta.failed && !fns.failed) {
+        pl_lit(b, "// Tool metadata");
+        sb_put(b, meta.s ? meta.s : "", meta.n);
+        pl_lit(b, "\n// Function schemas");
+        sb_put(b, fns.s ? fns.s : "", fns.n);
+    }
+    if (meta.failed || fns.failed) b->failed = true;
+    free(meta.s); free(fns.s);
+    if (!ok) return false;
+    pl_lit(b,
+        "\n\n"
+        "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call "
+        "as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+        "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` "
+        "rather than `example_tool_name_1.example_function_name_1`)\n\n"
+        "to=example_tool_name_1.example_function_name_1\n\n"
+        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
+        "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "to=example_tool_name_2.example_function_name_2\n\n"
+        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
+        "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n"
+        "\"multiple\" lines\n</atem:parameter>\n"
+        "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "Tool Use Constraints:\n"
+        "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them "
+        "across separate messages in the same assistant turn, one per message.");
+    return true;
+}
+
+static int m15_cmp(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);   // UTF-8 byte order is code point order
+}
+
+// render_valid_recipients: "self", "commentary", then each namespace as "ns.*" and the first plain function as
+// "[func_name] (e.g., NAME)", unique and sorted by code point, then "user"
+static bool m15_recipients(sbuf *b, const jv *tools) {
+    pl_lit(b, "Use the appropriate recipient for each message:\n\n"
+              "- \"self\": private reasoning and tool planning.\n"
+              "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+              "including messages sent to the user before or between tool calls.\n");
+    int n = 0;
+    char **names = NULL;
+    bool have = tools && tools->type == J_ARR && tools->n > 0;
+    if (have) {
+        names = calloc((size_t)tools->n, sizeof *names);
+        if (!names) return false;
+        bool first = false;
+        for (int i = 0; i < tools->n; i++) {
+            const jv *tool = tools->items[i];
+            if (tool->type != J_OBJ) continue;
+            sbuf s = {0};
+            if (!strcmp(jv_str(jv_get((jv *)tool, "type"), ""), "namespace")) {
+                sb_lit(&s, jv_str(jv_get((jv *)tool, "name"), ""));
+                sb_lit(&s, ".*");
+            } else if (!first) {
+                const jv *fn = jv_get((jv *)tool, "function") ? jv_get((jv *)tool, "function") : tool;
+                first = true;
+                sb_lit(&s, "[func_name] (e.g., ");
+                sb_lit(&s, jv_str(jv_get((jv *)fn, "name"), ""));
+                sb_lit(&s, ")");
+            } else {
+                continue;
+            }
+            if (s.failed || !s.s) { free(s.s); for (int k = 0; k < n; k++) free(names[k]); free(names); return false; }
+            names[n++] = s.s;
+        }
+        qsort(names, (size_t)n, sizeof *names, m15_cmp);
+        pl_lit(b, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    pl_lit(b, "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+              "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n");
+    pl_lit(b, "\n# Valid recipients: \"self\", \"commentary\"");
+    for (int i = 0; i < n; i++) {
+        if (i && !strcmp(names[i], names[i - 1])) continue;   // unique
+        pl_lit(b, ", \"");
+        m15_esc(b, names[i], 1);
+        pl_lit(b, "\"");
+    }
+    pl_lit(b, ", \"user\".");
+    for (int i = 0; i < n; i++) free(names[i]);
+    free(names);
+    return true;
+}
+
+// The four casings of "Reasoning effort" the template rewrites, applied to escaped caller text in place
+static void m15_reasoning_words(sbuf *s) {
+    static const char *from[] = {"Reasoning effort", "Reasoning Effort", "reasoning effort", "REASONING EFFORT"};
+    static const char *to[]   = {"Reasoning strength", "Reasoning Strength", "reasoning strength",
+                                 "REASONING STRENGTH"};
+    for (int k = 0; k < 4 && !s->failed && s->s; k++) {
+        if (!strstr(s->s, from[k])) continue;
+        sbuf o = {0};
+        size_t fl = strlen(from[k]);
+        const char *q = s->s;
+        for (const char *h; (h = strstr(q, from[k])); q = h + fl) {
+            sb_put(&o, q, (size_t)(h - q));
+            sb_lit(&o, to[k]);
+        }
+        sb_lit(&o, q);
+        if (o.failed) { free(o.s); s->failed = true; return; }
+        free(s->s);
+        *s = o;
+    }
 }
 
 // OpenAI Harmony's native function declaration syntax. The reference
@@ -2473,6 +2969,7 @@ static size_t q4_content(char *out, size_t cap, size_t off, const jv *c, bool *b
     }
     sbuf b = {0};
     jv_dump_tojson(c, &b);
+    if (b.failed) { free(b.s); *bad = true; return off; }
     off = q4_dt_n(out, cap, off, b.s, b.n);
     free(b.s);
     return off;
@@ -2498,6 +2995,8 @@ static char *q4_reasoning(const jv *m) {
         }
     else if (r && r->type != J_NULL) jv_dump_tojson(r, &b);
     sb_put(&b, "", 0);
+    // an allocation that failed is the render's failure, never an empty thought (NULL: the caller fails the render)
+    if (b.failed) { free(b.s); return NULL; }
     return b.s ? b.s : strdup("");
 }
 
@@ -2545,7 +3044,7 @@ static bool q4_call_body(const jv *tc, sbuf *b) {
 // The message order after _reorder_tool_results: each run of tool messages
 // follows the preceding assistant's tool_calls order by tool_call_id (an id
 // the calls do not carry, or a missing one, leaves the run as it was).
-static void q4_order(const chat_msg *msgs, int n, int *order) {
+static bool q4_order(const chat_msg *msgs, int n, int *order) {
     for (int i = 0; i < n; i++) order[i] = i;
     const jv *calls = NULL;
     for (int i = 0; i < n; ) {
@@ -2573,9 +3072,11 @@ static void q4_order(const chat_msg *msgs, int n, int *order) {
                     if (id->type == J_STR) sb_put(&got, id->str, strlen(id->str)); else jv_dump(id, &got);
                     sb_put(&got, "", 0);
                     // duplicate ids keep their first occurrence: the first match wins
+                    if (got.failed) { free(got.s); free(want.s); return false; }
                     if (want.s && got.s && !strcmp(want.s, got.s)) pos[r] = c + 1;
                     free(got.s);
                 }
+                if (want.failed) { free(want.s); return false; }
                 free(want.s);
             }
             if (!pos[r]) resolved = false;
@@ -2590,6 +3091,7 @@ static void q4_order(const chat_msg *msgs, int n, int *order) {
         }
         i = j;
     }
+    return true;
 }
 
 static size_t render_qwen4(const chat_msg *msgs, int n_msgs, bool add_assistant,
@@ -2636,7 +3138,7 @@ static size_t render_qwen4(const chat_msg *msgs, int n_msgs, bool add_assistant,
     off = q4_sp(out, cap, off, "<|im_end|>\n");
     int *order = malloc(sizeof(int) * (size_t)(n_msgs > 0 ? n_msgs : 1));
     if (!order) return SIZE_MAX;
-    q4_order(msgs, n_msgs, order);
+    if (!q4_order(msgs, n_msgs, order)) { free(order); return SIZE_MAX; }
     for (int k = 0; k < n_msgs && !bad; k++) {
         const chat_msg *m = &msgs[order[k]];
         const jv *src = m->source;
@@ -3647,6 +4149,300 @@ static size_t render_muse(int tmpl, const chat_msg *msgs, int n_msgs,
     }
     free(muse_line.s);
     free(muse_tail.s);
+    return off;
+}
+
+// TMPL_MUSE15 on the chat surface: what render_muse15 refuses to write, named, so the request is answered 400 before
+// anything renders (a failed render reads as out of memory). The shapes are the template's own: content a string,
+// null or a list of part objects; no image or video part (the files are text trunks); reasoning, reasoning_content
+// and recipient strings when set; each call's arguments a JSON object.
+bool muse15_messages_check(const jv *msgs, char *why, size_t cap) {
+    for (int i = 0; msgs && msgs->type == J_ARR && i < msgs->n; i++) {
+        const jv *m = msgs->items[i];
+        if (m->type != J_OBJ) continue;   // the request validator answers for a message that is not an object
+        const jv *c = jv_get((jv *)m, "content");
+        if (c && c->type != J_NULL && c->type != J_STR && c->type != J_ARR) {
+            snprintf(why, cap, "messages[%d].content must be a string, null or a list of parts for this model's "
+                     "template", i);
+            return false;
+        }
+        for (int k = 0; c && c->type == J_ARR && k < c->n; k++) {
+            const jv *p = c->items[k];
+            const char *t = p->type == J_OBJ ? jv_str(jv_get((jv *)p, "type"), "") : NULL;
+            if (!t) {
+                snprintf(why, cap, "messages[%d].content[%d] must be an object for this model's template", i, k);
+                return false;
+            }
+            const jv *tx = jv_get((jv *)p, "text");
+            if ((!strcmp(t, "text") || !strcmp(t, "input_text") || !strcmp(t, "output_text")) && tx &&
+                tx->type != J_STR) {
+                snprintf(why, cap, "messages[%d].content[%d].text must be a string", i, k);
+                return false;
+            }
+            if (!strcmp(t, "image") || !strcmp(t, "input_image") || !strcmp(t, "image_url") ||
+                !strcmp(t, "video") || !strcmp(t, "input_video") || !strcmp(t, "video_url")) {
+                snprintf(why, cap, "messages[%d].content[%d] is a %.32s part: this model has no image or video "
+                         "encoder", i, k, t);
+                return false;
+            }
+        }
+        static const char *const strs[] = { "reasoning_content", "reasoning", "recipient" };
+        for (int k = 0; k < 3; k++) {
+            const jv *v = jv_get((jv *)m, strs[k]);
+            if (m15_truthy(v) && v->type != J_STR) {
+                snprintf(why, cap, "messages[%d].%s must be a string for this model's template", i, strs[k]);
+                return false;
+            }
+        }
+        const jv *calls = jv_get((jv *)m, "tool_calls");
+        if (!m15_truthy(calls)) continue;
+        if (calls->type != J_ARR) {
+            snprintf(why, cap, "messages[%d].tool_calls must be a list", i);
+            return false;
+        }
+        for (int k = 0; k < calls->n; k++) {
+            const jv *fn = calls->items[k]->type == J_OBJ ? jv_get(calls->items[k], "function") : NULL;
+            const char *name = fn && fn->type == J_OBJ ? jv_str(jv_get((jv *)fn, "name"), NULL) : NULL;
+            jv *owned = NULL;
+            bool valid_args = name && *name && m15_call_args(fn, &owned) != NULL;
+            jv_free(owned);
+            if (!name || !*name) {
+                snprintf(why, cap, "messages[%d].tool_calls[%d].function.name must be a non-empty string", i, k);
+                return false;
+            }
+            if (!valid_args) {
+                snprintf(why, cap, "messages[%d].tool_calls[%d].function.arguments must be a JSON object for this "
+                         "model's template", i, k);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// TMPL_MUSE15.
+//
+// Muse-Glimmer-1.5's own chat_template.jinja (meta-models/Muse-Glimmer-1.5-30B@4bc2b405; the three published GGUFs
+// carry it byte for byte), read as written. One system turn opens every prompt, its parts joined by a blank line:
+// the identity line, "Knowledge cutoff: 2026-02-28." (the cutoff_date kwarg), the current date, the first system or
+// developer message as its instructions ("Reasoning effort" rewritten to "Reasoning strength" in four casings), the
+// tool declarations, a json_schema line, "Reasoning strength: N." (reasoning_effort: low 8, medium 32, high 256,
+// xhigh 512, the default; skipped when the instructions say "reasoning strength:") and the recipient guide. Caller
+// text is escaped (m15_esc). An assistant turn's reasoning is a `to=self` turn ending <|eom|>, its text beside calls
+// a `to=commentary` turn, and each call its own `to=NAME` turn; the last ends <|eom|> when another assistant message
+// follows, else <|eot|>.
+//
+// The current-date line is written only for a caller's `current_date`: the reference falls back to strftime_now,
+// a live wall-clock date that changes the prompt prefix at midnight and evicts the prefix cache, the call llama3,
+// apertus, harmony and Muse-Glimmer-30B make (template-conformance-allowlist.json muse15/current-date). BOS is the
+// tokenizer's (muse15/bos).
+//
+// chat_msg.source set (the chat surface): each message is read off the request itself -- content parts, reasoning
+// or reasoning_content, tool_calls, tool_call_id, recipient, end_turn and timestamps, as the template reads them.
+// Unset (the typed surfaces, the CLI): the flattened turns, a call turn's content already the atem chain
+// (assistant_calls_render) and its reasoning a separate analysis message.
+static bool m15_says_strength(const char *s) {
+    static const char needle[] = "reasoning strength:";
+    for (const char *q = s; q && *q; q++) {
+        size_t i = 0;
+        while (needle[i] && q[i] && tolower((unsigned char)q[i]) == needle[i]) i++;
+        if (!needle[i]) return true;
+    }
+    return false;
+}
+
+static const char *m15_tool_name(const chat_msg *msgs, int n_msgs, const chat_msg *m) {
+    const jv *src = m->source;
+    if (!src) return m->name;
+    const jv *nv = jv_get((jv *)src, "name");
+    if (m15_truthy(nv)) return nv->type == J_STR ? nv->str : NULL;
+    // the template: the function of the LAST call anywhere in the conversation with this tool_call_id; an id no
+    // call carries names the turn itself. Runner's own resolution (a sole declared tool) answers before that.
+    const char *tcid = jv_str(jv_get((jv *)src, "tool_call_id"), NULL);
+    const char *found = NULL;
+    for (int k = 0; tcid && k < n_msgs; k++) {
+        const jv *calls = msgs[k].source ? jv_get((jv *)msgs[k].source, "tool_calls") : NULL;
+        for (int c = 0; calls && calls->type == J_ARR && c < calls->n; c++) {
+            const char *id = jv_str(jv_get(calls->items[c], "id"), NULL);
+            if (id && !strcmp(id, tcid))
+                found = jv_str(jv_get(jv_get(calls->items[c], "function"), "name"), NULL);
+        }
+    }
+    if (found && *found) return found;
+    if (m->name && *m->name) return m->name;
+    return tcid && *tcid ? tcid : NULL;
+}
+
+static size_t render_muse15(const chat_msg *msgs, int n_msgs, bool add_assistant, int thinking,
+                            const jv *tools, const jv *response_schema,
+                            char *out, size_t cap, render_state *st) {
+    const jv *kw = NULL;
+    for (int i = 0; i < n_msgs && !kw; i++) kw = msgs[i].kwargs;
+    const char *cutoff = "2026-02-28", *today = NULL;
+    bool name_only = false;
+    if (kw && kw->type == J_OBJ) {
+        const jv *c = jv_get((jv *)kw, "cutoff_date");
+        if (c && c->type == J_STR) cutoff = c->str;
+        const jv *d = jv_get((jv *)kw, "current_date");
+        if (m15_truthy(d) && d->type == J_STR) today = d->str;
+        name_only = !strcmp(jv_str(jv_get((jv *)kw, "deferred_render_mode"), ""), "tool_name_only");
+    }
+    int eb = thinking & THINK_EFFORT_MASK;
+    const char *strength = eb == THINK_EFFORT_LOW ? "8" : eb == THINK_EFFORT_MEDIUM ? "32"
+                         : eb == MUSE15_EFFORT_HIGH ? "256" : "512";
+    bool have_tools = tools && tools->type == J_ARR && tools->n > 0;
+    bool bad = false;
+    sbuf b = {0}, instr = {0};
+    int first = 0;
+    if (n_msgs > 0 && (!strcmp(msgs[0].role, "system") || !strcmp(msgs[0].role, "developer"))) {
+        if (msgs[0].source) m15_content(&instr, jv_get((jv *)msgs[0].source, "content"), &bad);
+        else m15_esc_runs(&instr, msgs[0].content);
+        m15_reasoning_words(&instr);
+        first = 1;
+    }
+    pl_lit(&b, "<|start|>system<|message|>You are an open source large language model trained by Meta "
+               "Superintelligence Labs\n\nKnowledge cutoff: ");
+    sb_lit(&b, cutoff);
+    pl_lit(&b, ".");
+    if (today) {
+        pl_lit(&b, "\n\nCurrent date: ");
+        sb_lit(&b, today);
+        pl_lit(&b, ".");
+    }
+    if (instr.n) {
+        pl_lit(&b, "\n\n");
+        sb_put(&b, instr.s, instr.n);
+    }
+    if (have_tools) {
+        pl_lit(&b, "\n\n");
+        if (!m15_tool_defs(&b, tools, name_only)) bad = true;
+    }
+    if (response_schema && response_schema->type == J_OBJ) {
+        pl_lit(&b, "\n\nIn your final response to the user's latest message the output must adhere to the "
+                   "following json schema: ");
+        m15_tojson_esc(&b, response_schema);
+    }
+    if (!m15_says_strength(instr.s)) {
+        pl_lit(&b, "\n\nReasoning strength: ");
+        pl_lit(&b, strength);
+        pl_lit(&b, ".");
+    }
+    pl_lit(&b, "\n\n");
+    if (!m15_recipients(&b, tools)) bad = true;
+    pl_lit(&b, "<|eot|>");
+    if (instr.failed) bad = true;
+    free(instr.s);
+    for (int i = first; i < n_msgs && !bad; i++) {
+        const chat_msg *m = &msgs[i];
+        const jv *src = m->source;
+        const char *role = m->role;
+        const char *end_token = i + 1 < n_msgs && !strcmp(msgs[i + 1].role, role) ? "<|eom|>" : "<|eot|>";
+        if (!strcmp(role, "system") || !strcmp(role, "developer")) {
+            pl_lit(&b, "<|start|>");
+            pl_lit(&b, role);
+            pl_lit(&b, "<|message|>");
+            if (src) m15_content(&b, jv_get((jv *)src, "content"), &bad);
+            else m15_esc_runs(&b, m->content);
+            pl_lit(&b, "<|eot|>");
+        } else if (!strcmp(role, "user")) {
+            pl_lit(&b, "<|start|>user<|message|>");
+            const jv *ts = src ? jv_get((jv *)src, "timestamp") : NULL;
+            if (src && m15_truthy(jv_get((jv *)src, "render_timestamp")) && m15_truthy(ts) &&
+                ts->type == J_STR) {
+                pl_lit(&b, "[");
+                m15_esc(&b, ts->str, 1);
+                pl_lit(&b, "] ");
+            }
+            if (src) m15_content(&b, jv_get((jv *)src, "content"), &bad);
+            else m15_esc_runs(&b, m->content);
+            pl_lit(&b, "<|eot|>");
+        } else if (!strcmp(role, "tool")) {
+            const char *tname = m15_tool_name(msgs, n_msgs, m);
+            if (!tname || !*tname) { bad = true; break; }
+            pl_lit(&b, "<|start|>tool ");
+            m15_esc(&b, tname, 1);
+            pl_lit(&b, "<|message|><tool_output name=\"");
+            m15_esc(&b, tname, 2);
+            pl_lit(&b, "\">\n");
+            if (src) m15_content(&b, jv_get((jv *)src, "content"), &bad);
+            else m15_esc_runs(&b, m->content);
+            pl_lit(&b, "\n</tool_output><|eot|>");
+        } else if (!strcmp(role, "assistant") && !src) {
+            if (m->channel && !strcmp(m->channel, "analysis")) {
+                pl_lit(&b, "<|start|>assistant to=self<|message|>");
+                m15_esc_runs(&b, m->content);
+                pl_lit(&b, "<|eom|>");
+            } else {
+                pl_lit(&b, "<|start|>assistant to=");
+                m15_esc(&b, m->name ? m->name : "user", 1);
+                pl_lit(&b, "<|message|>");
+                m15_esc_runs(&b, m->content);
+                pl_lit(&b, m->name ? end_token : "<|eot|>");
+            }
+        } else if (!strcmp(role, "assistant")) {
+            const jv *r = jv_get((jv *)src, "reasoning_content");
+            if (!m15_truthy(r)) r = jv_get((jv *)src, "reasoning");
+            bool has_r = m15_truthy(r);
+            if (has_r && r->type != J_STR) { bad = true; break; }
+            if (has_r) {
+                pl_lit(&b, "<|start|>assistant to=self<|message|>");
+                m15_esc(&b, r->str, 0);
+                pl_lit(&b, "<|eom|>");
+            }
+            sbuf body = {0};
+            m15_content(&body, jv_get((jv *)src, "content"), &bad);
+            const jv *calls = jv_get((jv *)src, "tool_calls");
+            if (m15_truthy(calls)) {
+                if (calls->type != J_ARR) bad = true;
+                if (!bad && body.n) {
+                    pl_lit(&b, "<|start|>assistant to=commentary<|message|>");
+                    sb_put(&b, body.s, body.n);
+                    pl_lit(&b, "<|eom|>");
+                }
+                for (int c = 0; !bad && c < calls->n; c++) {
+                    const char *name = jv_str(jv_get(jv_get(calls->items[c], "function"), "name"), NULL);
+                    if (!name) { bad = true; break; }
+                    pl_lit(&b, "<|start|>assistant to=");
+                    m15_esc(&b, name, 1);
+                    pl_lit(&b, "<|message|>");
+                    if (!m15_atem(&b, calls->items[c])) { bad = true; break; }
+                    pl_lit(&b, c + 1 == calls->n ? end_token : "<|eom|>");
+                }
+            } else if (body.n || !has_r) {
+                const jv *rv = jv_get((jv *)src, "recipient");
+                if (m15_truthy(rv) && rv->type != J_STR) bad = true;
+                const char *rec = m15_truthy(rv) && rv->type == J_STR ? rv->str : "user";
+                bool end_turn = false;
+                if (!strcmp(rec, "user")) end_turn = true;
+                else if (strcmp(rec, "self") && strcmp(rec, "commentary")) {
+                    const jv *et = jv_get((jv *)src, "end_turn");
+                    end_turn = et && et->type != J_NULL && m15_truthy(et);
+                }
+                pl_lit(&b, "<|start|>assistant to=");
+                m15_esc(&b, rec, 1);
+                pl_lit(&b, "<|message|>");
+                sb_put(&b, body.s ? body.s : "", body.n);
+                pl_lit(&b, end_turn ? "<|eot|>" : "<|eom|>");
+            }
+            if (body.failed) bad = true;
+            free(body.s);
+        }
+        // any other role renders nothing, as in the template
+    }
+    if (bad || b.failed) { free(b.s); return SIZE_MAX; }
+    size_t off = emit(out, cap, 0, "%s", b.s, NULL);
+    free(b.s);
+    // The generation prompt is the bare header, as the reference writes it: the model chooses its recipient. An
+    // explicit THINK_ON opens the self-addressed turn, THINK_OFF with no tools the answer, as TMPL_MUSE does.
+    if (add_assistant) {
+        int mode = thinking & THINK_MODE_MASK;
+        const char *head = mode == THINK_ON ? "<|start|>assistant to=self<|message|>"
+                         : mode == THINK_OFF && !have_tools ? "<|start|>assistant to=user<|message|>"
+                         : "<|start|>assistant";
+        off = emit_raw(out, cap, off, "%s", head, NULL);
+        st->reasoning_open = mode == THINK_ON;
+        st->opener = mode == THINK_ON ? " to=self<|message|>" : NULL;
+    }
     return off;
 }
 
@@ -5573,6 +6369,8 @@ size_t render_messages_state_rf(int tmpl, const chat_msg *msgs, int n_msgs,
     case TMPL_MUSE:
         return render_muse(tmpl, msgs, n_msgs, add_assistant, thinking, tools,
                            response_schema, out, cap, st);
+    case TMPL_MUSE15:
+        return render_muse15(msgs, n_msgs, add_assistant, thinking, tools, response_schema, out, cap, st);
     case TMPL_GRANITE:
     case TMPL_GRANITE4:
         return render_granite(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
@@ -6245,6 +7043,16 @@ static void lfm2_arg_value(const jv *v, sbuf *out) {
     sb_lit(out, "'");
 }
 
+// A replayed call's arguments as the renderers below read them: the parsed document, or NULL for arguments that are
+// not JSON, which each family writes its own way (`{}`, no parameters, the text as sent). An allocation failure is
+// neither: it fails `out`, whose prompt every caller refuses (5xx), rather than replay the call without its arguments.
+static jv *history_args(const char *s, sbuf *out) {
+    bool oom = false;
+    jv *v = s ? json_parse_ex(s, strlen(s), &oom) : NULL;
+    if (oom) out->failed = true;
+    return v;
+}
+
 void tool_history_render_for(int tmpl, const jv *calls,
                              bool turn_has_text, sbuf *out) {
     if (!calls || calls->type != J_ARR) return;
@@ -6288,7 +7096,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             pl_lit(out, "\n<ifm|tool_call>");
             sb_put(out, name, strlen(name));
             pl_lit(out, "\n");
-            jv *obj = json_parse(args, strlen(args));
+            jv *obj = history_args(args, out);
             for (int k = 0; obj && obj->type == J_OBJ && k < obj->n; k++) {
                 pl_lit(out, "<ifm|arg_key>");
                 sb_put(out, obj->keys[k], strlen(obj->keys[k]));
@@ -6322,7 +7130,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             const char *name = jv_str(jv_get(fn, "name"), "");
             jv *args = jv_get(fn, "arguments");
             jv *parsed = args && args->type == J_STR
-                             ? json_parse(args->str, strlen(args->str)) : NULL;
+                             ? history_args(args->str, out) : NULL;
             const jv *obj = parsed ? parsed : args;
             if (i) sb_lit(out, ", ");
             sb_put(out, name, strlen(name));
@@ -6364,7 +7172,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             else      pl_lit(out, "\"\"");
             pl_lit(out, ", \"arguments\": ");
             jv *parsed = args && args->type == J_STR
-                             ? json_parse(args->str, strlen(args->str)) : NULL;
+                             ? history_args(args->str, out) : NULL;
             if (parsed)    jv_dump_tojson(parsed, out);
             else if (args && args->type == J_STR) sb_put(out, args->str, strlen(args->str));
             else if (args) jv_dump_tojson(args, out);
@@ -6427,7 +7235,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             // per member (a string raw, anything else tojson with Python's
             // default separators), no separator around or between calls
             pl_fmt(out, "<tool_call>%s", name);
-            jv *obj = json_parse(args, strlen(args));
+            jv *obj = history_args(args, out);
             if (obj && obj->type == J_OBJ) {
                 for (int k = 0; k < obj->n; k++) {
                     pl_fmt(out, "<arg_key>%s</arg_key><arg_value>", obj->keys[k]);
@@ -6448,7 +7256,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             // value raw and anything else as tojson; arguments that are not
             // an object go in as the string they are (its `is string` arm)
             pl_fmt(out, "<tool_call><function=%s>", name);
-            jv *obj = json_parse(args, strlen(args));
+            jv *obj = history_args(args, out);
             if (obj && obj->type == J_OBJ) {
                 for (int k = 0; k < obj->n; k++) {
                     pl_fmt(out, "<parameter=%s>", obj->keys[k]);
@@ -6476,7 +7284,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             pl_lit(out, "<function name=\"");
             sb_put(out, name, strlen(name));
             pl_lit(out, "\">");
-            jv *obj = json_parse(args, strlen(args));
+            jv *obj = history_args(args, out);
             if (obj && obj->type == J_OBJ) {
                 for (int k = 0; k < obj->n; k++) {
                     pl_lit(out, "<param name=\"");
@@ -6504,7 +7312,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             pl_lit(out, "<tool_call>\n{\"name\": \"");
             sb_esc(out, name, strlen(name));
             pl_lit(out, "\", \"arguments\": ");
-            jv *obj = json_parse(args, strlen(args));
+            jv *obj = history_args(args, out);
             if (obj) jv_dump_tojson(obj, out);
             else pl_lit(out, "{}");
             jv_free(obj);
@@ -6528,7 +7336,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             // did until 2026-08-14 -- put a shape in the history that the
             // model's own template never writes: `{"city": "Oslo"}` where the
             // reference writes `{city:<|"|>Oslo<|"|>}`.
-            jv *g4 = json_parse(args, strlen(args));
+            jv *g4 = history_args(args, out);
             pl_fmt(out, "<|tool_call>call:%s", name);
             if (g4 && g4->type == J_OBJ) g4_format_argument(g4, false, out);
             else pl_lit(out, "{}");
@@ -6536,12 +7344,23 @@ void tool_history_render_for(int tmpl, const jv *calls,
             jv_free(g4);
             continue;
         }
+        if (tmpl == TMPL_MUSE15) {
+            // each call its own `to=NAME` message: the first header is the renderer's, every later one (and the
+            // first, after the turn's commentary text) closes the message before it
+            if (muse_calls++ || turn_has_text) {
+                pl_lit(out, "<|eom|><|start|>assistant to=");
+                m15_esc(out, name, 1);
+                pl_lit(out, "<|message|>");
+            }
+            if (!m15_atem(out, calls->items[i])) out->failed = true;
+            continue;
+        }
         if (!tmpl_ornith_like(tmpl) && !tmpl_granite42_like(tmpl) &&
             tmpl != TMPL_QWEN38 && tmpl != TMPL_QWEN3_CODER && tmpl != TMPL_MUSE) {
             pl_fmt(out, "<|tool_call>call:%s%s<tool_call|>", name, args);
             continue;
         }
-        jv *obj = json_parse(args, strlen(args));
+        jv *obj = history_args(args, out);
         if (tmpl == TMPL_MUSE) {
             if (muse_calls++)
                 pl_fmt(out, "<|eom|><|start|>assistant to=%s<|message|>",
@@ -6619,7 +7438,8 @@ bool tools_system_fold(int tmpl, sbuf *ts, const char *system) {
     sb_put(&g, system, strlen(system));
     sb_lit(&g, "\n\n");
     if (ts->s) sb_put(&g, ts->s, ts->n);
-    if (g.failed) { free(g.s); ts->failed = true; return true; }
+    // a declaration turn that already ran out stays failed: the copy would carry its truncated text as a whole one
+    if (g.failed || ts->failed) { free(g.s); ts->failed = true; return true; }
     free(ts->s);
     *ts = g;
     return true;
@@ -6683,6 +7503,17 @@ void assistant_calls_render(int tmpl, const char *text, const jv *calls,
     if (tmpl == TMPL_K2H && calls && calls->type == J_ARR && calls->n > 0) {
         // the whole assistant body: think block, content, calls
         k2h_assistant_body(NULL, NULL, text, calls, out);
+        return;
+    }
+    if (tmpl == TMPL_MUSE15 && calls && calls->type == J_ARR && calls->n > 0) {
+        // the reference writes the turn's text, when there is any, as its own `to=commentary` message ahead of
+        // the calls (`if body`: whitespace is text)
+        bool body = text && *text;
+        if (body) m15_esc_runs(out, text);
+        tool_history_render_for(tmpl, calls, body, out);
+        if (turn_name)
+            *turn_name = body ? "commentary"
+                              : jv_str(jv_get(jv_get(calls->items[0], "function"), "name"), NULL);
         return;
     }
     bool has_text = history_text_visible(text);
@@ -7171,9 +8002,14 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
         if (!schema_qwen_xml_constrainable(
                 tools, env->kind == TCH_NAMED ? env->named : NULL,
                 env->parallel, why, sizeof(why))) {
-            fprintf(stderr, "tools: function-XML syntax unavailable for this "
-                            "request (%s); using the generic envelope\n", why);
-            xml_fellback = true;
+            if (schema_err_oom(why)) {
+                // A failed probe cannot decide which protocol the model should use.
+                env->decl_oom = true;
+            } else {
+                fprintf(stderr, "tools: function-XML syntax unavailable for this "
+                                "request (%s); using the generic envelope\n", why);
+                xml_fellback = true;
+            }
         }
     }
     if (strict && tmpl_lfm2(tmpl) && env->kind == TCH_AUTO) {
@@ -7240,13 +8076,17 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
     } else if (strict && qwen) {
         env->proto = TP_QWEN;
         env->tools = tools;
-    } else if (strict && tmpl == TMPL_MUSE) {
+    } else if (strict && is_muse(tmpl)) {
         env->proto = TP_MUSE_USER;
         env->tools = tools;
         if (atem_tool_calling) {
             char why[192];
             if (!tools || schema_atem_constrainable(tools, why, sizeof(why))) {
                 env->proto = TP_ATEM;
+                env->commentary = tmpl == TMPL_MUSE15;
+            } else if (schema_err_oom(why)) {
+                // A failed probe cannot decide which protocol the model should use.
+                env->decl_oom = true;
             } else {
                 fprintf(stderr, "tools: muse native atem syntax unavailable for "
                                 "this request (%s); using the generic envelope\n",
@@ -7301,6 +8141,9 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
         if (!tools || schema_gemma4_constrainable(tools, why, sizeof(why))) {
             env->proto = TP_GEMMA4;
             env->tools = tools;
+        } else if (schema_err_oom(why)) {
+            // A failed probe cannot decide which protocol the model should use.
+            env->decl_oom = true;
         } else {
             fprintf(stderr, "tools: gemma4 native syntax unavailable for this "
                             "request (%s); using the generic envelope\n", why);
@@ -7310,6 +8153,9 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
         if (!tools || schema_inkling2_constrainable(tools, why, sizeof(why))) {
             env->proto = TP_INKLING2;
             env->tools = tools;
+        } else if (schema_err_oom(why)) {
+            // A failed probe cannot decide which protocol the model should use.
+            env->decl_oom = true;
         } else {
             fprintf(stderr, "tools: inkling2 native syntax unavailable for this "
                             "request (%s); using the generic envelope\n", why);
@@ -7360,19 +8206,143 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
     bool ink_native = tmpl == TMPL_INKLING2 && (env->proto == TP_INKLING2 || !strict);
     *skip_generic = qwen || g4_native || nemo_native || tmpl_apertus(tmpl) ||
                     mcp_decl || ink_native ||
-                    (tmpl == TMPL_MUSE && env->proto == TP_ATEM) ||
+                    (is_muse(tmpl) && env->proto == TP_ATEM) ||
                     tmpl == TMPL_HARMONY || xml_in_template;
     return qwen || xml_in_template || mcp_decl || ink_native ||
-           (tmpl == TMPL_MUSE && env->proto == TP_ATEM) ||
+           (is_muse(tmpl) && env->proto == TP_ATEM) ||
            (tmpl == TMPL_HARMONY && env->proto == TP_HARMONY) ||
            g4_native || nemo_native || tmpl_apertus(tmpl)
                ? tools : NULL;
+}
+
+// Muse-Glimmer-1.5's namespace declarations ({"type": "namespace", "name", "description", "defer_loading",
+// "tools": [function, ...]}), as the functions they make callable: each member an OpenAI function named
+// "NS.MEMBER", the recipient and invoke name the model writes (its template lists "NS.*" and the members under
+// their full names). Plain functions pass as they are. The renderer keeps the declarations themselves. NULL when
+// there is no namespace, or (with *error and why) when one cannot be called by name: a name that is missing or has a
+// '.', a member that is not a function object, two declarations under one name.
+jv *muse15_flatten_tools(const jv *tools, char *why, size_t cap, int *error) {
+    *error = 0;
+    if (!tools || tools->type != J_ARR) return NULL;
+    bool any = false;
+    for (int i = 0; i < tools->n; i++)
+        if (tools->items[i]->type == J_OBJ &&
+            !strcmp(jv_str(jv_get(tools->items[i], "type"), ""), "namespace")) any = true;
+    if (!any) return NULL;
+    sbuf b = {0};
+    sb_lit(&b, "[");
+    int n = 0;
+    for (int i = 0; i < tools->n; i++) {
+        const jv *tool = tools->items[i];
+        if (tool->type != J_OBJ) { snprintf(why, cap, "tools[%d] must be an object", i); goto fail; }
+        if (strcmp(jv_str(jv_get((jv *)tool, "type"), "function"), "namespace")) {
+            if (n++) sb_lit(&b, ",");
+            jv_dump(tool, &b);
+            continue;
+        }
+        const char *ns = jv_str(jv_get((jv *)tool, "name"), NULL);
+        if (!ns || !*ns || strchr(ns, '.')) {
+            snprintf(why, cap, "tools[%d]: a namespace needs a name without '.', the separator of its members' "
+                     "names", i);
+            goto fail;
+        }
+        const jv *description = jv_get((jv *)tool, "description");
+        if (description && description->type != J_STR && description->type != J_NULL) {
+            snprintf(why, cap, "tools[%d].description must be a string", i);
+            goto fail;
+        }
+        const jv *members = jv_get((jv *)tool, "tools");
+        if (!members || members->type != J_ARR) {
+            snprintf(why, cap, "tools[%d].tools must be a list of functions", i);
+            goto fail;
+        }
+        for (int k = 0; k < members->n; k++) {
+            const jv *m = members->items[k];
+            jv *kind = jv_get((jv *)m, "type");
+            if (kind && strcmp(jv_str(kind, ""), "function")) {
+                snprintf(why, cap, "tools[%d].tools[%d] must be a function", i, k);
+                goto fail;
+            }
+            const jv *f = m->type == J_OBJ && jv_get((jv *)m, "function") ? jv_get((jv *)m, "function") : m;
+            const char *mn = f->type == J_OBJ ? jv_str(jv_get((jv *)f, "name"), NULL) : NULL;
+            const jv *desc = f->type == J_OBJ ? jv_get((jv *)f, "description") : NULL;
+            const jv *params = f->type == J_OBJ ? jv_get((jv *)f, "parameters") : NULL;
+            if (!mn || !*mn || strchr(mn, '.')) {
+                snprintf(why, cap, "tools[%d].tools[%d]: a namespace member needs a function name without '.'", i, k);
+                goto fail;
+            }
+            if ((desc && desc->type != J_STR && desc->type != J_NULL) ||
+                (params && params->type != J_OBJ && params->type != J_NULL)) {
+                snprintf(why, cap, "tools[%d].tools[%d]: description must be a string and parameters an object", i, k);
+                goto fail;
+            }
+            if (n++) sb_lit(&b, ",");
+            sb_lit(&b, "{\"type\":\"function\",\"function\":{\"name\":\"");
+            sb_esc(&b, ns, strlen(ns));
+            sb_lit(&b, ".");
+            sb_esc(&b, mn, strlen(mn));
+            sb_lit(&b, "\"");
+            if (desc && desc->type == J_STR) { sb_lit(&b, ",\"description\":"); jv_dump(desc, &b); }
+            if (params && params->type == J_OBJ) { sb_lit(&b, ",\"parameters\":"); jv_dump(params, &b); }
+            sb_lit(&b, "}}");
+        }
+    }
+    sb_lit(&b, "]");
+
+    jv *flat = b.failed ? NULL : json_parse(b.s, b.n);
+    free(b.s);
+    if (!flat || flat->type != J_ARR) {
+        jv_free(flat);
+        snprintf(why, cap, "out of memory reading the tool declarations");
+        *error = 500;
+        return NULL;
+    }
+    for (int i = 0; i < flat->n; i++) {
+        const char *a = jv_str(jv_get(jv_get(flat->items[i], "function"), "name"), NULL);
+        for (int k = 0; a && k < i; k++) {
+            const char *c = jv_str(jv_get(jv_get(flat->items[k], "function"), "name"), NULL);
+            if (c && !strcmp(a, c)) {
+                snprintf(why, cap, "tools: two declarations are both named \"%.80s\"", a);
+                jv_free(flat);
+                *error = 400;
+                return NULL;
+            }
+        }
+    }
+    return flat;
+fail:
+    free(b.s);
+    *error = 400;
+    return NULL;
+}
+
+// Muse-Glimmer-1.5 on /v1/responses: a call to a namespace member goes out under the member's name and its
+// namespace's, as the client declared them ("name": "read", "namespace": "files"), where the model's recipient is
+// "files.read". Read off the request's own declarations, never by splitting at a '.': a plain function may carry a
+// dot in its name (muse15_flatten_tools refuses the declarations that would make the two collide).
+bool muse15_ns_split(const jv *tools, const char *flat, const char **ns, size_t *ns_n, const char **member) {
+    for (int i = 0; flat && tools && tools->type == J_ARR && i < tools->n; i++) {
+        const jv *t = tools->items[i];
+        if (t->type != J_OBJ || strcmp(jv_str(jv_get((jv *)t, "type"), ""), "namespace")) continue;
+        const char *n = jv_str(jv_get((jv *)t, "name"), NULL);
+        size_t l = n ? strlen(n) : 0;
+        if (!l || strncmp(flat, n, l) || flat[l] != '.') continue;
+        const jv *grp = jv_get((jv *)t, "tools");
+        for (int k = 0; grp && grp->type == J_ARR && k < grp->n; k++) {
+            const jv *m = grp->items[k];
+            const jv *f = m->type == J_OBJ && jv_get((jv *)m, "function") ? jv_get((jv *)m, "function") : m;
+            const char *mn = f->type == J_OBJ ? jv_str(jv_get((jv *)f, "name"), NULL) : NULL;
+            if (mn && !strcmp(mn, flat + l + 1)) { *ns = n; *ns_n = l; *member = flat + l + 1; return true; }
+        }
+    }
+    return false;
 }
 
 const char *tool_envelope_protocol_name(const tool_envelope *e) {
     switch (e ? e->proto : TP_GENERIC) {
         case TP_ATEM:       return "atem";
         case TP_MUSE_PLAIN: return "atem";
+        case TP_MUSE15_PLAIN: return "atem";
         case TP_HARMONY:    return "harmony";
         case TP_GEMMA4:     return "gemma4";
         case TP_INKLING2:
@@ -9008,6 +9978,8 @@ enum { TS_TOOL, TS_ARGS, TS_FINAL_KEY, TS_FINAL_STR, TS_VALUE, TS_ATEM,
        // markers, held until the parser decides it
        TS_LFM_TEXT, TS_LFM_BLOCK,
        TS_MUSE_HEADER, TS_MUSE_CONTENT,
+       // Muse-Glimmer-1.5's plain turn: a message header, then its text (ts_m15_plain)
+       TS_M15_HEAD, TS_M15_BODY,
        // parallel_tool_calls: between two entries of {"calls":[...]}. A
        // value ending inside TS_VALUE/TS_FINAL_STR leaves the entry's own
        // closing '}' unread (they only consume the value itself), so this
@@ -9340,6 +10312,7 @@ void tool_stream_init(tool_stream *s, const tool_envelope *e,
                      e->proto == TP_MISTRAL_SYS) ? TS_NEMO_START
              : e && proto_lfm2(e->proto) ? TS_LFM_TEXT
              : e && e->proto == TP_ATEM ? TS_ATEM
+             : e && e->proto == TP_MUSE15_PLAIN ? TS_M15_HEAD
              : e && e->proto == TP_MUSE_PLAIN ? TS_MUSE_HEADER : TS_TOOL;
 }
 
@@ -9388,13 +10361,116 @@ static int ts_muse_header(tool_stream *s, const char *bytes, int n) {
     return rc;
 }
 
+// Muse-Glimmer-1.5: text for the content channel from a turn of several messages (commentary, then the answer or
+// a call): each message's text after the first is set apart by a blank line, in stream and buffered alike.
+static int ts_m15_boundary(tool_stream *s) {
+    return s->sink.boundary ? s->sink.boundary(s->sink.ud)
+         : s->sink.content ? s->sink.content(s->sink.ud, "\n\n", 2) : 0;
+}
+
+static int ts_m15_content(tool_stream *s, const char *text, size_t n) {
+    if (!n || !s->sink.content) return 0;
+    int rc = s->m15_text ? ts_m15_boundary(s) : 0;
+    s->m15_text = true;
+    return rc ? rc : s->sink.content(s->sink.ud, text, (int)n);
+}
+
+// Muse-Glimmer-1.5's plain turn (TP_MUSE15_PLAIN, chat with no tools), message by message as its template writes
+// it: a header -- ` to=R<|message|>` after the generation prompt's `<|start|>assistant`, `<|start|>assistant
+// to=R<|message|>` after the previous message's <|eom|> -- then the message's text up to its <|eom|> (another
+// message follows) or <|eot|> (the turn's end). Text addressed to=self is reasoning; every other recipient's
+// (commentary, user, anything else) is content, each message after the first set apart by a blank line. Headers
+// are framing and never content. completion.c spells the four controls for the turn. A prompt that already opened
+// the answer (THINK_OFF writes `to=user<|message|>`) leaves no header: text that cannot begin one is the answer's.
+#define M15_MSG "<|message|>"
+static const char *const M15_OPENERS[] = { "<|start|>assistant to=", "assistant to=", " to=" };
+
+static int ts_m15_forward(tool_stream *s, const char *text, size_t n) {
+    if (!n) return 0;
+    if (s->m15_self)
+        return s->sink.reasoning ? s->sink.reasoning(s->sink.ud, text, (int)n) : 0;
+    int rc = 0;
+    if (s->m15_new && s->m15_text) rc = ts_m15_boundary(s);
+    s->m15_new = false;
+    s->m15_text = true;
+    return rc ? rc : s->sink.content ? s->sink.content(s->sink.ud, text, (int)n) : 0;
+}
+
+// the longest tail of the held bytes that is a strict prefix of <|eom|> or <|eot|>: it may still become one
+static size_t ts_m15_held_tail(const tool_stream *s) {
+    static const char *const ends[] = { "<|eom|>", "<|eot|>" };
+    size_t best = 0;
+    for (int k = 0; k < 2; k++)
+        for (size_t l = strlen(ends[k]) - 1; l > best; l--)
+            if (s->head_n >= l && !memcmp(s->head + s->head_n - l, ends[k], l)) { best = l; break; }
+    return best;
+}
+
+static int ts_m15_plain(tool_stream *s, const char *bytes, int n) {
+    head_put(s, bytes, (size_t)n);
+    for (;;) {
+        if (s->state == TS_DONE || !s->head_n) return 0;
+        if (s->state == TS_M15_HEAD) {
+            size_t ol = 0;
+            bool maybe = false;
+            for (int k = 0; k < 3 && !ol; k++) {
+                size_t l = strlen(M15_OPENERS[k]);
+                if (s->head_n >= l && !memcmp(s->head, M15_OPENERS[k], l)) ol = l;
+                else if (s->head_n < l && !memcmp(s->head, M15_OPENERS[k], s->head_n)) maybe = true;
+            }
+            if (!ol && maybe) return 0;
+            const char *msg = ol ? head_find(s, M15_MSG) : NULL;
+            if (ol && !msg && s->head_n <= ol + 256) return 0;   // the recipient is still arriving
+            if (!ol || !msg) {
+                // no header here: the prompt left the answer open, or the text is not the protocol; content
+                s->m15_self = false;
+                s->m15_new = true;
+                s->state = TS_M15_BODY;
+                continue;
+            }
+            const char *rcp = s->head + ol;
+            s->m15_self = msg - rcp == 4 && !memcmp(rcp, "self", 4);
+            s->m15_new = true;
+            head_drop(s, (size_t)(msg - s->head) + strlen(M15_MSG));
+            s->state = TS_M15_BODY;
+            continue;
+        }
+        const char *eom = head_find(s, "<|eom|>"), *eot = head_find(s, "<|eot|>");
+        const char *end = eom && (!eot || eom < eot) ? eom : eot;
+        size_t upto = end ? (size_t)(end - s->head) : s->head_n - ts_m15_held_tail(s);
+        int rc = ts_m15_forward(s, s->head, upto);
+        if (end) {
+            head_drop(s, upto + strlen("<|eom|>"));
+            s->state = end == eot ? TS_DONE : TS_M15_HEAD;
+        } else {
+            head_drop(s, upto);
+        }
+        if (rc || !end) return rc;
+    }
+}
+
 static int ts_atem(tool_stream *s, const char *bytes, int n) {
     head_put(s, bytes, (size_t)n);
     if (s->state == TS_DONE) return 0;
+    bool commentary = s->env && s->env->commentary;
     for (;;) {
         const char *inv = s->head ? head_find(s, "<atem:invoke name=\"") : NULL;
         const char *user = s->head ? head_find(s, " to=user<|message|>") : NULL;
         const char *eot = user ? atem_find(user, s->head + s->head_n, "<|eot|>") : NULL;
+        // Muse-Glimmer-1.5's commentary message, read in the turn's order like the rest: its text is content, and
+        // it ends where the next message begins (<|eom|>). The model's own end of turn after it ends it too.
+        const char *com = commentary ? head_find(s, " to=commentary<|message|>") : NULL;
+        if (com && (!inv || com < inv) && (!user || com < user)) {
+            const char *body = com + strlen(" to=commentary<|message|>");
+            const char *eom = atem_find(body, s->head + s->head_n, "<|eom|>");
+            const char *end = eom ? eom : atem_find(body, s->head + s->head_n, "<|eot|>");
+            if (!end) return 0;
+            int rc = ts_m15_content(s, body, (size_t)(end - body));
+            head_drop(s, (size_t)(end - s->head) + strlen(eom ? "<|eom|>" : "<|eot|>"));
+            if (rc) return rc;
+            if (!eom) { s->state = TS_DONE; return 0; }
+            continue;
+        }
         // The turn's order decides, not how its bytes were chunked: an answer
         // to the user that closed before any invoke opens ended the turn
         // there. Looking for the invoke first lost that answer whenever its
@@ -9403,7 +10479,8 @@ static int ts_atem(tool_stream *s, const char *bytes, int n) {
         // where the same bytes one at a time gave the answer (R6.68.117).
         if (user && eot && (!inv || eot < inv)) {
             user += strlen(" to=user<|message|>");
-            int rc = s->sink.content
+            int rc = commentary ? ts_m15_content(s, user, (size_t)(eot - user))
+                   : s->sink.content
                        ? s->sink.content(s->sink.ud, user, (int)(eot - user)) : 0;
             s->state = TS_DONE;
             return rc;
@@ -10439,6 +11516,8 @@ int tool_stream_feed(tool_stream *s, const char *bytes, int n) {
         head_put(s, bytes, (size_t)n);
         return 0;
     case TS_ATEM:      return ts_atem(s, bytes, n);
+    case TS_M15_HEAD:
+    case TS_M15_BODY:  return ts_m15_plain(s, bytes, n);
     case TS_G4_START:
     case TS_G4_THOUGHT:
     case TS_G4_CALLS:
@@ -10617,6 +11696,13 @@ int tool_stream_finish_ex(tool_stream *s, bool truncated) {
         if (s->fault) rc = -1;
         return rc;
     }
+    if (s->state == TS_M15_HEAD || s->state == TS_M15_BODY) {
+        // A message's held tail that never became a marker is its text; a header left unfinished is framing
+        int rc = s->state == TS_M15_BODY ? ts_m15_forward(s, s->head, s->head_n) : 0;
+        s->head_n = 0;
+        s->state = TS_DONE;
+        return rc;
+    }
     if (s->state == TS_ATEM) {
         // What the feed left held. An answer whose <|eot|> never arrived is
         // still the answer, to its last byte (the buffered mapper always read
@@ -10627,11 +11713,18 @@ int tool_stream_finish_ex(tool_stream *s, bool truncated) {
         const char *end = s->head ? s->head + s->head_n : NULL;
         const char *inv = s->head ? head_find(s, "<atem:invoke name=\"") : NULL;
         const char *user = !inv && s->head ? head_find(s, " to=user<|message|>") : NULL;
+        // Muse-Glimmer-1.5: a commentary message the turn ended in (the model's own end, or a cut) is its text
+        const char *com = !inv && !user && s->env && s->env->commentary
+                        ? head_find(s, " to=commentary<|message|>") : NULL;
         if (user) {
             user += strlen(" to=user<|message|>");
-            if (user < end && s->sink.content)
-                rc = s->sink.content(s->sink.ud, user, (int)(end - user));
-        } else if (!truncated && (inv || !s->any_called)) s->fault = true;
+            if (user < end)
+                rc = s->env && s->env->commentary ? ts_m15_content(s, user, (size_t)(end - user))
+                   : s->sink.content ? s->sink.content(s->sink.ud, user, (int)(end - user)) : 0;
+        } else if (com) {
+            com += strlen(" to=commentary<|message|>");
+            if (com < end) rc = ts_m15_content(s, com, (size_t)(end - com));
+        } else if (!truncated && (inv || (!s->any_called && !s->m15_text))) s->fault = true;
         s->head_n = 0;
         s->state = TS_DONE;
         if (s->fault) rc = -1;
@@ -10675,9 +11768,49 @@ typedef struct {
     sbuf *content, *tc; int n; sbuf args; sbuf *reasoning;
     bool open;        // a call was begun and not ended
     size_t open_at;   // tc's length before that call, to take it back out
+    tool_turn_order *order;   // Muse-Glimmer-1.5: the turn's order, or NULL
+    bool text_open;           // the order's last entry is text a message boundary joins
 } map_sink;
+
+void tool_turn_order_free(tool_turn_order *o) {
+    if (!o) return;
+    free(o->v);
+    *o = (tool_turn_order){0};
+}
+
+static tool_turn_seg *order_push(tool_turn_order *o) {
+    if (o->failed) return NULL;
+    if (o->n == o->cap) {
+        int cap = o->cap ? o->cap * 2 : 8;
+        tool_turn_seg *v = cap > o->cap ? realloc(o->v, sizeof *v * (size_t)cap) : NULL;
+        if (!v) { o->failed = true; return NULL; }
+        o->v = v;
+        o->cap = cap;
+    }
+    return &o->v[o->n++];
+}
+
 static int map_content(void *ud, const char *b, int n) {
-    map_sink *m = ud; sb_put(m->content, b, (size_t)n); return 0;
+    map_sink *m = ud;
+    if (m->order && n > 0) {
+        if (m->text_open && m->order->n) {
+            m->order->v[m->order->n - 1].len += (size_t)n;
+        } else {
+            tool_turn_seg *g = order_push(m->order);
+            if (g) *g = (tool_turn_seg){ .call = false, .off = m->content->n, .len = (size_t)n };
+        }
+        m->text_open = true;
+    }
+    sb_put(m->content, b, (size_t)n);
+    return 0;
+}
+// a message boundary (Muse-Glimmer-1.5): the content string's blank line; in the order it belongs to the text item
+// it joins, and after a call to none (the next text is an item of its own)
+static int map_boundary(void *ud) {
+    map_sink *m = ud;
+    if (m->order && m->text_open && m->order->n) m->order->v[m->order->n - 1].len += 2;
+    sb_put(m->content, "\n\n", 2);
+    return 0;
 }
 static int map_reasoning(void *ud, const char *b, int n) {
     map_sink *m = ud;
@@ -10706,6 +11839,12 @@ static int map_call_end(void *ud) {
     if (m->args.failed) m->tc->failed = true;
     sb_esc(m->tc, m->args.s ? m->args.s : "", (int)m->args.n);
     sb_lit(m->tc, "\"}}");
+    if (m->order) {
+        // entered when it commits: a call a cut turn leaves open never reaches here
+        tool_turn_seg *g = order_push(m->order);
+        if (g) *g = (tool_turn_seg){ .call = true, .index = m->n };
+        m->text_open = false;
+    }
     m->n++;
     m->open = false;
     return 0;
@@ -10719,9 +11858,9 @@ int tool_stream_map(const tool_envelope *e, const char *doc, size_t n,
 int tool_stream_map_channels_ex(const tool_envelope *e, const char *doc, size_t n,
                                 bool truncated, sbuf *reasoning, sbuf *content,
                                 sbuf *tc, int *n_calls, bool *implicit_close) {
-    map_sink m = { content, tc, 0, {0}, reasoning, false, 0 };
+    map_sink m = { content, tc, 0, {0}, reasoning, false, 0, NULL, false };
     tool_stream_sink sink = { &m, reasoning ? map_reasoning : NULL, map_content,
-                              map_call_begin, map_call_args, map_call_end };
+                              map_call_begin, map_call_args, map_call_end, NULL };
     tool_stream s;
     tool_stream_init(&s, e, &sink);
     int rc = n ? tool_stream_feed(&s, doc, (int)n) : 0;
@@ -10750,13 +11889,35 @@ int tool_stream_map_ex(const tool_envelope *e, const char *doc, size_t n,
 // finish as the streamed path passes it: a call a budget or deadline cut is
 // dropped and the rest of the turn kept, in both paths. (The grammar's closer
 // completes a cut call, so this is the turn whose closer could not.)
+static int envelope_map_by_stream_o(const tool_envelope *e, const char *doc, size_t n, bool truncated,
+                                    sbuf *reasoning, sbuf *content, sbuf *tc,
+                                    tool_turn_order *order);
 static int envelope_map_by_stream(const tool_envelope *e, const char *doc, size_t n,
                                   bool truncated, sbuf *reasoning, sbuf *content,
                                   sbuf *tc) {
+    return envelope_map_by_stream_o(e, doc, n, truncated, reasoning, content, tc, NULL);
+}
+
+int tool_envelope_map_turn_ordered(const tool_envelope *e, const char *doc, size_t n, bool truncated,
+                                   sbuf *reasoning, sbuf *content, sbuf *tc,
+                                   tool_turn_order *order) {
+    if (!e || !doc || !content || !tc || !order) return -1;
+    order->n = 0;
+    order->failed = false;
+    if (e->proto == TP_HARMONY || e->proto == TP_GENERIC || e->proto == TP_MUSE_USER) return -1;
+    return envelope_map_by_stream_o(e, doc, n, truncated, reasoning, content, tc, order);
+}
+
+// `order` (Muse-Glimmer-1.5), when given, is kept from this same pass: its text slices index the mapped content
+// as appended to `content`, its calls the committed calls; a recording that failed, or whose calls are not the
+// committed ones, fails the mapping before anything is appended.
+static int envelope_map_by_stream_o(const tool_envelope *e, const char *doc, size_t n, bool truncated,
+                                    sbuf *reasoning, sbuf *content, sbuf *tc,
+                                    tool_turn_order *order) {
     sbuf r = {0}, c = {0}, t = {0};
-    map_sink m = { &c, &t, 0, {0}, &r, false, 0 };
+    map_sink m = { &c, &t, 0, {0}, &r, false, 0, order, false };
     tool_stream_sink sink = { &m, map_reasoning, map_content, map_call_begin,
-                              map_call_args, map_call_end };
+                              map_call_args, map_call_end, order ? map_boundary : NULL };
     tool_stream s;
     tool_stream_init(&s, e, &sink);
     int rc = n ? tool_stream_feed(&s, doc, (int)n) : 0;
@@ -10767,12 +11928,26 @@ static int envelope_map_by_stream(const tool_envelope *e, const char *doc, size_
     if (m.open && truncated) { t.n = m.open_at; m.open = false; }
     int got = m.n;
     if (rc || fin || m.open || r.failed || c.failed || t.failed) got = -1;
-    else {
+    if (order && got >= 0) {
+        // the order's calls are exactly the committed calls, each once and in order, and its text lies in the
+        // mapped content
+        int calls = 0;
+        for (int i = 0; i < order->n && !order->failed; i++) {
+            const tool_turn_seg *g = &order->v[i];
+            if (g->call ? g->index != calls++ : g->off + g->len > c.n) order->failed = true;
+        }
+        if (order->failed || calls != m.n) got = -1;
+        else for (int i = 0; i < order->n; i++)
+            if (!order->v[i].call) order->v[i].off += content->n;   // appended after what content holds
+    }
+    // the outputs are appended to only on success, ordered or not
+    if (got >= 0) {
         if (reasoning && r.n) sb_put(reasoning, r.s, r.n);
         if (c.n) sb_put(content, c.s, c.n);
         if (t.n) sb_put(tc, t.s, t.n);
         if ((reasoning && reasoning->failed) || content->failed || tc->failed) got = -1;
     }
+    if (order && got < 0) order->n = 0;   // a mapping that failed, at any step, keeps no order
     free(r.s); free(c.s); free(t.s);
     return got;
 }

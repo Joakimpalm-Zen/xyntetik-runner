@@ -38,6 +38,27 @@ int         model_nemochonk_moe_hot_total(const model_t *m);
 bool        model_nemochonk_last_ok(const model_t *m);
 bool        model_nemochonk_device_failed(const model_t *m);
 const char *model_nemochonk_route_detail(const model_t *m);
+// the device memory the load's layout asked for (0 on the CPU route) and the runtime's explicit host allocations:
+// what fit charges for the same choices (nemochonk_layout_compute)
+// adapter slots on trunk block l: the base tensor slot s names (NULL: no adapter there), and whether l is a MoE block
+// (its up/down slots are the shared expert's)
+gguf_tensor *model_nemochonk_slot_base(const model_t *m, int l, int s);
+bool         model_nemochonk_block_moe(const model_t *m, int l);
+// whether this load's device route applies an adapter itself (the Metal route; CUDA serves adapters on the host)
+bool         model_nemochonk_device_lora(const model_t *m);
+uint64_t     model_nemochonk_device_bytes(const model_t *m);
+// LoRA training on the CPU route: one window from position 0, the summed weighted cross-entropy over transitions t
+// -> t+1 (pos_w[t], NULL: all 1) into *loss_out and its gradient added into the adapter's dA/dB (model_lora_gradbuf)
+bool         model_nemochonk_lora_backward(model_t *m, const int32_t *toks, int T, const float *pos_w,
+                                           double *loss_out);
+// test hooks: the training forward's logits for a window from position 0 (T x n_vocab), and forgetting the
+// selections and expert choices RUNNER_TEST_NC_BW_EXACT froze
+bool         model_nemochonk_train_logits(model_t *m, const int32_t *toks, int T, float *logits);
+// --train-gpu's product counts for the record: trunk and head forward device, CPU; expert forward device, CPU; trunk
+// and head transposed device, CPU; expert transposed device, CPU
+void         model_nemochonk_train_counts(const model_t *m, long c[8]);
+void         model_nemochonk_bw_unfreeze(model_t *m);
+uint64_t     model_nemochonk_host_bytes(const model_t *m);
 void        model_nemochonk_each_host_range(const model_t *m,
                                             void (*fn)(const void *addr, size_t len, void *ctx),
                                             void *ctx);
@@ -53,6 +74,9 @@ void nc_mxfp4_expert_simd_cpu(const void *w1_mxfp4, const void *w2_mxfp4,
                               const nc_q8_block *zq, float *out_lat,
                               int moe_latent, int n_ff_exp);
 
+// TEST-ONLY: the reference MXFP4 x canonical-Q8 product of one matrix ([n_out rows of n_in / 32 blocks]), the
+// clamped ReLU^2 applied when act
+void nc_test_mxfp4_matvec_q8(const void *w, const nc_q8_block *xq, float *y, int n_in, int n_out, bool act);
 bool nc_test_mxfp4_expert_cuda(const void *w1_mxfp4, const void *w2_mxfp4,
                                const nc_q8_block *zq, float *out_lat,
                                int moe_latent, int n_ff_exp);

@@ -22,8 +22,10 @@ kernel void k_rmsnorm(device const float *x_all [[buffer(0)]],
     uint tid = tid3.x, tpg = tpg3.x;
     int n = a.n;
     float eps = a.eps;
-    device const float *x = x_all + (ulong)tgpig.x * a.x_stride;
-    device float       *y = y_all + (ulong)tgpig.x * a.y_stride;
+    // grid.y: the group (k2-horizon's grouped norm, n each group's width; 0 for every other norm)
+    device const float *x = x_all + (ulong)tgpig.x * a.x_stride + (ulong)tgpig.y * n;
+    device float       *y = y_all + (ulong)tgpig.x * a.y_stride + (ulong)tgpig.y * n;
+    device const float *wg = w + (ulong)tgpig.y * n;
     float s = 0;
     for (int i = tid; i < n; i += tpg) s += x[i] * x[i];
     red[tid] = s;
@@ -33,7 +35,44 @@ kernel void k_rmsnorm(device const float *x_all [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float r = rsqrt(red[0] / n + eps);
-    for (int i = tid; i < n; i += tpg) y[i] = x[i] * r * w[i];
+    for (int i = tid; i < n; i += tpg) y[i] = x[i] * r * wg[i];
+}
+
+// stablelm's LayerNorm (model.c layernorm()): the mean, then the population variance about it, then
+// y = (x - mean) * r * w + b with r = 1/sqrt(var + eps). w and b share one buffer, [w | b] (n each), so every
+// call site of the RMSNorm encoder is the LayerNorm's unchanged. One threadgroup per column; each 256-slot tree as
+// k_rmsnorm's, the slots read by every thread before the next tree reuses them.
+static inline float ln_tree(threadgroup float *red, float s, uint tid, uint tpg) {
+    red[tid] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint off = tpg / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float t = red[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return t;
+}
+static inline void ln_row(device const float *x, device float *y, device const float *wb, int n, float eps,
+                          threadgroup float *red, uint tid, uint tpg) {
+    float s = 0;
+    for (int i = tid; i < n; i += tpg) s += x[i];
+    const float mean = ln_tree(red, s, tid, tpg) / n;
+    float v = 0;
+    for (int i = tid; i < n; i += tpg) { float d = x[i] - mean; v += d * d; }
+    const float r = 1.0f / sqrt(ln_tree(red, v, tid, tpg) / n + eps);
+    for (int i = tid; i < n; i += tpg) y[i] = (x[i] - mean) * r * wb[i] + wb[n + i];
+}
+kernel void k_layernorm(device const float *x_all [[buffer(0)]],
+                        device float       *y_all [[buffer(1)]],
+                        device const float *wb    [[buffer(2)]],
+                        constant norm_args &a     [[buffer(3)]],
+                        uint3 tid3 [[thread_position_in_threadgroup]],
+                        uint3 tpg3 [[threads_per_threadgroup]],
+                        uint3 tgpig [[threadgroup_position_in_grid]]) {
+    threadgroup float red[256];
+    ln_row(x_all + (ulong)tgpig.x * a.x_stride, y_all + (ulong)tgpig.x * a.y_stride, wb, a.n, a.eps, red,
+           tid3.x, tpg3.x);
 }
 
 // per-head RMSNorm (qwen3 Q/K norm): one threadgroup per head
@@ -2396,6 +2435,30 @@ constant float kv_mxfp4[16] = {
      0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
 };
 
+// NVFP4 uses one UE4M3 scale per sixteen E2M1 values (64-value blocks of 36 bytes: four scales, then the
+// codes). The second level, a per-tensor or per-expert factor, is applied to the completed dot by the
+// caller (enc_mv_n: dot * scale, before the bias, as the CPU's mv_rows). Both libraries compile it: the
+// Inkling one takes this source ahead of its own.
+kernel void k_mv_nvfp4(MV_PARAMS) {
+    MV_HEAD;
+    int nb = a.n_in / 64;
+    device const uchar *rw = wb + a.w_off + (ulong)row * nb * 36;
+    float s = 0;
+    for (int b = 0; b < nb; b++) {
+        device const uchar *blk = rw + (ulong)b * 36;
+        for (int j = (int)tiisg; j < 64; j += 32) {
+            int sub = j / 16, k = j % 16;
+            int bits = blk[sub], exp = (bits >> 3) & 15, mant = bits & 7;
+            float d = bits == 127 ? 0.0f : exp == 0 ? ldexp((float)mant, -9)
+                                      : ldexp(1.0f + (float)mant / 8.0f, exp - 7);
+            int packed = blk[4 + sub * 8 + k % 8];
+            int code = (packed >> (k >= 8 ? 4 : 0)) & 15;
+            s += d * kv_mxfp4[code] * x[b * 64 + j];
+        }
+    }
+    MV_TAIL;
+}
+
 kernel void k_mv_mxfp4(MV_PARAMS) {
     MV_HEAD;
     int nb = a.n_in / 32;
@@ -3187,7 +3250,7 @@ kernel void k_store_kv(device const float *k_all [[buffer(0)]],
     if (a.kv_rows > 0) p %= a.kv_rows;
     if ((int)i < nk)
         kv_store_row(kc + a.off + (ulong)p * a.row_b, k_all + (ulong)col * a.stride, a.q8, i);
-    if ((int)i < nv)
+    if (a.vrow_b && (int)i < nv)   // zero stride when V reads the K table
         kv_store_row(vc + a.voff + (ulong)p * a.vrow_b, v_all + (ulong)col * a.stride, a.vq8, i);
 }
 
@@ -3571,16 +3634,23 @@ AF_KERNEL(k_attn_front_q4k_q6k, AF_DOT_Q4_K, AF_DOT_Q4_K, AF_DOT_Q6_K)
 // normed row lands in y, exactly as the pair of kernels left them.
 struct add_norm_args { int n; float eps; };
 
-kernel void k_add_rmsnorm(device float       *x [[buffer(0)]],
-                          device const float *d [[buffer(1)]],
-                          device float       *y [[buffer(2)]],
-                          device const float *w [[buffer(3)]],
+kernel void k_add_rmsnorm(device float       *x_all [[buffer(0)]],
+                          device const float *d_all [[buffer(1)]],
+                          device float       *y_all [[buffer(2)]],
+                          device const float *w_all [[buffer(3)]],
                           constant add_norm_args &a [[buffer(4)]],
                           uint3 tid3 [[thread_position_in_threadgroup]],
-                          uint3 tpg3 [[threads_per_threadgroup]]) {
+                          uint3 tpg3 [[threads_per_threadgroup]],
+                          uint3 tgpig [[threadgroup_position_in_grid]]) {
     threadgroup float red[256];
     uint tid = tid3.x, tpg = tpg3.x;
     int n = a.n;
+    // grid.x: the group (k2-horizon's grouped norm, n each group's width; 0 for every other norm)
+    const ulong g0 = (ulong)tgpig.x * n;
+    device float *x = x_all + g0;
+    device const float *d = d_all + g0;
+    device float *y = y_all + g0;
+    device const float *w = w_all + g0;
     for (int i = tid; i < n; i += tpg) x[i] += d[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float s = 0;
@@ -3593,6 +3663,21 @@ kernel void k_add_rmsnorm(device float       *x [[buffer(0)]],
     }
     float r = rsqrt(red[0] / n + a.eps);
     for (int i = tid; i < n; i += tpg) y[i] = x[i] * r * w[i];
+}
+
+// Decode fusion F2 for stablelm: x += d, then k_layernorm's row into y ([w | b] as there)
+kernel void k_add_layernorm(device float       *x   [[buffer(0)]],
+                            device const float *d   [[buffer(1)]],
+                            device float       *y   [[buffer(2)]],
+                            device const float *wb  [[buffer(3)]],
+                            constant add_norm_args &a [[buffer(4)]],
+                            uint3 tid3 [[thread_position_in_threadgroup]],
+                            uint3 tpg3 [[threads_per_threadgroup]]) {
+    threadgroup float red[256];
+    uint tid = tid3.x, tpg = tpg3.x;
+    for (int i = tid; i < a.n; i += tpg) x[i] += d[i];
+    threadgroup_barrier(mem_flags::mem_device);
+    ln_row(x, y, wb, a.n, a.eps, red, tid, tpg);
 }
 
 // ---------------------------------------------------------------- attention
@@ -4479,7 +4564,44 @@ kernel void k_scale(device float       *x [[buffer(0)]],
 // -------------------------------------------------------------- sparse MoE
 // Plain router + fused-3D expert layout. This is the Metal twin of the first
 // CUDA MoE slice: softmax -> top-k -> renormalize on device, then one indirect
-// expert matvec launch per projection.
+// expert matvec launch per projection. renorm 0 (expert_weights_norm false,
+// deepseek2) keeps the top-k's softmax probabilities as they are, as the CPU's
+// router and CUDA's k_moe_route do.
+
+// The router's arithmetic (model.c moe_route), one token a thread: the probabilities (softmax over every expert,
+// or a sigmoid per expert through act_sigmoid, act.h's sigmoid_f), the selection scores (the probabilities plus the
+// selection-only bias where the layer has one, exp_probs_b), top-k over the scores (a tie to the lowest index; a
+// chosen expert leaves at -FLT_MAX), each chosen expert's weight its UNBIASED probability, then the renormalisation
+// (when renorm, clamped as the reference) and the weight scale (wscale 0 or 1: none). gating 0 softmax, 1 sigmoid.
+struct moe_route_opts { int renorm, gating, has_selb; float wscale; };
+// the most experts a router takes (metal.m METAL_MOE_ROUTE_MAX, the admission's limit): Nemotron 3.5 Bolt's 496
+// and Super VL's 512
+#define MOE_ROUTE_MAX 512
+static inline void moe_route_probs(thread float *p, device const float *src, int ne, int gating) {
+    for (int e = 0; e < ne; e++) p[e] = src[e];
+    if (gating == 1) {
+        for (int e = 0; e < ne; e++) p[e] = act_sigmoid(p[e]);
+        return;
+    }
+    float mx = p[0];
+    for (int e = 1; e < ne; e++)
+        if (p[e] > mx) mx = p[e];
+    float sum = 0.0f;
+    for (int e = 0; e < ne; e++) {
+        float q = exp(p[e] - mx);
+        p[e] = q;
+        sum += q;
+    }
+    for (int e = 0; e < ne; e++) p[e] /= sum;
+}
+static inline void moe_route_finish(device float *tw, int used, float denom, constant moe_route_opts &o) {
+    if (o.renorm) {
+        if (denom < 6.103515625e-5f) denom = 6.103515625e-5f;
+        for (int s = 0; s < used; s++) tw[s] /= denom;
+    }
+    if (o.wscale != 0.0f && o.wscale != 1.0f)
+        for (int s = 0; s < used; s++) tw[s] *= o.wscale;
+}
 
 kernel void k_moe_route(device const float *logits [[buffer(0)]],
                         device int         *sel    [[buffer(1)]],
@@ -4488,38 +4610,27 @@ kernel void k_moe_route(device const float *logits [[buffer(0)]],
                         constant int       &used   [[buffer(4)]],
                         constant int       &tokens [[buffer(5)]],
                         constant int       &ls     [[buffer(6)]],
+                        constant moe_route_opts &o [[buffer(7)]],
+                        device const float *selb   [[buffer(8)]],
                         uint t [[thread_position_in_grid]]) {
     if ((int)t >= tokens) return;
-    float lg[256];
-    device const float *src = logits + (ulong)t * ls;
-    for (int e = 0; e < ne; e++) lg[e] = src[e];
-
-    float mx = lg[0];
-    for (int e = 1; e < ne; e++)
-        if (lg[e] > mx) mx = lg[e];
-    float sum = 0.0f;
-    for (int e = 0; e < ne; e++) {
-        float p = exp(lg[e] - mx);
-        lg[e] = p;
-        sum += p;
-    }
-    for (int e = 0; e < ne; e++) lg[e] /= sum;
-
+    float p[MOE_ROUTE_MAX], sc[MOE_ROUTE_MAX];
+    moe_route_probs(p, logits + (ulong)t * ls, ne, o.gating);
+    for (int e = 0; e < ne; e++) sc[e] = o.has_selb ? p[e] + selb[e] : p[e];
     device int *ts = sel + (ulong)t * used;
     device float *tw = selw + (ulong)t * used;
     float denom = 0.0f;
     for (int s = 0; s < used; s++) {
         int best = 0;
-        float bp = -1.0f;
+        float bs = -FLT_MAX;
         for (int e = 0; e < ne; e++)
-            if (lg[e] > bp) { bp = lg[e]; best = e; }
+            if (sc[e] > bs) { bs = sc[e]; best = e; }
         ts[s] = best;
-        tw[s] = bp;
-        denom += bp;
-        lg[best] = -1.0f;
+        tw[s] = p[best];
+        denom += p[best];
+        sc[best] = -FLT_MAX;
     }
-    if (denom < 6.103515625e-5f) denom = 6.103515625e-5f;
-    for (int s = 0; s < used; s++) tw[s] /= denom;
+    moe_route_finish(tw, used, denom, o);
 }
 
 // RUNNER_MOE_REPLAY on the device (R3.25.1; CUDA's k_moe_route_replay):
@@ -4543,22 +4654,13 @@ kernel void k_moe_route_replay(device const float *logits [[buffer(0)]],
                                constant int       &nlayer [[buffer(10)]],
                                constant int       &pos0   [[buffer(11)]],
                                constant int       &layer  [[buffer(12)]],
+                               constant moe_route_opts &o [[buffer(13)]],
+                               device const float *selb   [[buffer(14)]],
                                uint t [[thread_position_in_grid]]) {
     if ((int)t >= tokens) return;
-    float lg[256];
-    device const float *src = logits + (ulong)t * ls;
-    for (int e = 0; e < ne; e++) lg[e] = src[e];
-
-    float mx = lg[0];
-    for (int e = 1; e < ne; e++)
-        if (lg[e] > mx) mx = lg[e];
-    float sum = 0.0f;
-    for (int e = 0; e < ne; e++) {
-        float p = exp(lg[e] - mx);
-        lg[e] = p;
-        sum += p;
-    }
-    for (int e = 0; e < ne; e++) lg[e] /= sum;
+    float p[MOE_ROUTE_MAX], sc[MOE_ROUTE_MAX];
+    moe_route_probs(p, logits + (ulong)t * ls, ne, o.gating);
+    for (int e = 0; e < ne; e++) sc[e] = o.has_selb ? p[e] + selb[e] : p[e];
 
     int pos = pos0 + (int)t;
     device const int *forced = pos >= 0 && pos < npos && layer < nlayer
@@ -4570,21 +4672,20 @@ kernel void k_moe_route_replay(device const float *logits [[buffer(0)]],
     float denom = 0.0f;
     for (int s = 0; s < used; s++) {
         int best = 0;
-        float bp = -1.0f;
+        float bs = -FLT_MAX;
         for (int e = 0; e < ne; e++)
-            if (lg[e] > bp) { bp = lg[e]; best = e; }
+            if (sc[e] > bs) { bs = sc[e]; best = e; }
         if (forced) {
             atomic_fetch_add_explicit(&cnt[0], 1u, memory_order_relaxed);
             if (forced[s] != best) atomic_fetch_add_explicit(&cnt[1], 1u, memory_order_relaxed);
-            if (forced[s] < ne) { best = forced[s]; bp = lg[best]; }
+            if (forced[s] < ne) best = forced[s];
         }
         ts[s] = best;
-        tw[s] = bp;
-        denom += bp;
-        lg[best] = -1.0f;
+        tw[s] = p[best];
+        denom += p[best];
+        sc[best] = -FLT_MAX;
     }
-    if (denom < 6.103515625e-5f) denom = 6.103515625e-5f;
-    for (int s = 0; s < used; s++) tw[s] /= denom;
+    moe_route_finish(tw, used, denom, o);
 }
 
 kernel void k_trace_copy_f32(device const float *src [[buffer(0)]],
@@ -4664,6 +4765,78 @@ static inline float moe_dot_q4_0(device const uchar *wbase, uint row, int n_in,
     return s;
 }
 
+// Q4_1 (flint's published type): 32 codes and two fp16 fields, d and the block's minimum m, 20 bytes; a value is
+// d * q + m (quants.c dequant_row), so a block's dot is d * sum(q x) + m * sum(x)
+static inline float moe_dot_q4_1(device const uchar *wbase, uint row, int n_in,
+                                 device const float *xp0, uint tiisg) {
+    float s = 0;
+    int nb = n_in / 32;
+    device const uchar *rw = wbase + (ulong)row * nb * 20;
+    for (int b = tiisg; b < nb; b += 32) {
+        device const uchar *blk = rw + (ulong)b * 20;
+        float d = (float)*(device const half *)blk, mn = (float)*(device const half *)(blk + 2);
+        device const uchar *q = blk + 4;
+        device const float *xp = xp0 + b * 32;
+        float t = 0, sx = 0;
+        for (int j = 0; j < 16; j++) {
+            t += (float)(q[j] & 0xF) * xp[j] + (float)(q[j] >> 4) * xp[j + 16];
+            sx += xp[j] + xp[j + 16];
+        }
+        s += d * t + mn * sx;
+    }
+    return s;
+}
+
+// Q5_0 and Q5_1 (Mellum's expert down banks: Q5_0 beside Q8_0 in the Q4_K_M file, Q5_1 in both Q5 files): a value
+// is (q | h << 4) - 16 times d, or (q | h << 4) d + m with the block's minimum m (quants.c dq_q5_0 / dq_q5_1); each
+// lane's block is the dense k_mv_q5_0 / k_mv_q5_1 body's arithmetic, op for op
+static inline float moe_dot_q5_0(device const uchar *wbase, uint row, int n_in,
+                                 device const float *xp0, uint tiisg) {
+    float s = 0;
+    int nb = n_in / 32;
+    device const uchar *rw = wbase + (ulong)row * nb * 22;
+    for (int b = tiisg; b < nb; b += 32) {
+        device const uchar *blk = rw + (ulong)b * 22;
+        float d = (float)*(device const half *)blk;
+        uint qh = (uint)blk[2] | ((uint)blk[3] << 8) |
+                  ((uint)blk[4] << 16) | ((uint)blk[5] << 24);
+        device const uchar *q = blk + 6;
+        device const float *xp = xp0 + b * 32;
+        float t = 0;
+        for (int j = 0; j < 16; j++) {
+            int x0 = (int)((q[j] & 0xF) | (((qh >> j) & 1u) << 4)) - 16;
+            int x1 = (int)((q[j] >> 4)  | (((qh >> (j + 16)) & 1u) << 4)) - 16;
+            t += x0 * xp[j] + x1 * xp[j + 16];
+        }
+        s += d * t;
+    }
+    return s;
+}
+
+static inline float moe_dot_q5_1(device const uchar *wbase, uint row, int n_in,
+                                 device const float *xp0, uint tiisg) {
+    float s = 0;
+    int nb = n_in / 32;
+    device const uchar *rw = wbase + (ulong)row * nb * 24;
+    for (int b = tiisg; b < nb; b += 32) {
+        device const uchar *blk = rw + (ulong)b * 24;
+        float d = (float)*(device const half *)blk;
+        float mm = (float)*(device const half *)(blk + 2);
+        uint qh = (uint)blk[4] | ((uint)blk[5] << 8) |
+                  ((uint)blk[6] << 16) | ((uint)blk[7] << 24);
+        device const uchar *q = blk + 8;
+        device const float *xp = xp0 + b * 32;
+        float t = 0, sx = 0;
+        for (int j = 0; j < 16; j++) {
+            t += (float)((q[j] & 0xF) | (((qh >> j) & 1u) << 4)) * xp[j] +
+                 (float)((q[j] >> 4)  | (((qh >> (j + 16)) & 1u) << 4)) * xp[j + 16];
+            sx += xp[j] + xp[j + 16];
+        }
+        s += d * t + mm * sx;
+    }
+    return s;
+}
+
 #define MOE_MV_HEAD \
     uint row = tgpig.x * (ntg.x / 32) + sgitg; \
     if (row >= (uint)a.n_out) return; \
@@ -4713,6 +4886,24 @@ kernel void k_moe_mv_q8_0(MOE_MV_PARAMS) {
 kernel void k_moe_mv_q4_0(MOE_MV_PARAMS) {
     MOE_MV_HEAD;
     s += moe_dot_q4_0(wbase, row, a.n_in, xp0, tiisg);
+    MOE_MV_TAIL;
+}
+
+kernel void k_moe_mv_q4_1(MOE_MV_PARAMS) {
+    MOE_MV_HEAD;
+    s += moe_dot_q4_1(wbase, row, a.n_in, xp0, tiisg);
+    MOE_MV_TAIL;
+}
+
+kernel void k_moe_mv_q5_0(MOE_MV_PARAMS) {
+    MOE_MV_HEAD;
+    s += moe_dot_q5_0(wbase, row, a.n_in, xp0, tiisg);
+    MOE_MV_TAIL;
+}
+
+kernel void k_moe_mv_q5_1(MOE_MV_PARAMS) {
+    MOE_MV_HEAD;
+    s += moe_dot_q5_1(wbase, row, a.n_in, xp0, tiisg);
     MOE_MV_TAIL;
 }
 
@@ -4958,6 +5149,35 @@ kernel void k_moe_mv_mxfp4(MOE_MV_PARAMS) {
     MOE_MV_TAIL;
 }
 
+// IQ2_XXS (Nemotron 3.5 Bolt's routed and shared experts): 66-byte blocks of 256 (f16 d, 32 u16 grid indices and
+// signs), decoded 8 at a time by iq2xxs_dec8, the dense k_mv_iq2_xxs's decoder; one 32-weight sub-block a lane
+// iteration, the dense kernel's order
+static inline float moe_dot_iq2_xxs(device const uchar *wbase, uint row, int n_in,
+                                    device const float *xp0, uint tiisg) {
+    float s = 0;
+    int nb = n_in / 256;
+    device const uchar *rw = wbase + (ulong)row * nb * 66;
+    for (int u = (int)tiisg; u < nb * 8; u += 32) {
+        int b = u >> 3, ib = u & 7;
+        device const uchar *blk = rw + (ulong)b * 66;
+        device const float *xp = xp0 + b * 256 + ib * 32;
+        float t = 0;
+        for (int l = 0; l < 4; l++) {
+            float w[8];
+            iq2xxs_dec8(blk, ib, l, w);
+            for (int j = 0; j < 8; j++) t += w[j] * xp[8 * l + j];
+        }
+        s += t;
+    }
+    return s;
+}
+
+kernel void k_moe_mv_iq2_xxs(MOE_MV_PARAMS) {
+    MOE_MV_HEAD;
+    s += moe_dot_iq2_xxs(wbase, row, a.n_in, xp0, tiisg);
+    MOE_MV_TAIL;
+}
+
 // ---------------------------------------- grouped simdgroup-MMA MoE prefill
 //
 // The third grouping shape, and the one that mirrors what dense prefill
@@ -4984,7 +5204,7 @@ kernel void k_moe_group(device const int *sel    [[buffer(0)]],
                         constant int     &nslots [[buffer(4)]],
                         uint tid [[thread_position_in_threadgroup]],
                         uint nth [[threads_per_threadgroup]]) {
-    threadgroup atomic_int hist[257];   // n_expert is admitted at <= 256
+    threadgroup atomic_int hist[MOE_ROUTE_MAX + 1];   // n_expert is admitted at <= MOE_ROUTE_MAX
     for (int e = (int)tid; e <= ne; e += (int)nth)
         atomic_store_explicit(&hist[e], 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5234,6 +5454,56 @@ kernel void k_moe_mm_f16(MOE_MM_PARAMS) {
     })
 }
 
+kernel void k_moe_mm_q4_1(MOE_MM_PARAMS) {
+    MOE_MM_BODY({
+        int nb = a.n_in / 32;
+        device const uchar *blk = wb + w_off_ex + ((ulong)row * nb + k0 / 32) * 20;
+        float d = (float)*(device const half *)blk, mn = (float)*(device const half *)(blk + 2);
+        device const uchar *q = blk + 4;
+        for (int j = 0; j < 8; j++) {
+            int lane = sub + j;
+            int v = lane < 16 ? (int)(q[lane] & 0xF) : (int)(q[lane - 16] >> 4);
+            dst[j] = d * (float)v + mn;
+        }
+    })
+}
+
+// the dense k_mm_q5_0 / k_mm_q5_1 chunks verbatim, with the expert's weight base
+kernel void k_moe_mm_q5_0(MOE_MM_PARAMS) {
+    MOE_MM_BODY({
+        int nb = a.n_in / 32;
+        device const uchar *blk = wb + w_off_ex + ((ulong)row * nb + k0 / 32) * 22;
+        float d = (float)*(device const half *)blk;
+        uint qh = (uint)blk[2] | ((uint)blk[3] << 8) |
+                  ((uint)blk[4] << 16) | ((uint)blk[5] << 24);
+        device const uchar *q = blk + 6;
+        for (int j = 0; j < 8; j++) {
+            int lane = sub + j;
+            int v = (lane < 16 ? (int)(q[lane] & 0xF) : (int)(q[lane - 16] >> 4)) |
+                    (int)(((qh >> lane) & 1u) << 4);
+            dst[j] = (float)(v - 16) * d;
+        }
+    })
+}
+
+kernel void k_moe_mm_q5_1(MOE_MM_PARAMS) {
+    MOE_MM_BODY({
+        int nb = a.n_in / 32;
+        device const uchar *blk = wb + w_off_ex + ((ulong)row * nb + k0 / 32) * 24;
+        float d = (float)*(device const half *)blk;
+        float m = (float)*(device const half *)(blk + 2);
+        uint qh = (uint)blk[4] | ((uint)blk[5] << 8) |
+                  ((uint)blk[6] << 16) | ((uint)blk[7] << 24);
+        device const uchar *q = blk + 8;
+        for (int j = 0; j < 8; j++) {
+            int lane = sub + j;
+            int v = (lane < 16 ? (int)(q[lane] & 0xF) : (int)(q[lane - 16] >> 4)) |
+                    (int)(((qh >> lane) & 1u) << 4);
+            dst[j] = (float)v * d + m;
+        }
+    })
+}
+
 kernel void k_moe_mm_q4_0(MOE_MM_PARAMS) {
     MOE_MM_BODY({
         int nb = a.n_in / 32;
@@ -5452,12 +5722,16 @@ MOE_GUA_KERNEL(k_moe_gua_f32,   moe_dot_f32)
 MOE_GUA_KERNEL(k_moe_gua_f16,   moe_dot_f16)
 MOE_GUA_KERNEL(k_moe_gua_q8_0,  moe_dot_q8_0)
 MOE_GUA_KERNEL(k_moe_gua_q4_0,  moe_dot_q4_0)
+MOE_GUA_KERNEL(k_moe_gua_q4_1,  moe_dot_q4_1)
+MOE_GUA_KERNEL(k_moe_gua_q5_0,  moe_dot_q5_0)
+MOE_GUA_KERNEL(k_moe_gua_q5_1,  moe_dot_q5_1)
 MOE_GUA_KERNEL(k_moe_gua_q2_K,  moe_dot_q2_K)
 MOE_GUA_KERNEL(k_moe_gua_q3_K,  moe_dot_q3_K)
 MOE_GUA_KERNEL(k_moe_gua_q4_K,  moe_dot_q4_K)
 MOE_GUA_KERNEL(k_moe_gua_q5_K,  moe_dot_q5_K)
 MOE_GUA_KERNEL(k_moe_gua_q6_K,  moe_dot_q6_K)
 MOE_GUA_KERNEL(k_moe_gua_mxfp4, moe_dot_mxfp4)
+MOE_GUA_KERNEL(k_moe_gua_iq2_xxs, moe_dot_iq2_xxs)
 
 kernel void k_moe_sum(device float       *out    [[buffer(0)]],
                       device const float *eout   [[buffer(1)]],
@@ -5879,4 +6153,105 @@ kernel void k_xielu(device float *x [[buffer(0)]],
             x[gid] = (xielu_expm1(mn) - v) * p.x + p.z * v;
         }
     }
+}
+
+// ---- deepseek2's multi-head latent attention on the Apple GPU (model.c mla_project / attn_output): the layout
+// steps around the shared attention kernels. H heads, a latent of r, rope keys of rd, the publisher's head of qk
+// (qn = qk - rd nope dims), a value width of vd, the device head width hd (the naive form's qk, the absorbed
+// form's rd + r). Every element is the CPU's copy or its own short reduction, in the CPU loop's order.
+struct mla_args { int n, H, r, rd, hd, qk, qn, vd, q_dim, kv_dim, xdim; };
+
+// naive: the raw Q (src, rows kv_dim apart, each head [nope | pe]) laid out [pe | nope] into q
+kernel void k_mla_q_naive(device const float *src [[buffer(0)]], device float *q [[buffer(1)]],
+                          constant mla_args &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.H * a.hd || b >= a.n) return;
+    const int h = i / a.hd, d = i % a.hd, nope = a.hd - a.rd;
+    device const float *s = src + (ulong)b * a.kv_dim + (ulong)h * a.hd;
+    q[(ulong)b * a.q_dim + i] = d < a.rd ? s[nope + d] : s[d - a.rd];
+}
+
+// naive: K = [pe | k_nope] and V = [v | 0] per head, from the rope key (kva's last rd) and kv_b's output
+kernel void k_mla_kv_naive(device const float *kva [[buffer(0)]], device const float *kvo [[buffer(1)]],
+                           device float *k [[buffer(2)]], device float *v [[buffer(3)]],
+                           constant mla_args &a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.H * a.hd || b >= a.n) return;
+    const int h = i / a.hd, d = i % a.hd, nope = a.hd - a.rd, kvw = nope + a.vd;
+    device const float *kv = kvo + (ulong)b * a.H * kvw + (ulong)h * kvw;
+    k[(ulong)b * a.kv_dim + i] = d < a.rd ? kva[(ulong)b * (a.r + a.rd) + a.r + d] : kv[d - a.rd];
+    v[(ulong)b * a.kv_dim + i] = d < a.vd ? kv[nope + d] : 0.0f;
+}
+
+// naive: the first vd of each head's output (o, rows xdim apart, heads hd apart) packed [H * vd]
+kernel void k_mla_pack(device const float *o [[buffer(0)]], device float *out [[buffer(1)]],
+                       constant mla_args &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.H * a.vd || b >= a.n) return;
+    const int h = i / a.vd, e = i % a.vd;
+    out[(ulong)b * a.H * a.vd + i] = o[(ulong)b * a.xdim + (ulong)h * a.hd + e];
+}
+
+// absorbed: Q per head [q_pe | k_b^T q_nope] from the raw Q (qr, [H * qk] a row, each head [nope | pe]) and kv_b's
+// k-rows dequantized (kvb, [H * (qn + vd)][r]), summed over the nope dims in ascending order
+kernel void k_mla_q_absorb(device const float *qr [[buffer(0)]], device const float *kvb [[buffer(1)]],
+                           device float *q [[buffer(2)]], constant mla_args &a [[buffer(3)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.H * a.hd || b >= a.n) return;
+    const int h = i / a.hd, d = i % a.hd, kvw = a.qn + a.vd;
+    device const float *src = qr + (ulong)b * a.H * a.qk + (ulong)h * a.qk;
+    if (d < a.rd) { q[(ulong)b * a.q_dim + i] = src[a.qn + d]; return; }
+    const int j = d - a.rd;
+    float acc = 0.0f;
+    for (int dd = 0; dd < a.qn; dd++) acc += src[dd] * kvb[((ulong)h * kvw + dd) * a.r + j];
+    q[(ulong)b * a.q_dim + i] = acc;
+}
+
+// absorbed: the one KV head [k_pe | latent], the same row into V (V reads the K row)
+kernel void k_mla_k_absorb(device const float *kva [[buffer(0)]], device const float *lat [[buffer(1)]],
+                           device float *k [[buffer(2)]], device float *v [[buffer(3)]],
+                           constant mla_args &a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.hd || b >= a.n) return;
+    const float x = i < a.rd ? kva[(ulong)b * (a.r + a.rd) + a.r + i] : lat[(ulong)b * a.r + i - a.rd];
+    k[(ulong)b * a.kv_dim + i] = x;
+    v[(ulong)b * a.kv_dim + i] = x;
+}
+
+// absorbed: each head's latent slice (o, heads hd apart, past the rd pe dims) through kv_b's v-rows, [H * vd] a row
+kernel void k_mla_out_absorb(device const float *o [[buffer(0)]], device const float *kvb [[buffer(1)]],
+                             device float *out [[buffer(2)]], constant mla_args &a [[buffer(3)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.H * a.vd || b >= a.n) return;
+    const int h = i / a.vd, e = i % a.vd, kvw = a.qn + a.vd;
+    device const float *lo = o + (ulong)b * a.xdim + (ulong)h * a.hd + a.rd;
+    device const float *row = kvb + ((ulong)h * kvw + a.qn + e) * a.r;
+    float acc = 0.0f;
+    for (int j = 0; j < a.r; j++) acc += row[j] * lo[j];
+    out[(ulong)b * a.H * a.vd + i] = acc;
+}
+
+// Accumulate each F32 latent projection in the same four groups of four
+// as dot_f32_row. Differences at a quantization boundary in the shared
+// rope key propagate to every head of the expanded cache.
+kernel void k_mla_mv_f32(device const uchar *wb [[buffer(0)]], device const float *x_all [[buffer(1)]],
+                         device float *y [[buffer(2)]], constant mv_args &a [[buffer(3)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    int j = (int)gid.x, c = (int)gid.y;
+    if (j >= a.n_out || c >= a.n_col) return;
+    device const float *w = (device const float *)(wb + a.w_off) + (ulong)j * a.n_in;
+    device const float *x = x_all + (ulong)c * a.x_stride;
+    float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    for (int i = 0; i < a.n_in; i += 16) {
+        device const float4 *wi = (device const float4 *)(w + i);
+        device const float4 *xi = (device const float4 *)(x + i);
+        a0 = fma(wi[0], xi[0], a0);
+        a1 = fma(wi[1], xi[1], a1);
+        a2 = fma(wi[2], xi[2], a2);
+        a3 = fma(wi[3], xi[3], a3);
+    }
+    float4 v = (a0 + a1) + (a2 + a3);
+    y[(ulong)c * a.y_stride + j] = (v.x + v.y) + (v.z + v.w);
 }

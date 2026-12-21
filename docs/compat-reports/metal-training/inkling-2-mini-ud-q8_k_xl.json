@@ -1,0 +1,72 @@
+{
+  "row": "inkling-2-mini-ud-q8_k_xl",
+  "token_ids": [
+    3711,
+    149878,
+    156285,
+    11,
+    173642,
+    161043,
+    149887,
+    149878
+  ],
+  "status": "pass",
+  "runner": "1.26.0",
+  "build": {
+    "binary_sha256": "cd34c89d774d81116d0198309683c0c36c41c56a9b0d3c06c354a7d73f2ab872",
+    "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+    "os": "macos",
+    "arch": "arm64",
+    "flavor": "default",
+    "math": "libc",
+    "commit": "57801880b605d19ac87331ba168e1216252a5927",
+    "dirty": false
+  },
+  "model_sha256": "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68",
+  "adapter_sha256": "fdd5ad5757ba1939804a720a1a989eb31ccf1f37fbb6aa13d68688a58a609ed9",
+  "cpu_adapter_sha256": "fdd5ad5757ba1939804a720a1a989eb31ccf1f37fbb6aa13d68688a58a609ed9",
+  "device": "metal",
+  "weight_placement": "mixed",
+  "tensors_on_device": 321,
+  "tensors_on_cpu": 48,
+  "min_mm_calls": 8121,
+  "min_mvt_calls": 2729,
+  "loss_cpu": [
+    7.4837,
+    7.317321,
+    7.241843,
+    6.845854
+  ],
+  "loss_metal": [
+    7.4837,
+    7.317321,
+    7.241843,
+    6.845854
+  ],
+  "max_relative_loss_delta": 0.0,
+  "adapter_backend": "metal",
+  "adapter_effect": 2.0992774999999995,
+  "adapter_score_delta": 0.0,
+  "inkling2": {
+    "route": "reference",
+    "matrices_on_device": 321,
+    "matrices": 321,
+    "experts": "device",
+    "expert_stacks_on_cpu": 48,
+    "expert_bytes": 97844723712,
+    "expert_device_calls": 38152,
+    "expert_host_calls": 0,
+    "expert_failed_calls": 0,
+    "expert_uploads": 17246,
+    "expert_evictions": 16977,
+    "expert_device_bytes_peak": 4289200128,
+    "expert_device_bytes_cap": 4294967296,
+    "experts_device_off": false,
+    "device_outputs": 280063808,
+    "guard_host_outputs": 4,
+    "failed_calls": 0
+  },
+  "adapter_device_calls": 1344,
+  "adapter_host_calls": 0,
+  "date": "2026-12-19"
+}

@@ -129,6 +129,9 @@ int main(int argc, char **argv) {
     p.n_ctx = 64;
     p.n_batch = 32;
     p.kv_f32 = kvf32;
+    // the adapter is loaded after the model: a model whose cheapest form cannot carry one (deepseek2's absorbed
+    // MLA) loads the form that can, as runner's own adapter loads do
+    p.lora_requests = true;
     model_t m;
     memset(&m, 0, sizeof(m));
     if (!model_load(&m, base, &p)) {
@@ -205,6 +208,42 @@ int main(int argc, char **argv) {
             }
         printf("ok: activation derivatives match central differences, worst abs err %.2e\n",
                worst_act);
+    }
+
+    // ---- gpt-oss's clamped GLU (ACT_SWIGLU_OAI), its adjoint (model_ffn_oai_bw, the backward's own) against
+    // central differences of the forward's gated_act in each variable, on a grid that keeps every difference off
+    // the clamps (g < 7 - h, |u| < 7 - h), then at the clamps themselves, where torch.clamp, the publisher's,
+    // passes the gradient inclusively: at g = 7 and u = +-7 exactly the gradient passes, one ulp beyond it is 0
+    {
+        double worst_oai = 0;
+        const double h = 1e-2;
+        for (double g = -9.0; g <= 6.9; g += 0.13)
+            for (double u = -6.9; u <= 6.9; u += 0.37) {
+                float dg = 0, du = 0;
+                model_ffn_oai_bw((float)g, (float)u, 1.0f, &dg, &du);
+                double fg = ((double)model_ffn_act(ACT_SWIGLU_OAI, (float)(g + h), (float)u) -
+                             (double)model_ffn_act(ACT_SWIGLU_OAI, (float)(g - h), (float)u)) / (2 * h);
+                double fu = ((double)model_ffn_act(ACT_SWIGLU_OAI, (float)g, (float)(u + h)) -
+                             (double)model_ffn_act(ACT_SWIGLU_OAI, (float)g, (float)(u - h))) / (2 * h);
+                double err = fmax(fabs(fg - dg), fabs(fu - du)) / (1.0 + fmax(fabs(fg), fabs(fu)));
+                if (err > worst_oai) worst_oai = err;
+                CHECK(err < 2e-3, "oai glu at (%.2f, %.2f): d g %.6f vs %.6f, d u %.6f vs %.6f", g, u, dg, fg, du, fu);
+            }
+        const float L = 7.0f, above = nextafterf(L, 100.0f), below_neg = nextafterf(-L, -100.0f);
+        float dg = 0, du = 0, dg2 = 0, du2 = 0;
+        model_ffn_oai_bw(L, 1.0f, 1.0f, &dg, &du);              // g = 7 exactly: passes
+        model_ffn_oai_bw(above, 1.0f, 1.0f, &dg2, &du2);        // one ulp above: clamped
+        CHECK(dg > 0.0f && dg2 == 0.0f, "oai glu gate clamp at 7: d g %g at 7, %g one ulp above", dg, dg2);
+        CHECK(du == du2 && du > 0.0f, "oai glu: d u at g 7 and above both %g, %g", du, du2);
+        model_ffn_oai_bw(1.0f, L, 1.0f, &dg, &du);              // u = +7 exactly: passes
+        model_ffn_oai_bw(1.0f, above, 1.0f, &dg2, &du2);
+        CHECK(du > 0.0f && du2 == 0.0f, "oai glu up clamp at +7: d u %g at 7, %g one ulp above", du, du2);
+        model_ffn_oai_bw(1.0f, -L, 1.0f, &dg, &du);             // u = -7 exactly: passes, d g sees y + 1 = -6
+        model_ffn_oai_bw(1.0f, below_neg, 1.0f, &dg2, &du2);
+        CHECK(du > 0.0f && du2 == 0.0f && dg < 0.0f && dg == dg2,
+              "oai glu up clamp at -7: d u %g at -7, %g one ulp below; d g %g, %g", du, du2, dg, dg2);
+        printf("ok: gpt-oss clamped GLU adjoint matches central differences off the clamps (worst %.2e); "
+               "the clamps pass the gradient at g = 7 and u = +-7 and stop it one ulp beyond\n", worst_oai);
     }
 
     // ---- the xIELU piece counter past INT_MAX (R8.27): the accumulator the
@@ -615,6 +654,7 @@ int main(int argc, char **argv) {
 
     // ---- finite differences on sampled coordinates of every buffer
     double worst = 0, cos_num = 0, cos_a = 0, cos_f = 0;
+    char worst_at[160] = "none";
     int checked = 0, unresolved = 0;
     for (int i = 0; i < nsnap; i++) {
         int cnt = 0;
@@ -629,7 +669,7 @@ int main(int argc, char **argv) {
             // cached K/V rows the loss actually flows through (the forward
             // quantizes v/k to ~5e-4 relative; a step well above that sees
             // the smooth loss, a smaller one sees the staircase)
-            // RUNNER_FD_EPS overrides the step (diagnostic only): a wrong
+            // RUNNER_FD_EPS overrides the step for curved losses: a wrong
             // adjoint stays wrong as eps grows, FD noise shrinks toward it
             float eps = getenv("RUNNER_FD_EPS") ? (float)atof(getenv("RUNNER_FD_EPS")) : 1e-2f;
             theta[k] = save + eps;
@@ -648,7 +688,7 @@ int main(int argc, char **argv) {
             if (fabs(fd - an) > 1e-2 &&
                 fabs(fd - an) > 0.05 * (fabs(an) > fabs(fd) ? fabs(an)
                                                             : fabs(fd))) {
-                float e2 = 8e-2f;
+                float e2 = 8.0f * eps;
                 theta[k] = save + e2;
                 lp = run_backward(&m, toks);
                 theta[k] = save - e2;
@@ -671,7 +711,11 @@ int main(int argc, char **argv) {
             }
             double mag = fabs(fd) > fabs(an) ? fabs(fd) : fabs(an);
             double rel = mag > 0.02 ? fabs(fd - an) / mag : fabs(fd - an);
-            if (rel > worst && fabs(fd - an) > 1e-2) worst = rel;
+            if (rel > worst && fabs(fd - an) > 1e-2) {
+                worst = rel;
+                snprintf(worst_at, sizeof worst_at, "layer %d slot %d %s[%d]: fd %.6g vs analytic %.6g",
+                         lay[i], slo[i], whi[i] ? "B" : "A", k, fd, an);
+            }
             // two-sided bound: 5% relative for well-resolved coordinates,
             // or inside the measured FD noise floor for tiny gradients. The
             // floor is REAL and was probed, not assumed: every layer-0
@@ -704,8 +748,8 @@ int main(int argc, char **argv) {
         CHECK(cos_num / (sqrt(cos_a) * sqrt(cos_f) + 1e-30) >= 0.999,
               "stiff fixture: gradient cosine below 0.999");
     if (strict)
-        CHECK(worst <= 0.005, "strict fixture: worst per-coordinate rel err %.4g above 0.005",
-              worst);
+        CHECK(worst <= 0.005, "strict fixture: worst per-coordinate rel err %.4g above 0.005 (%s)",
+              worst, worst_at);
     printf("ok: %d FD coordinates across %d buffers (%d unresolved), worst rel err %.4g, "
            "cosine %.6f\n", checked, nsnap, unresolved, worst, cosine);
 

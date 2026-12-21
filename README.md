@@ -369,8 +369,11 @@ TensorRT-LLM and SGLang.
 ## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> Train the model file you actually serve
 
 Runner trains a LoRA adapter through the quantized file you serve, in the
-same binary, with no Python stack. With
-`--train-gpu` a step on a 7B model takes about ten seconds on a consumer
+same binary, with no Python stack. On Apple silicon, `--train-gpu` uses Metal
+for supported forward and backward weight products. The optimizer runs on
+CPU. The [training record](docs/lora.md#training-on-the-gpu---train-gpu)
+shows how many weights ran on each device.
+With `--train-gpu` a step on a 7B model takes about ten seconds on a consumer
 NVIDIA GPU (90 s on the CPU beside it), and training covers dense models,
 the Qwen3.5 and Clef hybrids, and attention-only adapters on sparse-MoE
 models. On Qwen3-4B at 4 bits, exact tool calls on a held-out set went from
@@ -451,7 +454,8 @@ class, date and Runner version; earlier class runs stay in the evidence.
   [Reasoning budget](MANUAL.md#reasoning-budget) ·
   [Loop guard](MANUAL.md#loop-guard)
 - **Draft decoding.** `--draft small.gguf`, `--draft mtp`, `--draft mtp:head.gguf`
-  (a NextN/MTP head shipped as a companion file) or `--draft lookup`. On CUDA
+  (a NextN/MTP head shipped as a companion file) or `--draft lookup`. Metal
+  can run a single NextN head alongside a fully offloaded Qwen3.5 trunk. On CUDA
   with every layer on the device, a server request with `draft_hints` uses
   lookup by default. NemoChonk can draft three tokens per round with
   `--draft mtp`. Compare it with plain decoding on your workload, as low

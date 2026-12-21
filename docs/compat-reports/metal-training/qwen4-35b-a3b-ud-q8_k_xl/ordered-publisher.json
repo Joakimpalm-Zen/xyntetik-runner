@@ -1,0 +1,327 @@
+{
+  "schema": "xyntetik.qwen4-metal-check.v2",
+  "model": "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+  "invocation": [
+    "--model",
+    "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+    "--row",
+    "qwen4-35b-a3b-ud-q8_k_xl",
+    "--context",
+    "4096",
+    "--batch",
+    "64",
+    "--threads",
+    "5",
+    "--prompt-file",
+    "corpus.txt",
+    "--env",
+    "RUNNER_QWEN4_METAL_CPU_ORDER=1",
+    "--score-ref",
+    "manifest.json",
+    "--ref-mean-kld",
+    "0.05",
+    "--ref-margin-top1",
+    "0.97",
+    "--no-offload",
+    "--out",
+    "ordered-publisher.json"
+  ],
+  "route": "products (RUNNER_QWEN4_METAL=1)",
+  "checks": {
+    "binding": {
+      "pass": true,
+      "problems": [],
+      "row": "qwen4-35b-a3b-ud-q8_k_xl",
+      "files": [
+        {
+          "name": "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+          "bytes": 40530169952,
+          "sha256": "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"
+        },
+        {
+          "name": "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
+          "bytes": 21760487616,
+          "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+        }
+      ]
+    },
+    "provenance": {
+      "pass": true,
+      "problems": [],
+      "version": "1.26.0",
+      "build": {
+        "commit": "3ded31ad8fcdec97738dae0338236fad91ea7e74",
+        "dirty": false,
+        "binary_sha256": "5ea652f324459ab916904bd54047d307489f70ca4880da89a7d4b261bc5bb92d",
+        "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+        "os": "macos",
+        "arch": "arm64",
+        "flavor": null
+      },
+      "binary_sha256": "5ea652f324459ab916904bd54047d307489f70ca4880da89a7d4b261bc5bb92d",
+      "dirty_allowed": false
+    },
+    "route": {
+      "pass": true,
+      "problems": [],
+      "arms": [
+        {
+          "label": "metal-solo",
+          "paths": {
+            "solo": {
+              "forwards": 1023,
+              "rows_max": 1
+            }
+          },
+          "kernels": {
+            "metal_projections": 1652145,
+            "metal_qwen4_attention": 10230,
+            "metal_qwen4_deltanet": 30690,
+            "host_projections": 0,
+            "host_qwen4_attention": 0,
+            "host_qwen4_dn_gates": 982080,
+            "metal_qwen4_attention_exact": 10230,
+            "host_qwen4_attn_softmax": 163680,
+            "host_qwen4_attn_softmax_qsa": 0
+          }
+        },
+        {
+          "label": "metal-chunked",
+          "paths": {
+            "keep": {
+              "forwards": 64,
+              "rows_max": 16
+            }
+          },
+          "kernels": {
+            "metal_projections": 500204,
+            "metal_qwen4_attention": 640,
+            "metal_qwen4_deltanet": 30690,
+            "host_projections": 0,
+            "host_qwen4_attention": 0,
+            "host_qwen4_dn_gates": 982080,
+            "metal_qwen4_attention_exact": 640,
+            "host_qwen4_attn_softmax": 163680,
+            "host_qwen4_attn_softmax_qsa": 0
+          }
+        }
+      ]
+    },
+    "score": {
+      "pass": true,
+      "problems": [],
+      "modes": {
+        "solo": {
+          "same_tokens": true,
+          "positions": 1023,
+          "max_delta": 0.0,
+          "mean_delta": 0.0,
+          "argmax_agreement": 1.0,
+          "sum_logprob_metal": -2301.9548072837633,
+          "sum_logprob_cpu": -2301.9548072837633
+        },
+        "chunked": {
+          "same_tokens": true,
+          "positions": 1023,
+          "max_delta": 0.0,
+          "mean_delta": 0.0,
+          "argmax_agreement": 1.0,
+          "sum_logprob_metal": -2301.8564539175727,
+          "sum_logprob_cpu": -2301.8564539175727
+        }
+      },
+      "bounds": {
+        "max_delta": 0.25,
+        "mean_delta": 0.02,
+        "min_argmax_agreement": 0.99
+      },
+      "arms": [
+        {
+          "label": "metal-solo",
+          "paths": {
+            "solo": {
+              "forwards": 1023,
+              "rows_max": 1
+            }
+          },
+          "kernels": {
+            "metal_projections": 1652145,
+            "metal_qwen4_attention": 10230,
+            "metal_qwen4_deltanet": 30690,
+            "host_projections": 0,
+            "host_qwen4_attention": 0,
+            "host_qwen4_dn_gates": 982080,
+            "metal_qwen4_attention_exact": 10230,
+            "host_qwen4_attn_softmax": 163680,
+            "host_qwen4_attn_softmax_qsa": 0
+          }
+        },
+        {
+          "label": "metal-chunked",
+          "paths": {
+            "keep": {
+              "forwards": 64,
+              "rows_max": 16
+            }
+          },
+          "kernels": {
+            "metal_projections": 500204,
+            "metal_qwen4_attention": 640,
+            "metal_qwen4_deltanet": 30690,
+            "host_projections": 0,
+            "host_qwen4_attention": 0,
+            "host_qwen4_dn_gates": 982080,
+            "metal_qwen4_attention_exact": 640,
+            "host_qwen4_attn_softmax": 163680,
+            "host_qwen4_attn_softmax_qsa": 0
+          }
+        },
+        {
+          "label": "cpu-solo",
+          "paths": {
+            "solo": {
+              "forwards": 1023,
+              "rows_max": 1
+            }
+          },
+          "kernels": {
+            "metal_projections": null,
+            "metal_qwen4_attention": null,
+            "metal_qwen4_deltanet": null,
+            "host_projections": null,
+            "host_qwen4_attention": null,
+            "host_qwen4_dn_gates": null,
+            "metal_qwen4_attention_exact": null,
+            "host_qwen4_attn_softmax": null,
+            "host_qwen4_attn_softmax_qsa": null
+          }
+        },
+        {
+          "label": "cpu-chunked",
+          "paths": {
+            "keep": {
+              "forwards": 64,
+              "rows_max": 16
+            }
+          },
+          "kernels": {
+            "metal_projections": null,
+            "metal_qwen4_attention": null,
+            "metal_qwen4_deltanet": null,
+            "host_projections": null,
+            "host_qwen4_attention": null,
+            "host_qwen4_dn_gates": null,
+            "metal_qwen4_attention_exact": null,
+            "host_qwen4_attn_softmax": null,
+            "host_qwen4_attn_softmax_qsa": null
+          }
+        }
+      ]
+    },
+    "fit": {
+      "pass": true,
+      "problems": [],
+      "rows": [
+        {
+          "slots": 1,
+          "fit_bytes": 659953920,
+          "allocated_per_slot": 659953920,
+          "command": [
+            "-m",
+            "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+            "--info",
+            "fit",
+            "--format",
+            "json",
+            "-c",
+            "4096",
+            "-t",
+            "5",
+            "-b",
+            "64",
+            "--parallel",
+            "1"
+          ]
+        },
+        {
+          "slots": 2,
+          "fit_bytes": 1319907840,
+          "allocated_per_slot": 659953920,
+          "command": [
+            "-m",
+            "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+            "--info",
+            "fit",
+            "--format",
+            "json",
+            "-c",
+            "4096",
+            "-t",
+            "5",
+            "-b",
+            "64",
+            "--parallel",
+            "2"
+          ]
+        }
+      ]
+    },
+    "reference": {
+      "pass": true,
+      "problems": [],
+      "metal": {
+        "rows": 1023,
+        "mean_kld": 0.02279617484858752,
+        "max_kld": 1.0999749918198463,
+        "top1": 0.9286412512218963,
+        "margin_rows": 765,
+        "margin_top1": 0.9895424836601308,
+        "method": "full-vocab-f64",
+        "manifest_sha256": "83335433e1354a2d0390f2e4af605bdc963bc5caff82ea64e5a7bffcc811e718",
+        "logits_sha256": "f38a1a15a542995ed564fa21956391b4feebb4c3417a7db85316891eee649635"
+      },
+      "cpu": {
+        "rows": 1023,
+        "mean_kld": 0.02279617484858752,
+        "max_kld": 1.0999749918198463,
+        "top1": 0.9286412512218963,
+        "margin_rows": 765,
+        "margin_top1": 0.9895424836601308,
+        "method": "full-vocab-f64",
+        "manifest_sha256": "83335433e1354a2d0390f2e4af605bdc963bc5caff82ea64e5a7bffcc811e718",
+        "logits_sha256": "f38a1a15a542995ed564fa21956391b4feebb4c3417a7db85316891eee649635"
+      },
+      "kernels": {
+        "metal_projections": 1652145,
+        "metal_qwen4_attention": 10230,
+        "metal_qwen4_deltanet": 30690,
+        "host_projections": 0,
+        "host_qwen4_attention": 0,
+        "host_qwen4_dn_gates": 982080,
+        "metal_qwen4_attention_exact": 10230,
+        "host_qwen4_attn_softmax": 163680,
+        "host_qwen4_attn_softmax_qsa": 0
+      },
+      "bars": {
+        "mean_kld": 0.05,
+        "margin_top1": 0.97
+      },
+      "command": [
+        "-m",
+        "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+        "--score",
+        "-f",
+        "corpus.txt",
+        "-c",
+        "4096",
+        "-t",
+        "5",
+        "-b",
+        "64",
+        "--score-ref",
+        "manifest.json"
+      ]
+    }
+  },
+  "status": "pass"
+}

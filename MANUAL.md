@@ -231,7 +231,7 @@ A map of what the binary does, with the section that documents each part.
   of the loaded GGUF, the measured envelope named in every record, session
   images and context snapshots. [Record and verify a run](#record-and-verify-a-run)
 - **Training and adapters.** LoRA training through quantized GGUF weights on
-  CPU and CUDA, `--lora` serving on CPU, CUDA and Metal, `--merge-lora`,
+  CPU, CUDA and Metal, `--lora` serving on CPU, CUDA and Metal, `--merge-lora`,
   `--info adapter`. [Adaptation](#adaptation)
 - **Models and formats.** 31 admitted architectures, refused by name when
   unknown; 24 weight formats including the K-quants, all seven codebook
@@ -279,7 +279,7 @@ directory, or a size that is not a whole byte count, is refused whole):
 
 # Speculative decoding: draft model, MTP head, or prompt lookup.
 ./runner -m big.gguf --draft small.gguf -p "Continue this code"
-./runner -m qwen3.5-4b-mtp.gguf --draft mtp --gpu off -p "Continue this code"
+./runner -m qwen3.5-4b-mtp.gguf --draft mtp -p "Continue this code"
 ./runner -m trunk.gguf --draft mtp:trunk-mtp.gguf -p "Continue this code"
 ./runner -m model.gguf --draft lookup -f transcript.txt -p "Summarize the text above"
 ```
@@ -440,7 +440,8 @@ Say "same build" when you say "same bytes".
 **What the backward covers.** The dense gated transformer in its shapes:
 Llama, Mistral, Qwen2.5 and Granite 4.x dense (muP scalars, tied output),
 the head transforms (logit scale, softcap, suppressed tokens), the afmoe
-and Muse-Glimmer attention output gate, the sandwich norms, the per-layer
+and Muse-Glimmer attention output gate, the sandwich norms (afmoe's post-FFN
+norm behind its routed experts and shared expert too), the per-layer
 output scale and sliding-window attention, the GELU gated FFN (Gemma 3)
 beside the SiLU one, Gemma 4 in full (the weightless V norm, the V-less
 full-attention layers, the E-series shared KV and per-layer embeddings),
@@ -449,10 +450,29 @@ top-k, with or without renormalization): there the adapter goes on the
 attention projections and the backward runs through the frozen experts and
 the router's softmax weights, held per coordinate to 0.5% by a strict
 finite-difference gate (a backward without the router term fails it).
-The gate names what it still refuses: adapters on the experts themselves,
-other MoE routers (sigmoid, group-limited, biased), shared experts,
-attention sinks, recurrent or hybrid blocks, and the derived-K cache
-layout. Every covered shape is pinned by the finite-difference gate in
+`qwen35moe` (Qwen3.5/3.6-35B-A3B, MiniCPM-V 4.7's language model) trains
+adapters on its Gated DeltaNet projections and attention, the backward
+running through the frozen softmax router, the routed experts and the
+sigmoid-gated shared expert on its DeltaNet and attention blocks alike.
+Gemma 4 MoE trains adapters on attention and the dense feed-forward
+branch. Gradients flow through both branches, including the selected
+experts and their routing weights. The routed experts stay frozen.
+The backward also supports Flint's sigmoid router, attention sinks
+and selection bias, and the gated shared experts in Flint and DeepSeek-V2-Lite.
+Weights in the router and experts stay frozen. On Granite 4.0 H and dense Nemotron-H, CPU and Metal
+train LoRA adapters on Mamba-2 input and output projections, attention
+and dense feed-forward projections. Nemotron-H MoE trains the same
+Mamba-2 and attention projections. Gradients pass through the frozen
+router, routed and shared experts and any latent projections.
+On LFM2 and LFM2.5 (`lfm2`, `lfm2moe`),
+adapters can target attention and dense feed-forward projections as well
+as each convolution block's `shortconv.in_proj` and `shortconv.out_proj`.
+On `lfm2moe`, gradients flow through the sigmoid router and frozen experts.
+With `--train-gpu` on Metal, the recurrent scan and convolution run on
+the CPU. Unsupported cases include
+adapters on the experts, group-limited routing, biases added to router
+logits or expert outputs, gate-less shared experts other than Nemotron-H’s and
+the derived-K cache layout. Every covered shape is pinned by the finite-difference gate in
 `make test` on a fixture that carries it, and by a directional derivative
 over the whole adapter that averages out the f16 cache staircase.
 
@@ -1282,8 +1302,11 @@ Limits, each refused rather than approximated: dense blocks only (MoE
 FFNs, the hybrid SSM families, gemma-4 E-series shared-KV/per-layer
 embeddings, fused-QKV exports and NextN heads are declined by name), one
 head width across the file (a non-zero entry that differs from the rest is
-heterogeneous geometry, not a removal), and no `--lora` or `runner train` on a
-removed file yet. `docs/sublayer-removal.md` has the design and the gates.
+heterogeneous geometry, not a removal). An adapter can target the
+projections that remain. Runner names any missing projection when loading
+an incompatible adapter. LoRA training skips removed branches and
+creates adapter weights only for projections that remain.
+`docs/sublayer-removal.md` has the design and the gates.
 
 ### Published artifacts
 
@@ -1497,15 +1520,20 @@ every type the Metal backend loads: `q2_K`, `q3_K`, `q4_0`, `q4_1`, `q5_0`,
 codebook i-quants (`iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`,
 `iq3_s`), `f16`, `bf16` and `f32`. `q4_1`, `q5_0`, `q5_1` and `q5_K` gained
 their `k_mm_*` on 2026-10-21; until then they prefilled through the matvec,
-three to five times slower on an Apple M1. Quantization changes only the weight
-encoding: it cannot give an architecture a Metal path it lacks, because those
-gaps are missing kernels for operations (weight-normed routers, gate-less
-shared experts), not missing quant support. The dense `qwen35` Gated DeltaNet
-hybrid and the dense Mamba-2 hybrids (`granitehybrid`, `nemotron_h`) have
-their Metal kernels (a full offload; see their rows in the support matrix).
-So does the gated shared expert (the Qwen2-MoE form, with or without its
-scalar sigmoid router), and with it `qwen35moe`; the gate-less squared-ReLU
-shared expert (`nemotron_h_moe`) keeps the CPU.
+three to five times slower on an Apple M1. Metal supports the dense `qwen35` Gated DeltaNet
+hybrid, the dense Mamba-2 hybrids (`granitehybrid`, `nemotron_h`) and
+the gated shared expert in `qwen35moe`. For `nemotron_h_moe`, Metal
+runs both routed and shared squared-ReLU experts with up to 512 experts
+per layer. Metal supports latent projections and expert widths
+that vary by layer. Q4_0 and Q5_0 experts can use grouped matrix
+multiplication during prefill. IQ2_XXS experts use matrix-vector
+products for prefill and decode. The loader checks the architecture and the weight type of
+each projection before placing a model on Metal.
+
+For Qwen3.5 and its MoE variants, Clef, Granite H, Nemotron-H and
+LFM2, Metal keeps all recurrent layers on the same backend. A positive
+`--gpu N` below the model's layer count selects CPU execution.
+`--info fit` reports this and gives the layer count for full offload.
 
 A **sharded** GGUF takes a full Metal offload directly: each part's mapping
 gets its own tensor-boundary wraps, gated byte-identical to both the CPU path
@@ -1531,33 +1559,35 @@ merely dense matvec/matmul support.
 
 | GGUF `general.architecture` | Notes |
 |---|---|
-| `llama`, `stablelm` | Llama-style dense families with family tokenizers/templates. Mistral v0.1 to v0.3 and SmolLM2 files declare `llama`. |
+| `llama` | Llama-style dense families with family tokenizers/templates. Mistral v0.1 to v0.3 and SmolLM2 files declare `llama`. |
+| `stablelm` | StableLM 2 uses LayerNorm with learned weights and biases, plus Q, K and V biases. CPU and Metal support inference and LoRA training. Metal stores each LayerNorm weight and bias together and runs the training weight products with `--train-gpu`. CUDA builds serve StableLM on the CPU. |
+| `mistral3` | Ministral 3, Devstral Small 2 and Magistral Small 1.2 (text). Runner applies the attention temperature `1 + beta * ln(1 + floor(pos / original_context))` to Q after RoPE in every layer. This requires the original context length. YaRN reads `rope.scaling.yarn_log_multiplier`. On Metal, `tests/test_mistral3.py` checks batched scoring across temperature changes, serving an adapter and four LoRA updates against CPU. The F32, Q8_0, Q4_K and Q6_K fixtures exercise scoring and training. |
 | `qwen2`, `qwen3` | QKV-bias and per-head-QK-norm variants. |
-| `qwen35` | Dense Qwen3.5/3.8/Ornith Gated DeltaNet plus full attention; CPU, CUDA and Metal. On Metal the whole model runs on the device (its logits within reduction-order rounding of the CPU's, `make test-metal-qwen35`, and Qwen3.5-0.8B Q8_0's greedy text identical); a model that does not fit whole, carries an adapter, drafts with `--mtp` or is a `clef` file runs on the CPU there. Qwen3.8-27B (tokenizer 0/721 after the `qwen35` rule learned `[\p{L}\p{M}]+` runs; its NextN block feeds `--draft mtp`; its own `qwen38` chat template with the reasoning-effort preamble, `reasoning_effort` xhigh/medium/low honoured); evidence in `docs/granite-42-qwen38-cert-2026-09-06.md`. CPU recurrent folds support speculative decode, grammar fast-forward, and exact shared-prefix restore. A recurrent instance forks an exact shared-prefix hit on the CPU and on CUDA, where the device fold moves through the host (R4.26.7; checked live on Qwen3.5-4B, the forked answer identical to a cold one); its own turn mark resumes the next request at the prompt boundary on CPU and CUDA alike; a CUDA-resident recurrent layer runs speculative decode (per-row recurrent checkpoints restore a partially accepted round) and declines grammar fast-forward; a Metal-resident one runs speculative decode by rolling back to the round's start and re-folding the kept rows (`--draft lookup`; its rows byte-identical to plain decoding, `make test-metal-qwen35`). |
-| `qwen35moe` | Qwen3.5 and Qwen3.6-35B-A3B and the models built on them (Ornith-1.5-35B-A3B, Sage-A1.5, occamy-1.0, MiniCPM-V-4.7-35B-A3B's language model): `qwen35`'s Gated DeltaNet and gated attention with 256 routed experts (softmax, top-8, renormalized) and a sigmoid-gated shared expert on every block. CPU, CUDA and Metal. CUDA since R4.27 A2: `make test-cuda-qwen35moe` holds it to the CPU's logits at 1e-5 on toy models, and Qwen3.6-35B-A3B's file runs with every block on the device ([the record](docs/compat-reports/qwen35moe-cuda-2026-11-05/README.md)). Metal is held to the CPU's logits on toy models only (`make test-metal-qwen35moe`): no file has run on a Mac that holds one (the 35B files are 21-22 GB). Its NextN block (an attention block with the trunk's MoE FFN) feeds `--mtp`. Checked against transformers' float32 `Qwen3_5MoeForCausalLM` on a converted random model ([the record](docs/compat-reports/qwen35moe-toy-2026-10-30/README.md)); file rows follow. |
+| `qwen35` | Dense Qwen3.5/3.8/Ornith Gated DeltaNet plus full attention; CPU, CUDA and Metal. On Metal the whole model runs on the device (its logits within reduction-order rounding of the CPU's, `make test-metal-qwen35`, and Qwen3.5-0.8B Q8_0's greedy text identical); a model that does not fit whole runs on the CPU there. With full offload, the adapter and a single NextN draft block can run on Metal. Qwen3.8-27B (tokenizer 0/721 after the `qwen35` rule learned `[\p{L}\p{M}]+` runs; its NextN block feeds `--draft mtp`; its own `qwen38` chat template with the reasoning-effort preamble, `reasoning_effort` xhigh/medium/low honoured); evidence in `docs/granite-42-qwen38-cert-2026-09-06.md`. CPU recurrent folds support speculative decode, grammar fast-forward, and exact shared-prefix restore. A recurrent instance forks an exact shared-prefix hit on the CPU and on CUDA, where the device fold moves through the host (R4.26.7; checked live on Qwen3.5-4B, the forked answer identical to a cold one); its own turn mark resumes the next request at the prompt boundary on CPU and CUDA alike; a CUDA-resident recurrent layer runs speculative decode (per-row recurrent checkpoints restore a partially accepted round) and declines grammar fast-forward; a Metal-resident one runs speculative decode by rolling back to the round's start and re-folding the kept rows (`--draft lookup`; its rows byte-identical to plain decoding, `make test-metal-qwen35`). |
+| `qwen35moe` | Qwen3.5 and Qwen3.6-35B-A3B and the models built on them (Ornith-1.5-35B-A3B, Sage-A1.5, occamy-1.0, MiniCPM-V-4.7-35B-A3B's language model): `qwen35`'s Gated DeltaNet and gated attention with 256 routed experts (softmax, top-8, renormalized) and a sigmoid-gated shared expert on every block. CPU, CUDA and Metal. CUDA since R4.27 A2: `make test-cuda-qwen35moe` holds it to the CPU's logits at 1e-5 on toy models, and Qwen3.6-35B-A3B's file runs with every block on the device ([the record](docs/compat-reports/qwen35moe-cuda-2026-11-05/README.md)). The Metal gate checks full and partial rotary embeddings, including Q8_0 and Q4_K expert projections (`make test-metal-qwen35moe`). [Ornith Q8_0](docs/compat-reports/metal-training/ornith-1.5-35b-a3b-q8_0/README.md) runs all 40 blocks on Metal but exceeds the publisher divergence limit on CPU and Metal over 2,000 positions. See the [support table](docs/model-support.md#overview) for individual files. Its NextN block (an attention block with the trunk's MoE FFN) feeds `--mtp`. LoRA training on the CPU and with `--train-gpu` on Metal: adapters on the Gated DeltaNet projections and the attention, the backward through the frozen router, experts and gated shared expert (`make test-gates-core-run`'s finite-difference lines with routing pinned; `tests/test_qwen35moe_train.py`). Checked against transformers' float32 `Qwen3_5MoeForCausalLM` on a converted random model ([the record](docs/compat-reports/qwen35moe-toy-2026-10-30/README.md)); file rows follow. |
 | `clef` | Cloudflare's Clef decision models (Cloudflare/clef on Qwen3.8-27B, Cloudflare/clef-flash on Qwen3.5-9B): the `qwen35` backbone plus the joint schema head, served at `POST /v1/systemone` and `--systemone FILE` ([Clef decisions](#clef-decisions-v1systemone)). Text input only; a request with images or videos is refused. Gold against the publisher's `joint_schema_model.py` in `docs/clef-admission-2026-10-16.md`. |
 | `qwen4exp` | Qwen3.8-Flash-Next and Qwen4-35B-A3B text exports: hyper-connection streams in place of the norms, the PLE n-gram block, Gated DeltaNet (its output gated by sigmoid), gated attention with Qwen4's sparse attention (QSA) on CPU and CUDA (including paged sparse-attention K/V when VRAM is tight and sparse attention on the MTP draft head matching CPU), 256 experts top-8 with a gated shared expert. A text export of a checked geometry (Qwen4-35B-A3B) runs unasked on both CPU and CUDA up to 33,215 tokens; any other geometry, or a device backend without checked QSA, stays behind `RUNNER_ALLOW_UNVERIFIED_QWEN4` until its own check. Opt-in Metal also runs weight products, attention, and the DeltaNet recurrence. See Qwen4 below. |
 | `qwen3moe` | Fused and legacy split sparse-MoE layouts on CPU/CUDA; supported fused layouts on Metal. |
-| `k2-horizon` | IFM K2-Horizon, the dense members (0.9B, 3.7B, 7B): a llama-shaped decoder (GQA, SiLU MLP, NeoX rope, untied head) whose RMSNorms normalise the hidden vector in `attention.group_norm_groups` equal slices before one full-width weight (the 7B uses 4, the 0.9B 1); tokenizer pre `k2-horizon`. A grouped file runs on the CPU (the GPU backends implement full-width RMSNorm only) and refuses LoRA training by name; an ungrouped one runs on the GPU as usual. The family's larger members (per-head QK norms, an attention output gate, routed experts, value experts) are refused by name. |
-| `spark2_5` | XHToken Spark 2.5 and 2.6 (X2.5 and X2.6, 1.7B and 4B): a dense transformer with Q, K and V fused in `attn_qkv`, a 512-token sliding window on three of every four layers, NeoX rope at different widths and bases on the two layer types, a per-head sigmoid output gate and a gated exact-erf GELU; tokenizer pre `spark2_5`; its own `spark` and `spark25` chat templates. It runs on the CPU, Metal and CUDA. Metal has no erf, so its exact GELU computes erf by Abramowitz and Stegun 7.1.26 (absolute error at most 1.5e-7), where the CPU and CUDA use erff ([the record](docs/compat-reports/spark2_5-gpu-2026-10-30/README.md)). LoRA training is refused (the per-head gate is not in the backward); serving an adapter works. |
-| `flint` | RecursiveSI flint (39.8B, 256 experts, top 6): QK norms and learned attention sinks on every block, a 513-token sliding window with NeoX rope on the blocks the pattern marks and NoPE full attention on the rest, two leading dense blocks, then sigmoid-routed experts (renormalised) beside an always-on shared expert; tokenizer pre `flint`. CPU only for now: the GPU backends refuse it by name and run it on the CPU. The file's rope pattern must equal its sliding pattern (it does on every published flint file); LoRA training is refused by name. |
-| `mellum` | JetBrains Mellum2.x: `qwen3moe` attention and router (64 experts, top-8, no shared expert) with a 1,024-token sliding window on three of every four layers and YaRN on the full layers only; tokenizer pre `mellum2` is the SmolLM split; its own `mellum` chat template. CPU and CUDA; CUDA runs its MoE on the scalar route (the tensor-core and grouped routes are not measured for this family). Admitted 2026-10-29; the publisher Q4_K_M fails the 0.05 bar against its BF16 parent on both Runner and llama.cpp (the file, not the engine); the publisher's Q8_0 (12.9 GB) and bartowski's Q5_K_S (8.96 GB) pass it, and the record is in `docs/model-support.md`. |
-| `deepseek2` | DeepSeek-V2 (measured: DeepSeek-V2-Lite-Chat, 15.7B, 64 experts, top 6): multi-head latent attention, absorbed by default. Q comes from `attn_q` (or `attn_q_a` -> norm -> `attn_q_b`); one latent and one rope key per token come from `attn_kv_a_mqa`, the latent is RMS-normed and decompressed per head by the unsplit `attn_kv_b`, and the cache holds one 576-wide head per token: [k_pe \| normed latent], read by every query head as K and V. Q per head is [q_pe \| k_bᵀ q_nope] (kv_b's k-rows weighted by q_nope), and each head's output latent goes through kv_b's v-rows, dequantized at load, to `attn_output`. `RUNNER_MLA_NAIVE=1` keeps the publisher's naive form: heads `key_length` wide (Q, K as [pe \| nope], V as [v \| 0], the value width packed before `attn_output`). The softmax scale is the publisher's mscale² / sqrt(`key_length`), YaRN on every position, then a leading dense block, softmax routing without renormalisation and gated shared experts. Tokenizer pre `deepseek-llm` is the publisher's sequence of isolated splits (0 of 721 corpus segments and 0 of 99,442 vocabulary entries differ from its tokenizer); chat template `deepseek2` (conformant, 16 of 16 token-identical). Against the publisher's float32 `modeling_deepseek.py` the Q8_0 reads mean KLD 0.0100, margin-qualified top-1 100% (llama.cpp 0.0155 / 99.54%). That read is the naive form; the absorbed form is not distinguishable from it at positions 4000-5999 (mean KLD 0.01286 against 0.01285, Wilcoxon p 0.095, McNemar p 1.0). Refused by name: the split `attn_k_b`/`attn_v_b` layout, LoRA serving and training. CUDA runs both forms on the device, the absorbed one by default. Against the CPU on the Q8_0, gpu-identity's pinned-routing arm reads 1.9e-5 of the logit range in each form (limit 1e-3). The q-lora pair and Metal run it on the CPU with a reason. Certified (R4.4.5 step d) on two of mradermacher's static files in the default form: the Q8_0, the fidelity file (0.0094 / 100% on the CPU, 0.0096 / 100% on CUDA), and the Q6_K, the smallest to pass the bar (0.0293 / 98.61%, 0.0296 / 98.61%); the Q5_K_M (0.0704 / 96.76%) and the Q4_K_M (0.188 / 90.28%) miss it. |
+| `k2-horizon` | IFM K2-Horizon, the dense members (0.9B, 3.7B, 7B): a llama-shaped decoder (GQA, SiLU MLP, NeoX rope, untied head) whose RMSNorms normalise the hidden vector in `attention.group_norm_groups` equal slices before one full-width weight (the 7B uses 4, the 0.9B 1); tokenizer pre `k2-horizon`. CPU and Metal support grouped RMSNorm for inference and LoRA training. Metal applies the same groups during partial offload and fused decoding. CUDA builds use CPU inference for grouped files. The family's larger members (per-head QK norms, an attention output gate, routed experts, value experts) are refused by name. |
+| `spark2_5` | XHToken Spark 2.5 and 2.6 (X2.5 and X2.6, 1.7B and 4B): a dense transformer with Q, K and V fused in `attn_qkv`, a 512-token sliding window on three of every four layers, NeoX rope at different widths and bases on the two layer types, a per-head sigmoid output gate and a gated exact-erf GELU; tokenizer pre `spark2_5`; its own `spark` and `spark25` chat templates. It runs on the CPU, Metal and CUDA. Metal has no erf, so its exact GELU computes erf by Abramowitz and Stegun 7.1.26 (absolute error at most 1.5e-7), where the CPU and CUDA use erff ([the record](docs/compat-reports/spark2_5-gpu-2026-10-30/README.md)). Runner trains and serves LoRA adapters on the Q, K and V slices of `attn_qkv`, the attention output and the FFN. Training differentiates through the frozen per-head gate. Use `--train-gpu` for Metal weight products. |
+| `flint` | RecursiveSI flint (39.8B). All 49 blocks have QK norms and learned attention sinks. The sliding blocks use a 513-token window and NeoX RoPE. The other blocks have full attention without RoPE. Runner checks that the two layer patterns agree. After two dense blocks, the router selects 6 of 256 experts by sigmoid score and renormalizes their weights. The shared expert also runs on every token. Metal runs the router and Q4_1 experts. An optional `exp_probs_b` bias affects selection only. `tests/test_flint.py` compares F32 and Q4_1 fixtures to CPU and checks the 512-expert device limit. CUDA builds run this model on CPU. LoRA training covers attention and the two dense feed-forward blocks. The router and the routed and shared experts stay frozen. Use `--train-gpu` on Metal to offload Q4_1 weight products. Attention with sinks runs on the CPU during training. |
+| `mellum` | JetBrains Mellum2.x: `qwen3moe` attention and router (64 experts, top-8, no shared expert) with a 1,024-token sliding window on three of every four layers and YaRN on the full layers only; tokenizer pre `mellum2` is the SmolLM split; its own `mellum` chat template. CPU, CUDA and Metal; CUDA runs its MoE on the scalar route (the tensor-core and grouped routes are not measured for this family). Metal runs every expert type the published files carry on the device, the Q5_0 and Q5_1 down banks included (`make test-metal-mellum` holds the three files' mixes to the CPU's logits on fixtures). Admitted 2026-10-29; the publisher Q4_K_M fails the 0.05 bar against its BF16 parent on both Runner and llama.cpp (the file, not the engine); the publisher's Q8_0 (12.9 GB) and bartowski's Q5_K_S (8.96 GB) pass it, and the record is in `docs/model-support.md`. |
+| `deepseek2` | DeepSeek-V2 (measured: DeepSeek-V2-Lite-Chat, 15.7B, 64 experts, top 6): multi-head latent attention, absorbed by default. Q comes from `attn_q` (or `attn_q_a` -> norm -> `attn_q_b`); one latent and one rope key per token come from `attn_kv_a_mqa`, the latent is RMS-normed and decompressed per head by the unsplit `attn_kv_b`, and the cache holds one 576-wide head per token: [k_pe \| normed latent], read by every query head as K and V. Q per head is [q_pe \| k_bᵀ q_nope] (kv_b's k-rows weighted by q_nope), and each head's output latent goes through kv_b's v-rows, dequantized at load, to `attn_output`. `RUNNER_MLA_NAIVE=1` keeps the publisher's naive form: heads `key_length` wide (Q, K as [pe \| nope], V as [v \| 0], the value width packed before `attn_output`). The softmax scale is the publisher's mscale² / sqrt(`key_length`), YaRN on every position, then a leading dense block, softmax routing without renormalisation and gated shared experts. Tokenizer pre `deepseek-llm` is the publisher's sequence of isolated splits (0 of 721 corpus segments and 0 of 99,442 vocabulary entries differ from its tokenizer); chat template `deepseek2` (conformant, 16 of 16 token-identical). Against the publisher's float32 `modeling_deepseek.py` the Q8_0 reads mean KLD 0.0100, margin-qualified top-1 100% (llama.cpp 0.0155 / 99.54%). That read is the naive form; the absorbed form is not distinguishable from it at positions 4000-5999 (mean KLD 0.01286 against 0.01285, Wilcoxon p 0.095, McNemar p 1.0). The split `attn_k_b`/`attn_v_b` layout is unsupported. DeepSeek-V2-Lite supports [LoRA training](docs/lora.md) on CPU and with Metal weight products. Training uses the naive MLA cache and freezes the router and experts. The split query projection (`attn_q_a`, `attn_q_b`) cannot train. An adapter names MLA's own projections, `attn_q` (a file without q-lora), `attn_kv_a_mqa`, `attn_kv_b` and `attn_output`, plus the dense blocks' FFN, each checked against its base tensor's shape (an `attn_k` or `attn_v` name is refused); the absorbed form cannot carry an adapter on `attn_kv_b`, so a load that serves one (`--lora`, `--serve` with `--adapter`, `--info adapter`) takes the naive form and says so, and plain inference keeps the absorbed form. A fixed `--lora` adapter runs on the CPU and on Metal. Per-request `--adapter` routing requires `--gpu off` ([tests](tests/test_lora_deepseek2.py): the adapter scores as its merged weights within 1e-4 on both, both scoring routes on Metal); a CUDA build refuses it on the device (`--gpu off` serves it). CUDA runs both forms on the device, the absorbed one by default. Against the CPU on the Q8_0, gpu-identity's pinned-routing arm reads 1.9e-5 of the logit range in each form (limit 1e-3). Metal runs both forms and preserves the router's unnormalised top-k probabilities. The absorbed form uses one KV table when K and V share a format. The [tests](tests/test_deepseek2.py) compare both forms with the publisher's math, check cache growth and verify CPU handoff. The q-lora pair still runs on CPU with a reason. Certified (R4.4.5 step d) on two of mradermacher's static files in the default form: the Q8_0, the fidelity file (0.0094 / 100% on the CPU, 0.0096 / 100% on CUDA), and the Q6_K, the smallest to pass the bar (0.0293 / 98.61%, 0.0296 / 98.61%); the Q5_K_M (0.0704 / 96.76%) and the Q4_K_M (0.188 / 90.28%) miss it. |
 | `gemma3` | Regular and QAT layouts, sliding-window attention, sandwich norms. The 27B (62 blocks) scales attention by its config's `query_pre_attn_scalar`, which is n_embd / n_head (168), not its 128-wide heads; every other size uses the head width (`tests/test_attn_scale.c`). |
 | `gemma4` | Heterogeneous attention, thinking channels, E-series, supported dense/MoE layouts, and the family's native tool protocol. Both E-series export shapes load. A layer at or past `block_count - attention.shared_kv_layers` computes no K and no V (it attends over the cache an earlier layer filled), so the current quantized exports - the ggml-org Q4_0, Google's own QAT Q4_0 and the community QAT F16 - omit `attn_k.weight`, `attn_v.weight` and `attn_k_norm.weight` on exactly those layers: 666 tensors on E4B where the BF16 export has 720. Those three are optional on the shared-KV tail and still required on every KV-owning layer, where a missing one is refused by name. |
-| `phi3` | Fused QKV and gate/up tensors, LongRoPE factors, chosen per sequence as the publisher's code chooses them: a sequence of up to the model's original context (4,096 tokens on Phi-3.5) rotates with the short factor set, a longer one with the long set from its first token. A prompt longer than that is fed on the long set; a sequence that grows past it during generation has its positions computed again under the long set, once (one prefill of the original context's length, not interruptible), and a later shorter prompt keeps none of those rows (`prompt_reuse` `rope_set`). On the CPU, the Apple GPU and CUDA (CUDA's weight set holds both sets' tables and each slot reads its own, R4.40.2). A draft model keeps one set too. On CUDA several slots of such a model share one device microbatch, each column rotated with its own set's table (R4.40.3); on the Apple GPU they decode one by one, not in a device microbatch. |
-| `nemochonk` | NemoChonk Nano text GGUF with the Tekken v15 tokenizer. One stream at a time on CPU or supported CUDA hardware. Optional three-token drafting with `--draft mtp`. The vision encoder is omitted. |
+| `phi3` | Fused QKV and gate/up tensors, LongRoPE factors, chosen per sequence as the publisher's code chooses them: a sequence of up to the model's original context (4,096 tokens on Phi-3.5) rotates with the short factor set, a longer one with the long set from its first token. A prompt longer than that is fed on the long set; a sequence that grows past it during generation has its positions computed again under the long set, once (one prefill of the original context's length, not interruptible), and a later shorter prompt keeps none of those rows (`prompt_reuse` `rope_set`). On the CPU, the Apple GPU and CUDA (CUDA's weight set holds both sets' tables and each slot reads its own, R4.40.2). A draft model keeps one set too. On CUDA several slots of such a model share one device microbatch, each column rotated with its own set's table (R4.40.3); on the Apple GPU they decode one by one, not in a device microbatch. For Phi-3.5-mini past 4,096 tokens, prefer Q8_0. In [114 sampled predictions](docs/model-support.md#phi-3.5-mini-instruct-q4_k_m) from a 6,200-token input, Q8_0 matched all 84 high-margin choices from Microsoft's float32 reference on CPU and Metal. Q4_K_M matched 79, below the 97% threshold. |
+| `nemochonk` | NemoChonk Nano text GGUF with the Tekken v15 tokenizer. One stream at a time on CPU, supported CUDA hardware or Metal. On a Mac the Apple GPU is selected by default. Use `--gpu off` for CPU only. Optional three-token drafting with `--draft mtp`. `--lora` adapters are served on the CPU route and on Metal's device route, and `--train` trains them with cross-entropy. On Metal, add `--train-gpu` to run Q8_0, BF16 and selected MXFP4 expert weight products on the GPU. See the LoRA guide for the projections. The conversion omits vision. |
 | `inkling2_loop` | Inkling 2 Mini, text path: Metal by default on macOS 15 or later for fast-route weight products and attention. CUDA uses `RUNNER_INKLING2_CUDA=1` on the fast route, with per-op decode by default. Speculative decoding and the shared prefix cache are unavailable. [Placement, adapter limits and evidence](#inkling-2-mini). |
-| `gpt-oss` | Attention sinks, alpha-sigmoid GLU, expert biases, MXFP4 experts. The YaRN ramp follows OpenAI's reference, whose correction range is not rounded (`"truncate": false` in the model's config; transformers' default and llama.cpp round it; `tests/test_rope_yarn.c`, anchored on tables computed from the reference formula). The cross-engine figures in this row predate the ramp correction. Tokenizer exact (0/721 differential) and chat renders the real Harmony format (analysis channel as `reasoning_content`); cross-engine greedy identity remains inside the model's own measured KV-precision sensitivity envelope rather than certified. |
-| `apertus` | xIELU FFN; CPU, CUDA and Metal; LoRA training on the CPU. |
-| `afmoe` | Arcee Trinity sparse MoE; CPU only. CUDA and Metal refuse it loudly as gated attention plus sparse MoE, rather than misreporting a quantization problem. Against Arcee's float32 reference (the golden pass of 2026-09-07 ([`docs/golden-pass-2026-09-07.md`](docs/golden-pass-2026-09-07.md)), Trinity Nano, 2,000 positions) the runner and llama.cpp BOTH sit about 0.045 of mean KL from the publisher at bf16, where every other measured family reads 0.0001 to 0.003: a shared reproduction gap, not yet explained. Margin-qualified top-1 there is 98.53% for the runner and 98.60% for llama.cpp, not a significant difference, so the 1-in-6 greedy identity against llama.cpp that failed this family's 2026-08-05 certification measured the distance between two engines equally far from the publisher, not a runner defect. |
-| `muse-glimmer` | Meta Muse Glimmer 30B, text path: gated attention, QK and sandwich norms, SWA with NoPE globals, softcapped logits. CPU, CUDA and Metal. Measured 2026-08-11; evidence in [the model reference](docs/model-evidence.md#muse-glimmer). No vision encoder. Native atem definitions/results, recipient-constrained generation, truncation recovery, multi-call mapping, and buffered/SSE parsing are implemented and selected automatically for tool requests. The reference template's `reasoning_strength` kwarg (low, medium, high; absent renders high) is honoured on the chat surface, `reasoning_effort` is accepted as the cross-family spelling, and a system prompt that carries the directive itself keeps it (the reference's normalisation of "reasoning effort" to "reasoning strength" and skip of its own line are reproduced). Bare tool names render as the reference's namespace patterns by default; `bare_recipients` / `--bare-recipients` selects the verbatim rendering of Meta's discussion #60 (see "Muse recipients line"). |
+| `gpt-oss` | Attention sinks, alpha-sigmoid GLU, expert biases, MXFP4 experts. The YaRN ramp follows OpenAI's reference, whose correction range is not rounded (`"truncate": false` in the model's config; transformers' default and llama.cpp round it; `tests/test_rope_yarn.c`, anchored on tables computed from the reference formula). The cross-engine figures in this row predate the ramp correction. Tokenizer exact (0/721 differential) and chat renders the real Harmony format (analysis channel as `reasoning_content`); cross-engine greedy identity remains inside the model's own measured KV-precision sensitivity envelope rather than certified. CPU and Metal LoRA training adapt attention projections. The gradient passes through the frozen router and biased experts with a clamped GLU. Both published files remain outside the fidelity bar. |
+| `apertus` | xIELU FFN on CPU, CUDA and Metal. Metal supports LoRA weight products with `--train-gpu`. |
+| `afmoe` | Arcee Trinity runs on CPU and Metal. CUDA builds report the unsupported combination of gated attention and sparse MoE and serve it on CPU. The [September 2026 measurements](docs/golden-pass-2026-09-07.md) found about 0.045 mean KLD and 98.53% margin-qualified agreement against Arcee's float32 reference for Trinity Nano BF16 over 2,000 positions. The cause of the gap remains open. On small F32 and Q8_0 models, `tests/test_afmoe.py` checks independent expert choices and compares scores while replaying the same choices on CPU and Metal. LoRA training differentiates through the normalization after combining the routed and shared experts. Use `--train-gpu` for Metal weight products. |
+| `muse-glimmer` | Meta Muse Glimmer 30B, text path: gated attention, QK and sandwich norms, SWA with NoPE globals, softcapped logits. CPU, CUDA and Metal. See the [Metal inference, training and tool checks](docs/model-evidence.md#muse-glimmer) for four 30B files. No vision encoder. Native atem definitions/results, recipient-constrained generation, truncation recovery, multi-call mapping, and buffered/SSE parsing are implemented and selected automatically for tool requests. The reference template's `reasoning_strength` kwarg (low, medium, high; absent renders high) is honoured on the chat surface, `reasoning_effort` is accepted as the cross-family spelling, and a system prompt that carries the directive itself keeps it (the reference's normalisation of "reasoning effort" to "reasoning strength" and skip of its own line are reproduced). Bare tool names render as the reference's namespace patterns by default; `bare_recipients` / `--bare-recipients` selects the verbatim rendering of Meta's discussion #60 (see "Muse recipients line"). Meta’s INT4-Q4_K and Unsloth’s UD-Q5_K_XL and Q8_0 files for Muse-Glimmer-1.5 share the [publisher’s template](#muse-glimmer-15-template). Runner defaults to 4,096 tokens. The fit check accepts their declared 1,048,576-token limit. Numerical accuracy at that length remains unverified. When the file declares `vocab_size`, it must match the embedding row count. |
 | `granite` | IBM Granite dense (3.x/4.1/4.2): the four muP scalars (embedding, fixed attention, residual, divided logit), read from the header (4.2 ships them all at 1.0). CPU, CUDA and Metal. Measured 2026-08-11; evidence in `docs/model-evidence.md#granite`. Granite 4.2 (3B, 8B) admitted 2026-09-06 with its `granite-docling` pre-tokenizer and its own `granite42` chat template (ChatML, `<think>`, function-XML tools); evidence in `docs/granite-42-qwen38-cert-2026-09-06.md`. granitemoe is a separate arch id and not admitted; granitehybrid is admitted separately, below. |
-| `granitehybrid` | Granite-4 h-series: a Mamba-2 selective-SSD recurrence (causal conv1d + the input-dependent state-space scan, with the gated RMS norm) interleaved with GQA attention, the layer type read per-layer from the `attention.head_count_kv` array (0 ⇒ recurrent); the attention layers are NoPE (`rope.scaling.finetuned=false`); the four granite muP scalars. Both published FFN layouts are supported: dense h-micro has a gated MLP on every layer and runs on CPU, CUDA and Metal (on Metal the whole model on the device, its logits within reduction-order rounding of the CPU's, `make test-metal-mamba2`; a model that does not fit whole or carries an adapter runs on the CPU there); sparse h-tiny and h-small have a routed MoE FFN plus an always-on shared expert without a gate, which has no device path: a full CUDA offload runs them on the CPU, and `--cpu-moe` (or `--cpu-moe auto`) runs attention and Mamba-2 on CUDA with every expert bank on the host (granite-4.0-h-tiny Q4_K_M: mean NLL within 5e-7 of the CPU's, the CPU's greedy text). The dense h-micro CUDA path is CPU-token-identical over 600/600 greedy tokens with per-run mean |Δlp| ≤ 0.000024 (max per-position 0.000422); evidence and raw probes are archived in Shade (`research/runner-engine/archive/runner-docs-2026-10-13b/`). Against IBM's float32 reference (the golden pass of 2026-09-07 ([`docs/golden-pass-2026-09-07.md`](docs/golden-pass-2026-09-07.md)), granite-4.0-h-micro, 2,000 positions) margin-qualified top-1 is 100.00% at bf16 and 94.36% at Q4_K_M (llama.cpp 100.00% and 93.67%, not a significant difference), and the runner is the closer engine on per-position KL at both tiers. Second column, llama.cpp: the sparse h-small CPU path was verified against llama.cpp b10353 at both Q4_K_M and Q8_0: greedy output is token-identical on deterministic prompts (a 256-token completion matches byte-for-byte) and holds at the quantisation noise floor elsewhere, where the divergences are synonymous-phrasing near-ties, not wrong math. Re-verified at higher precision (Q8_0, 2026-08-19): the sole non-empty divergence is a single-token near-tie whose top-2 candidates the runner and llama.cpp rank identically to within ~0.03-0.09 nats (an argmax coin-flip), with the runner's full top-5 logit distribution matching the oracle's - so the Mamba-2 math is correct and the Q4_K misses were pure noise floor, the same envelope noted for gpt-oss. Chunked-scan prefill: the token axis is tiled into chunks (~256), the per-head SSD recurrence runs in parallel across heads within a chunk and the SSD state + conv ring are carried across chunk boundaries - bit-identical to the serial per-token sweep (a pinned `make test` gate holds chunked == serial across chunk sizes) and ~1.8x faster prompt throughput on a long prompt (measured on granite-4.0-h-small Q8_0, 264 tokens). `XR_SSM_SERIAL=1` forces the serial reference path. The recurrent-state cache seam is wired: the fixed-size fold is snapshotted/restored on a rewind, and stored beside the KV in the prefix cache so an exact CPU prompt-prefix hit restores it in a memcpy rather than recomputing the recurrent layers. CPU speculative decode and grammar fast-forward use a per-round fold checkpoint; a CUDA split is admitted only while every recurrent layer remains host-resident. On Metal the dense h-models run whole on the device (`make test-metal-mamba2`). |
-| `nemotron_h` | NVIDIA Nemotron-H (Nemotron-Nano-9B-v2): a Mamba-2 selective-SSD recurrence interleaved with GQA attention and dense MLP blocks, where each block is EXACTLY ONE of three kinds (SSM \| attention \| MLP), typed per-layer off `attention.head_count_kv` (0) and `feed_forward_length` (0). NON-MoE and no muP scalars - unlike granitehybrid; the MLP is a gate-less squared-ReLU FFN (`down(relu(up(x))^2)`), attention is NoPE (`rope.scaling.finetuned=false`), and the SSM uses a GROUPED scan (`ssm.group_count=8`): B/C are shared across groups of heads and broadcast (group g covers heads [g·H/G, (g+1)·H/G)) - the same grouped scan `nemotron_h_moe` (Nemotron-3.5 Lightning) also uses - here first proven WITHOUT MoE, and admitted WITH MoE in the row below. CPU and **CUDA**: the Mamba-2 SSD scan, causal conv1d, gated RMS norm and squared-ReLU FFN all have device kernels, and full 56-layer offload is **greedy byte-identical to the CPU path** on the real Nano-9B-v2 Q8_0 (3 prompts x 48 decode steps plus an 88-token multi-tile prefill; re-verified independently post-merge at 32 tokens). Device prefill currently runs the per-token loop (correct, unoptimized). On Metal the whole model runs on the device (the scan, the conv, the grouped norm and the squared-ReLU MLP; logits within reduction-order rounding of the CPU's on the fixtures, `make test-metal-mamba2`); a model that does not fit whole or carries an adapter runs on the CPU there. Against NVIDIA's float32 reference (the golden pass of 2026-09-07 ([`docs/golden-pass-2026-09-07.md`](docs/golden-pass-2026-09-07.md)), 100 positions; the 2,000-position rerun did not finish) margin-qualified top-1 is 100% at bf16 and at Q8_0 for both engines, and the runner reads the lower mean KL at both (0.0027 and 0.0041 against llama.cpp's 0.0031 and 0.0054). Second column: verified against llama.cpp b10353 on the real Nemotron-Nano-9B-v2 at Q8_0 (same GGUF both engines, CPU): 5/6 greedy completions byte-identical (including both 256-token generations); the sole miss is a single-token near-tie where both engines share the same top-3 candidates and llama.cpp's own top-1/top-2 gap is ~0.075 nats (an FP-summation-order coin-flip), i.e. the quantisation noise floor, not wrong math. Chunked-scan prefill (the grouped scan tiled into chunks, parallel across heads within a chunk, SSD state + conv ring carried across chunk boundaries), bit-identical to the serial per-token sweep and pinned chunked == serial in `make test`; the recurrent-state cache seam is wired (fold snapshotted/restored on rewind, and stored beside the KV so an exact CPU prompt-prefix hit restores it in a memcpy). CPU speculative decode and grammar fast-forward use the per-round fold checkpoint; full GPU offload and partial splits with a CUDA-resident recurrent layer decline them. |
-| `nemotron_h_moe` | NVIDIA Nemotron-3.5-Lightning-30B-A3B: `nemotron_h` with the dense squared-ReLU MLP replaced by a gate-less squared-ReLU **MoE** (128 experts / 6 used, no gate branch) plus an always-on **gate-less shared expert**; the router is the publisher's sigmoid (`NemotronHTopkRouter`: a sigmoid over the router logits, selection biased by `e_score_correction_bias`, the selected weights normalized and scaled by `expert_weights_scale`, 2.5 in the published files), which the GGUFs do not declare (no `expert_gating_func` key; llama.cpp hardcodes it). **Until 2026-11-03 Runner routed it with a softmax, wrong on every file since Runner's 0.2.0 release**: on the real Q8_0 a perplexity of 18.31 where llama.cpp reads 11.73. Same three-way block typing, grouped scan (`n_group=8`), and NoPE attention as `nemotron_h`. Runs on CPU: the SSM scan has a device kernel, but this family's sigmoid router with a selection bias and its gate-less shared expert have no device path, so a GPU host serves it on the CPU. No publisher reference has been measured: the family's smallest member is 30B, too large for a float32 reference on the measurement box, so llama.cpp is this row's only anchor and the figures are agreement with another engine, not fidelity. Teacher-forced against llama.cpp `73a43d1`'s Q8_0 logits on positions 2000-3108 (both contexts identical; CPU): Runner's Q8_0 perplexity 11.83 against 11.73, top-1 agreement 95.8%, KL(llama.cpp top-20 to Runner) mean 0.010, p99 0.080; chunked scoring the same (11.84, 95.9%). Over the whole 8,102-position corpus Runner's Q8_0 reads 11.55 (19.72 before the fix) and the Q4_0 11.47. One tokenizer difference on that corpus: the text `[INST]` is the special token in Runner and the publisher's tokenizer and plain text in llama.cpp. The greedy comparison recorded before the fix (4 of 5 byte-identical) was taken under the softmax and is withdrawn. Chat template: its own `nemotron35` family (Granite 4.2's template with Qwen3-Coder's nested-XML tool declarations), conformant to the file's own template in 22 of 22 cases, text and tokens. Nemotron 3.5 Super and Bolt are LatentMoE: the routed experts run at `moe_latent_size`, between `ffn_latent_down` and `ffn_latent_up`, on the CPU only (CUDA and Metal refuse it by name, and `--info fit` says the load runs on the CPU). Bolt also varies its experts by block: each block's router gives its expert count, and `expert_feed_forward_length`, an array, its width. `expert_used_count` is an array there too, and a file whose blocks disagree on it is refused by name (none published does). |
-| `lfm2`, `lfm2moe` | Liquid LFM2 and LFM2.5: short-convolution layers interleaved with GQA attention, typed per layer off the `attention.head_count_kv` array (0 ⇒ convolution). A convolution layer is `in_proj` into B, C and x, B·x through a causal depthwise convolution over `shortconv.l_cache` taps (no bias), C gating the result, then `out_proj`; its recurrent state is the convolution ring alone, so the fold seam (snapshot, rewind, prefix-cache restore, the speculative round checkpoint) is the Mamba-2 hybrids' with no scan state beside it, pinned bit-identical to a cold decode in `make test`. Attention layers carry per-head QK RMS norms and NeoX rope; the final norm is `token_embd_norm` and the output is tied. `lfm2moe` replaces the FFN past `leading_dense_block_count` blocks with sigmoid-routed experts and a selection bias. Tokenizer pre `lfm2` is the Llama 3 split, BOS on (the publisher's tokenizer.json adds it); template family `lfm2` with its Python call list (`lfm2_python`). `lfm2` runs on the Apple GPU where its layer weights are mostly Q4_K by bytes, the shape measured there: LFM2.5-350M and 1.2B Q4_K_M on an Apple M1 prompt 2.73x to 3.00x and decode 1.59x to 2.61x faster than the CPU. On the Q8_0 files the Metal decode was only 1.17x to 1.23x faster: the CPU's Q8_0 dot runs near the memory bandwidth the GPU decode also runs at. So every other type stays on the CPU, and the route line says why. CUDA does not take `lfm2` yet, and `lfm2moe` is CPU only; both say so by name. Against LiquidAI's float32 parents: LFM2.5-1.2B-Instruct Q8_0 0.0042 mean KLD / 99.0% top-1, LFM2.5-350M Q8_0 0.0081 / 95.3%; the publisher's Q4_K_M files fail the bar in Runner and in llama.cpp alike (1.2B 0.115 and 0.119, 350M 0.874 and 0.924). `lfm2moe` against transformers on a converted random model: max \|Δlog p\| 5.2e-4 with the f16 KV cache. Record: `docs/compat-reports/lfm2.5-reference-2026-10-30/`. |
-| `olmo2` | OLMo 2 and OLMo 3: CPU yes, Metal yes, CUDA yes; CPU LoRA training yes, GPU training refused. Post-norm-only blocks and full-width QK RMS norms. [File evidence and limits](#olmo-2-and-olmo-3). |
+| `granitehybrid` | Granite-4 h-series: a Mamba-2 selective-SSD recurrence (causal conv1d + the input-dependent state-space scan, with the gated RMS norm) interleaved with GQA attention, the layer type read per-layer from the `attention.head_count_kv` array (0 ⇒ recurrent); the attention layers are NoPE (`rope.scaling.finetuned=false`); the four granite muP scalars. Both published FFN layouts are supported: dense h-micro has a gated MLP on every layer and runs on CPU, CUDA and Metal (on Metal the whole model on the device, its logits within reduction-order rounding of the CPU's, `make test-metal-mamba2`; a fixed `--lora` adapter runs on Metal with the model, while a partial layer request keeps the entire model on CPU); sparse h-tiny and h-small have a routed MoE FFN plus an always-on shared expert without a gate, which has no device path: a full CUDA offload runs them on the CPU, and `--cpu-moe` (or `--cpu-moe auto`) runs attention and Mamba-2 on CUDA with every expert bank on the host (granite-4.0-h-tiny Q4_K_M: mean NLL within 5e-7 of the CPU's, the CPU's greedy text). The dense h-micro CUDA path is CPU-token-identical over 600/600 greedy tokens with per-run mean |Δlp| ≤ 0.000024 (max per-position 0.000422); evidence and raw probes are archived in Shade (`research/runner-engine/archive/runner-docs-2026-10-13b/`). Against IBM's float32 reference (the golden pass of 2026-09-07 ([`docs/golden-pass-2026-09-07.md`](docs/golden-pass-2026-09-07.md)), granite-4.0-h-micro, 2,000 positions) margin-qualified top-1 is 100.00% at bf16 and 94.36% at Q4_K_M (llama.cpp 100.00% and 93.67%, not a significant difference), and the runner is the closer engine on per-position KL at both tiers. Second column, llama.cpp: the sparse h-small CPU path was verified against llama.cpp b10353 at both Q4_K_M and Q8_0: greedy output is token-identical on deterministic prompts (a 256-token completion matches byte-for-byte) and holds at the quantisation noise floor elsewhere, where the divergences are synonymous-phrasing near-ties, not wrong math. Re-verified at higher precision (Q8_0, 2026-08-19): the sole non-empty divergence is a single-token near-tie whose top-2 candidates the runner and llama.cpp rank identically to within ~0.03-0.09 nats (an argmax coin-flip), with the runner's full top-5 logit distribution matching the oracle's - so the Mamba-2 math is correct and the Q4_K misses were pure noise floor, the same envelope noted for gpt-oss. Chunked-scan prefill: the token axis is tiled into chunks (~256), the per-head SSD recurrence runs in parallel across heads within a chunk and the SSD state + conv ring are carried across chunk boundaries - bit-identical to the serial per-token sweep (a pinned `make test` gate holds chunked == serial across chunk sizes) and ~1.8x faster prompt throughput on a long prompt (measured on granite-4.0-h-small Q8_0, 264 tokens). `XR_SSM_SERIAL=1` forces the serial reference path. The recurrent-state cache seam is wired: the fixed-size fold is snapshotted/restored on a rewind, and stored beside the KV in the prefix cache so an exact CPU prompt-prefix hit restores it in a memcpy rather than recomputing the recurrent layers. CPU speculative decode and grammar fast-forward use a per-round fold checkpoint; a CUDA split is admitted only while every recurrent layer remains host-resident. On Metal the dense h-models run whole on the device (`make test-metal-mamba2`). |
+| `nemotron_h` | NVIDIA Nemotron-H (Nemotron-Nano-9B-v2): a Mamba-2 selective-SSD recurrence interleaved with GQA attention and dense MLP blocks, where each block is EXACTLY ONE of three kinds (SSM \| attention \| MLP), typed per-layer off `attention.head_count_kv` (0) and `feed_forward_length` (0). NON-MoE and no muP scalars - unlike granitehybrid; the MLP is a gate-less squared-ReLU FFN (`down(relu(up(x))^2)`), attention is NoPE (`rope.scaling.finetuned=false`), and the SSM uses a GROUPED scan (`ssm.group_count=8`): B/C are shared across groups of heads and broadcast (group g covers heads [g·H/G, (g+1)·H/G)) - the same grouped scan `nemotron_h_moe` (Nemotron-3.5 Lightning) also uses - here first proven WITHOUT MoE, and admitted WITH MoE in the row below. CPU and **CUDA**: the Mamba-2 SSD scan, causal conv1d, gated RMS norm and squared-ReLU FFN all have device kernels, and full 56-layer offload is **greedy byte-identical to the CPU path** on the real Nano-9B-v2 Q8_0 (3 prompts x 48 decode steps plus an 88-token multi-tile prefill; re-verified independently post-merge at 32 tokens). Device prefill currently runs the per-token loop (correct, unoptimized). On Metal the whole model runs on the device (the scan, the conv, the grouped norm and the squared-ReLU MLP; logits within reduction-order rounding of the CPU's on the fixtures, `make test-metal-mamba2`); a fixed `--lora` adapter runs on Metal with the model, while a partial layer request keeps the entire model on CPU. Against NVIDIA's float32 reference (the golden pass of 2026-09-07 ([`docs/golden-pass-2026-09-07.md`](docs/golden-pass-2026-09-07.md)), 100 positions; the 2,000-position rerun did not finish) margin-qualified top-1 is 100% at bf16 and at Q8_0 for both engines, and the runner reads the lower mean KL at both (0.0027 and 0.0041 against llama.cpp's 0.0031 and 0.0054). Second column: verified against llama.cpp b10353 on the real Nemotron-Nano-9B-v2 at Q8_0 (same GGUF both engines, CPU): 5/6 greedy completions byte-identical (including both 256-token generations); the sole miss is a single-token near-tie where both engines share the same top-3 candidates and llama.cpp's own top-1/top-2 gap is ~0.075 nats (an FP-summation-order coin-flip), i.e. the quantisation noise floor, not wrong math. Chunked-scan prefill (the grouped scan tiled into chunks, parallel across heads within a chunk, SSD state + conv ring carried across chunk boundaries), bit-identical to the serial per-token sweep and pinned chunked == serial in `make test`; the recurrent-state cache seam is wired (fold snapshotted/restored on rewind, and stored beside the KV so an exact CPU prompt-prefix hit restores it in a memcpy). CPU speculative decode and grammar fast-forward use the per-round fold checkpoint; full GPU offload and partial splits with a CUDA-resident recurrent layer decline them. |
+| `nemotron_h_moe` | NVIDIA Nemotron-3.5-Lightning-30B-A3B: `nemotron_h` with the dense squared-ReLU MLP replaced by a gate-less squared-ReLU **MoE** (128 experts / 6 used, no gate branch) plus an always-on **gate-less shared expert**; the router is the publisher's sigmoid (`NemotronHTopkRouter`: a sigmoid over the router logits, selection biased by `e_score_correction_bias`, the selected weights normalized and scaled by `expert_weights_scale`, 2.5 in the published files), which the GGUFs do not declare (no `expert_gating_func` key; llama.cpp hardcodes it). **Until 2026-11-03 Runner routed it with a softmax, wrong on every file since Runner's 0.2.0 release**: on the real Q8_0 a perplexity of 18.31 where llama.cpp reads 11.73. Same three-way block typing, grouped scan (`n_group=8`), and NoPE attention as `nemotron_h`. On Metal, the grouped scan, sigmoid router, routed experts and shared expert run on the device for supported weights. On CUDA, the default split keeps routing and experts on CPU. See the [support table](docs/model-support.md) for per-file measurements and publisher comparisons. Teacher-forced against llama.cpp `73a43d1`'s Q8_0 logits on positions 2000-3108 (both contexts identical; CPU): Runner's Q8_0 perplexity 11.83 against 11.73, top-1 agreement 95.8%, KL(llama.cpp top-20 to Runner) mean 0.010, p99 0.080; chunked scoring the same (11.84, 95.9%). Over the whole 8,102-position corpus Runner's Q8_0 reads 11.55 (19.72 before the fix) and the Q4_0 11.47. One tokenizer difference on that corpus: the text `[INST]` is the special token in Runner and the publisher's tokenizer and plain text in llama.cpp. The greedy comparison recorded before the fix (4 of 5 byte-identical) was taken under the softmax and is withdrawn. Chat template: its own `nemotron35` family (Granite 4.2's template with Qwen3-Coder's nested-XML tool declarations), conformant to the file's own template in 22 of 22 cases, text and tokens. Nemotron 3.5 Super and Bolt use LatentMoE. CPU and Metal run the routed experts at `moe_latent_size`, between `ffn_latent_down` and `ffn_latent_up`. The router and shared expert keep the model width. CUDA falls back to CPU for these layouts. Check `--info fit` for fallback on a particular file. Bolt also varies its experts by block: each block's router gives its expert count, and `expert_feed_forward_length`, an array, its width. `expert_used_count` is an array there too, and a file whose blocks disagree on it is refused by name (none published does). |
+| `lfm2`, `lfm2moe` | Liquid LFM2 and LFM2.5: short-convolution layers interleaved with GQA attention, typed per layer off the `attention.head_count_kv` array (0 ⇒ convolution). A convolution layer is `in_proj` into B, C and x, B·x through a causal depthwise convolution over `shortconv.l_cache` taps (no bias), C gating the result, then `out_proj`; its recurrent state is the convolution ring alone, so the fold seam (snapshot, rewind, prefix-cache restore, the speculative round checkpoint) is the Mamba-2 hybrids' with no scan state beside it, pinned bit-identical to a cold decode in `make test`. Attention layers carry per-head QK RMS norms and NeoX rope; the final norm is `token_embd_norm` and the output is tied. `lfm2moe` replaces the FFN past `leading_dense_block_count` blocks with sigmoid-routed experts and a selection bias. Tokenizer pre `lfm2` is the Llama 3 split, BOS on (the publisher's tokenizer.json adds it); template family `lfm2` with its Python call list (`lfm2_python`). `lfm2` runs on the Apple GPU where its layer weights are mostly Q4_K by bytes, the shape measured there: LFM2.5-350M and 1.2B Q4_K_M on an Apple M1 prompt 2.73x to 3.00x and decode 1.59x to 2.61x faster than the CPU. On the Q8_0 files the Metal decode was only 1.17x to 1.23x faster: the CPU's Q8_0 dot runs near the memory bandwidth the GPU decode also runs at. So under the automatic choice every other type stays on the CPU, and the route line says why; `--gpu N` asks for the Apple GPU by name for any type its kernels serve. Set N to at least the number of layers. A smaller count keeps the entire model on CPU, as shown by `--info fit`. `lfm2moe` takes the Apple GPU only when `--gpu N` asks for it (its speed there is unmeasured). CUDA takes neither yet; both say so by name. Against LiquidAI's float32 parents: LFM2.5-1.2B-Instruct Q8_0 0.0042 mean KLD / 99.0% top-1, LFM2.5-350M Q8_0 0.0081 / 95.3%; the publisher's Q4_K_M files fail the bar in Runner and in llama.cpp alike (1.2B 0.115 and 0.119, 350M 0.874 and 0.924). `lfm2moe` against transformers on a converted random model: max \|Δlog p\| 5.2e-4 with the f16 KV cache. Record: `docs/compat-reports/lfm2.5-reference-2026-10-30/`. |
+| `olmo2` | OLMo 2 and OLMo 3: CPU yes, Metal yes, CUDA yes; CPU LoRA training yes, Metal `--train-gpu` yes, CUDA training refused. Post-norm-only blocks and full-width QK RMS norms. [File evidence and limits](#olmo-2-and-olmo-3). |
 
 </details>
 
@@ -1578,14 +1608,50 @@ merely dense matvec/matmul support.
   and MTP verification through shared memory. The CPU route's context and
   geometry gates also apply. The fit report charges Metal's private
   workspace for each slot in the unified-memory host estimate. `--cpu-moe`
-  keeps routed expert products on the host. A device startup failure uses
+  keeps routed expert products on the host. The score's route record counts Metal's products,
+  attention and recurrence (`metal_projections`, `metal_qwen4_attention`,
+  `metal_qwen4_deltanet`) and the host's share of the route's work
+  (`host_projections` and `host_qwen4_attention`). Host work includes products
+  without a device kernel, routed experts kept on the CPU by `--cpu-moe` and
+  attention evaluated on the CPU for a `RUNNER_DEBUG_ACT` trace.
+  A device startup failure uses
   the CPU route. A Metal attention execution failure stops the request.
+  For LoRA, Metal applies the adapter updates alongside the base
+  projections. Each serving slot owns its device copies. If a pair
+  cannot be allocated, the CPU computes that update. A device execution
+  failure stops the request. Check `backend_detail` for the
+  [device and host call counts](docs/lora.md) (`lora=dev:N,host:M`).
   [Metal validation](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
   records the files, context and comparison. The four Qwen4-35B-A3B files
   in that report passed the Metal chat smoke at context 512. The recovered
-  [v7U](docs/model-support.md#qwen4-35b-a3b-iq2_s-iq3-mix-recovered) and
-  [v9A](docs/model-support.md#qwen4-35b-a3b-iq3-640k-recovered) files have
-  no Metal result yet.
+  [v7U](docs/model-support.md#qwen4-35b-a3b-iq2_s-iq3-mix-recovered)
+  and [v9A](docs/model-support.md#qwen4-35b-a3b-iq3-640k-recovered)
+  files also passed the chat and LoRA checks. For each file, CPU and
+  ordered Metal agreed on all 1,023 scored positions but missed both
+  publisher fidelity targets. `scripts/qwen4-metal-check.py --model FILE --out RECORD`
+  selects this route explicitly with `RUNNER_QWEN4_METAL=1`. Flash Next
+  requires this setting. On the [four-part Flash Next export](docs/model-support.md#qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head),
+  also pass `--env RUNNER_QWEN4_METAL_CPU_ORDER=1` to reproduce the CPU
+  scores in both scoring modes. The publisher comparison missed both
+  fidelity targets on CPU and Metal.
+  The script records the digest of each part and
+  checks the build, CPU and Metal scores in both scoring modes, device
+  placement, forced expert offload and the memory estimate against actual
+  allocations. Use `--row ID` to verify each part against the roster.
+  Optional checks cover a publisher reference (`--score-ref`), MTP drafting,
+  LoRA serving and training. The training check requires every weight on the
+  device, identical CPU and Metal losses and byte-identical adapters.
+  Pass `--env RUNNER_QWEN4_METAL_CPU_ORDER=1` to check CPU-order products
+  and recurrence with f16 or f32 KV. In this mode `host_qwen4_dn_gates` counts host gate pairs
+  per token and head. The default computes these on the device.
+  `metal_qwen4_deltanet` counts device recurrence calls in both modes.
+  In CPU order, Metal computes attention scores and weighted values.
+  `metal_qwen4_attention_exact` counts those tiles. The CPU runs softmax
+  using its own exponential function. `host_qwen4_attn_softmax` counts
+  these rows and `host_qwen4_attn_softmax_qsa` counts the sparse subset.
+  The default runs softmax on Metal. CPU order targets agreement within
+  one scoring mode. Single-row and batched CPU scores can themselves differ.
+  Run `--self-test` to verify how the script interprets the results.
 - **Device PLE.** Portable `T3=1` CUDA builds on x86 with the supported BF16
   projection kernels can run Layer 1 PLE on the device during single-token
   decode. Runner stages the token and host Engram rows together. Prefill and
@@ -1661,7 +1727,7 @@ silently dropped branch.
 |---|---|
 | File format | GGUF v2/v3, mmap/file-mapped host weights, including standard local multi-part sets. |
 | Tokenizers | SPM and byte-level BPE with llama, qwen2/qwen35, smollm, afmoe, tekken, llama4/gpt-4o, Gemma, and GPT-2-family (including `granite-docling`) pre-tokenization rules. The qwen2 and qwen35 tokenizers apply the NFC normalizer Qwen's `tokenizer.json` declares, so decomposed text (`e` plus U+0301) tokenizes as the publisher's tokenizer does; a `clef` file uses Clef's own qwen2 split although its GGUF declares `qwen35`. |
-| Quantizations | `--info caps` lists the admitted tensor formats: the k-quant and legacy families plus MXFP4, NVFP4 (two-level, with its per-tensor scale companion applied) and the codebook i-quants (IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS). CUDA serves every one of them; Metal admits the codebook i-quants through its current dense kernels and retains separate NVFP4/MoE/layout refusals, naming the tensor and type that caused a fallback. |
+| Quantizations | `--info caps` lists the admitted tensor formats: the k-quant and legacy families plus MXFP4, NVFP4 (two-level, with its per-tensor scale companion applied) and the codebook i-quants (IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS). CUDA and Metal serve these dense formats. Metal checks per-tensor scales and expert layouts separately and names unsupported tensors on fallback. |
 | Transformer | RMSNorm, adjacent-pair and NeoX RoPE, grouped-query attention, SwiGLU/GELU/xIELU family paths, tied embeddings, dense and selected sparse MoE. |
 | Sampling | Greedy, temperature, top-k, top-p, min-p, repeat penalty, stop strings, JSON/schema constraints, speculative decoding. A NaN logit (a defect upstream) gets no probability in any build; if every candidate is NaN, the lowest id is returned and the sampler says so once. |
 | Context | Batched prefill, f16/q8 KV, linear/YaRN/llama-3 scaling, automatic extension. |
@@ -1674,10 +1740,13 @@ implemented, as above - the architectures are not admitted; `deepseek2` and its
 multi-head latent attention are admitted, see its row);
 Prism ML's rotated-basis ternary files (`prism.hadamard.*`, the
 Ternary-Bonsai-2 GGUFs: refused at load, since they would run but answer with
-garbage without the runtime rotation); Mamba/Jamba; MTP/NextN draft-head consumption on Metal, on a partial CUDA
-split, or with more than one predictor block (`--draft mtp` serves the single-block
-case on the CPU and on CUDA with the whole trunk on the device; without the
-flag the tensors load and are skipped, so dense decoding is unchanged);
+garbage without the runtime rotation); Mamba/Jamba; MTP/NextN draft-head consumption on a partial CUDA
+split or with more than one predictor block (`--draft mtp` serves the single-block
+case on the CPU, on CUDA with the whole trunk on the device, and on Metal: the
+head's block on the device beside a whole-model trunk, or on the Qwen4 products
+route with its projections and attention on Metal; the run's `mtp-head:` line
+counts where the head's work ran, the host's share and failures included; without
+the flag the tensors load and are skipped, so dense decoding is unchanged);
 OMS model signatures by the certificate or keyless (Fulcio/Rekor) methods, or
 with shard or BLAKE serialization (reported as unsupported, never as
 verified); full GBNF; image/document inputs;
@@ -1687,14 +1756,13 @@ Messages surfaces (Chat Completions supports it, buffered and streaming).
 ### OLMo 2 and OLMo 3
 
 `general.architecture = olmo2` covers OLMo 2 and OLMo 3. Both run on the CPU,
-Metal and CUDA, and serve LoRA adapters. LoRA training runs on the CPU;
-`--train-gpu` is refused because its gradient gate needs f32 KV rows, which
-the GPU trainer does not keep. These are architecture paths. On real files,
-CPU and CUDA are recorded for both, and Metal for the 1B OLMo 2 Instruct file.
-The 7B OLMo 3 file does not fit an 8 GB Mac, so OLMo 3's Metal path is checked
-on generated files only (`make test-metal-olmo2`). Each file's recorded backend
-results are in the
-[validated file rows](docs/model-support.md#olmo-2-0425-1b-instruct-f16).
+Metal and CUDA, and serve LoRA adapters. LoRA training runs on CPU and
+Metal. With `--train-gpu`, Metal computes the weight products in CPU
+order. Attention uses the host KV cache. Add `--kv-f32` to `runner train`
+to keep f32 rows as in the gradient tests. CUDA training for these
+architectures remains unavailable because its training attention uses
+f16 rows. See the [file results](docs/model-support.md#olmo-2-0425-1b-instruct-f16)
+for the backends verified on each model.
 
 Since R4.50.9 (#1026) and R18.12.1, CUDA `olmo2` tensor-core prefill is on by
 default for `Q8_0`, `Q4_K`, `Q6_K`, and `Q5_K`; other olmo2 quant types stay
@@ -1703,7 +1771,7 @@ scalar until measured, and `RUNNER_CUDA_I8` stays opt-in
 
 | CPU forward | Metal forward | CUDA forward | CPU LoRA training | GPU training |
 |---|---|---|---|---|
-| Yes | Yes | Yes | Yes | Refused: its gradient gate needs f32 KV rows, which the GPU trainer does not keep. |
+| Yes | Yes | Yes | Yes | Metal matched the CPU adapter bytes in `tests/test_olmo2_cpu.py`. CUDA training is unavailable. |
 
 The blocks have no attention or FFN pre-norm. Each branch reads the residual,
 then its output is RMS-normalized before the residual add. Q and K each have
@@ -1745,7 +1813,7 @@ names both configurations, the bar and the limits.
 slot and can keep expert stacks on the host (`--cpu-moe`) or select CPU with
 a reason. An eligible plain single-position decode step stays on the device
 between layers; adapters and diagnostic outputs use the non-resident path,
-and LoRA attention terms run on the host.
+and on CUDA the LoRA attention terms run on the host.
 
 The Q8_K_XL and Q4_K_XL files passed their CUDA smoke on 2026-11-25 on
 `linux-x86_64-cuda`, on an sm_120 GPU (a 24 GB MIG slice). The available
@@ -1756,7 +1824,12 @@ real-file marks describe the Linux device class only.
 On macOS 15 or later, `--gpu auto` runs the fast route's weight
 products on Metal, including routed expert projections and their
 scale factors. The attention core uses a Metal buffer for each application’s
-`f32` or `q8` ring. Convolution, routing, and LoRA terms use the host.
+`f32` or `q8` ring. Convolution and routing use the host. Metal applies LoRA updates
+to the query, key, value and output projections using the same operation
+order as the CPU. A projection held on CPU or lacking device memory for
+its adapter stays on CPU. The score route's `backend_detail` counts both
+paths (`lora=dev:N,host:M`) and reports the adapter buffer bytes for that
+instance. The fit estimate excludes those adapter buffers.
 Fit uses the Metal recommended working set and available unified memory.
 It reports when expert weights stay on the host. If the device budget
 requires CPU fallback, the host fit determines the overall verdict.
@@ -1995,10 +2068,12 @@ layout, tensor type, runtime, or capacity is unsupported.
 |---|---|
 | CPU | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4, NVFP4, and the codebook i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S |
 | CUDA | The whole CPU list (NVFP4 with its per-tensor scale companion applied in the kernel; the codebook i-quants with device twins of the CPU decoders, so a mixed-type file such as a GSQ-RCO or Unsloth dynamic quant is admitted whole) |
-| Metal | The CPU list without NVFP4 (the codebook i-quants with their own matvec and tiled-GEMM kernels, gated byte-identical to the CPU decoders and at logit precision on the fixture set) |
+| Metal | The CPU list for dense weights. The codebook i-quants have matvec and tiled GEMM kernels. NVFP4 uses a matrix-vector kernel for both prefill and decode. |
 
-On Metal a model that carries even one NVFP4 tensor runs on the CPU as a
-whole: the backend refuses it loudly, naming the tensor and type.
+Metal applies the per-tensor scale after the dot product and before bias
+for Mamba-2 and short-convolution input and output projections, DeltaNet
+output projections and shared experts. Scaled attention and dense FFN
+projections and NVFP4 routed experts keep the model on the CPU.
 
 **Per-tensor scale companions.** NVIDIA's ModelOpt NVFP4 export is two-level:
 a UE4M3 scale per 16 elements inside each block and one F32 `<base>.scale`
@@ -2013,8 +2088,8 @@ the companion in their tails, the same seam; verified against the CPU run on
 the two-level fixture and on a real Qwen3.5-4B NVFP4 file (`make test-cuda-nvfp4`:
 token-identical to the CPU and to upstream llama.cpp, logprobs within 8e-5;
 RTX 3070 decode 18.3 tok/s against 1.4 on its CPU, prefill not yet accelerated).
-A companion on any other tensor type, and every companion on Metal, keeps that
-tensor on the CPU, and `--merge-lora` refuses to fold a delta into one. One
+On CUDA a companion on any other tensor type keeps that tensor on the CPU.
+`--merge-lora` refuses to fold a delta into a scaled tensor. One
 caveat on files in the wild: ggml's `block_nvfp4` is 36 bytes per 64 elements
 (UE4M3 sub-block scales), and that is what upstream llama.cpp and the
 most-downloaded NVFP4 repositories write; at least one third-party quantizer
@@ -2615,8 +2690,8 @@ adapter is written beside a provenance record. [Details](#cli-train).
 | `runner train`: `--lr-schedule constant\|cosine`, `--lr-warmup N`, `--lr-floor F` | A linear warmup over N steps, then a constant learning rate or a cosine down to F x `--lr` (0.1) at the last step. |
 | `runner train`: `--batch N` | N rows per optimizer step, the loss and gradient the mean over their positions (rows in file order). Without it, one row a step, its loss summed over its positions. |
 | `runner train`: `--weight-decay F` | AdamW's decoupled weight decay (`0.01`); `0` is plain Adam. |
-| `runner train`: `--train-gpu` | Every weight product of a step on an NVIDIA GPU (CUDA build), the weights cached there, on Qwen3.5 and Clef the Gated DeltaNet recurrence, and a dense gated SiLU FFN whole (its adapter's products and its activation too) when the device holds every tensor. Within rounding of a CPU run, not its bytes, on the test fixtures; on a real model two arithmetic variants drift apart at the 1e-3 level within a few steps. The record names where products ran. Supported device training requires a usable GPU. Inkling 2 Mini reports that this flag has no effect and continues on its CPU reference route. [Details](docs/lora.md#training-on-the-gpu---train-gpu). |
-| `runner train`: `--gpu-budget BYTES` | The device memory `--train-gpu`'s weights may take (default: the free memory at the start, less 512 MB). Weights past it train on the CPU, and which weights the device holds decides the adapter's bits, so the record names the budget and the split, and passing the recorded `budget_bytes` here reproduces them. An error when the device does not have it free. |
+| `runner train`: `--train-gpu` | Every weight product of a step on an NVIDIA GPU (CUDA build), the weights cached there, on Qwen3.5 and Clef the Gated DeltaNet recurrence, and a dense gated SiLU FFN whole (its adapter's products and its activation too) when the device holds every tensor. Within rounding of a CPU run, not its bytes, on the test fixtures; on a real model two arithmetic variants drift apart at the 1e-3 level within a few steps. The record names where products ran. Supported device training requires a usable GPU. On Metal, Inkling 2 Mini runs dense float32 products and its experts' products in the reference route’s order (the expert stacks stay resident on the CPU; each expert's rows are copied into a bounded device slot). The CPU recomputes individual outputs at risk of rounding differently, including subnormal results. The training record lists those outputs under `products.inkling2.guard_host_outputs`. On other backends, Inkling 2 Mini ignores this flag and trains on CPU. On Apple silicon with macOS 15 or later, Metal runs the forward, recompute and transposed products for unscaled F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS and MXFP4 weights, and for two-level NVFP4 with or without its per-tensor scale companion. These products follow the CPU summation order. The forward pass scales the dot product before adding the bias. The transposed pass scales each decoded weight. The product tests in `make test-train-gpu` check byte equality with the CPU on arm64. On Gemma 4 E-series, Metal also follows the CPU's batched arithmetic when the backward pass recomputes per-layer embeddings over eight or more tokens. The CPU runs other types, the attention backward pass, the DeltaNet recurrence and the optimizer. Check `products.tensors_on_device` and `products.tensors_on_cpu` for the split. [Details](docs/lora.md#training-on-the-gpu---train-gpu). |
+| `runner train`: `--gpu-budget BYTES` | The device memory `--train-gpu`'s weights may take (default: the free memory at the start, less 512 MB; on Metal the device's working set, `budget_from` `device working set`). Weights past it train on the CPU, and which weights the device holds decides the adapter's bits, so the record names the budget and the split, and passing the recorded `budget_bytes` here reproduces them. An error when the device does not have it free. |
 | `runner train`: `--resume CKPT` | Continue the run that wrote checkpoint CKPT: its adapter, AdamW moments (`CKPT.optim`), step and next rows; byte-identical to the run that never stopped. |
 | `runner train`: `--eval LABEL=ROWS[,TEACHER]`, `--eval-every N` | Held-out sets (up to 8) evaluated with no update at step 0, every N steps and at the last: mean loss per position, `top1_topk` and `top1_vocab`. |
 | `runner train`: `--kill-at S`, `--kill-metric LABEL`, `--kill-min-rel R` | At step S, unless LABEL's loss fell by at least R from step 0: save, write `OUT.killed.json`, exit 3 (else `OUT.kill-check.json`). |
@@ -2848,7 +2923,7 @@ Force `chatml`, `chatml-think`, `llama2`, `llama3`, `mistral`, `mistral-v1`,
 `mistral-nemo`, `mistral-sys`, `mistral-v15`, `zephyr`, `phi3`, `phi4`, `gemma`, `gemma4`, `gemma4-mainline`, `gemma4-bolt`, `apertus`,
 `ornith`, `qwen35`, `qwen35-nothink`, `qwen36`, `nemotron`, `nemotron35`, `hermes4`, `granite`, `granite4`, `granite42`,
 `qwen38`, `qwen3-coder`, `mellum`, `minicpm5`, `trinity`, `lfm2`, `lfm2-8b`, `lfm2-24b`, `mimo`, `spark`, `spark25`,
-`k2-horizon`, `flint`, `muse`, `harmony`, `olmo3`, `olmo2`, `tulu3`, `tulu3-olmo2`, or `raw`; default is auto-detection. The three Mistral framings are not interchangeable: `mistral`
+`k2-horizon`, `flint`, `muse`, `muse15`, `harmony`, `olmo3`, `olmo2`, `tulu3`, `tulu3-olmo2`, or `raw`; default is auto-detection. The three Mistral framings are not interchangeable: `mistral`
 is the v0.3 / Mistral-Small-2409 form and the fallback for an unrecognised Mistral
 template, `mistral-v1` is v0.1/v0.2, `mistral-nemo` is Nemo-Instruct-2407. They differ
 by a space beside each `[INST]`/`[/INST]` marker and by which user turn carries the
@@ -2894,10 +2969,10 @@ instance instead.
 | `--kv-ring auto\|on\|off` | Give sliding-window layers only their window of KV rows, output-identical to the flat cache. `auto` (default) turns it on only when the weights and the flat cache do not fit; `-v` says why it is on or off. [Details](#cli-kv-ring). |
 | `--mlock` | Ask the OS to wire mapped weights into RAM; failure is non-fatal. A Gemma 4 E-series per-layer token table stays pageable. Runner maps its weights, so a one-shot CLI run of a mapped 4B file on an 8 GB Mac pays about 3 GB of page-in inside its first prompt (Qwen3-4B Q4_K_M: 28 against 85 tok/s of 512-token prefill, 2026-11-04); `--mlock` or a resident server holds the weights. |
 | `--moe-prefetch on\|off\|auto` | Prefetch routed expert blocks. Auto enables it only for measured oversubscribed Apple Silicon cases. |
-| `--hot-experts N` | `nemochonk` hybrid VRAM/DDR5 placement: number of hot routed experts per trunk MoE sublayer held in GPU VRAM (`exps_hot`), with the remaining `512 - N` routed experts pinned in `mlock` DDR5 (`exps_warm`); defaults to the file's `nemochonk.expert_hot_count` (`60`). |
-| `--pcie-frac F` | On NemoChonk with CUDA, stream a fraction of the expert groups held in host memory to the GPU while CPU workers handle the rest. The fraction ranges from 0 (default, off) to 1 (all), rounded up to whole groups per layer. |
+| `--hot-experts N` | For NemoChonk, place N routed experts per trunk MoE layer in CUDA VRAM or Metal buffers. The remaining experts stay in host memory. The default comes from the file, 60 of 512 for the published 95B model. Use `--hot-experts 512` for all experts on the device. The load message reports both counts. On Metal, `--info fit` counts device buffers against both the GPU working set and available system RAM. |
+| `--pcie-frac F` | On NemoChonk with a device (CUDA or Metal), stream a fraction of the expert groups held in host memory to the GPU while CPU workers handle the rest. The fraction ranges from 0 (default, off) to 1 (all), rounded up to whole groups per layer. |
 | `--mtp-vocab N` | Limit the NemoChonk draft head to the first N token IDs. Zero (default) or a value at least as large as the vocabulary uses the full set. A smaller value reduces draft computation and can lower acceptance. Verification always uses the full vocabulary. |
-| `--no-mtp` | `nemochonk`: omit charging or binding the Depth-3 MTP drafter block (`blk.40`) during `runner fit` or load. |
+| `--no-mtp` | Leave the NemoChonk drafter disabled. The fit estimate includes its weights and buffers only when `--draft mtp` or `--mtp` activates it. |
 | `--draft SOURCE` | Speculative decoding from one source per run, named by its spelling. `PATH`: a same-vocabulary draft GGUF ([details](#cli-draft)). `mtp`: the model's own NextN/MTP predictor block ([details](#cli-mtp)). `mtp:FILE`: that block from a companion GGUF when the model file was exported without one ([details](#cli-mtp)). `lookup`: n-gram matches in the context itself, no weights and no draft forward ([details](#cli-draft-lookup)). `off`: no source, not even a default ([defaults](#draft-defaults)). A second source on the line is refused, not ignored. A server given a swap registry (`-m a=...,b=...`) refuses to start with a draft, which needs a single served model. |
 | `--draft-k N` | Draft tokens per speculative round, `1` to `15`, for every draft source (a round verifies the drafts plus the correction, at most 16 rows). NemoChonk MTP defaults to three drafts and verifies four rows together. For other models the default is `4`, except on CUDA with every layer on the device, where it is `7` for `--draft lookup` and `2` for `--draft mtp`. A partial offload keeps `4`, since its CPU layers pay most of a step for each verify row. The startup line prints the width a run takes. Measured on an RTX 3070 (2026-11-03, 256 greedy tokens): lookup on an in-context edit reads 2.86x plain at 7 against 2.43x at 4, since a verify row costs about 0.2 of a step up to eight rows. Qwen3.5-4B's NextN head reads 1.13x on code and on tool calls at 2 (tool reaches 1.20x at 3). On prose the head loses at every width: 0.88x plain at 2, and 0.68x at the old default of 4. Leave it off for prose. A width that follows each turn's acceptance was measured against these fixed widths and lost (0.97x), so there is no automatic width ([report](docs/compat-reports/r3.3.7-draft-width-defaults-2026-11-03/README.md)). All sources stop at the context boundary, including with `-n -1`; a final verify row cannot emit a bonus beyond the context or transcript token buffer. |
 | `--draft-required` | Fail instead of falling back to plain decoding when a requested draft model is refused. [Details](#cli-draft-required). |
@@ -3100,10 +3175,12 @@ Draft from the model's own NextN/MTP predictor block instead of a second model.
 Single-model serving preserves the head and draft width after `/unload`, `keep_alive:
 0`, and TTL expiry. The export must declare exactly one block
 (`<arch>.nextn_predict_layers = 1`, as the MTP-preserved Qwen3.5/3.6 GGUFs do); the head
-runs on the CPU, and on CUDA when the whole trunk is on the device (a partial split is
-refused with an error naming `--gpu off`), on dense-attention or Gated DeltaNet
-backbones. The output is the plain path's on every backend: the head only proposes,
-the target's verify walk decides, and each verify row is a single decode step's bits
+runs on the CPU or with the whole trunk on CUDA or Metal for supported
+dense-attention and Gated DeltaNet backbones. A partial CUDA split is refused.
+On the Qwen4 Metal route, the host coordinates the head and Metal can compute
+its projections and attention. Check the `mtp-head:` summary for work on each
+device and failed runs. The head proposes tokens and the target verifies them.
+Each verify row is a single decode step's bits
 (see [`--draft`](#cli-draft)). Measured 2026-09-02 on Qwen3.5-4B Q8_0 (32
 threads, AVX-512): 1.17x decode on code and parity on prose at `--draft-k 1` on
 the default f32 route, acceptance 75-94% for the first draft; wider windows lose
@@ -3378,10 +3455,13 @@ also on each Gated DeltaNet layer's input and output projections (`attn_qkv`, `a
 PEFT's `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a` and `out_proj` as llama.cpp's
 converter names them; a full-attention layer's `attn_q` spans the query and its output
 gate, which share one projection); `--merge-lora` folds the same set. A `qwen35` adapter, which is what the converter writes
-from Clef's backbone, serves on a `clef` file. On Metal a qwen35 model with an adapter runs
-on the CPU, so there the CPU applies it - the base weights and kernels are untouched, so every base identity gate
-still describes the adapted run's substrate. Runs on the CPU and, on CUDA and Metal, on
-the device: an offloaded block applies the delta from adapter weights held in device
+from Clef's backbone, serves on a `clef` file. On Metal the device applies
+the adapter to all five Gated DeltaNet projections, the combined query and gate
+before they split, and the other attention and feed-forward projections. Clef's
+decision head reads the adapted hidden rows on the CPU. LFM2 does not support
+LoRA adapters.
+
+On CUDA and Metal, an offloaded block applies the delta from adapter weights held in device
 memory (36.9 MB at rank 8 on a 1.5B), a partial split lets each half apply its own
 blocks, and the CPU-versus-GPU gap with the adapter is no wider than without it (CUDA:
 max |Δlogprob| 1.110e-3 against 1.255e-3, Qwen2.5-1.5B Q4_K_M, RTX 3070; Metal: mean
@@ -3392,10 +3472,17 @@ decodes at 128 tok/s, against 90 before and 155 without the adapter, with the sa
 bytes (RTX 5070). On Metal a block with an adapter decodes on the split path, without the fused
 front kernel, so decode slows: 117 to 44 tok/s on that 135M (still above the CPU's 37),
 and 9.8 to 8.3 tok/s on Llama-3.2-3B Q4_K_M with a rank-16 adapter on Q and V of every
-block (the CPU decodes it at 5.7). Prefill barely moves in either case. Fails
-closed by name on shape/rank mismatches, unknown targets, the Mamba-2 hybrids and
-the gemma-4 MoE, and an adapter on a routed-expert FFN that the device path cannot reach,
-rather than serving a model that ignored the adapter on its offloaded blocks. A zero adapter is gated byte-identical to the bare base; a real
+block (the CPU decodes it at 5.7). Prefill barely moves in either case. On Gemma 4 MoE, CPU and Metal
+apply adapters to attention and the dense feed-forward branch. On Granite 4.0 H
+and Nemotron-H, CPU and Metal also apply adapters to the Mamba-2
+projections `ssm_in` and `ssm_out`. Use `--gpu off` on CUDA builds for
+these adapters. On LFM2 and LFM2.5 (`lfm2`, `lfm2moe`), CPU and Metal also apply
+adapters to each convolution block's `shortconv.in_proj` and `shortconv.out_proj`,
+under those names. For per-request adapters (`--adapter`), use `--gpu off`
+on standard transformer routes. Inkling 2, NemoChonk and Qwen4 text
+exports also support per-request adapters on their separate Metal routes.
+Runner rejects mismatched shapes or ranks, unknown targets
+and adapters targeting routed experts. A zero adapter is gated byte-identical to the bare base; a real
 adapter is gated against the merged-weights reference. The adapter id joins the engine's
 model identity, so cached prefixes never cross an adapter boundary. The adapter and
 scale apply to every serving slot and every reload after `/unload` or TTL expiry,
@@ -3426,9 +3513,9 @@ the bare base (`tests/test_adapter_routing.py`).
 
 AdamW LoRA training in the serving binary (position-batched and threaded under a
 byte-exact contract - 4B trains at ~15 s/step on 12 threads of a many-core host; `--train-gpu` puts
-every weight product of a step (and a Gated DeltaNet model's recurrence) on an NVIDIA GPU, within rounding of the CPU run -
+every weight product of a step (and a Gated DeltaNet model's recurrence) on an NVIDIA GPU, within rounding of the CPU run (on Metal, supported weight products run on the Apple GPU and the optimizer stays on the CPU) -
 Qwen2.5-7B Q4_K_M at 9.4 s/step against 90 s for the CPU trainer on the same 4 threads,
-RTX 3070; the optional `RUNNER_TRAIN_GPU=1` CUDA assist moves only the backward's
+RTX 3070; the optional `RUNNER_TRAIN_GPU=1` CUDA assist (a Metal build says it has no such kernel and trains on the CPU, byte for byte) moves only the backward's
 transposed products and keeps the CPU's bytes; the CPU adapter bytes are gated
 invariant across thread counts, round widths and the assist): plain-text corpora or
 `.jsonl` lines `{"prompt","completion","weight"}`
@@ -3458,17 +3545,27 @@ examples, one completion shared by more than half of them, `--lr` above twice th
 default, short completions without an end-of-turn token; see
 [Train the GGUF you actually serve](#train-the-gguf-you-actually-serve)).
 
-**Qwen4 CPU LoRA.** A checked `qwen4exp` text export can train with
+**Qwen4 LoRA on CPU and Metal.** A checked `qwen4exp` text export can train with
 `runner train DATA -m MODEL --gpu off` using next-token cross-entropy.
 Adapters attach to the Gated DeltaNet projections and attention Q, K, V and
 output projections, including the gate rows interleaved with Q. The base
 weights, expert routers, PLE table and sparse attention indexer stay frozen.
 The backward uses each row's selected groups and the incomplete tail from
 the forward. KV defaults to f16. Use `--kv-f32` with `runner train` or
-`--train-kv-f32` with `--train` for f32 KV on the CPU. MTP, full-weight
-training, teacher distillation, DPO and device training are refused. Check
-the file with `--info adapter --gpu off`. Training records support exact
-checkpoint resume and segment replay on the same binary.
+`--train-kv-f32` with `--train` for f32 KV on the CPU.
+
+On Metal, use `runner train DATA -m MODEL --gpu off --train-gpu`.
+`--gpu off` keeps the inference backend off while `--train-gpu` runs the
+supported weight products on Metal. A smaller `--gpu-budget` can leave
+some weights on the CPU. The training receipt counts both placements.
+The CPU handles the recurrence, attention, residual streams and optimizer.
+The checkpoint tests resume in both directions between CPU and Metal.
+
+Training uses the main model. Omit `--mtp` and `--mtp-file` even if the
+file contains a draft head. Check the same configuration with
+`--info adapter --gpu off`. Runner refuses training with a loaded draft
+head, full-weight updates, teacher distillation, DPO and CUDA device
+training on this family. The CUDA assist `RUNNER_TRAIN_GPU` is unavailable.
 
 `--info fit --gpu off --train-ctx N --lora-rank R` estimates the additional
 CPU training workspace, including the four-stream activation tape, PLE and
@@ -3485,7 +3582,7 @@ the trained tensors (`full_weight`) and the `variant`. A quantized `-m` is refus
 the float file, then quantize the variant with `--rewrite --quant`. Not with `--full`
 yet, each refused by name: `--train-gpu`, DPO, a teacher, checkpoints (`--save-every`,
 `--resume`), kill rules, held-out evals, a stop file, `--logprobs`, recurrent (Gated
-DeltaNet) layers and MoE expert banks. `--kv-f32` (`--train-kv-f32`, CPU only) gives a
+DeltaNet) layers and MoE expert banks. `--kv-f32` (`--train-kv-f32`) gives a
 training run an f32 KV cache: on the default f16 cache the full-weight gradient matches
 PyTorch fp32 autograd to 2.7e-3 relative L2, because K and V are rounded to f16; with the
 f32 cache it matches to 6.9e-6 over all 196 matrices of Qwen3-0.6B, and the record
@@ -3559,8 +3656,11 @@ after a long context, scored against the same reference.
 A `--score-ref` manifest of format `topk` names a reference that kept each row's K most likely
 ids: `logits.path` holds their log-probabilities ([N, K] float32), `logits.ids_path` the ids
 ([N, K] int32, descending), `logits.tail_path` the log of the mass outside them ([N] float32),
-each with its sha256, `logits.shape` [N, K] and `n_vocab` the model's vocabulary (the layout
-`scripts/qwen4-reference.py` writes). Its `ref_kl_method` is `pooled-topK-f64`: the KL over the
+each with its sha256, `logits.shape` [N, K] and `n_vocab` the model's vocabulary.
+`scripts/qwen4-reference.py` writes this format for Qwen4-35B-A3B and Qwen3.8-Flash-Next.
+Use `--plan DIR` to check the text model against the checkpoint index and list the files
+each module reads. This needs only `config.json` and `model.safetensors.index.json`.
+The `pooled-topK-f64` method computes KL divergence over the
 reference's K ids, each side's log-probability, plus one bucket holding the reference's tail mass
 against the candidate's own mass outside those ids, in float64. The reference row is normalized
 by its own total first: a file written from a float32 log-softmax is off by one constant per row
@@ -3873,17 +3973,19 @@ binders a load runs, over the header alone, the tensor binders included (every t
 load would find, type and shape-check, none read), so a file the loader would refuse gets
 `WILL NOT LOAD` with the loader's reason, and `--info fit` exits 1. The one refusal it cannot
 give is one a tensor's stored values decide (a Clef head's `decision.scales` out of range),
-since a header carries no values. For a family the loader never puts on a GPU (lfm2 off the Apple GPU or off
-Q4_K, lfm2moe, flint, LayerNorm models, grouped-norm k2-horizon, and deepseek2 off CUDA) the split line
-reports the CPU, with the reason, where it used to predict a device split the load never
-made. On CUDA `--info fit` and the loader charge the same bytes, the small per-layer
+since a header carries no values. When the loader keeps a model on CPU, the
+fit report explains why. For LFM2 on Metal, it also gives the layer count
+to request when automatic placement or a partial split would use CPU.
+On CUDA `--info fit` and the loader charge the same bytes, the small per-layer
 tensors and the f32 tables made from them included.
 
 Pass `--mtp` for a built-in predictor or `--mtp-file HEAD.gguf` for a companion
 predictor, just as for a load. The fit reads only the headers, charges the
 companion's additional tensors (shared tensor names use the trunk's copy), and
-includes the head's cache and device buffers. MTP can draft on the CPU or with
-a full CUDA offload, not a partial CUDA split. If the requested cache format
+includes the head's cache. When the whole model and head run on Metal,
+`metal_mtp_workspace_bytes` totals the head's staging, logits, norms and row
+buffers across all slots. A host head needs no Metal workspace.
+MTP can draft on the CPU, on Metal or with full CUDA offload. If the requested cache format
 and slot count leave only some CUDA layers on the card, the fit says
 `WILL NOT LOAD` and exits 1, even when host RAM is sufficient. Try fewer
 `--parallel` slots, a smaller `-c`, `--gpu off`, or omit MTP. A split with no
@@ -4019,9 +4121,14 @@ reached because the fit refused, is `null` (an empty list for `gates` and `notes
 | `detail` | object or null | a planner's own breakdown, keyed by architecture; null for the common planner |
 
 `estimate.training`, when present, gives the CPU LoRA workspace for Qwen4
-at `window` tokens. The `activation_tape_bytes`, `ple4_tape_bytes`,
-`qsa_tape_bytes`, `scratch_bytes` and `adapter_bytes` sum to
-`workspace_bytes`. This memory is additional to the inference estimate.
+or DeepSeek-V2-Lite at `window` tokens. Add `activation_tape_bytes`,
+`ple4_tape_bytes`, `qsa_tape_bytes`, `scratch_bytes`, `adapter_bytes`
+and any `kv_naive_form_bytes` to get `workspace_bytes`. This memory
+is additional to the inference estimate. For DeepSeek2 the last field
+counts the extra K and V storage for expanded MLA over the full context
+at the requested precision. It is absent when plain inference already
+uses expanded MLA. For f32 KV, double the f16 cache figure before adding
+the workspace. The ordinary fit verdict does not model f32 KV.
 
 **Plans.** `plans.host` is the plan with every layer on the host, and `plans.device` the plan a discrete GPU load
 would make (null when there is none: no GPU, `--gpu off`, or a file the load runs on the CPU, which a
@@ -4602,6 +4709,7 @@ a training record.
 | `RUNNER_ALLOW_UNKNOWN_ARCH` | unset | Admit a GGUF whose `general.architecture` this binary does not implement, running it through llama-style math. Unset, such a file is refused at load. Set, the load is attempted and a warning says the output may be silently wrong. Experimental, not a supported configuration. |
 | `RUNNER_ALLOW_UNVERIFIED_QWEN4` | unset | Set to `1` for developer tests that run a Qwen4 text export where it is not checked against the publisher's reference: a geometry other than a checked one, on any route, or a device backend without checked QSA. A checked geometry runs on CPU and CUDA up to 33,215 tokens without it. By default unchecked loads are refused, and `--info fit` reports the gate beside its memory estimate. |
 | `RUNNER_QWEN4_METAL` | unset (auto) | On macOS 15 or later, unset selects Metal for Qwen4 text exports under `--gpu auto`. Set to `0` for CPU inference or `1` to request the hybrid route explicitly. Remove this compatibility switch after migration to `--gpu auto` and `--gpu off`. |
+| `RUNNER_QWEN4_METAL_CPU_ORDER` | `0` | Set to `1` for Metal projections, DeltaNet recurrence and attention products in CPU reduction order for the same scoring mode. The CPU computes beta, decay and attention softmax. Use f16 or f32 KV for this mode. This can be slower. The diagnostic `check` also compares each device projection with the CPU and fails on a bit mismatch. CPU int8 activation paths and batched scale companions are unsupported in this mode. |
 | `RUNNER_QWEN4_CTX_CAP` | 33215 | A developer switch for tests: the context a Qwen4 text export's sparse attention is admitted to on checked routes (CPU and CUDA). The default is the longest context checked against the publisher's reference so far; a result claims no context that was not run. |
 | `RUNNER_ATTN_BATCH` | on | CPU prefill attention runs a batch's rows in one thread-pool pass over (query row, head) items, instead of one pass per row. Bit-identical either way (each row and head computes in the same order); `0` restores the per-row passes, for an A/B. Measured on a 64-core Threadripper with Qwen3-0.6B Q8_0 on a shared, loaded host: the attention stage of a 588-token prefill at 16 threads took 1.3 s against 3.7 s, where the per-row passes had stopped gaining past 4 threads; end to end, interleaved 512-token rounds read 1.0x to 1.4x. |
 | `RUNNER_VRAM_PRIORITY` | `0` | Baseline for `--vram-priority`; the flag overrides it. |
@@ -5449,18 +5557,43 @@ is the request-level form of `--think`/`--think off`. Omitting it is not the
 same as sending `false`: an absent field renders whatever the model family's
 own reference template renders, and that default differs per family, so
 collapsing "unspecified" onto one of them would misrender the other.
+Qwen4 Chat Completions accepts `reasoning_content` as a string or a
+list of strings and content objects. If the key is absent, it reads
+`reasoning`. The renderer joins text parts in order. With
+`preserve_thinking=false`, it omits reasoning before the last user turn.
+Set each thinking switch once or use the same value at the top level
+and in `chat_template_kwargs`. Conflicting values return HTTP 400.
+
 Qwen4 chat separates reasoning, answer text and native tool calls when the
 GGUF marks the delimiters as control tokens. This applies to buffered and
 streamed API turns. Interactive chat also separates reasoning from answer
 text.
-Qwen3 history also retains the reference template's empty
-`<think>\n\n</think>` block before a trailing historical assistant answer;
-this is replay framing, independent of whether the new turn enables thinking.
-Mellum2.1 (`mellum`) renders as Qwen3 does except at that one site: its
-template writes a thought block on an assistant turn after the last user
-query only when that turn's reasoning is non-empty, so a trailing historical
-answer is replayed with no empty block, and a non-empty `reasoning_content`
-is replayed on every assistant turn after the last user query.
+Qwen3 replays nonempty `reasoning_content` on intermediate assistant
+turns after the latest user query, including calls followed by tool results.
+A trailing assistant answer in that history also keeps an empty
+`<think>\n\n</think>` block when it has no reasoning. Mellum2.1
+(`mellum`) omits the empty block.
+When `reasoning_content` is a string, both templates use it even if
+it is empty. Otherwise they extract inline reasoning from assistant
+text up to the first `</think>` and take the answer after the last
+`</think>`. A control token spelled inside the thought stays plain text.
+
+In Chat Completions, Messages and Responses, Qwen 3.5, 3.6 and 3.8,
+LFM2 and Mellum join adjacent text parts without inserting a separator.
+The same rule applies to system and tool-result text blocks in Messages. Qwen3 and
+MiniCPM-V 4.7 insert a newline. Qwen 3.8 trims surrounding whitespace
+from the complete message and its reasoning. Whitespace between
+parts is preserved when supplied by the caller.
+
+A user turn wrapped in `<tool_response>…</tool_response>` continues the
+current query. Text after the closing tag starts a new query. Qwen3 and
+Mellum check the exact turn. Qwen 3.5, 3.6, 3.8 and MiniCPM-V 4.7 first
+trim surrounding whitespace. In Qwen 3.8 the query boundary affects
+reasoning replay only with `preserve_thinking=false`. The user-supplied
+tags remain ordinary text. The conformance checks compare the complete
+token sequence with the publisher's rendering and verify both tokenizations
+of these literal tags separately.
+
 Qwen 3.6 (`qwen36`) takes `preserve_thinking` the same way, at the top level
 or inside `chat_template_kwargs`: `true` replays the `reasoning_content` of
 every assistant turn, where the default keeps only those after the last user
@@ -5483,10 +5616,11 @@ Where each known key takes effect:
 
 | Key | Families | Surfaces |
 |---|---|---|
-| `enable_thinking` | Those with a thinking mode, including Apertus and Inkling 2 Mini | All (`inkling2` Chat Completions only) |
-| `preserve_thinking` | Qwen 3.6, Qwen 3.8 (`false` drops the thoughts before the last query), LFM2, LFM2-24B | Chat Completions |
-| `reasoning_effort` | Qwen 3.8, Spark, K2-Horizon, Muse, Granite 4.2 (only `low` has an effect), Inkling 2 Mini | Chat Completions, Responses (`inkling2` Chat Completions only) |
+| `enable_thinking` | Those with a thinking mode, including Apertus, Qwen4 and Inkling 2 Mini | All (Qwen4 Chat Completions and Responses only, `inkling2` Chat Completions only) |
+| `preserve_thinking` | Qwen 3.6, Qwen 3.8 (`false` drops the thoughts before the last query), Qwen4, LFM2, LFM2-24B | Chat Completions |
+| `reasoning_effort` | Qwen 3.8, Qwen4, Spark, K2-Horizon, Muse, Muse-Glimmer-1.5, Granite 4.2 (only `low` has an effect), Inkling 2 Mini | Chat Completions, Responses (`inkling2` Chat Completions only) |
 | `reasoning_strength` | Muse | Chat Completions, Responses |
+| `current_date`, `cutoff_date`, `deferred_render_mode` | Muse-Glimmer-1.5 | Chat Completions |
 
 Four families take `enable_thinking` as a request for their own native control,
 where their templates have no variable of that name: Hermes 4 maps it to
@@ -5667,6 +5801,73 @@ buffered Chat Completions, Responses and Messages bodies and by the streamed
 Responses `response.completed` event; the streamed Chat and Messages turns do
 not carry it yet.
 
+
+### Muse-Glimmer-1.5 template
+
+Runner detects Muse-Glimmer-1.5 as `muse15`. To select it explicitly, use
+`--chat-template muse15`. The template puts the first system or developer message,
+the tool declarations, the optional response schema, the reasoning strength
+and the recipient guide in one system turn.
+
+- The sampling preset follows [Meta's generation settings](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/generation_config.json).
+  It uses a temperature of 1.0, `top_p` of 0.95 and `top_k` of 64. Both
+  `min_p` and the repetition penalty are off. File, CLI and request values
+  can override these defaults.
+- Set `reasoning_effort` at the top level or in `chat_template_kwargs`. The
+  choices `low`, `medium`, `high` and `xhigh` render as 8, 32, 256 and 512.
+  As in the publisher template, missing or falsy template values default to
+  `xhigh`. Responses accepts `reasoning.effort` and Messages accepts
+  `output_config.effort`. Use one of the four names for those fields.
+  Runner rejects conflicting levels. The original Muse `reasoning_strength`
+  option has no effect here. A line in the instructions that sets
+  `Reasoning effort:` becomes `Reasoning strength:` and replaces the default line.
+- The knowledge cutoff defaults to 2026-02-28. Chat Completions accepts strings
+  for `chat_template_kwargs.cutoff_date` and `chat_template_kwargs.current_date`.
+  Runner omits the current date unless supplied. The publisher template uses
+  the live date by default.
+- Runner escapes control sequences in caller text. Chat Completions also reads
+  `recipient`, `end_turn`, `reasoning` and a user message's `render_timestamp`
+  with a string `timestamp`. A tool result without a name uses the function
+  name from its matching `tool_call_id`.
+- Functions with `"defer_loading": true` use the deferred declaration format.
+  Set `chat_template_kwargs.deferred_render_mode` to `tool_name_only` to omit
+  descriptions. The template has its own recipient guide and ignores
+  `bare_recipients`.
+- Group functions with a `namespace` declaration. For a member called `read`
+  in `files`, Chat Completions uses `files.read`. Responses uses
+  `"name": "read", "namespace": "files"` for output items, history and
+  named tool choices. A plain function may contain a dot. Namespace and
+  member names must be nonempty and contain no dots. Runner rejects
+  duplicate full names.
+- Runner supports text only. Image and video parts require a media encoder.
+- Chat Completions returns `to=self` in `reasoning_content`. It returns
+  `to=commentary` and the final answer in `content`, separated by blank lines.
+  With tools enabled, the grammar accepts up to four successive commentary
+  messages, including updates between parallel calls and before an answer.
+  A tool call keeps its own name and arguments.
+- Responses and Messages return each commentary block and tool call in
+  generation order, including updates between parallel calls. The same
+  order applies to buffered replies, streamed replies and history replay.
+  Check the [truncation signal and closure fields](#truncation) before
+  using arguments from a reply that reached its token limit.
+
+Run `scripts/template-conformance.py --family muse15 --require-tokens` to check
+both prompt bytes and tokens against the publisher template at revision
+`4bc2b405`. The check accounts for BOS handling and the date convention above.
+
+### Kvist and JSON schemas
+
+On Chat Completions and Responses, the sampler enforces a requested
+JSON schema. The four published Xyntetik-Kvist-14B files use the prompt
+from revision `663e3846`, which leaves the schema out of the system turn.
+Runner recognizes these files by their model dimensions and embedded
+template hash. A renamed file behaves the same way.
+
+Muse-Glimmer-30B follows its publisher template at `1b461a26`, which
+includes the schema in the system turn. Forcing `--chat-template muse`
+on Kvist also selects that behavior. Run
+`scripts/template-conformance.py --family kvist --family muse --require-tokens`
+to compare each with its own publisher template.
 
 ### Muse recipients line
 
@@ -5967,12 +6168,15 @@ curl http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -d '
   `runner_logits`: the token ids, each question's and option's token span,
   and the head's raw per-option scores, for scoring the head against a
   reference.
-- The backbone runs where the model is placed (CPU, CUDA; Metal runs this
-  backbone on the CPU today). The head runs on the host in f32. The forward
-  starts at position 0 for every request, so no prefix is reused between
-  requests. A `--lora` adapter on the backbone (a `clef` or a `qwen35` one)
-  reaches the head through the hidden rows it reads; the head itself takes
-  no adapter.
+- The backbone runs on CPU, CUDA or Metal. Use `--gpu auto` for Metal.
+  The entire backbone must fit on the device. Runner uses the CPU when
+  memory is insufficient. A fixed LoRA adapter runs on the same device as
+  the backbone. Metal cannot split a recurrent backbone across the CPU and GPU. When the tensor layout rules
+  out a split, Runner ignores a partial layer count and reports that at load.
+  The head runs on the host in f32. The forward starts at position 0 for
+  every request, so no prefix is reused between requests. A `--lora`
+  adapter on the backbone (a `clef` or a `qwen35` one) reaches the head
+  through the hidden rows it reads; the head itself takes no adapter.
 - Text only: a request with `images` or `videos` is refused with `400`.
   The chat routes still run the backbone as a qwen35 model.
 
@@ -6011,6 +6215,18 @@ per turn envelope as Chat Completions. Supported input includes strings and
 item arrays, `function_call`/`function_call_output` loops, flat or nested
 function tools, tool choice, `text.format` for text/JSON/schema, ordinary
 sampling controls, `max_output_tokens`, `reasoning`, and `store:false`.
+
+On Qwen3, Qwen 3.5 through 3.8, MiniCPM-V 4.7, Mellum and LFM2,
+a replayed `reasoning` item's summary applies to the assistant message
+or function call immediately following it. Runner joins summary parts
+with newlines. The chat template determines which earlier reasoning
+to retain. A user turn or tool result clears any pending summary.
+
+Qwen4 keeps reasoning by default on both Responses and Messages.
+With `preserve_thinking=false`, it omits reasoning before the last
+user turn. The encoder reads the individual text parts, tool calls
+and result IDs. Consecutive Responses function calls form one assistant
+turn so the encoder can put their results back in call order.
 
 Streaming emits ordered typed lifecycle, text-delta, function-argument-delta,
 done, and terminal events with monotonic `sequence_number` values. The
@@ -6083,6 +6299,13 @@ Runner refuses hosted tools, MCP/container execution, image/document blocks,
 `stop_sequences` sent alongside `tools` (see Chat
 Completions above), and forced thinking on a model with no reasoning channel.
 It implements protocol translation only; it never executes a tool.
+
+Qwen3, Qwen 3.5 through 3.8, MiniCPM-V 4.7, Mellum and LFM2 use the
+same rules as Chat Completions to decide which earlier assistant
+`thinking` blocks to include. Consecutive thinking fragments are joined
+in order. A turn containing only tool results continues the previous
+query. A new user question after those results starts another query.
+Opaque `redacted_thinking` data stays out of the prompt.
 
 A replayed `tool_use` block and its `tool_result` are serialized in the
 resident model's own tool protocol - the same serializer Chat Completions and

@@ -421,6 +421,115 @@ static void top1_stats(const config *a, const config *b, int n_vocab,
     }
 }
 
+// Which tensors reach a GEMM: a matrix, two or more dimensions above 1. A converter may pad a vector out to four
+// dimensions -- Unsloth's Muse-Glimmer-1.5 GGUFs store every norm as [6656,1,1,1] or [128,1,1,1] -- and n_dims
+// alone counted those 312 F32 vectors as block GEMMs that could never dispatch. A matrix padded the same way
+// ([K,N,1,1]) and an expert stack ([K,N,E], padded or not) are still matrices.
+static bool tc_is_matrix(const gguf_tensor *t) {
+    int wide = 0;
+    for (uint32_t d = 0; d < t->n_dims && d < 4; d++)
+        if (t->ne[d] > 1) wide++;
+    return wide >= 2;
+}
+
+// Which matrices are a product at all. A gated-DeltaNet (or Mamba) block's ssm_conv1d.weight, [kernel, channels]
+// ([4,10240] on Qwen 3.8 27B's dense trunk), holds depthwise convolution taps: the recurrence's short convolution
+// applies them channel by channel and never as a GEMM, so counting them read as 48 F32 block matrices that never
+// dispatched while every numeric criterion passed. Only that tensor, by its own name: the shape alone is a matrix's
+// (a [4,N] projection is still one), and a name that merely shares the prefix is not the convolution's.
+static bool tc_reaches_gemm(const gguf_tensor *t) {
+    static const char conv[] = ".ssm_conv1d.weight";
+    const size_t n = strnlen(t->name, sizeof t->name), k = sizeof conv - 1;
+    if (n >= k && !memcmp(t->name + n - k, conv, k)) return false;
+    return tc_is_matrix(t);
+}
+
+// The engagement check's denominators: the matrices per type that reach a GEMM, in a block or outside one. True when
+// a block holds one of a type the backend has a batched GEMM for (the gate measures nothing otherwise).
+static bool tc_count_tensors(const gguf_tensor *ts, uint64_t n, unsigned long *block, unsigned long *other) {
+    bool has_tc_type = false;
+    for (uint64_t i = 0; i < n; i++) {
+        int t = (int)ts[i].type;
+        if (t < 0 || t >= TYPE_N) continue;
+        bool in_block = strncmp(ts[i].name, "blk.", 4) == 0;
+        // Only matrices reach a GEMM: a block's norm vectors are F32 on
+        // every fixture, and Metal has an F32 tiled kernel, so counting them
+        // here read as "F32 block tensors never dispatched" on that backend
+        // (found 2026-09-17 when the leg first ran on a Mac). A vector padded
+        // with singleton dimensions is still a vector (tc_is_matrix), and a
+        // block's depthwise convolution taps are no product (tc_reaches_gemm).
+        if (!tc_reaches_gemm(&ts[i])) continue;
+        if (in_block) block[t]++; else other[t]++;
+        if (in_block && gpu_tc_type_has_kernel(t)) has_tc_type = true;
+    }
+    return has_tc_type;
+}
+
+// `--self-test`: the rules above on the shapes and names the published files carry; no GPU, no model
+static int tc_matrix_self_test(void) {
+    static const struct { const char *name; uint32_t n_dims; uint64_t ne[4]; bool matrix, gemm; const char *what; } C[] = {
+        { "blk.0.attn_norm.weight", 1, { 6656, 1, 1, 1 },     false, false, "a norm vector" },
+        { "blk.0.attn_norm.weight", 4, { 6656, 1, 1, 1 },     false, false, "a norm vector padded to four dimensions (Unsloth)" },
+        { "blk.0.attn_q_norm.weight", 4, { 128, 1, 1, 1 },    false, false, "a QK-norm vector padded to four dimensions (Unsloth)" },
+        { "blk.0.attn_norm.weight", 2, { 1, 6656, 1, 1 },     false, false, "a vector stored as a column" },
+        { "blk.0.ffn_up.weight", 2, { 6656, 19968, 1, 1 },    true,  true,  "a matrix" },
+        { "blk.0.ffn_up.weight", 4, { 6656, 19968, 1, 1 },    true,  true,  "a matrix padded to four dimensions" },
+        { "blk.0.ffn_up_exps.weight", 3, { 2048, 768, 128, 1 }, true, true, "an expert stack" },
+        { "blk.0.ffn_up_exps.weight", 4, { 2048, 768, 1, 128 }, true, true, "an expert stack padded inside" },
+        { "blk.7.ssm_conv1d.weight", 2, { 4, 10240, 1, 1 },   true,  false, "depthwise convolution taps (Qwen 3.8 27B)" },
+        { "blk.7.ssm_conv1d.weight", 4, { 4, 10240, 1, 1 },   true,  false, "the taps padded to four dimensions" },
+        // near matches: the taps' shape under a product's name, and names that only share part of the taps'
+        { "blk.7.attn_qkv.weight", 2, { 4, 10240, 1, 1 },     true,  true,  "a [4,N] matrix under a product's name" },
+        { "blk.7.ssm_conv1d_proj.weight", 2, { 4, 10240, 1, 1 }, true, true, "a name extending the taps' prefix" },
+        { "blk.7.ssm_conv1d.weight_x", 2, { 4, 10240, 1, 1 }, true,  true,  "a name extending the taps' suffix" },
+        { "blk.7.ssm_in.weight", 2, { 5120, 10240, 1, 1 },    true,  true,  "the block's input projection" },
+        { "blk.7.ssm_conv1d.bias", 1, { 10240, 1, 1, 1 },     false, false, "the taps' bias, a vector" },
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof C / sizeof *C; i++) {
+        gguf_tensor t = { .n_dims = C[i].n_dims };
+        memcpy(t.ne, C[i].ne, sizeof t.ne);
+        snprintf(t.name, sizeof t.name, "%s", C[i].name);
+        const bool matrix = tc_is_matrix(&t), gemm = tc_reaches_gemm(&t);
+        printf("  %-52s %s%s\n", C[i].what, matrix ? "matrix" : "vector", gemm ? ", a GEMM" : "");
+        if (matrix != C[i].matrix) {
+            fprintf(stderr, "FAIL: %s read as a %s\n", C[i].what, matrix ? "matrix" : "vector");
+            bad++;
+        }
+        if (gemm != C[i].gemm) {
+            fprintf(stderr, "FAIL: %s read as %s\n", C[i].what, gemm ? "a GEMM" : "no GEMM");
+            bad++;
+        }
+    }
+    // the rule this replaced (n_dims >= 2) read the padded vector as a matrix
+    gguf_tensor padded = { .n_dims = 4, .ne = { 6656, 1, 1, 1 } };
+    if (!(padded.n_dims >= 2) || tc_is_matrix(&padded)) { fprintf(stderr, "FAIL: padded vector control\n"); bad++; }
+    // and the matrix rule alone counts the taps as a GEMM, which this rule exists to stop
+    gguf_tensor taps = { .n_dims = 2, .ne = { 4, 10240, 1, 1 }, .name = "blk.7.ssm_conv1d.weight" };
+    if (!tc_is_matrix(&taps) || tc_reaches_gemm(&taps)) { fprintf(stderr, "FAIL: convolution taps control\n"); bad++; }
+    // the counts the engagement check holds, on one gated-DeltaNet block as Qwen 3.8 27B lays it out: the F32 taps
+    // and norm stay out, the block's projections and the output head go in
+    gguf_tensor block[] = {
+        { .name = "blk.0.ssm_conv1d.weight", .type = T_F32,  .n_dims = 2, .ne = { 4, 10240, 1, 1 } },
+        { .name = "blk.0.ssm_conv1d.bias",   .type = T_F32,  .n_dims = 1, .ne = { 10240, 1, 1, 1 } },
+        { .name = "blk.0.attn_norm.weight",  .type = T_F32,  .n_dims = 1, .ne = { 5120, 1, 1, 1 } },
+        { .name = "blk.0.ssm_in.weight",     .type = T_Q4_K, .n_dims = 2, .ne = { 5120, 10240, 1, 1 } },
+        { .name = "blk.0.ssm_out.weight",    .type = T_Q4_K, .n_dims = 2, .ne = { 4096, 5120, 1, 1 } },
+        { .name = "blk.0.attn_qkv.weight",   .type = T_F32,  .n_dims = 2, .ne = { 4, 10240, 1, 1 } },
+        { .name = "output.weight",           .type = T_Q6_K, .n_dims = 2, .ne = { 5120, 248320, 1, 1 } },
+    };
+    unsigned long nb[TYPE_N] = { 0 }, no[TYPE_N] = { 0 };
+    tc_count_tensors(block, sizeof block / sizeof *block, nb, no);
+    printf("  one DeltaNet block: F32 %lu, Q4_K %lu block matrices; Q6_K %lu outside\n", nb[T_F32], nb[T_Q4_K],
+           no[T_Q6_K]);
+    if (nb[T_F32] != 1 || nb[T_Q4_K] != 2 || no[T_Q6_K] != 1) {
+        fprintf(stderr, "FAIL: the block's counts (want F32 1: the [4,N] projection, not the taps; Q4_K 2; Q6_K 1)\n");
+        bad++;
+    }
+    printf(bad ? "tc-tol self-test: FAILED\n" : "tc-tol self-test: ok\n");
+    return bad ? 1 : 0;
+}
+
 #include "test_stdout.h"
 int main(int argc, char **argv) {
     test_stdout_by_line();
@@ -435,6 +544,7 @@ int main(int argc, char **argv) {
         printf("\n");
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--self-test") == 0) return tc_matrix_self_test();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     if (argc > 2) g_reserve_vram_pct = atoi(argv[2]);
 
@@ -448,19 +558,7 @@ int main(int argc, char **argv) {
     // Without at least one BLOCK tensor of a type the backend has a batched
     // GEMM for, the TC and scalar paths are the same code and the gate would
     // measure nothing. The backend answers which types those are.
-    bool has_tc_type = false;
-    for (uint64_t i = 0; i < gf.n_tensors; i++) {
-        int t = (int)gf.tensors[i].type;
-        if (t < 0 || t >= TYPE_N) continue;
-        bool in_block = strncmp(gf.tensors[i].name, "blk.", 4) == 0;
-        // Only matrices reach a GEMM: a block's norm vectors are F32 on
-        // every fixture, and Metal has an F32 tiled kernel, so counting them
-        // here read as "F32 block tensors never dispatched" on that backend
-        // (found 2026-09-17 when the leg first ran on a Mac).
-        if (gf.tensors[i].n_dims < 2) continue;
-        if (in_block) g_block_tensors[t]++; else g_other_tensors[t]++;
-        if (in_block && gpu_tc_type_has_kernel(t)) has_tc_type = true;
-    }
+    bool has_tc_type = tc_count_tensors(gf.tensors, gf.n_tensors, g_block_tensors, g_other_tensors);
 
     tokenizer tk;
     if (!tokenizer_init(&tk, &gf)) {

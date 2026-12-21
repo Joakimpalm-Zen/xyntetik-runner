@@ -8,7 +8,7 @@ nav: runner
   <div class="wrap">
     <p class="eyebrow">LoRA training</p>
     <h1>Train the file you actually ship.</h1>
-    <p class="lede">A LoRA adapter is a small set of extra weights that teaches an existing model a task without rewriting the whole model. Runner trains one directly through the quantized GGUF file used for inference, the same 4-bit or 8-bit file you will serve, on the CPU or on a CUDA device, with no separate full-precision copy and no training framework. Same data, same seed, same configuration: the same adapter, byte for byte.</p>
+    <p class="lede">A LoRA adapter is a small set of extra weights that teaches an existing model a task without rewriting the whole model. Runner trains one directly through the quantized GGUF file used for inference, the same 4-bit or 8-bit file you will serve, on the CPU or with CUDA or Metal, with no separate full-precision copy and no training framework. The default CPU trainer reproduces the same adapter bytes with the same build, data, seed and configuration.</p>
   </div>
 </section>
 
@@ -147,7 +147,7 @@ nav: runner
     <div class="sticky">
       <p class="eyebrow">Run it</p>
       <h2>Three commands, one binary.</h2>
-      <p>Serving an adapter runs on the CPU, on CUDA and on Metal: an offloaded block applies the delta from adapter weights held in device memory, and the CPU-versus-GPU gap with the adapter is no wider than without it. Training runs on the CPU, or with <code>--train-gpu</code> every weight product of a step runs on an NVIDIA GPU, and on Qwen3.5 and Clef the Gated DeltaNet recurrence too: a step on a 7B model takes about ten seconds on a consumer card against 90 s on the CPU beside it. A GPU run lands within rounding of a CPU run, not on its bytes, and the record names the device. Adapters follow llama.cpp's naming convention in both directions: F16 adapters from <code>convert_lora_to_gguf</code> load, and the adapters Runner writes load in llama.cpp.</p>
+      <p>Serving an adapter runs on the CPU, on CUDA and on Metal: an offloaded block applies the delta from adapter weights held in device memory, and the CPU-versus-GPU gap with the adapter is no wider than without it. Training defaults to the CPU. On Apple silicon, <code>--train-gpu</code> runs supported weight products on Metal and keeps the optimizer on CPU. The training record lists the number of tensors on each device. On CUDA, every weight product of a step runs on an NVIDIA GPU, and on Qwen3.5 and Clef the Gated DeltaNet recurrence too: a step on a 7B model takes about ten seconds on a consumer card against 90 s on the CPU beside it. A GPU run lands within rounding of a CPU run, not on its bytes, and the record names the device. Adapters follow llama.cpp's naming convention in both directions: F16 adapters from <code>convert_lora_to_gguf</code> load, and the adapters Runner writes load in llama.cpp.</p>
       <p>Where the numbers come from, with design, gates and failure modes: <a href="{{repo}}/blob/main/docs/adaptation-engine.md">docs/adaptation-engine.md</a>. The reproducibility scope, with what is and is not claimed: <a href="/runner/reproducible-lora-training-receipts/">receipts and the determinism scope</a>. The external boundary bank and its lane: <a href="{{repo}}/blob/main/docs/tool-choice-boundary-lane.md">docs/tool-choice-boundary-lane.md</a>.</p>
     </div>
   </div>

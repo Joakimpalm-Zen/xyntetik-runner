@@ -296,3 +296,47 @@ def test_evidence_ties_name_and_sha_to_one_row_with_whole_tokens(tmp_path):
         r = _run("--write", "--reports", reports, "--join", join, "--roster", roster,
                  "--out", reports.parent / "o")
         assert (r.returncode == 0) == ok, (change, r.stderr[-400:])
+
+
+def test_score_reports_distinguish_backends_controls_and_adapters(tmp_path):
+    reports, join, roster = _fixture(tmp_path)
+    rep = reports / "two" / "gold.json"
+    d = json.loads(rep.read_text())
+    a, b = d["summary"]["sides"].values()
+    a["engine"] = dict(name="runner", backend="metal", scoring="single-row")
+    a["adapter_sha256"] = "ee" * 32
+    b["engine"] = dict(name="runner", backend="cpu", scoring="batched")
+    rep.write_text(json.dumps(d))
+    rep = reports / "one" / "gold.json"
+    d = json.loads(rep.read_text())
+    d["summary"]["sides"]["a"]["engine"] = dict(name="runner", backend="metal",
+                                                scoring="batched, both MM paths disabled")
+    rep.write_text(json.dumps(d))
+    out = tmp_path / "out"
+    r = _run("--write", "--reports", reports, "--join", join, "--roster", roster, "--out", out)
+    assert r.returncode == 0, r.stderr
+    for name in ("docs/fidelity-index.md", "site/pages/fidelity.html"):
+        text = (out / name).read_text()
+        assert "runner (Metal, single-row, LoRA eeeeeeee)" in text
+        assert "runner (CPU, batched)" in text
+        assert "runner (Metal, batched, matrix-vector only)" in text
+
+
+def test_metal_gold_scores_identify_the_measured_base_file():
+    rows = json.loads((ROOT / "docs/model-tiers.json").read_bytes())["rows"]
+    by_id = {row["id"]: row for row in rows}
+    directory = ROOT / "docs/compat-reports/metal-training"
+    missing = []
+    for path in directory.glob("*/gold*.json"):
+        report = json.loads(path.read_bytes())
+        row = by_id.get(path.parent.name)
+        if row and row.get("runs_with"):
+            row = by_id[row["runs_with"]["row"]]
+        for side, result in report["summary"]["sides"].items():
+            identity = result.get("file")
+            if not identity:
+                missing.append((path.name, path.parent.name, side))
+            elif row:
+                assert any(all(identity[field] == f[field] for field in ("repo", "name", "sha256"))
+                           for f in row["files"]), (path, side)
+    assert not missing, missing

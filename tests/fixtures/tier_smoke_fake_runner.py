@@ -77,8 +77,12 @@ if "--serve" in argv:
         # the family's own load summary: it names where the model runs, on the host route as well, and the
         # family prints no generic backend line
         where = "cpu" if gpu_off else os.environ["FAKE_RUNNER_NEMOCHONK"]
+        # the file's default split (60 of 512 hot per layer) unless the backend says every expert is the device's
+        hot = 0 if where == "cpu" else 60 if "+cpu(warm)" in where else 512
+        placed = int(os.environ.get("FAKE_RUNNER_NC_PLACED", 28 * hot))
         print("nemochonk: 40 trunk blocks (32 GDP, 8 MQA, 4 DenseFFN, 28 Shortcut-MoE), "
-              f"backend={where}, hot=60/512 experts, -c 512 -b 64 -t 12", file=sys.stderr, flush=True)
+              f"backend={where}, hot={hot}/512 experts, -c 512 -b 64 -t 12, routed experts: {placed} on the device, "
+              f"{28 * (512 - hot)} on the CPU (28 MoE layers x 512)", file=sys.stderr, flush=True)
     if not gpu_off:
         if os.environ.get("FAKE_RUNNER_FALLBACK"):
             print("gpu: this model's MoE router has no Metal kernel - using CPU",
@@ -154,6 +158,11 @@ if "--serve" in argv:
                 self._send(404, {"error": "not found"})
 
         def do_POST(self):
+            if log := os.environ.get("FAKE_RUNNER_FALLBACK_LOG"):
+                with open(log, "w", encoding="utf-8") as f:
+                    f.write(os.environ.get("RUNNER_GPU_FALLBACK", "unset"))
+            if message := os.environ.get("FAKE_RUNNER_RUNTIME_FALLBACK"):
+                print("gpu: test failure" + message, file=sys.stderr, flush=True)
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             log = os.environ.get("FAKE_RUNNER_REQUEST_LOG")
             if log:

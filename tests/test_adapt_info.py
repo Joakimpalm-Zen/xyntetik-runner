@@ -2,11 +2,10 @@
 
 Inference, serving an adapter and training one are three admission lists.
 The command reads the last two from the checks `--lora` and `--train` run, so
-the tests hold three shapes: a dense model that takes both, a routed-expert
-model that serves an adapter and cannot train one, and the gemma-4 dual-branch
-model that refuses both, each with its reason.
+the tests check the declared backend and compare a refusal with the loader.
 """
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -63,15 +62,32 @@ def test_a_moe_router_outside_the_backward_does_not_train(fx):
     assert info["training"]["reason"] == "group-limited MoE routing"
 
 
-def test_the_refusal_is_the_loaders_own_sentence(fx):
+def test_dual_branch_adapters_report_the_serving_backend(fx):
     exe, d = fx
-    model = d / "moe.gemma4-moe-hetero.gguf"
+    info = _info(exe, d / "moe.gemma4-moe-hetero.gguf")
+    caps = json.loads(subprocess.check_output([exe, "--caps"]))
+    metal = (caps.get("gpu") or {}).get("backend") == "metal"
+    assert info["adapter_serving"]["supported"] is True
+    assert info["adapter_serving"]["reason"] is None
+    assert info["adapter_serving"]["device_kernels"] == ("metal" if metal else None)
+
+
+def test_the_verdict_is_the_loaders_own(fx):
+    """--info adapter and the loader share one verdict (model_lora_serve_supported). lfm2, the family this test once
+    held as the refused example, now serves adapters (its convolution blocks' shortconv.in_proj and out_proj): --info
+    says so, and --lora loads an lfm2 adapter; an adapter that declares another architecture is refused by its own
+    header, which --info (a property of the model) cannot see."""
+    exe, d = fx
+    model = d / "lfm2.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lfm2.py", model],
+                   check=True, stdout=subprocess.DEVNULL)
     info = _info(exe, model)
-    assert info["adapter_serving"]["supported"] is False
-    assert info["adapter_serving"]["device_kernels"] is None
-    reason = info["adapter_serving"]["reason"]
-    assert "gemma-4" in reason
-    # and --lora says the same thing when it is actually asked
+    assert info["adapter_serving"]["supported"] is True and info["adapter_serving"]["reason"] is None, info
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(model), str(d / "lf")], check=True,
+                   stdout=subprocess.DEVNULL, env={**os.environ, "LORA_TARGETS": "lfm2"})
+    p = subprocess.run([exe, "-m", str(model), "--lora", str(d / "lf.adapter.gguf"), "-p", "hi", "-n", "1",
+                        "--gpu", "off"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    assert p.returncode == 0, p.stderr.decode(errors="replace")[-400:]
     subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", str(d / "b.gguf")],
                    check=True, stdout=subprocess.DEVNULL)
     subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py",
@@ -79,8 +95,7 @@ def test_the_refusal_is_the_loaders_own_sentence(fx):
     p = subprocess.run([exe, "-m", str(model), "--lora", str(d / "fx.adapter.gguf"),
                         "-p", "hi", "-n", "1", "--gpu", "off"],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
-    assert p.returncode != 0
-    assert reason in p.stderr.decode(errors="replace")
+    assert p.returncode != 0 and b"does not match the model's" in p.stderr, p.stderr.decode(errors="replace")[-400:]
 
 
 def _banner(exe, model):
@@ -114,25 +129,38 @@ def test_partial_dimension_rope_trains(fx, arch):
     assert _info(exe, f)["training"] == {"supported": True, "reason": None, "host": "cpu"}
 
 
-def test_apertus_trains_and_gpt_oss_keeps_its_refusal(fx):
-    """R8.27: Apertus's ungated xIELU FFN is in the backward; gpt-oss's OAI
-    SwiGLU is not, and its refusal now names gpt-oss alone."""
+def test_apertus_and_gpt_oss_train(fx):
+    """R8.27: Apertus's ungated xIELU FFN is in the backward; so is gpt-oss's clamped GLU in its routed experts,
+    with the router, gate, up and down biases (test-lora-grad holds both)."""
     exe, d = fx
     f = d / "apertus.gguf"
     subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--apertus", "LAYERS",
                     str(f)], check=True, stdout=subprocess.DEVNULL)
     assert _info(exe, f)["training"] == {"supported": True, "reason": None, "host": "cpu"}
     info = _info(exe, d / "moe.gptoss-mxfp4.gguf")
-    assert info["training"]["supported"] is False
-    assert info["training"]["reason"] == "FFN activation not in the backward (gpt-oss)"
+    assert info["training"] == {"supported": True, "reason": None, "host": "cpu"}
 
 
-def test_layernorm_refuses_training_by_name(fx):
+def test_layernorm_trains(fx):
+    # stablelm's LayerNorm is in the backward (layernorm_bw; tests/test_stablelm.py and test-lora-grad hold it)
     exe, d = fx
     f = d / "stablelm.gguf"
-    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--arch",
-                    "stablelm", str(f)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--stablelm", str(f)], check=True,
+                   stdout=subprocess.DEVNULL)
     info = _info(exe, f)
     assert info["adapter_serving"]["supported"] is True
-    assert info["training"] == {"supported": False, "reason": "LayerNorm (stablelm)",
-                                "host": "cpu"}
+    assert info["training"] == {"supported": True, "reason": None, "host": "cpu"}
+
+
+def test_deltanet_adapter_capability_follows_metal_model_admission(fx):
+    exe, d = fx
+    caps = json.loads(subprocess.check_output([exe, "--caps"]))
+    metal = (caps.get("gpu") or {}).get("backend") == "metal"
+    for script, eligible in (("ornith", True), ("clef", True), ("qwen4exp", False)):
+        base = d / f"{script}.gguf"
+        subprocess.run([sys.executable, ROOT / f"scripts/make-test-{script}.py", base],
+                       check=True, stdout=subprocess.DEVNULL)
+        serving = _info(exe, base)["adapter_serving"]
+        assert serving["supported"] is True
+        if metal:
+            assert serving["device_kernels"] == ("metal" if eligible else None), script

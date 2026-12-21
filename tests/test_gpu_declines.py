@@ -35,7 +35,13 @@ def _run(runner_bin, model, mode, env=None):
         env=env)
 
 
+def _backend(runner_bin):
+    out = subprocess.run([runner_bin, "--caps"], cwd=ROOT, stdout=subprocess.PIPE, check=True, text=True).stdout
+    return (json.loads(out).get("gpu") or {}).get("backend")
+
+
 def test_gated_sparse_moe_declines_loudly(runner_bin, moe_fixtures):
+    # Metal runs afmoe (tests/test_afmoe.py holds it to the CPU); CUDA still declines it by name
     model = f"{moe_fixtures}.afmoe-plain.gguf"
     cpu = _run(runner_bin, model, "off")
     auto = _run(runner_bin, model, "auto")
@@ -45,6 +51,9 @@ def test_gated_sparse_moe_declines_loudly(runner_bin, moe_fixtures):
     assert cpu.stdout == auto.stdout
 
     err = auto.stderr.decode(errors="replace")
+    if _backend(runner_bin) == "metal":
+        assert "metal backend on" in err.lower() and "gated attention with sparse MoE" not in err, err
+        return
     assert "cuda backend on" not in err.lower(), err
     assert "metal backend on" not in err.lower(), err
     assert "gated attention with sparse MoE (afmoe)" in err, err

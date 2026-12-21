@@ -2488,6 +2488,12 @@ static const char *const merge_slot_name_q35[] = {
     "attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha", "ssm_out",
 };
 
+// nemochonk's hooked projections beyond the dense names, as serving resolves them (model_nemochonk_slot_base): a
+// GDP block's attn_gate, ssm_alpha and ssm_beta, a MoE block's shared expert up/down; its MTP block has none
+static const char *const merge_slot_name_nc[] = {
+    "attn_gate", "ssm_alpha", "ssm_beta", "ffn_up_shexp", "ffn_down_shexp",
+};
+
 static void merge_set_free(merge_set_t *ms) {
     if (ms->open) gguf_close(&ms->g);
     for (uint64_t i = 0; ms->map && i < ms->n_base; i++) {
@@ -2563,7 +2569,15 @@ static bool merge_set_resolve(merge_set_t *ms, const char *adapter_path,
         for (size_t k = 0; q35 && !hooked && k < sizeof(merge_slot_name_q35) /
                                                   sizeof(*merge_slot_name_q35); k++)
             if (strcmp(pname, merge_slot_name_q35[k]) == 0) hooked = true;
+        const bool nc = !strcmp(barch, "nemochonk");
+        for (size_t k = 0; nc && !hooked && k < sizeof(merge_slot_name_nc) / sizeof(*merge_slot_name_nc); k++)
+            if (strcmp(pname, merge_slot_name_nc[k]) == 0) hooked = true;
         char bname[96];
+        if (nc && hooked) {   // the MTP block (the one carrying nextn.*) is never adapted
+            snprintf(bname, sizeof(bname), "blk.%d.nextn.eh_proj.weight", l);
+            for (uint64_t j = 0; hooked && j < base->n_tensors; j++)
+                if (strcmp(base->tensors[j].name, bname) == 0) hooked = false;
+        }
         snprintf(bname, sizeof(bname), "blk.%d.%s.weight", l, pname);
         const gguf_tensor *bt = NULL;
         uint64_t bi = 0;

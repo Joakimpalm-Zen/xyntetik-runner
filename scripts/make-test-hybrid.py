@@ -17,7 +17,7 @@ always-on shared expert. It is small but honors the load-bearing invariants:
   * ssm.inner_size == 2 * embedding_length  (the Mamba-2 expansion factor),
   * ssm_in.weight [E, 2*inner + 2*groups*state + heads]  the zxBCdt projection,
   * ssm_conv1d.{weight,bias} over conv_dim = inner + 2*groups*state,
-  * ssm_a, ssm_d [1, heads]; ssm_dt.bias [heads]; ssm_norm.weight [inner];
+  * ssm_a, ssm_d [1, heads]; ssm_dt.bias [heads]; ssm_norm.weight [inner] or [inner/groups, groups];
     ssm_out.weight [inner, E],
   * the four granite scalars (embedding/attention/residual/logit),
   * rope.scaling.finetuned = false, so the attention layers are NoPE.
@@ -73,9 +73,11 @@ Usage:  make-test-hybrid.py <out-prefix> [--arch granitehybrid] [--dense] [--rop
 Writes <out>.gguf (valid) and <out>.missing-ssm_d.gguf (drops one SSM tensor).
 """
 import os
+import random
+import struct
 import sys
 
-from gguf_fixture import ku, kf, ks, kb, kas, kaf, kai, kau, pack, ones, write_gguf
+from gguf_fixture import ku, kf, ks, kb, kas, kaf, kai, kau, pack, ones, write_gguf, q5_0_row
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "test-hybrid"
 # the first argument is the output path: an option there (`--help`) used to
@@ -99,8 +101,12 @@ HBREAK = os.environ.get("HYBRID_TEST_HETERO_BREAK", "")
 if HETERO and (ARCH != "nemotron_h_moe" or PRUNE_FIXTURE or DENSE):
     sys.exit("--hetero requires --arch nemotron_h_moe, without --prune-fixture or --dense")
 
+# HYBRID_TEST_Q4=1 makes the input widths multiples of 32 for Q4_0 expert banks.
 # tiny geometry (structurally faithful to Mamba-2, not to any real size)
-E = 32                    # embedding_length
+Q4 = os.environ.get("HYBRID_TEST_Q4") == "1"
+# Block-256 formats require 256-wide expert rows.
+WIDE = os.environ.get("HYBRID_TEST_WIDE") == "1"
+E = 256 if WIDE else 64 if Q4 else 32      # embedding_length
 HEADS, KV = 4, 2          # attention head counts (attention layers only)
 HEAD_DIM = E // HEADS     # 8
 N_SSM_HEADS = 4           # ssm.time_step_rank
@@ -119,8 +125,22 @@ CONV_DIM = SSM_INNER + 2 * SSM_GROUPS * SSM_STATE    # x, B, C convolved togethe
 INPROJ = 2 * SSM_INNER + 2 * SSM_GROUPS * SSM_STATE + N_SSM_HEADS  # z, xBC, dt
 # MoE
 N_EXPERT, N_USED = 4, 2
-FF_EXP = 16               # per-expert FFN width
-FF_SHEXP = 16            # shared-expert FFN width
+# HYBRID_TEST_EXPERTS=N,K (nemotron_h_moe, one width): N experts, K a token (the real files route 6 of 128, 9 of
+# 496 and 22 of 512); HYBRID_TEST_WSCALE=S writes expert_weights_scale S with expert_weights_norm true;
+# HYBRID_TEST_SELB=last writes a selection bias (exp_probs_b) that puts the last expert in every token's choice
+if os.environ.get("HYBRID_TEST_EXPERTS"):
+    if ARCH != "nemotron_h_moe" or HETERO or PRUNE_FIXTURE or DENSE:
+        sys.exit("HYBRID_TEST_EXPERTS requires --arch nemotron_h_moe, without --hetero, --prune-fixture or --dense")
+    N_EXPERT, N_USED = (int(v) for v in os.environ["HYBRID_TEST_EXPERTS"].split(","))
+WSCALE = float(os.environ.get("HYBRID_TEST_WSCALE", "0"))
+SELB = os.environ.get("HYBRID_TEST_SELB", "")
+FF_EXP = 256 if WIDE else 64 if Q4 else 16  # per-expert FFN width
+FF_SHEXP = FF_EXP  # shared-expert FFN width
+# Q5_0 for Nano, Q4_0 for Lightning and Super, IQ2_XXS for Bolt.
+# IQ2_XXS draws decodable blocks using each source block's magnitude.
+EXPERT_TYPE = os.environ.get("HYBRID_TEST_EXPERT_TYPE", "")
+if EXPERT_TYPE and EXPERT_TYPE not in ("q4_0", "q5_0", "iq2_xxs"):
+    sys.exit(f"HYBRID_TEST_EXPERT_TYPE={EXPERT_TYPE!r}: q4_0, q5_0 or iq2_xxs")
 # layer types. granitehybrid: recurrent (head_count_kv==0) + attention layers,
 # each ALSO carrying an MoE FFN. nemotron_h is three-way instead — each block is
 # EXACTLY one of SSM / attention / MoE-MLP, typed off per-layer head_count_kv (0)
@@ -129,15 +149,21 @@ if ARCH == "nemotron_h_moe" and HETERO:
     # SSM, attention, MoE (4 experts, 16 wide), SSM, MoE (6 experts, 24 wide)
     LAYER_KV = [0, KV, 0, 0, 0]
     LAYER_NE = [0, 0, 4, 0, 6]
-    LAYER_EFF = [0, 0, 16, 0, 24]
+    LAYER_EFF = [0, 0, 256, 0, 512] if WIDE else [0, 0, 16, 0, 24]
     LAYER_FF = LAYER_EFF
 elif ARCH == "nemotron_h_moe":
     LAYER_KV = [0, KV, 0, 0] if PRUNE_FIXTURE else [0, KV, 0]
     # SSM, attention, then one or two MoE-MLP blocks. The prune fixture needs
     # two MoE layers so its post-prune expert counts can deliberately disagree.
     LAYER_FF = [0, 0, FF_EXP, FF_EXP] if PRUNE_FIXTURE else [0, 0, FF_EXP]
+    if os.environ.get("HYBRID_TEST_EXTRA_SSM") == "1" and not PRUNE_FIXTURE:
+        # a second Mamba-2 block after the MoE (SSM, attention, MoE, SSM): adapters on every kind of block a LoRA
+        # gradient gate counts, the first SSM's upstream of the MoE so its gradient crosses the experts
+        LAYER_KV, LAYER_FF = [0, KV, 0, 0], [0, 0, FF_EXP, 0]
 else:
-    LAYER_KV = [0, KV]
+    # HYBRID_TEST_EXTRA_SSM=1: a third block, a second Mamba-2 one after the attention (SSM, attention, SSM), so a
+    # sparse file still has adapters on every kind of block a LoRA gradient gate counts (16 buffers)
+    LAYER_KV = [0, KV, 0] if os.environ.get("HYBRID_TEST_EXTRA_SSM") == "1" else [0, KV]
     LAYER_FF = None
 LAYERS = len(LAYER_KV)
 
@@ -189,6 +215,7 @@ def meta():
             ku(f"{p}.expert_feed_forward_length", FF_EXP),
             ku(f"{p}.expert_shared_feed_forward_length", FF_SHEXP)]),
         *(hetero_meta() if HETERO else []),
+        *([kf(f"{p}.expert_weights_scale", WSCALE), kb(f"{p}.expert_weights_norm", True)] if WSCALE else []),
         # HYBRID_TEST_GATING=N writes expert_gating_func (1 softmax, 2 sigmoid,
         # llama.cpp's numbering); unset writes none, as the published
         # nemotron_h_moe GGUFs do
@@ -354,6 +381,20 @@ def moe(i):
         (f"blk.{i}.ffn_up_shexp.weight", [E, FF_SHEXP], pack(flist(E * FF_SHEXP))),
         (f"blk.{i}.ffn_down_shexp.weight", [FF_SHEXP, E], pack(flist(FF_SHEXP * E))),
     ]
+    if os.environ.get("HYBRID_TEST_ZERO_LAST") == "1":
+        # the control twin: the last expert's up and down zeroed after the draws (every other byte the same), so a
+        # router that picks it moves the output and one that never reaches it does not
+        n_up, n_down = E * FF_EXP, FF_EXP * E
+        for k, n_e in ((3, n_up), (4, n_down)):
+            name, shape, data = tensors[k]
+            vals = list(struct.unpack(f"<{len(data) // 4}f", data))
+            vals[(N_EXPERT - 1) * n_e:] = [0.0] * n_e
+            tensors[k] = (name, shape, pack(vals))
+    if SELB == "last":
+        # the last expert's score lifted past every sigmoid probability: it is in every token's choice (the
+        # router's highest index, where an array or a count stopping one short drops it)
+        tensors.append((f"blk.{i}.exp_probs_b.bias", [N_EXPERT],
+                        pack([2.0 if j + 1 == N_EXPERT else ((j * 31) % 17 - 8) * 0.03125 for j in range(N_EXPERT)])))
     if PRUNE_FIXTURE:
         # Zero router: this bias alone selects original experts 2 and 3 for
         # every token. Layer 2 uses the generic `.weight` spelling and layer 3
@@ -375,7 +416,10 @@ def ssm_layer(i, drop=None):
         (f"blk.{i}.ssm_a", [1, N_SSM_HEADS], negs(N_SSM_HEADS)),
         (f"blk.{i}.ssm_d", [1, N_SSM_HEADS], pack(flist(N_SSM_HEADS))),
         (f"blk.{i}.ssm_dt.bias", [N_SSM_HEADS], pack(flist(N_SSM_HEADS))),
-        (f"blk.{i}.ssm_norm.weight", [SSM_INNER], ones(SSM_INNER)),
+        # nemotron_h_moe's is [inner/groups, groups] (make-test-nemotron's layout), granite's [inner]; both
+        # flatten to the same inner floats
+        (f"blk.{i}.ssm_norm.weight",
+         [SSM_INNER // SSM_GROUPS, SSM_GROUPS] if ARCH == "nemotron_h_moe" else [SSM_INNER], ones(SSM_INNER)),
         (f"blk.{i}.ssm_out.weight", [SSM_INNER, E], pack(flist(SSM_INNER * E))),
     ] + (moe(i) if LAYER_FF is None else [])
     if drop:
@@ -419,15 +463,55 @@ def build(drop=None):
 
 COMPOSED = False
 PADDED = False
-write_gguf(f"{OUT}.gguf", build(), meta())
+def _q4_0_row(vals):
+    """One row of floats -> ggml Q4_0 blocks (f16 d, 16 nibble bytes per 32; a value is (q - 8) * d)."""
+    out = bytearray()
+    for b in range(0, len(vals), 32):
+        blk = vals[b:b + 32]
+        m = max(blk, key=abs)
+        d = struct.unpack("<e", struct.pack("<e", m / -8.0))[0]
+        inv = 1.0 / d if d else 0.0
+        q = [max(0, min(15, int(v * inv + 8.5))) for v in blk]
+        out += struct.pack("<e", d) + bytes(q[j] | (q[j + 16] << 4) for j in range(16))
+    return bytes(out)
+
+
+def _typed(tensors):
+    """The experts (routed and shared) in EXPERT_TYPE; every other tensor as it is."""
+    if not EXPERT_TYPE:
+        return tensors
+    blk, tid = {"q4_0": (32, 2), "q5_0": (32, 6), "iq2_xxs": (256, 16)}[EXPERT_TYPE]
+    out = []
+    for name, dims, payload, *rest in tensors:
+        if rest or not (name.endswith("_exps.weight") or name.endswith("_shexp.weight")):
+            out.append((name, dims, payload, *rest))
+            continue
+        n = dims[0]
+        if n % blk:
+            sys.exit(f"{name}: rows of {n} are not whole {EXPERT_TYPE} blocks (HYBRID_TEST_WIDE=1)")
+        vals = struct.unpack(f"<{len(payload) // 4}f", payload)
+        rows = [vals[r:r + n] for r in range(0, len(vals), n)]
+        if EXPERT_TYPE == "q4_0":
+            data = b"".join(_q4_0_row(r) for r in rows)
+        elif EXPERT_TYPE == "q5_0":
+            data = b"".join(q5_0_row(r) for r in rows)
+        else:
+            rng = random.Random(name)
+            data = b"".join(struct.pack("<e", max(abs(v) for v in r[b:b + 256]) / 128) + rng.randbytes(64)
+                            for r in rows for b in range(0, n, 256))
+        out.append((name, dims, data, tid))
+    return out
+
+
+write_gguf(f"{OUT}.gguf", _typed(build()), meta())
 write_gguf(f"{OUT}.missing-ssm_d.gguf", build(drop="ssm_d"), meta())
 if HETERO:
     # the same draws in the same order, padded to the widest width
     _seed = 0x5510
     PADDED = True
-    write_gguf(f"{OUT}.padded.gguf", build(), meta())
+    write_gguf(f"{OUT}.padded.gguf", _typed(build()), meta())
 elif LATENT:
     # the same draws in the same order: rebuild after resetting the stream
     _seed, _latent = 0x5510, {}
     COMPOSED = True
-    write_gguf(f"{OUT}.composed.gguf", build(), meta())
+    write_gguf(f"{OUT}.composed.gguf", _typed(build()), meta())

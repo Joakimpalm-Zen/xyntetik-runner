@@ -59,12 +59,18 @@ static void ck(int cond, const char *what) {
 // ------------------------------------------------------ captured generation
 
 static char *ta_prompt;
+static bool ta_schema_seen;
+
+// the named tool choice the route handed to generation ("" for none)
+static char ta_named[256];
 
 void run_completion(slot_t *s, sock_t fd, const char *prompt, int api,
                     jv *req, const tool_envelope *env, const render_state *rs) {
     (void)s; (void)fd; (void)api; (void)req; (void)env; (void)rs;
     free(ta_prompt);
     ta_prompt = prompt ? strdup(prompt) : NULL;
+    ta_schema_seen = request_schema(req) != NULL;
+    snprintf(ta_named, sizeof ta_named, "%s", env && env->named ? env->named : "");
     // Every check below reads the prompt as text: the literal native blocks
     // are spelled without the tokenizer's ownership marks, and the three
     // surfaces share one renderer, so the marks carry no extra signal here.
@@ -134,7 +140,7 @@ static int  ta_tmpl = TMPL_HARMONY;
 
 // Run one request body through a route on a `ta_tmpl` slot. Whatever the route
 // writes to the socket is read back; whatever it hands run_completion is kept.
-static void ta_run(void (*route)(slot_t *, sock_t, jv *), const char *body) {
+static void ta_run_model(void (*route)(slot_t *, sock_t, jv *), const char *body, model_t *model) {
     free(ta_prompt);
     ta_prompt = NULL;
     ta_status = 0;
@@ -149,6 +155,7 @@ static void ta_run(void (*route)(slot_t *, sock_t, jv *), const char *body) {
     assert(req);
     slot_t s = {0};
     s.tmpl = ta_tmpl;
+    s.m = model;
     route(&s, (sock_t)sv[0], req);
     jv_free(req);
 
@@ -177,6 +184,10 @@ static void ta_run(void (*route)(slot_t *, sock_t, jv *), const char *body) {
         }
         ta_error[n] = 0;
     }
+}
+
+static void ta_run(void (*route)(slot_t *, sock_t, jv *), const char *body) {
+    ta_run_model(route, body, NULL);
 }
 
 // The two shapes that must never reach a gpt-oss prompt, whatever else the
@@ -478,6 +489,236 @@ static void test_responses_replayed_reasoning_item(void) {
        "responses, qwen3 reasoning item: prior thinking is stripped, as the reference does");
     ck(ta_prompt && strstr(ta_prompt, "Sunny.") != NULL,
        "responses, qwen3 reasoning item: the assistant's answer survives");
+    ta_tmpl = TMPL_HARMONY;
+}
+
+// Muse-Glimmer-1.5 on /v1/responses: a response's items, replayed as the next request's input, render exactly the
+// bytes the model wrote -- the first prompt, then its reply (reasoning, commentary, a call, more commentary, the next
+// call), then the results. A message item right before a call is the turn's `to=commentary` message, ending <|eom|>.
+// the value `say "hi" \ C:\new & <b> it's` as JSON inside the arguments string inside the request's JSON
+#define M15_VAL "say \\\\\\\"hi\\\\\\\" \\\\\\\\ C:\\\\\\\\new & <b> it's"
+static void test_responses_muse15_replays_the_turn_it_wrote(void) {
+    ta_tmpl = TMPL_MUSE15;
+    static const char tools[] =
+        "\"tools\":[{\"type\":\"function\",\"name\":\"save\",\"parameters\":{\"type\":\"object\",\"properties\":"
+        "{\"text\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}},\"required\":[\"text\"]}}]";
+    char body[4096];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":"
+             "\"Save it.\"}],%s}", tools);
+    ta_run(handle_responses, body);
+    ck(ta_prompt != NULL, "responses, muse15: the first request renders");
+    char *first = ta_prompt ? strdup(ta_prompt) : NULL;
+    // what a 1.5 model wrote after `<|start|>assistant`, and the items a response reported for it
+    static const char reply[] =
+        " to=self<|message|>plan it<|eom|><|start|>assistant to=commentary<|message|>First.<|eom|>"
+        "<|start|>assistant to=save<|message|><atem:function_calls>\n<atem:invoke name=\"save\">\n"
+        "<atem:parameter name=\"text\">say \"hi\" \\ C:\\new & <b> it's</atem:parameter>\n"
+        "<atem:parameter name=\"n\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>"
+        "<|start|>assistant to=commentary<|message|>Second.<|eom|><|start|>assistant to=save<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"save\">\n<atem:parameter name=\"text\">second</atem:parameter>\n"
+        "<atem:parameter name=\"n\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    snprintf(body, sizeof body,
+             "{\"model\":\"m\",\"input\":["
+             "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Save it.\"},"
+             "{\"type\":\"reasoning\",\"id\":\"rs_0\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan it\"}]},"
+             "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"First.\"}]},"
+             "{\"type\":\"function_call\",\"call_id\":\"call_0\",\"name\":\"save\",\"arguments\":"
+             "\"{\\\"text\\\":\\\"" M15_VAL "\\\",\\\"n\\\":1}\"},"
+             "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Second.\"}]},"
+             "{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"save\",\"arguments\":"
+             "\"{\\\"text\\\":\\\"second\\\",\\\"n\\\":2}\"},"
+             "{\"type\":\"function_call_output\",\"call_id\":\"call_0\",\"output\":\"ok\"},"
+             "{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"ok\"}],%s}", tools);
+    ta_run(handle_responses, body);
+    if (!ta_prompt) fprintf(stderr, "  status %d: %s\n", ta_status, ta_error);
+    ck(ta_prompt != NULL, "responses, muse15 replay: renders");
+    size_t fl = first ? strlen(first) : 0;
+    bool prefix = first && ta_prompt && !strncmp(ta_prompt, first, fl);
+    ck(prefix, "responses, muse15 replay: begins with the first request's prompt");
+    bool exact = prefix && !strncmp(ta_prompt + fl, reply, strlen(reply));
+    if (!exact && ta_prompt && first)
+        fprintf(stderr, "  replayed: %.400s\n  model:    %.400s\n", ta_prompt + (prefix ? fl : 0), reply);
+    ck(exact, "responses, muse15 replay: then exactly the bytes the model wrote");
+    ck(exact && !strncmp(ta_prompt + fl + strlen(reply),
+                         "<|start|>tool save<|message|><tool_output name=\"save\">\nok\n</tool_output><|eot|>", 79),
+       "responses, muse15 replay: then the results");
+    free(first);
+    ta_tmpl = TMPL_HARMONY;
+}
+
+// The same turn replayed on /v1/messages: one assistant message whose blocks keep the order the response reported
+// (thinking, text, tool_use, text, tool_use), then the results in a user turn.
+static void test_messages_muse15_replays_the_turn_it_wrote(void) {
+    ta_tmpl = TMPL_MUSE15;
+    static const char tools[] =
+        "\"tools\":[{\"name\":\"save\",\"input_schema\":{\"type\":\"object\",\"properties\":"
+        "{\"text\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}},\"required\":[\"text\"]}}]";
+    char body[4096];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":"
+             "\"Save it.\"}],%s}", tools);
+    ta_run(handle_messages, body);
+    char *first = ta_prompt ? strdup(ta_prompt) : NULL;
+    ck(first != NULL, "messages, muse15: the first request renders");
+    static const char reply[] =
+        " to=self<|message|>plan it<|eom|><|start|>assistant to=commentary<|message|>First.<|eom|>"
+        "<|start|>assistant to=save<|message|><atem:function_calls>\n<atem:invoke name=\"save\">\n"
+        "<atem:parameter name=\"text\">one</atem:parameter>\n<atem:parameter name=\"n\">1</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls><|eom|>"
+        "<|start|>assistant to=commentary<|message|>Second.<|eom|><|start|>assistant to=save<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"save\">\n<atem:parameter name=\"text\">two</atem:parameter>\n"
+        "<atem:parameter name=\"n\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    snprintf(body, sizeof body,
+             "{\"model\":\"m\",\"max_tokens\":8,\"messages\":["
+             "{\"role\":\"user\",\"content\":\"Save it.\"},"
+             "{\"role\":\"assistant\",\"content\":["
+             "{\"type\":\"thinking\",\"thinking\":\"plan it\",\"signature\":\"\"},"
+             "{\"type\":\"text\",\"text\":\"First.\"},"
+             "{\"type\":\"tool_use\",\"id\":\"toolu_0\",\"name\":\"save\",\"input\":{\"text\":\"one\",\"n\":1}},"
+             "{\"type\":\"text\",\"text\":\"Second.\"},"
+             "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"save\",\"input\":{\"text\":\"two\",\"n\":2}}]},"
+             "{\"role\":\"user\",\"content\":["
+             "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_0\",\"content\":\"ok\"},"
+             "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"ok\"}]}],%s}", tools);
+    ta_run(handle_messages, body);
+    if (!ta_prompt) fprintf(stderr, "  status %d: %s\n", ta_status, ta_error);
+    size_t fl = first ? strlen(first) : 0;
+    bool prefix = first && ta_prompt && !strncmp(ta_prompt, first, fl);
+    ck(prefix, "messages, muse15 replay: begins with the first request's prompt");
+    bool exact = prefix && !strncmp(ta_prompt + fl, reply, strlen(reply));
+    if (!exact && ta_prompt && first)
+        fprintf(stderr, "  replayed: %.500s\n  model:    %.500s\n", ta_prompt + (prefix ? fl : 0), reply);
+    ck(exact, "messages, muse15 replay: then exactly the bytes the model wrote");
+    free(first);
+    ta_tmpl = TMPL_HARMONY;
+}
+
+// Muse-Glimmer-1.5 namespaces on /v1/responses replay: a function_call item naming a namespace member
+// ({"name": "read", "namespace": "docs"}) renders as the model wrote it, `to=docs.read`, and so does its result,
+// found by call_id; a plain function whose own name has a dot is not split. Other families still flatten.
+static void test_responses_muse15_replays_namespace_calls(void) {
+    ta_tmpl = TMPL_MUSE15;
+    static const char tools[] =
+        "\"tools\":[{\"type\":\"function\",\"name\":\"files.read\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"x\":{\"type\":\"string\"}}}},{\"type\":\"namespace\",\"name\":\"docs\",\"tools\":["
+        "{\"type\":\"function\",\"name\":\"read\",\"parameters\":{\"type\":\"object\",\"properties\":"
+        "{\"path\":{\"type\":\"string\"}}}}]}]";
+    char body[4096];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":"
+             "\"go\"}],%s}", tools);
+    ta_run(handle_responses, body);
+    char *first = ta_prompt ? strdup(ta_prompt) : NULL;
+    ck(first && strstr(first, "\"docs.*\"") && strstr(first, "{\"name\": \"docs.read\""),
+       "responses, muse15 namespaces: the declarations render as the template writes them");
+    static const char reply[] =
+        " to=docs.read<|message|><atem:function_calls>\n<atem:invoke name=\"docs.read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>"
+        "<|start|>assistant to=files.read<|message|><atem:function_calls>\n<atem:invoke name=\"files.read\">\n"
+        "<atem:parameter name=\"x\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+        "<|start|>tool docs.read<|message|><tool_output name=\"docs.read\">\nok\n</tool_output><|eot|>"
+        "<|start|>tool files.read<|message|><tool_output name=\"files.read\">\nok\n</tool_output><|eot|>";
+    snprintf(body, sizeof body,
+             "{\"model\":\"m\",\"input\":["
+             "{\"type\":\"message\",\"role\":\"user\",\"content\":\"go\"},"
+             "{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"read\",\"namespace\":\"docs\","
+             "\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"},"
+             "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"files.read\",\"arguments\":\"{\\\"x\\\":\\\"1\\\"}\"},"
+             "{\"type\":\"function_call_output\",\"call_id\":\"c0\",\"output\":\"ok\"},"
+             "{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"ok\"}],%s}", tools);
+    ta_run(handle_responses, body);
+    if (!ta_prompt) fprintf(stderr, "  status %d: %s\n", ta_status, ta_error);
+    size_t fl = first ? strlen(first) : 0;
+    bool exact = first && ta_prompt && !strncmp(ta_prompt, first, fl) && !strncmp(ta_prompt + fl, reply, strlen(reply));
+    if (!exact && ta_prompt && first) fprintf(stderr, "  replayed: %.400s\n", ta_prompt + fl);
+    ck(exact, "responses, muse15 namespaces: replayed calls and results are the bytes the model wrote");
+    // a namespace that cannot name one is refused, not split
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":"
+             "\"go\"},{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"read\",\"namespace\":\"a.b\","
+             "\"arguments\":\"{}\"}],%s}", tools);
+    ta_run(handle_responses, body);
+    ck(ta_status == 400 && strstr(ta_error, "namespace"), "responses, muse15: a dotted namespace on a call is refused");
+    free(first);
+    // another family keeps flattening a namespace into its members
+    ta_tmpl = TMPL_CHATML;
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":"
+             "\"go\"}],\"tools\":[{\"type\":\"namespace\",\"name\":\"docs\",\"tools\":[{\"type\":\"function\","
+             "\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}]}]}");
+    ta_run(handle_responses, body);
+    ck(ta_prompt && strstr(ta_prompt, "\"read\"") && !strstr(ta_prompt, "docs.read"),
+       "responses, chatml: a namespace is still flattened to its members");
+    ta_tmpl = TMPL_HARMONY;
+}
+
+// Muse-Glimmer-1.5 namespaces on /v1/responses, the edges: a named choice's namespace is read the way a call
+// item's is (null is no namespace) and only after the common tool_choice check, and it names a member of a declared
+// namespace, never a plain function whose own name happens to have the dot; a replayed call's member name has no
+// dot either (docs + x.y would be docs.x + y as well).
+#define M15_EDGE_TOOLS \
+    "\"tools\":[{\"type\":\"function\",\"name\":\"files.read\",\"parameters\":{\"type\":\"object\"}}," \
+    "{\"type\":\"namespace\",\"name\":\"docs\",\"tools\":[{\"type\":\"function\",\"name\":\"read\"," \
+    "\"parameters\":{\"type\":\"object\"}}]}]"
+#define M15_EDGE_USER "{\"type\":\"message\",\"role\":\"user\",\"content\":\"go\"}"
+
+static void m15_edge_choice(const char *choice) {
+    char body[2048];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[" M15_EDGE_USER "]," M15_EDGE_TOOLS
+             ",\"tool_choice\":%s}", choice);
+    ta_named[0] = 0;
+    ta_run(handle_responses, body);
+}
+
+static void test_responses_muse15_namespace_edges(void) {
+    ta_tmpl = TMPL_MUSE15;
+    // "namespace": null is no namespace: the named choice stands as it would without the key
+    m15_edge_choice("{\"type\":\"function\",\"name\":\"files.read\",\"namespace\":null}");
+    if (!ta_prompt) fprintf(stderr, "  status %d: %s\n", ta_status, ta_error);
+    ck(ta_prompt && !strcmp(ta_named, "files.read"),
+       "responses, muse15: a named choice with \"namespace\": null is the plain named choice");
+    // the namespace does not stand in for the common check: a choice that is not {"type": "function", "name"}
+    // is refused with that check's words, namespace or not
+    m15_edge_choice("{\"type\":\"custom\",\"name\":\"read\",\"namespace\":\"docs\"}");
+    ck(!ta_prompt && ta_status == 400 && strstr(ta_error, "tool_choice object must be"),
+       "responses, muse15: a namespaced choice of another type is refused by the common check");
+    if (ta_prompt) fprintf(stderr, "  served with choice \"%s\"\n", ta_named);
+    m15_edge_choice("{\"name\":\"read\",\"namespace\":\"docs\"}");
+    ck(!ta_prompt && ta_status == 400 && strstr(ta_error, "tool_choice object must be"),
+       "responses, muse15: a namespaced choice without a type is refused by the common check");
+    if (ta_prompt) fprintf(stderr, "  served with choice \"%s\"\n", ta_named);
+    // the member of a namespace nobody declared is not the plain function that shares its full name
+    m15_edge_choice("{\"type\":\"function\",\"name\":\"read\",\"namespace\":\"files\"}");
+    ck(!ta_prompt && ta_status == 400,
+       "responses, muse15: a namespaced choice naming no declared namespace member is refused");
+    if (ta_prompt) fprintf(stderr, "  served with choice \"%s\"\n", ta_named);
+    // a declared namespace member still is the choice
+    m15_edge_choice("{\"type\":\"function\",\"name\":\"read\",\"namespace\":\"docs\"}");
+    ck(ta_prompt && !strcmp(ta_named, "docs.read"), "responses, muse15: a declared namespace member is the choice");
+    // a replayed call whose member name has a dot is ambiguous, not docs.x.y
+    char body[2048];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[" M15_EDGE_USER ","
+             "{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"x.y\",\"namespace\":\"docs\","
+             "\"arguments\":\"{}\"}]," M15_EDGE_TOOLS "}");
+    ta_run(handle_responses, body);
+    ck(!ta_prompt && ta_status == 400, "responses, muse15: a replayed call with a dotted member name is refused");
+    if (ta_prompt) fprintf(stderr, "  replayed: %.200s\n", strstr(ta_prompt, " to=") ? strstr(ta_prompt, " to=") : ta_prompt);
+    ta_tmpl = TMPL_HARMONY;
+}
+
+// A past turn may predate the current tool set. A name collision must not
+// silently move the call from its original namespace onto another tool.
+static void test_responses_muse15_replay_undeclared_namespace(void) {
+    ta_tmpl = TMPL_MUSE15;
+    char body[2048];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[" M15_EDGE_USER ","
+             "{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"read\",\"namespace\":\"files\","
+             "\"arguments\":\"{}\"}]," M15_EDGE_TOOLS "}");
+    ta_run(handle_responses, body);
+    ck(!ta_prompt && ta_status == 400,
+       "responses, muse15: a replayed call naming an undeclared namespace's member is refused");
+    ta_run(handle_responses, "{\"model\":\"m\",\"input\":[" M15_EDGE_USER ","
+           "{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"read\",\"namespace\":\"files\","
+           "\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c0\",\"output\":\"ok\"}]}");
+    ck(ta_prompt && strstr(ta_prompt, " to=files.read<|message|>") &&
+       strstr(ta_prompt, "<|start|>tool files.read<|message|>"),
+       "responses, muse15: history keeps its namespace when tools are absent");
     ta_tmpl = TMPL_HARMONY;
 }
 
@@ -1653,8 +1894,55 @@ static void test_muse_response_format_both_surfaces(void) {
 }
 
 #include "test_stdout.h"
+// The schema belongs to generation on both surfaces. Only the publisher's
+// prompt changes when the very same template is paired with student weights.
+static void test_kvist_schema(void) {
+    char text[16384];
+    FILE *f = fopen("tests/fixtures/xyntetik-kvist-14b-chat_template.jinja", "rb");
+    if (!f) { ck(0, "open Kvist template"); return; }
+    size_t n = fread(text, 1, sizeof text, f);
+    bool ok = n && n < sizeof text && !ferror(f);
+    fclose(f);
+    if (!ok) { ck(0, "read Kvist template"); return; }
+    text[n] = 0;
+    gguf_kv kv[] = {
+        { .key="general.architecture", .type=GGUF_T_STR, .str={12, "muse-glimmer"} },
+        { .key="tokenizer.chat_template", .type=GGUF_T_STR, .str={n, text} },
+        { .key="muse-glimmer.block_count", .type=GGUF_T_U32, .v.u64=52 },
+        { .key="muse-glimmer.embedding_length", .type=GGUF_T_U32, .v.u64=5760 },
+        { .key="muse-glimmer.feed_forward_length", .type=GGUF_T_U32, .v.u64=10240 },
+        { .key="muse-glimmer.attention.head_count", .type=GGUF_T_U32, .v.u64=24 },
+        { .key="muse-glimmer.attention.head_count_kv", .type=GGUF_T_U32, .v.u64=2 },
+        { .key="muse-glimmer.attention.key_length", .type=GGUF_T_U32, .v.u64=128 },
+        { .key="muse-glimmer.attention.value_length", .type=GGUF_T_U32, .v.u64=128 },
+    };
+    model_t student = {0};
+    student.gf.kv = kv;
+    student.gf.n_kv = sizeof kv / sizeof kv[0];
+    int old = SV.tmpl_override;
+    ta_tmpl = TMPL_MUSE;
+    for (int forced = 0; forced <= 1; forced++) {
+        SV.tmpl_override = forced ? TMPL_MUSE : -1;
+        for (int resp = 0; resp <= 1; resp++) {
+            const char *body = resp
+                ? "{\"model\":\"m\",\"input\":\"Hi\",\"text\":{\"format\":{\"type\":\"json_schema\","
+                  "\"name\":\"answer\",\"schema\":{\"type\":\"object\"}}}}"
+                : "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],"
+                  "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\","
+                  "\"schema\":{\"type\":\"object\"}}}}";
+            ta_run_model(resp ? handle_responses : handle_chat, body, &student);
+            ck(ta_prompt && ta_schema_seen, "Kvist retains the generation schema");
+            ck(ta_prompt && (strstr(ta_prompt, "output must adhere to the following json schema") != NULL) == forced,
+               resp ? "Kvist Responses schema prompt" : "Kvist chat schema prompt");
+        }
+    }
+    SV.tmpl_override = old;
+    ta_tmpl = TMPL_HARMONY;
+}
+
 int main(void) {
     test_stdout_by_line();
+    test_kvist_schema();
     test_inkling_protocol_surface_limits();
     test_history_serialization_contract();
     test_declaration_rendering_contract();
@@ -1681,6 +1969,11 @@ int main(void) {
     test_chat_text_spelled_positional();
     test_chat_text_spelled_exhausted_refuses();
     test_responses_replayed_reasoning_item();
+    test_responses_muse15_replays_the_turn_it_wrote();
+    test_messages_muse15_replays_the_turn_it_wrote();
+    test_responses_muse15_replays_namespace_calls();
+    test_responses_muse15_namespace_edges();
+    test_responses_muse15_replay_undeclared_namespace();
     test_responses_refuses_malformed_message_item();
     test_responses_refuses_non_string_function_arguments();
     test_messages_orphan_result_two_tools();

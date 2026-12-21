@@ -2,6 +2,7 @@
 #include "model.h"
 #include "inkling2_model.h"
 #include "nemochonk_model.h"
+#include "lora_internal.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 
 #include <errno.h>
@@ -907,16 +908,22 @@ static uint64_t layer_routed_expert_bytes(const layer_t *ly, int n_expert) {
     return wb;
 }
 
-// The trunk's routed expert banks, in either layout (R6.68.53): what a sparse
-// MoE's hot set discounts. One function over a bound model or the fit's
-// dry-bound plan, so the load's hot set and --info fit's cannot differ (the
-// fit matched `_exps.weight` by name, which the legacy split layout of one
-// tensor per expert never matched: it priced such a file as dense).
-static uint64_t model_routed_expert_bytes(const model_t *m) {
-    uint64_t routed = 0;
-    for (int l = 0; m->layers && l < m->n_layer; l++)
-        routed += layer_routed_expert_bytes(&m->layers[l], m->n_expert);
-    return routed;
+// A token skips a different fraction of each bank when the number of
+// experts varies by layer (Bolt and non-uniform prunes). Price each
+// inactive slice at that bank's mean size. Both --info fit and the load
+// use the bound layer counts. Always-on shared experts stay resident.
+static uint64_t model_cold_expert_bytes(const model_t *m) {
+    const int used = m->n_expert_used;
+    if (used <= 0 || used >= m->n_expert) return 0;
+    uint64_t cold = 0;
+    for (int l = 0; m->layers && l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        const int ne = ly->n_expert > 0 ? ly->n_expert : m->n_expert;
+        if (!ly->is_moe || ne <= used) continue;
+        const uint64_t bytes = layer_routed_expert_bytes(ly, ne);
+        cold += (bytes / (uint64_t)ne) * (uint64_t)(ne - used);
+    }
+    return cold;
 }
 
 // Byte cost of one MoE layer's expert half: router, routed expert tensors in
@@ -1033,17 +1040,17 @@ int model_kv_ring_resolve(int mode, const char **src) {
 // K and V share), so a layer's row is K alone.
 // R6.68.40: kv_formats, the KV formats the trunk's heads take (model_kv_formats,
 // the loader's own rule).
-// R6.68.53: routed, n_expert and n_expert_used, the plan's routed expert banks
-// and expert counts (model_routed_expert_bytes, the load's hot-set rule).
+// R6.68.53: the load's hot-set discount and router geometry.
 // R6.68.112: head_why, an odd attention head width's CPU reason on a CUDA
 // build, or "" (model_gpu_odd_head_why, the load's own rule).
 typedef struct { uint64_t *kv_dim; bool *is_qsa; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  int n_mtp; bool mtp_external;
-                 unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
+                 unsigned kv_formats; uint64_t cold; int n_expert, n_expert_used;
                  int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio, qsa_heads, qsa_dim, qsa_slots;
                  bool qsa, qsa_all_attn;
 #ifdef RUNNER_GPU_METAL
                  gpu_qwen4_scratch_shape metal_scratch;
+                 bool metal_mtp; int mtp_embd, mtp_vocab;   // a head the Metal device runs (gpu_mtp_*), its widths
 #endif
                  bool moe_host_default, inference_gated, geometry_unchecked, device_admits; char head_why[200]; } fit_geom;
 
@@ -1084,9 +1091,12 @@ static void model_free_weights(model_t *m);
 // Quiet (plan_only), with the first refusal in pm->plan_why. On false it is
 // already released and zeroed but for plan_why, so releasing it again is
 // harmless.
-static bool fit_plan_ex(gguf_file *g, model_t *pm, bool mtp, const char *mtp_path, bool mtp_external) {
+// mla_naive: plan the load deepseek2 takes for training (the naive MLA form), not the plain load's
+static bool fit_plan_ex(gguf_file *g, model_t *pm, bool mtp, const char *mtp_path, bool mtp_external,
+                        bool mla_naive) {
     memset(pm, 0, sizeof *pm);
     pm->plan_only = true;
+    pm->mla_naive_why = mla_naive ? "training" : NULL;
     pm->mtp_external = mtp_external;
     model_params pp;
     memset(&pp, 0, sizeof pp);
@@ -1106,7 +1116,7 @@ static bool fit_plan_ex(gguf_file *g, model_t *pm, bool mtp, const char *mtp_pat
     return false;
 }
 
-static bool fit_plan(gguf_file *g, model_t *pm) { return fit_plan_ex(g, pm, false, NULL, false); }
+static bool fit_plan(gguf_file *g, model_t *pm) { return fit_plan_ex(g, pm, false, NULL, false, false); }
 
 // Whether block i carries recurrent state, as its binder types it from the
 // metadata: a qwen35-family layer off the full-attention interval, a
@@ -1138,7 +1148,7 @@ static bool fit_geometry(gguf_file *g, bool mtp, const char *mtp_path, bool mtp_
     memset(o, 0, sizeof *o);
     if (why && why_n) why[0] = 0;
     model_t pm;
-    if (!fit_plan_ex(g, &pm, mtp, mtp_path, mtp_external)) {
+    if (!fit_plan_ex(g, &pm, mtp, mtp_path, mtp_external, false)) {
         if (why && why_n)
             snprintf(why, why_n, "%s", pm.plan_why[0] ? pm.plan_why
                                        : "its header does not describe a model the loader can plan");
@@ -1167,7 +1177,7 @@ static bool fit_geometry(gguf_file *g, bool mtp, const char *mtp_path, bool mtp_
     }
     o->kv_formats = model_kv_formats(pm.l_head_dim, pm.n_layer, pm.head_dim);
     o->v_shared = pm.mla_absorb;
-    o->routed = model_routed_expert_bytes(&pm);
+    o->cold = model_cold_expert_bytes(&pm);
     o->n_expert = pm.n_expert;
     o->n_expert_used = pm.n_expert_used;
     o->ctx_cap = pm.ctx_cap;
@@ -1193,12 +1203,21 @@ static bool fit_geometry(gguf_file *g, bool mtp, const char *mtp_path, bool mtp_
     o->moe_host_default = model_moe_router_host_default(&pm);
     o->inference_gated = pm.qwen4_text_export;
     o->geometry_unchecked = pm.qwen4_text_export && !qwen4_checked_geometry(&pm);
-    // the backend's admission, asked of the plan as the load asks it of the bound model (R22.11 PR 3a)
-    o->device_admits = (pm.qsa || pm.qwen4_text_export) && model_device_admits(&pm);   // read only for these
+    // Ask the backend about the bound plan, including Nemotron-H MoE on Metal.
+    o->device_admits = (pm.qsa || pm.qwen4_text_export) && model_device_admits(&pm);
+#ifdef RUNNER_GPU_METAL
+    if (pm.nemotron_h && pm.n_expert > 0) o->device_admits = gpu_takes(&pm, false);
+#endif
     o->head_why[0] = 0;
     model_gpu_odd_head_why(&pm, o->head_why, sizeof o->head_why);
 #ifdef RUNNER_GPU_METAL
     if (gpu_qwen4_metal_requested(&pm)) o->metal_scratch = gpu_qwen4_metal_scratch_shape(&pm, g);
+    // a bound one-stream head runs on the device beside a whole-model Metal trunk (its buffers: metal_mtp_init)
+    if (pm.mtp_ready && !pm.hyper_conn && gpu_takes(&pm, false)) {
+        o->metal_mtp = true;
+        o->mtp_embd = pm.n_embd;
+        o->mtp_vocab = pm.n_vocab;
+    }
 #endif
     model_free_weights(&pm);
     return true;
@@ -1242,6 +1261,13 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
     if (!fit_geometry(g, mtp, mtp_path, false, &geo, out->refused, sizeof out->refused))
         return false;
     out->n_layer = geo.trunk;
+    // the loader's own counts (the probe's model): Nemotron 3.5 Bolt publishes expert_used_count as a per-layer
+    // array, which the header's scalar read above takes as 0
+    out->n_expert = geo.n_expert;
+    out->n_expert_used = geo.n_expert_used;
+#ifdef RUNNER_GPU_METAL
+    out->nh_metal_declined = arch_find(arch)->id == ARCH_NEMOTRON_H_MOE && !geo.device_admits;
+#endif
     out->n_mtp = geo.n_mtp;
     out->mtp = mtp && out->n_mtp > 0;
     out->mtp_external = geo.mtp_external;
@@ -1297,15 +1323,8 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
     uint64_t resident = out->weights - out->gathered;
 
     // the load's hot-set rule over the plan's bound layers (R6.68.53)
-    uint64_t routed = geo.routed;
-    if (geo.n_expert > 0 && geo.n_expert_used > 0 &&
-        geo.n_expert_used < geo.n_expert && routed && routed <= resident) {
-        out->hot = resident - routed +
-                   routed * (uint64_t)geo.n_expert_used / (uint64_t)geo.n_expert;
-        out->sparse = true;
-    } else {
-        out->hot = resident;
-    }
+    out->sparse = geo.cold > 0 && geo.cold < resident;
+    out->hot = out->sparse ? resident - geo.cold : resident;
 
     // Same shape as model_kv_row_bytes: K and V, per layer, per token, each
     // layer at its own width (fit_geometry). A quantized KV format is legal
@@ -1336,6 +1355,8 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
 #ifdef RUNNER_GPU_METAL
     if (gpu_mode == GPU_AUTO)
         out->qwen4_metal_workspace = gpu_qwen4_metal_scratch_bytes(geo.metal_scratch, out->n_ctx, out->n_batch);
+    if (gpu_mode == GPU_AUTO && geo.metal_mtp)
+        out->metal_mtp_workspace = gpu_metal_mtp_workspace_bytes(geo.mtp_embd, geo.mtp_vocab, out->n_batch);
 #endif
     if (geo.qsa) {
         qsa_kv_plan qp = model_qsa_kv_plan((uint64_t)geo.qsa_slots, (uint64_t)out->n_ctx,
@@ -1363,10 +1384,11 @@ const char *model_gpu_cpu_only_why(const char *arch, int norm_groups) {
 #endif
 #if !defined(RUNNER_GPU_METAL)
     if (ad->cpu_only_nonmetal) return ad->cpu_only_nonmetal;
-#endif
+    // Metal normalises in groups (metal.m's enc_rmsnorm_n and enc_add_rmsnorm); CUDA's norms are full-width
     if (norm_groups > 1)
-        return "this model normalises in groups (k2-horizon) and the "
-               "GPU backends implement full-width RMSNorm only";
+        return "this model normalises in groups (k2-horizon) and this "
+               "GPU backend implements full-width RMSNorm only";
+#endif
     return NULL;
 }
 
@@ -1378,9 +1400,25 @@ const char *model_gpu_cpu_only_why(const char *arch, int norm_groups) {
 // K-quant dequant holds it far below. Every other type is unmeasured and
 // stays on the CPU, as before. The tensors named blk.* are the layer weights;
 // the tied head and the embedding are not counted.
-const char *model_gpu_weights_why(const char *arch, const gguf_file *g, char *why, size_t cap) {
+// An explicit request for all layers bypasses the automatic performance rule for dense and MoE models.
+const char *model_gpu_weights_why(const char *arch, const gguf_file *g, char *why, size_t cap, int requested, int layers) {
 #if defined(RUNNER_GPU_METAL)
-    if (!arch || !g || strcmp(arch, "lfm2")) return NULL;
+    if (!arch || !g) return NULL;
+    const arch_desc *ad = arch_find(arch);
+    // Metal keeps recurrent state on one backend. Decide an explicit cap
+    // before inspecting tensor order, which could otherwise discard it.
+    // Qwen4's separate graph makes its own placement decision.
+    if (requested > 0) {
+        if (requested >= layers || ad->rec == ARCH_REC_NONE || ad->id == ARCH_QWEN4EXP) return NULL;
+        snprintf(why, cap, "%s cannot use a partial split on Metal. Request all %d layers with --gpu %d",
+                 arch, layers, layers);
+        return why;
+    }
+    if (ad->rec != ARCH_REC_SHORTCONV) return NULL;
+    if (!strcmp(arch, "lfm2moe")) {
+        snprintf(why, cap, "lfm2moe defaults to CPU. Use --gpu %d to run all layers on Metal", layers);
+        return why;
+    }
     uint64_t bytes[64] = {0};
     for (uint64_t i = 0; i < g->n_tensors; i++) {
         const gguf_tensor *t = &g->tensors[i];
@@ -1391,11 +1429,12 @@ const char *model_gpu_weights_why(const char *arch, const gguf_file *g, char *wh
     for (int k = 0; k < 64; k++)
         if (bytes[k] && (best < 0 || bytes[k] > bytes[best])) best = k;
     if (best == T_Q4_K) return NULL;
-    snprintf(why, cap, "lfm2 takes the Apple GPU only where its layer weights are mostly Q4_K, "
-             "measured; this file's are %s", best >= 0 ? ggml_type_name(best) : "none");
+    snprintf(why, cap, "lfm2 selects Metal automatically for predominantly Q4_K layer weights. "
+             "This file uses %s. Use --gpu %d to run all layers on Metal",
+             best >= 0 ? ggml_type_name(best) : "no layer weights", layers);
     return why;
 #else
-    (void)arch; (void)g; (void)why; (void)cap;
+    (void)arch; (void)g; (void)why; (void)cap; (void)requested; (void)layers;
     return NULL;
 #endif
 }
@@ -1995,7 +2034,7 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
         if (model_kv_dim(m, l)   > kv_dim) kv_dim = model_kv_dim(m, l);
         if (model_head_dim(m, l) > max_hd) max_hd = model_head_dim(m, l);
     }
-    int xdim = q_dim > m->n_embd ? q_dim : m->n_embd;
+    int xdim = model_xdim(m, q_dim);
     int q35_convdim = m->qwen35
                     ? 2 * m->ssm.state * m->ssm.groups + m->ssm.inner : 0;
     int q35_mixdim = q35_convdim > 2 * q_dim ? q35_convdim : 2 * q_dim;
@@ -2423,7 +2462,7 @@ static uint64_t fit_layer_host_expert_bytes(gguf_file *g, int l) {
 
 // R3.46, R3.47, R6.68.29: a hybrid's recurrent state, by the plan's own rule
 // (model_gpu_recurrent_cost). *kind is the MODEL_GPU_REC_* a device charges
-// (lfm2's short convolution runs on the CPU only: none); the count is of the
+// (the CUDA planner excludes LFM2's short convolution); the count is of the
 // trunk's layers that hold that state, as the loader types them
 // (layer_is_recurrent), or every trunk layer under the 1.15.0 layout, as
 // model_rec_count counts them.
@@ -2473,7 +2512,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                    uint64_t headroom, int max_layers, bool host_experts) {
     if (f->n_layer <= 0) return false;
     model_t pm;
-    if (!fit_plan_ex(g, &pm, f->mtp, NULL, f->mtp_external)) return false;
+    if (!fit_plan_ex(g, &pm, f->mtp, NULL, f->mtp_external, false)) return false;
     int rec;
     uint64_t rec_n = fit_rec_layers(g, f->n_layer, &rec);
     fit_geom geo;
@@ -2795,7 +2834,8 @@ model_fit_decision model_fit_decide(const model_fit *f, bool device) {
         if (device ? f->gpu_layers[k] < 0 : k != FIT_KV_F16 && !kv[k]) continue;
         if (device && f->mtp && f->gpu_layers[k] > 0 && f->gpu_layers[k] < f->n_layer) continue;
         uint64_t need = device ? f->host_need[k] :
-            f->hot + (kv[k] + f->qsa_index_bytes + f->qwen4_metal_workspace) * slots + f->cpu_mv_bytes;
+            f->hot + (kv[k] + f->qsa_index_bytes + f->qwen4_metal_workspace + f->metal_mtp_workspace) * slots +
+            f->cpu_mv_bytes;
         if (need <= d.budget_bytes) {
             d.code = k == FIT_KV_F16 ? FIT_FITS : FIT_FITS_WITH_KV;
             d.kv_format = k;
@@ -2839,13 +2879,9 @@ int model_fit_full_offload(const model_fit *f) {
 }
 
 uint64_t model_hot_set_bytes(const model_t *m) {
-    if (m->n_expert <= 0 || m->n_expert_used <= 0 ||
-        m->n_expert_used >= m->n_expert) return 0;      // dense, or not sparse
-    uint64_t routed = model_routed_expert_bytes(m);
-    uint64_t mapped = gguf_mapped_size(&m->gf);
-    if (!routed || routed > mapped) return 0;   // nothing to discount
-    uint64_t hot = routed * (uint64_t)m->n_expert_used / (uint64_t)m->n_expert;
-    return mapped - routed + hot;
+    const uint64_t cold = model_cold_expert_bytes(m);
+    const uint64_t mapped = gguf_mapped_size(&m->gf);
+    return cold && cold < mapped ? mapped - cold : 0;
 }
 
 // Which residency warning to print, split out from the printing so both
@@ -3266,6 +3302,17 @@ bool model_file_identity(const char *path, const char *registry,
     return false;
 }
 
+// deepseek2's MLA form a load asks for: why it needs the naive form (an adapter, at the load or after it, or
+// training), or NULL for the absorbed default. One answer for the bind phase and the weights key.
+static const char *mla_naive_reason(const model_params *p) {
+    return p->train ? "training" : p->lora_path ? "an adapter (--lora)"
+         : p->lora_requests ? "adapters after the load (--adapter, --info adapter)" : NULL;
+}
+static bool mla_absorb_wanted(const model_params *p) {
+    const char *naive = getenv("RUNNER_MLA_NAIVE");
+    return !(naive && *naive && strcmp(naive, "0") != 0) && !mla_naive_reason(p);
+}
+
 // Caller holds g_weights_mu.
 static model_weights *mw_find(const char *path, const model_params *p,
                               uint64_t size, uint64_t ino,
@@ -3276,6 +3323,8 @@ static model_weights *mw_find(const char *path, const model_params *p,
             w->fmtime != mtime || w->fctime != ctime) continue;
         if (w->want_kv_q8 != p->kv_q8 || w->want_kv_fp4 != p->kv_fp4 ||
             w->want_kv_split != p->kv_split || w->gpu_mode != p->gpu_mode) continue;
+        // the MLA form is the bind phase's (the cache layout and the absorbed kv_b table follow from it)
+        if (w->proto.deepseek2 && w->proto.mla_absorb != mla_absorb_wanted(p)) continue;
         return w;
     }
     return NULL;
@@ -4258,6 +4307,7 @@ bool model_load(model_t *m, const char *path, const model_params *p) {
     f16_init();
     if (!path || !p) return false;
     m->kv_tap = p->kv_tap;   // R6.161.1 test seam, NULL unless a harness set it
+    m->mla_naive_why = mla_naive_reason(p);
     if (!model_load_inner(m, path, p) ||
         (p->lora_path && !model_lora_load(m, p->lora_path, p->lora_scale))) {
         model_free(m);
@@ -4771,6 +4821,12 @@ static bool bind_hparams(model_t *m, gguf_file *g, const char *arch, bool hybrid
     m->norm_layernorm = m->ad->id == ARCH_STABLELM;
     if (m->norm_layernorm)
         m->rms_eps = gguf_get_f32(g, AK("attention.layer_norm_epsilon"), 1e-5f);
+    // `stablelm.use_parallel_residual` is read by no path: the blocks run sequentially, attention then the FFN on
+    // the post-attention residual normed by ffn_norm. The StableLM 2 1.6B export declares it true only because the
+    // converter writes true for a config without the key: the publisher's config.json has none, and the
+    // transformers release it names (4.39.3) has no parallel form at all (StableLmDecoderLayer: x += attn(ln1(x)),
+    // then x += mlp(post_attention_layernorm(x))). A genuinely parallel file carries no ffn_norm and is refused at
+    // load (ffn_norm is required below).
     m->rope_base   = gguf_get_f32(g, AK("rope.freq_base"), 10000.0f);
     // llama-arch GGUFs have Q/K permuted at conversion for adjacent-pair rope;
     // qwen2 (and other HF-layout archs) need NeoX-style half-split rotation
@@ -4916,10 +4972,10 @@ static bool bind_meta_olmo2(model_t *m, gguf_file *g, const char *arch) {
 // AFMoE: its dense lead, attention gate, sliding pattern and expert gating.
 static bool bind_meta_afmoe(model_t *m, gguf_file *g, const char *arch) {
     char key[128];
-    // afmoe (Arcee Trinity, AfmoeForCausalLM). Transcribed from llama.cpp
-    // src/models/afmoe.cpp (PR #16477) + the Trinity GGUF headers:
-    //   * muP embedding scale sqrt(n_embd), hardcoded exactly as llama.cpp
-    //     does for this arch;
+    // Arcee Trinity. See modeling_afmoe.py and config.json in
+    // arcee-ai/Trinity-Nano-Preview at e2ef4a3b and tests/test_afmoe_autograd.py.
+    //   * muP embedding scale sqrt(n_embd) when mup_enabled; the GGUF
+    //     omits that flag and Trinity enables it;
     //   * Qwen-G1 output-gated attention: a separate blk.N.attn_gate
     //     projection of the normed block input, sigmoid, elementwise on
     //     the concatenated heads before attn_output (the qwen35 gate math
@@ -4998,10 +5054,14 @@ static bool bind_meta_deepseek2(model_t *m, gguf_file *g, const char *arch) {
     // layer, [k_pe | normed latent], read by every head (MQA); Q per head is
     // [q_pe | k_b^T q_nope], so q.k is the publisher's q_pe.k_pe +
     // q_nope.k_nope re-associated, and V is the same row (only its latent
-    // slice reaches the output, through kv_b's v-rows). The naive form stays
-    // behind RUNNER_MLA_NAIVE=1, the oracle the identity gate compares with.
+    // slice reaches the output, through kv_b's v-rows). Adapters and training use the naive form.
+    // RUNNER_MLA_NAIVE=1 also selects it for plain inference in the identity gate.
     const char *naive = getenv("RUNNER_MLA_NAIVE");
-    m->mla_absorb = !(naive && *naive && strcmp(naive, "0") != 0);
+    m->mla_absorb = !(naive && *naive && strcmp(naive, "0") != 0) && !m->mla_naive_why;
+    // an adapter or training needs attn_kv_b unfolded: the absorbed form folds it into the query and the output
+    if (m->mla_naive_why && !m->plan_only)
+        fprintf(stderr, "deepseek2: the naive MLA form, for %s (an adapter on attn_kv_b needs it unfolded); "
+                "plain inference loads the absorbed form\n", m->mla_naive_why);
     m->mla_qk = m->head_dim;
     m->attn_scale = model_scale_inv_sqrt(m->mla_qk);   // rope_setup adds YaRN's mscale^2
     if (m->mla_absorb) {
@@ -7763,6 +7823,20 @@ static bool bind_qwen4_expert_geometry(model_t *m, gguf_file *g) {
 static bool bind_tensors(model_t *m, gguf_file *g, const model_params *p) {
     const char *arch = gguf_get_str(g, "general.architecture", "?");
     if (!bind_qwen4_expert_geometry(m, g) || !bind_global_tensors(m, g)) return false;
+    // Meta's Muse-Glimmer-1.5 GGUF declares {arch}.vocab_size (202048, its embedding's rows); Unsloth's omits it. The
+    // embedding table defines n_vocab, so a declaration it contradicts (or one that is not a usable count) is a file
+    // wrong about itself: refused, rather than one of the two picked.
+    if (m->ad->id == ARCH_MUSE_GLIMMER) {
+        char key[128];
+        if (gguf_get(g, AK("vocab_size"))) {
+            uint32_t declared = gguf_get_u32(g, AK("vocab_size"), 0);
+            if (declared != (uint32_t)m->n_vocab) {
+                bind_err(m, "error: %s declares %u tokens but token_embd.weight has %d rows\n",
+                         AK("vocab_size"), declared, m->n_vocab);
+                return false;
+            }
+        }
+    }
 
     // one spare slot: block n_layer is the NextN/MTP head when consumed
     m->layers = calloc(m->n_layer + 1, sizeof(layer_t));
@@ -8334,7 +8408,7 @@ static const char *model_gpu_decline_why(const model_t *m, char *buf, size_t n) 
     if (m->n_removed > 0 && !gpu_removed_sublayers_ok())
         return "this backend does not omit removed sublayers (--remove-sublayer) yet";
     const char *why = model_gpu_cpu_only_why(m->arch, m->norm_groups);
-    if (!why) why = model_gpu_weights_why(m->arch, &m->gf, buf, n);
+    if (!why) why = model_gpu_weights_why(m->arch, &m->gf, buf, n, m->gpu_layers_override, m->n_layer);
     if (!why) why = model_gpu_odd_head_why(m, buf, n);
     return why;
 }
@@ -9029,6 +9103,10 @@ static bool runtime_threads_rope(model_t *m, gguf_file *g, const char *arch,
     return true;
 }
 
+#ifdef RUNNER_GPU_METAL
+static int q4co_mode(void);
+#endif
+
 // A GPU backend for this instance, where it serves the model correctly: the
 // VRAM claim, the device upload with --cpu-moe auto's retries, and the note
 // when the KV cache is what pushed layers off the device.
@@ -9036,7 +9114,9 @@ static bool runtime_gpu_admit(model_t *m, const model_params *p, size_t kv_claim
 #ifdef RUNNER_GPU_METAL
     // Keep ownership of QSA, KV, DeltaNet, and rollback with the host graph.
     if (!p->train && gpu_qwen4_metal_requested(m)) {
-        if (!gpu_qwen4_metal_bind(m)) {
+        const int mode = q4co_mode();
+        if (mode < 0) return false;
+        if (!gpu_qwen4_metal_bind(m, mode != 0)) {
             snprintf(m->route_fallback, sizeof m->route_fallback, "Qwen4 Metal projections could not start");
             fprintf(stderr, "gpu: %s; using CPU\n", m->route_fallback);
         }
@@ -9229,7 +9309,7 @@ static bool model_alloc_runtime(model_t *m, const model_params *p) {
         if (model_q_dim(m, l) > q_dim)   q_dim  = model_q_dim(m, l);
         if (model_kv_dim(m, l) > kv_dim) kv_dim = model_kv_dim(m, l);
     }
-    int xdim   = q_dim > m->n_embd ? q_dim : m->n_embd;
+    int xdim   = model_xdim(m, q_dim);
     m->xdim    = xdim;   // cached so the forward paths reuse it (RNC-3)
     int B      = m->n_batch;
     // both tables span the head's region too; kv_bytes is 0 when V is the K
@@ -9278,11 +9358,17 @@ static bool model_alloc_runtime(model_t *m, const model_params *p) {
     return true;
 }
 
+#ifdef RUNNER_GPU_METAL
+static void q4_lora_dev_free(model_t *m);
+static const char *q4_route_detail(const model_t *m);
+#endif
+
 // The per-instance half's release, model_alloc_runtime()'s pair: the buffers
 // its stages allocated and the ones the forward paths add lazily on first use
 // (all_logits, the MTP queue, the recurrent and PLE keep rows, the MoE probe).
 static void runtime_free(model_t *m) {
 #ifdef RUNNER_GPU_METAL
+    q4_lora_dev_free(m);   // the adapter's device copies, before the handle they were made on
     gpu_ink2_free(m->metal_products);
     m->metal_products = NULL;
 #endif
@@ -9715,6 +9801,23 @@ static const float *mv_xsums(const gguf_tensor *w, const float *x, int n_in,
 // chunks) see the same values.
 static _Thread_local model_t *t_mv_dev;
 static _Thread_local model_t *t_mv_metal;
+// The NextN/MTP head's share of the Qwen4 products route, counted at the work (mtp_run sets the scope): its products
+// on Metal and those the host computed (a declined product: a tensor outside every wrapped mapping, a host-resident
+// expert), and its block's attention on Metal or on the host. A head that fell to the host is never counted as the
+// device's: model_mtp_route_report says where the head ran from these, not from the route.
+static _Thread_local bool t_mtp_scope;
+static _Atomic unsigned long mtp_metal_proj, mtp_host_proj, mtp_metal_attn, mtp_host_attn;
+#ifdef RUNNER_GPU_METAL
+// Count host work for the whole Qwen4 route, including the draft head.
+// backend_detail is fixed at startup and cannot report a later fallback.
+static _Atomic unsigned long q4_host_proj, q4_host_attn;
+// the (row, head) DeltaNet gates the host computed for the route's device recurrence (qwen4_metal_heads)
+static _Atomic unsigned long q4_dn_gates;
+// the exact attention's host share (attn_rows): the (row, head) softmaxes the host ran, and those over a QSA
+// selection (qsa_softmax)
+static _Atomic unsigned long q4_attn_softmax, q4_attn_softmax_qsa;
+#endif
+static _Atomic unsigned long mtp_host_runs, mtp_host_failed;   // the host head's runs (mtp_run), and failed ones
 static model_t *mv_metal_scope(model_t *m) {
     model_t *previous = t_mv_metal;
     t_mv_metal = m && m->metal_products ? m : NULL;
@@ -9722,19 +9825,195 @@ static model_t *mv_metal_scope(model_t *m) {
 }
 static int mv_exact_cols(void) { return VEC_DOT_MULTI_MAX; }
 
+#ifdef RUNNER_GPU_METAL
+// RUNNER_QWEN4_METAL_CPU_ORDER=1: every product of the Qwen4 route in the order the CPU takes for the same call
+// (gpu_qwen4_metal_mm_ordered), still on the device. =check (TEST-ONLY) also computes each product the CPU's way and
+// compares the two bit for bit. The order is mv_rows' own choice, read from the same state at the same call:
+// native (vec_dot) when the call is not a prefill pass and is narrow (fewer than MV_SMALL_BATCH columns) or exact
+// (whose wide calls matvec_b cuts into narrow ones); the dequantize-then-f32 order otherwise. A call the CPU would
+// take with int8 activations (RUNNER_CPU_I8_PREFILL, RUNNER_CPU_I8K: opt-in) has no Metal twin: -1.
+static pthread_once_t q4co_once = PTHREAD_ONCE_INIT;
+static int q4co_setting;
+static unsigned long q4co_perturb;
+static void q4co_init(void) {
+    const char *e = getenv("RUNNER_QWEN4_METAL_CPU_ORDER");
+    if (!e || !*e || !strcmp(e, "0")) return;
+    if (!strcmp(e, "1")) { q4co_setting = 1; return; }
+    if (strcmp(e, "check")) {
+        fprintf(stderr, "error: RUNNER_QWEN4_METAL_CPU_ORDER expects 0, 1 or check\n");
+        q4co_setting = -1;
+        return;
+    }
+    q4co_setting = 2;
+    const char *pt = getenv("RUNNER_TEST_QWEN4_CPU_ORDER_PERTURB");
+    if (!pt || !*pt) return;
+    char *end;
+    errno = 0;
+    q4co_perturb = strtoul(pt, &end, 10);
+    if (*pt < '0' || *pt > '9' || *end || errno == ERANGE || !q4co_perturb) {
+        fprintf(stderr, "error: RUNNER_TEST_QWEN4_CPU_ORDER_PERTURB expects a positive product number\n");
+        q4co_setting = -1;
+    }
+}
+static int q4co_mode(void) {
+    pthread_once(&q4co_once, q4co_init);
+    return q4co_setting;
+}
+static int mv_cpu_order(const gguf_tensor *w, int n_in, int n_batch) {
+    if (mv_takes_i8(w, n_in, n_batch) ||
+        (n_batch == 1 && !t_mv_prefill && i8k_dot_enabled() && i8k_dot_ok(w->type, n_in)))
+        return -1;
+    return !t_mv_prefill && (n_batch < MV_SMALL_BATCH || t_mv_exact) ? 0 : 1;
+}
+// what ran in each order, per type: the products, how many were expert slices, and under =check how many were
+// compared, how many outputs differed from the CPU's and by how much at most; reported once, at exit. =1 reports what
+// ran and nothing about agreement (it compared nothing); =check adds the comparison's fields, a MISMATCH line for
+// each of the first products that differed, and a verdict line of its own.
+typedef struct { unsigned long products, experts, cols, checked, differing, mismatched; float max_abs; } q4co_stat;
+static q4co_stat q4co[2][T_Q2_0 + 1];
+static pthread_mutex_t q4co_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long q4co_seq;   // the products so far, for RUNNER_TEST_QWEN4_CPU_ORDER_PERTURB
+enum { Q4CO_MISMATCH_LINES = 8 };
+static void q4co_report(void) {
+    pthread_mutex_lock(&q4co_lock);
+    const bool check = q4co_mode() == 2;
+    unsigned long total = 0, checked = 0, differing = 0, mismatched = 0;
+    for (int o = 0; o < 2; o++)
+        for (int t = 0; t <= T_Q2_0; t++) {
+            const q4co_stat *s = &q4co[o][t];
+            if (!s->products) continue;
+            fprintf(stderr, "qwen4 cpu-order: type=%s order=%s products=%lu experts=%lu columns=%lu",
+                    ggml_type_name(t), o ? "batched" : "native", s->products, s->experts, s->cols);
+            if (check)
+                fprintf(stderr, " checked=%lu differing=%lu max_abs=%g", s->checked, s->differing, (double)s->max_abs);
+            fputc('\n', stderr);
+            total += s->products;
+            checked += s->checked;
+            differing += s->differing;
+            mismatched += s->mismatched;
+        }
+    if (!check) {
+        fprintf(stderr, "qwen4 cpu-order: total products=%lu\n", total);
+    } else {
+        fprintf(stderr, "qwen4 cpu-order: total products=%lu checked=%lu differing=%lu\n", total, checked, differing);
+        if (differing || checked != total)
+            fprintf(stderr, "qwen4 cpu-order check: FAILED: %lu values in %lu of %lu products differ from the CPU's, "
+                    "%lu products not compared\n", differing, mismatched, total, total - checked);
+        else
+            fprintf(stderr, "qwen4 cpu-order check: ok: every value of %lu products equals the CPU's\n", total);
+    }
+    pthread_mutex_unlock(&q4co_lock);
+}
+static void q4co_count(const gguf_tensor *w, int order, int n_batch, const float *y, int y_stride,
+                       const float *cpu, int n_out) {
+    static _Atomic bool registered;
+    if (!atomic_exchange(&registered, true)) atexit(q4co_report);
+    unsigned long diff = 0;
+    float worst = 0.0f, first_m = 0.0f, first_c = 0.0f;
+    int first_col = -1, first_row = -1;
+    for (int c = 0; cpu && c < n_batch; c++)
+        for (int o = 0; o < n_out; o++) {
+            const float a = y[(size_t)c * y_stride + o], b = cpu[(size_t)c * n_out + o];
+            if (memcmp(&a, &b, sizeof a)) {
+                if (!diff++) { first_col = c; first_row = o; first_m = a; first_c = b; }
+                const float d = fabsf(a - b);
+                if (!(d <= worst)) worst = d;   // a NaN difference counts as the worst
+            }
+        }
+    pthread_mutex_lock(&q4co_lock);
+    q4co_stat *s = &q4co[order][w->type];
+    s->products++;
+    s->cols += (unsigned long)n_batch;
+    if (t_mv_expert >= 0 || strstr(w->name, "_exps")) s->experts++;   // a batched slice, or a solo step's view
+    if (cpu) {
+        s->checked++;
+        s->differing += diff;
+        if (!(worst <= s->max_abs)) s->max_abs = worst;
+        if (diff) {
+            static unsigned long lines;
+            s->mismatched++;
+            if (!t_mv_failed) fprintf(stderr, "error: Qwen4 Metal CPU-order mismatch for %s\n", w->name);
+            t_mv_failed = true;
+            if (lines++ < Q4CO_MISMATCH_LINES)
+                fprintf(stderr, "qwen4 cpu-order check: MISMATCH %s (%s, %s order, %d columns): %lu values differ, "
+                        "first column %d row %d: Metal %.9g, CPU %.9g\n", w->name, ggml_type_name(w->type),
+                        order ? "batched" : "native", n_batch, diff, first_col, first_row, (double)first_m,
+                        (double)first_c);
+        }
+    }
+    pthread_mutex_unlock(&q4co_lock);
+}
+#endif
+
 static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
                      const float *x, int x_stride, int n_in, int n_out,
                      const float *bias, int n_batch) {
-    if (t_mv_dev && gpu_train_mm(t_mv_dev, w, x, x_stride, y, y_stride, n_in,
-                                 n_out, bias, n_batch))
-        return;
+    if (t_mv_dev) {
+#ifdef RUNNER_GPU_METAL
+        // Match mv_rows for the backward's PLE recompute. A taped forward
+        // always uses the exact per-column dot, including wide windows.
+        if (w == t_mv_dev->ple_model_proj && !t_mv_exact && n_batch >= MV_SMALL_BATCH) {
+            if (gpu_train_ple_mm(t_mv_dev, w, x, x_stride, y, y_stride, n_in, n_out, bias, n_batch)) return;
+        } else
+#endif
+        if (gpu_train_mm(t_mv_dev, w, x, x_stride, y, y_stride, n_in, n_out, bias, n_batch)) return;
+    }
 #ifdef RUNNER_GPU_METAL
     if (t_mv_metal) {
-        int result = gpu_qwen4_metal_mm(t_mv_metal, w, x, x_stride, y, y_stride,
-                                       n_in, n_out, bias, n_batch);
+        const int co = q4co_mode();
+        if (co < 0 || (co == 2 && t_mv_failed)) {
+            t_mv_failed = true;
+            mv_zero(y, y_stride, n_batch, 0, n_out);
+            return;
+        }
+        const int order = co ? mv_cpu_order(w, n_in, n_batch) : 0;
+        int result = !co ? gpu_qwen4_metal_mm(t_mv_metal, w, x, x_stride, y, y_stride, n_in, n_out, bias, n_batch)
+                   : order < 0 ? -3
+                   : gpu_qwen4_metal_mm_ordered(t_mv_metal, w, x, x_stride, y, y_stride, n_in, n_out, bias, n_batch,
+                                                order == 1);
+        if (co && result > 0) {
+            float *cpu = NULL;
+            if (co == 2) {   // TEST-ONLY: the CPU's own product of the same call, for the comparison
+                // TEST-ONLY RUNNER_TEST_QWEN4_CPU_ORDER_PERTURB=N: the Nth product's first value one step off, so a
+                // test can see a difference reported as one
+                if (q4co_perturb) {
+                    pthread_mutex_lock(&q4co_lock);
+                    const unsigned long seq = ++q4co_seq;
+                    pthread_mutex_unlock(&q4co_lock);
+                    if (q4co_perturb == seq) y[0] = nextafterf(y[0], FLT_MAX);
+                }
+                cpu = malloc(sizeof(float) * (size_t)n_out * (size_t)n_batch);
+                if (cpu) {
+                    model_t *metal = t_mv_metal;
+                    t_mv_metal = NULL;
+                    matvec_b(tp, cpu, n_out, w, x, x_stride, n_in, n_out, bias, n_batch);
+                    t_mv_metal = metal;
+                } else {
+                    fprintf(stderr, "error: RUNNER_QWEN4_METAL_CPU_ORDER=check: no memory for the CPU's product\n");
+                    t_mv_failed = true;
+                }
+            }
+            q4co_count(w, order, n_batch, y, y_stride, cpu, n_out);
+            free(cpu);
+        }
+        if (t_mtp_scope && result >= 0) {
+            if (result > 0) mtp_metal_proj++;
+            else mtp_host_proj++;   // declined: the host computes it below
+        }
+        if (result == 0) q4_host_proj++;
         if (result > 0) return;
         if (result < 0) {
-            if (!t_mv_failed) fprintf(stderr, "error: Qwen4 Metal projection of %s failed\n", w->name);
+            // RUNNER_QWEN4_METAL_CPU_ORDER computes nothing another way: a missing order fails the run, loudly
+            if (!t_mv_failed && result == -2)
+                fprintf(stderr, "error: Qwen4 Metal CPU-order product of %s: no %s kernel for %s\n", w->name,
+                        order == 1 ? "batched" : "native", ggml_type_name(w->type));
+            else if (!t_mv_failed && result == -4)
+                fprintf(stderr, "error: Qwen4 Metal CPU-order product of %s: a row of %d %s values is wider than the "
+                        "CPU-order kernels' row stride\n", w->name, n_in, ggml_type_name(w->type));
+            else if (!t_mv_failed && result == -3)
+                fprintf(stderr, "error: Qwen4 Metal CPU-order product of %s: the CPU takes int8 activations here "
+                        "(RUNNER_CPU_I8_PREFILL or RUNNER_CPU_I8K), which no Metal kernel reproduces\n", w->name);
+            else if (!t_mv_failed) fprintf(stderr, "error: Qwen4 Metal projection of %s failed\n", w->name);
             t_mv_failed = true;
             mv_zero(y, y_stride, n_batch, 0, n_out);
             return;
@@ -10586,7 +10865,7 @@ static void route_collect(const model_t *m, route_facts *r) {
         r->moe_hot = m->gpu && m->moe_hot_slot ? m->moe_hot_total : 0;
         r->detail = m->gpu ? gpu_route_detail(m) : "";
 #ifdef RUNNER_GPU_METAL
-        if (m->metal_products) r->detail = gpu_qwen4_metal_detail(m);
+        if (m->metal_products) r->detail = q4_route_detail(m);
 #endif
         // the activation the CPU's matvecs dot against: f32 (a device path
         // names its own in detail)
@@ -10767,9 +11046,24 @@ static int route_kernels(char *out, int cap) {
     unsigned long qwen_attn = gpu_metal_qwen4_attn_dispatches();
     if (qwen_attn && n < cap)
         n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_attention\":%lu", qwen_attn);
+    // the exact attention's device tiles and its host softmaxes, apart (RUNNER_QWEN4_METAL_CPU_ORDER)
+    unsigned long qwen_exact = gpu_metal_qwen4_attn_exact_tiles();
+    if ((qwen_exact || q4_attn_softmax) && n < cap)
+        n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_attention_exact\":%lu,\"host_qwen4_attn_softmax\":%lu,"
+                      "\"host_qwen4_attn_softmax_qsa\":%lu", qwen_exact, (unsigned long)q4_attn_softmax,
+                      (unsigned long)q4_attn_softmax_qsa);
     unsigned long qwen_dn = gpu_metal_qwen4_dn_dispatches();
     if (qwen_dn && n < cap)
-        n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_deltanet\":%lu", qwen_dn);
+        n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_deltanet\":%lu,\"host_qwen4_dn_gates\":%lu", qwen_dn,
+                      (unsigned long)q4_dn_gates);
+    // the products route's host share, zero included wherever the route ran
+    unsigned long q4_hp = q4_host_proj, q4_ha = q4_host_attn;
+    if ((projections || qwen_attn || q4_hp || q4_ha) && n < cap)
+        n += snprintf(out + n, (size_t)(cap - n), ",\"host_projections\":%lu,\"host_qwen4_attention\":%lu", q4_hp, q4_ha);
+    unsigned long mtp_mp = mtp_metal_proj, mtp_hp = mtp_host_proj, mtp_ma = mtp_metal_attn, mtp_ha = mtp_host_attn;
+    if ((mtp_mp || mtp_hp || mtp_ma || mtp_ha) && n < cap)
+        n += snprintf(out + n, (size_t)(cap - n), ",\"metal_mtp_projections\":%lu,\"host_mtp_projections\":%lu,"
+                      "\"metal_mtp_attention\":%lu,\"host_mtp_attention\":%lu", mtp_mp, mtp_hp, mtp_ma, mtp_ha);
 #endif
     if (n < cap) n += snprintf(out + n, (size_t)(cap - n), "}");
     return n;
@@ -12249,18 +12543,19 @@ static void mamba2_ssd_core_chunked(model_t *m, layer_t *ly, int layer, int n) {
     tpool_run(m->tp, ssm_gate_norm_worker, &nj, n);
 }
 
-#undef SSM_PRECISE_SCOPE
-#undef SSM_PRECISE_ATTR
 
 // Dispatcher: in_proj (batched), the mixer core (chunked prefill or serial),
 // then out_proj (batched). Decode (n==1) and XR_SSM_SERIAL take the serial core.
+static void lora_hook(model_t *m, int l, int slot, float *y, int ys,
+                      const float *xin, int xs, int nin, int nout, int nb);   // defined with the adapter table
 static void mamba2_ssd_step(model_t *m, layer_t *ly, int layer, int n, int xdim) {
     int nh = m->ssm.v_heads, inner = m->ssm.inner, ng = m->ssm.groups;
     int d_in_proj = 2 * inner + 2 * ng * m->ssm.state + nh;
 
-    // in_proj: normed input (m->xb) -> zxBCdt (m->ssm_qkv)
+    // in_proj: normed input (m->xb) -> zxBCdt (m->ssm_qkv), and its adapter
     matvec_b(m->tp, m->ssm_qkv, d_in_proj, ly->ssm_in,
              m->xb, xdim, m->n_embd, d_in_proj, NULL, n);
+    lora_hook(m, layer, LW_SSMI, m->ssm_qkv, d_in_proj, m->xb, xdim, m->n_embd, d_in_proj, n);
 
     // a keep-forward files every row's state, which only the serial core
     // holds between rows (the chunked core is bit-identical to it)
@@ -12271,9 +12566,10 @@ static void mamba2_ssd_step(model_t *m, layer_t *ly, int layer, int n, int xdim)
     else
         mamba2_ssd_core_serial(m, ly, layer, n, keep);
 
-    // out_proj: y (m->ssm_z, stride inner) -> m->xb (stride xdim)
+    // out_proj: y (m->ssm_z, stride inner) -> m->xb (stride xdim), and its adapter
     matvec_b(m->tp, m->xb, xdim, ly->ssm_out, m->ssm_z, inner,
              inner, m->n_embd, NULL, n);
+    lora_hook(m, layer, LW_SSMO, m->xb, xdim, m->ssm_z, inner, inner, m->n_embd, n);
 }
 
 // One LFM2 short-convolution layer (transformers Lfm2ShortConv): in_proj
@@ -12285,6 +12581,8 @@ static void mamba2_ssd_step(model_t *m, layer_t *ly, int layer, int n, int xdim)
 static void lfm2_shortconv(model_t *m, layer_t *ly, int layer, int n, int xdim) {
     const int E = m->n_embd, K = m->ssm.conv_kernel, histn = K - 1;
     matvec_b(m->tp, m->ssm_qkv, 3 * E, ly->ssm_in, m->xb, xdim, E, 3 * E, NULL, n);
+    // an adapter's shortconv.in_proj delta on [B | C | x] before the gates read any of it
+    lora_hook(m, layer, LW_SSMI, m->ssm_qkv, 3 * E, m->xb, xdim, E, 3 * E, n);
     float *ring = m->ssm_conv_state + model_rec_slot(m, layer) * histn * E;
     const float *w = ly->ssm_conv_w;          // [E][K]
     for (int b = 0; b < n; b++) {
@@ -12304,6 +12602,7 @@ static void lfm2_shortconv(model_t *m, layer_t *ly, int layer, int n, int xdim) 
         }
     }
     matvec_b(m->tp, m->xb, xdim, ly->ssm_out, m->ssm_z, E, E, E, NULL, n);
+    lora_hook(m, layer, LW_SSMO, m->xb, xdim, m->ssm_z, E, E, E, n);   // shortconv.out_proj's delta
 }
 
 // One CPU Gated DeltaNet layer for Qwen3.5. State is stored transposed
@@ -12433,18 +12732,95 @@ static bool q35_dev_heads(model_t *m, const layer_t *ly, int n, int xdim,
 }
 
 #ifdef RUNNER_GPU_METAL
+// In CPU order only: each (row, head)'s beta and decay on the host (dn_gates, as the CPU computes them, with
+// libm's expf and log1pf), the recurrence on the device in the CPU's own order (k_dn_recur_cpu), and the gated output
+// norm on the host (dn_gate_worker). The route reports the two halves apart: host_qwen4_dn_gates counts the (row,
+// head) gates the host computed (q4_dn_gates, beside the route's other counters), metal_qwen4_deltanet the device's
+// recurrence calls.
+// TEST-ONLY RUNNER_TEST_QWEN4_DN_CHECK=1: every call computed again by the CPU's heads (q35_heads_worker) from the
+// state it started from, and its final state and gated outputs compared value for value with the device's (whose
+// stay the run's); reported at exit, the state (the recurrence) and the outputs (with the gated norm) apart.
+static _Atomic unsigned long q4dn_calls, q4dn_rows, q4dn_state_diff, q4dn_out_diff;
+static void q4dn_report(void) {
+    fprintf(stderr, "qwen4 deltanet check: calls=%lu rows=%lu state_differing=%lu out_differing=%lu\n",
+            (unsigned long)q4dn_calls, (unsigned long)q4dn_rows, (unsigned long)q4dn_state_diff,
+            (unsigned long)q4dn_out_diff);
+}
 static bool qwen4_metal_heads(model_t *m, const layer_t *ly, int layer, int first, int n,
                              int xdim, const float *alpha) {
-    const float *y = gpu_qwen4_metal_dn(m, layer, first, n, alpha);
-    if (!y) {
-        fprintf(stderr, "error: Qwen4 Metal DeltaNet recurrence of layer %d failed\n", layer);
+    const int inner = m->ssm.inner, nh = m->ssm.v_heads, hv = inner / nh, sk = m->ssm.state, ng = m->ssm.groups;
+    const int keydim = sk * ng, convdim = 2 * keydim + inner;
+    const bool ordered = q4co_mode() > 0;
+    float *gates = NULL;
+    const size_t count = (size_t)n * nh;
+    if (ordered) {
+        gates = malloc(sizeof(float) * 2 * count);
+        if (!gates) {
+            fprintf(stderr, "error: Qwen4 Metal DeltaNet gates of layer %d: out of memory\n", layer);
+            t_mv_failed = true;
+            return false;
+        }
+        for (int b = 0; b < n; b++)
+            dn_gates(ly, m->q_gate + (size_t)(first + b) * nh, alpha + (size_t)(first + b) * nh, nh,
+                     gates + (size_t)b * nh, gates + count + (size_t)b * nh);
+        q4_dn_gates += (unsigned long)count;
+    }
+    const float *beta = ordered ? gates : m->q_gate + (size_t)first * nh;
+    const float *decay = ordered ? gates + count : alpha + (size_t)first * nh;
+    const float rcp = ordered ? 1.0f / sqrtf((float)sk) : 0.0f;
+    float *states = m->ssm_state_mem + model_rec_slot(m, layer) * nh * hv * hv;
+    const size_t ns = (size_t)nh * hv * hv;
+    static _Atomic int check = -1;
+    if (check < 0) { const char *e = getenv("RUNNER_TEST_QWEN4_DN_CHECK"); check = e && !strcmp(e, "1"); }
+    float *pre = check ? malloc(sizeof(float) * ns) : NULL;
+    if (check && !pre) {
+        fprintf(stderr, "error: Qwen4 DeltaNet check could not copy the initial state\n");
+        free(gates);
         t_mv_failed = true;
         return false;
     }
-    const int inner = m->ssm.inner, nh = m->ssm.v_heads;
+    if (pre) memcpy(pre, states, sizeof(float) * ns);
+    const float *y = gpu_qwen4_metal_dn(m, layer, first, n, beta, decay, rcp);
+    free(gates);
+    if (!y) {
+        fprintf(stderr, "error: Qwen4 Metal DeltaNet recurrence of layer %d failed\n", layer);
+        t_mv_failed = true;
+        free(pre);
+        return false;
+    }
     dn_gate_job job = { m, ly, y, m->ssm_z + (size_t)first * inner,
-                        m->xb2 + (size_t)first * xdim, n, inner / nh, inner, inner, xdim };
+                        m->xb2 + (size_t)first * xdim, n, hv, inner, inner, xdim };
     tpool_run(m->tp, dn_gate_worker, &job, nh);
+    if (pre) {
+        float *cpu = malloc(sizeof(float) * (size_t)n * inner);
+        if (cpu) {
+            for (int b = first; b < first + n; b++) {
+                const float *cv = m->ssm_aux + (size_t)b * convdim;
+                q35_head_job hj = { m, ly, cv, cv + 2 * keydim, cpu + (size_t)(b - first) * inner, pre, alpha, b,
+                                    sk, ng, nh, hv, keydim, inner };
+                tpool_run(m->tp, q35_heads_worker, &hj, nh);
+            }
+            unsigned long sd = 0, od = 0;
+            for (size_t i = 0; i < ns; i++) sd += memcmp(&pre[i], &states[i], sizeof(float)) != 0;
+            for (int b = 0; b < n; b++)
+                for (int i = 0; i < inner; i++)
+                    od += memcmp(&cpu[(size_t)b * inner + i], &m->xb2[(size_t)(first + b) * xdim + i],
+                                 sizeof(float)) != 0;
+            static _Atomic bool registered;
+            if (!atomic_exchange(&registered, true)) atexit(q4dn_report);
+            q4dn_calls++;
+            q4dn_rows += (unsigned long)n;
+            q4dn_state_diff += sd;
+            q4dn_out_diff += od;
+        } else {
+            fprintf(stderr, "error: Qwen4 DeltaNet check could not allocate reference outputs\n");
+            free(pre);
+            t_mv_failed = true;
+            return false;
+        }
+        free(cpu);
+        free(pre);
+    }
     return true;
 }
 #endif
@@ -13233,6 +13609,10 @@ static gguf_tensor gemma_gate_up_weight(const layer_t *ly, int e, int n_embd,
     size_t rs = ggml_row_size(base->type, n_embd);
     gguf_tensor v = *base;
     v.data = (uint8_t *)base->data + (size_t)e * (2 * (size_t)n_ff_exp) * rs;
+    // clamp to expert e's [2 n_ff_exp] rows, as moe_expert_weight does: a consumer that sizes or copies the view
+    // by nbytes (the training products' device placement and budget, a copy fallback) must see the slice, not
+    // the whole bank from e onwards
+    v.nbytes = (size_t)2 * (size_t)n_ff_exp * rs;
     return v;
 }
 
@@ -13297,8 +13677,12 @@ static void gemma_moe_ffn(model_t *m, const layer_t *ly, int n, int xdim) {
         rmsnorm(xn, attn, ly->ffn_norm_w, n_embd, m->rms_eps);
         matvec_b(m->tp, m->hb,  dff, ly->w_gate, xn, n_embd, n_embd, dff, NULL, 1);
         matvec_b(m->tp, m->hb2, dff, ly->w_up,   xn, n_embd, n_embd, dff, NULL, 1);
+        // the dense branch's adapters (the routed experts carry none)
+        lora_hook(m, layer_idx, LW_GATE, m->hb, dff, xn, n_embd, n_embd, dff, 1);
+        lora_hook(m, layer_idx, LW_UP, m->hb2, dff, xn, n_embd, n_embd, dff, 1);
         for (int j = 0; j < dff; j++) m->hb[j] = gated_act(ACT_GELU, m->hb[j], m->hb2[j]);
         matvec_b(m->tp, mlp, n_embd, ly->w_down, m->hb, dff, dff, n_embd, NULL, 1);
+        lora_hook(m, layer_idx, LW_DOWN, mlp, n_embd, m->hb, dff, dff, n_embd, 1);
         rmsnorm(mlp, mlp, ly->ffn_post_norm1_w, n_embd, m->rms_eps);
         // --- routed experts: pre-norm the branch input (still needed as the
         //     expert FFN's own input — the router below uses a SEPARATE
@@ -13633,21 +14017,27 @@ void model_recurrent_mark_drop(model_t *m) {
 // projections as y += scale * B(Ax) right after each base matvec — the base
 // weights and their kernels are untouched, which is what keeps every existing
 // identity gate meaningful for adapted runs too.
-#define LORA_R_MAX 512
-struct lora_w {
-    float *a, *b;   // a: [r][n_in] row-major, b: [n_out][r] row-major
-    float *ga, *gb; // D3 gradient accumulators, same shapes (NULL until used)
-    float *ma, *va, *mb, *vb;  // D4 AdamW first/second moments (lazy)
-    int    r;       // 0 = no adapter on this slot
-    float  scale;   // (alpha / r) * user scale, folded at load
-    float  scale_saved;  // model_lora_bypass parks `scale` here
-};
-
 static const char *const lora_slot_name[LW_SLOTS] = {
     "attn_q", "attn_k", "attn_v", "attn_output",
     "ffn_gate", "ffn_up", "ffn_down",
     "attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha", "ssm_out",
+    "attn_kv_a_mqa", "attn_kv_b",
+    "ssm_in",
 };
+
+// A slot's name as an adapter file spells it on layer l: lfm2's convolution blocks call their ssm_in and ssm_out
+// shortconv.in_proj and shortconv.out_proj (lora_parse_tensor reads those names and only those there), so the
+// writer, the pair check and the moments' errors say what the file says
+static const char *lora_slot_label(const model_t *m, int l, int s) {
+    // nemochonk's MoE blocks: their up/down slots are the shared expert's, ffn_up_shexp and ffn_down_shexp
+    if (m->nemochonk && (s == LW_UP || s == LW_DOWN) && model_nemochonk_block_moe(m, l))
+        return s == LW_UP ? "ffn_up_shexp" : "ffn_down_shexp";
+    if (m->lfm2 && l >= 0 && l < m->n_layer && m->layers[l].recurrent) {
+        if (s == LW_SSMI) return "shortconv.in_proj";
+        if (s == LW_SSMO) return "shortconv.out_proj";
+    }
+    return lora_slot_name[s];
+}
 
 
 // Every buffer an adapter table can hold, then the table ([n_layer][LW_SLOTS];
@@ -13672,8 +14062,15 @@ static void lora_tab_free(struct lora_w *tab, int n_layer) {
 
 static int lora_n_layer(const model_t *m);
 
+#ifdef RUNNER_GPU_METAL
+static void q4_lora_dev_drop(model_t *m);
+#endif
+
 void model_lora_free(model_t *m) {
     if (m->gpu) gpu_lora_unbind(m);
+#ifdef RUNNER_GPU_METAL
+    q4_lora_dev_drop(m);   // the released adapter's device copies go with it
+#endif
     if (m->lora_borrowed) {
         // a per-request adapter (R8.6) belongs to the server's adapter set
         m->lora = NULL;
@@ -13784,11 +14181,130 @@ static void lora_apply_tp(tpool *tp, const struct lora_w *lw, float *y, int ys,
     tpool_run(tp, la_rows, &j, nb);
 }
 
+#ifdef RUNNER_GPU_METAL
+// ---- Qwen4's adapter deltas on Metal's products route. Each adapted projection's delta runs on the device beside
+// its base product (gpu_qwen4_metal_lora: k_ink2_lora_a / k_ink2_lora_b, lora_apply's chains output for output, so
+// the bytes are the host's). The A and B it reads are this instance's own copies, one pair per (layer, slot) made on
+// its first use, all of one adapter identity (id: the lora_id they were made under; a new identity, the adapter's
+// release or the instance's free drops them all), never the shared handle's table. A pair that could not be made
+// leaves its projection to the host for that identity (fail). The deltas each side added, the pairs alive and their
+// bytes go to the route record. TEST-ONLY RUNNER_TEST_QWEN4_HOST_DELTA=1: every delta on the host beside the same
+// device products (the control the device's are compared with).
+struct q4_lora_pair {
+    gpu_ink2_lora_pair *p;
+    int r, n_in, n_out;
+    bool tried;
+};
+static bool q4_host_delta(void) {
+    const char *e = getenv("RUNNER_TEST_QWEN4_HOST_DELTA");
+    return e && !strcmp(e, "1");
+}
+static void q4_lora_dev_drop(model_t *m) {
+    struct q4_lora_dev *d = &m->metal_lora;
+    for (int i = 0; i < d->n; i++)
+        if (d->pair[i].p) gpu_ink2_lora_pair_free(d->pair[i].p);
+    free(d->pair);
+    d->pair = NULL;
+    d->n = d->n_pairs = 0;
+    d->bytes = 0;
+    d->id = 0;
+    d->attempted = false;
+}
+static void q4_lora_dev_free(model_t *m) {
+    const bool live = m->metal_products && getenv("RUNNER_TEST_QWEN4_LORA_LIVE");  // TEST-ONLY cleanup trace
+    const struct q4_lora_dev *d = &m->metal_lora;
+    if (live && (d->n_dev || d->n_host))
+        fprintf(stderr, "qwen4: this instance's adapter deltas: dev:%ld,host:%ld,fail:%ld\n",
+                d->n_dev, d->n_host, d->n_fail);
+    q4_lora_dev_drop(m);
+    if (live)
+        fprintf(stderr, "qwen4: adapter device pairs alive after this instance's free: %ld\n",
+                gpu_ink2_lora_pairs_live());
+}
+// the answer --info adapter gives before any device load (it loads with the GPU off): the products route requested
+// for this file, and not the control
+bool model_qwen4_lora_device(const model_t *m) {
+    return m && gpu_qwen4_metal_requested(m) && !q4_host_delta();
+}
+static const char *q4_route_detail(const model_t *m) {
+    const char *base = gpu_qwen4_metal_detail(m);
+    const struct q4_lora_dev *d = &m->metal_lora;
+    if (!m->lora) return base;
+    static _Thread_local char buf[256];
+    snprintf(buf, sizeof buf, "%s lora=dev:%ld,host:%ld,pairs:%d,bytes:%zu,fail:%ld", base, d->n_dev,
+             d->n_host, d->n_pairs, d->bytes, d->n_fail);
+    return buf;
+}
+// 0: the device added the delta; 1: the host adds it (counted on the route, the TEST-ONLY control or a pair that
+// could not be made); -1: the device failed, nothing written, the forward fails as for a product (t_mv_failed)
+static int q4_lora_dev_delta(model_t *m, int l, int slot, const struct lora_w *lw, float *y, int ys,
+                             const float *x, int xs, int n_in, int n_out, int nb) {
+    if (t_mv_metal != m) return 1;           // outside the products route's forward: the host's, uncounted
+    struct q4_lora_dev *d = &m->metal_lora;
+    if (q4_host_delta()) {
+        d->n_host++;
+        return 1;
+    }
+    if (t_mv_failed) return -1;
+    if (d->id != m->lora_id) {
+        q4_lora_dev_drop(m);
+        d->id = m->lora_id;
+    }
+    if (!d->attempted) {
+        d->attempted = true;
+        const int n = lora_n_layer(m) * LW_SLOTS;
+        // TEST-ONLY: fail the whole table before attempting individual pairs.
+        if (!getenv("RUNNER_TEST_QWEN4_LORA_TABLE_FAIL")) d->pair = calloc((size_t)n, sizeof *d->pair);
+        if (d->pair) d->n = n;
+        else d->n_fail++;
+    }
+    const int i = l * LW_SLOTS + slot;
+    if (i < 0 || i >= d->n) {
+        d->n_host++;
+        return 1;
+    }
+    struct q4_lora_pair *e = &d->pair[i];
+    if (!e->tried) {
+        const size_t na = sizeof(float) * (size_t)lw->r * n_in, nbt = sizeof(float) * (size_t)n_out * lw->r;
+        *e = (struct q4_lora_pair){ gpu_ink2_lora_pair_new(m->metal_products, lw->a, na, lw->b, nbt),
+                                    lw->r, n_in, n_out, true };
+        if (e->p) {
+            d->n_pairs++;
+            d->bytes += gpu_ink2_lora_pair_bytes(e->p);
+        } else {
+            d->n_fail++;
+        }
+    }
+    if (!e->p || e->r != lw->r || e->n_in != n_in || e->n_out != n_out) {
+        d->n_host++;
+        return 1;
+    }
+    if (!gpu_qwen4_metal_lora(m, e->p, lw->r, lw->scale, n_out, n_in, nb, x, xs, y, ys)) {
+        if (!t_mv_failed) fprintf(stderr, "error: Qwen4 Metal adapter delta (layer %d) failed\n", l);
+        t_mv_failed = true;
+        return -1;
+    }
+    d->n_dev++;
+    return 0;
+}
+#else
+bool model_qwen4_lora_device(const model_t *m) { (void)m; return false; }
+#endif
+
+// One adapted site's delta: on Metal's Qwen4 products route the device's (q4_lora_dev_delta), else the host's
+static void lora_site(model_t *m, int l, int slot, float *y, int ys, const float *xin, int xs, int nin, int nout,
+                      int nb) {
+    const struct lora_w *lw = &m->lora[(size_t)l * LW_SLOTS + slot];
+#ifdef RUNNER_GPU_METAL
+    if (lw->r && m->metal_products && q4_lora_dev_delta(m, l, slot, lw, y, ys, xin, xs, nin, nout, nb) <= 0) return;
+#endif
+    lora_apply_tp(m->tp, lw, y, ys, xin, xs, nin, nout, nb);
+}
+
 // hook macro: cheap NULL check first, layer/slot lookup second
 #define LORA_HOOK(slot, y, ys, xin, xs, nin, nout, nb) \
     do { if (m->lora && l < m->n_layer) \
-             lora_apply_tp(m->tp, &m->lora[(size_t)l * LW_SLOTS + (slot)], \
-                           (y), (ys), (xin), (xs), (nin), (nout), (nb)); \
+             lora_site(m, l, (slot), (y), (ys), (xin), (xs), (nin), (nout), (nb)); \
     } while (0)
 
 static void lora_hook(model_t *m, int l, int slot, float *y, int ys,
@@ -13797,11 +14313,20 @@ static void lora_hook(model_t *m, int l, int slot, float *y, int ys,
 }
 
 static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
+    if (m->nemochonk) return model_nemochonk_slot_base(m, l, s);   // its own engine's blocks (no layer table)
     const layer_t *ly = &m->layers[l];
     // the DeltaNet slots exist only on a qwen35 recurrent layer: afmoe and
     // Qwen-G1 carry an attn_gate of their own (an attention output gate)
     // that no hook covers, so the name must not resolve there
     const bool dn = m->qwen35 && ly->recurrent;
+    // a Mamba-2 block (granitehybrid, nemotron_h): its in_proj (ssm_in) and out_proj (ssm_out), under their names
+    const bool m2 = (m->granite_hybrid || m->nemotron_h) && ly->recurrent;
+    // an lfm2 short-convolution layer: shortconv.in_proj and shortconv.out_proj (the slots ssm_in and ssm_out, under
+    // the file's own names: lora_parse_tensor)
+    const bool sc = m->lfm2 && ly->recurrent;
+    // deepseek2's attention is MLA's own projections, under their own names: attn_q only where the file has it
+    // (a q-lora file's ly->wq is attn_q_b, which has no slot), never attn_k or attn_v
+    if (m->deepseek2 && (s == LW_K || s == LW_V || (s == LW_Q && m->mla_q_lora > 0))) return NULL;
     switch (s) {
         case LW_Q:     return ly->wq;
         case LW_K:     return ly->wk;
@@ -13814,13 +14339,16 @@ static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
         case LW_ZGATE: return dn ? ly->wq_gate : NULL;
         case LW_BETA:  return dn ? ly->ssm_beta : NULL;
         case LW_ALPHA: return dn ? ly->ssm_alpha : NULL;
-        case LW_SSMO:  return dn ? ly->ssm_out : NULL;
+        case LW_SSMO:  return dn || m2 || sc ? ly->ssm_out : NULL;
+        case LW_KVA:   return m->deepseek2 ? ly->wkv_a : NULL;
+        case LW_KVB:   return m->deepseek2 ? ly->wkv_b : NULL;
+        case LW_SSMI:  return m2 || sc ? ly->ssm_in : NULL;
     }
     return NULL;
 }
 
 static int lora_n_layer(const model_t *m) {
-    return m->ink2 ? model_inkling2_n_block(m) : m->n_layer;
+    return m->ink2 ? model_inkling2_n_block(m) : m->nemochonk ? model_nemochonk_n_block(m) : m->n_layer;
 }
 
 static bool lora_slot_dims(const model_t *m, int l, int s, int64_t *n_in,
@@ -13848,6 +14376,18 @@ static bool lora_slot_dims(const model_t *m, int l, int s, int64_t *n_in,
     return true;
 }
 
+// A separate engine's hook (nemochonk): the adapter's delta on projection (layer, slot) over nb rows, y[nb][ys] +=
+// scale * B (A x) with x[nb][xs], in lora_apply_tp's arithmetic (the dense families' own); nothing when no adapter
+// sits on the slot
+bool model_lora_apply_slot(model_t *m, int layer, int slot, float *y, int ys, const float *x, int xs, int n_in,
+                           int n_out, int nb) {
+    if (!m->lora || layer < 0 || layer >= lora_n_layer(m) || slot < 0 || slot >= LW_SLOTS) return false;
+    const struct lora_w *lw = &m->lora[(size_t)layer * LW_SLOTS + slot];
+    if (!lw->r) return false;
+    lora_apply_tp(m->tp, lw, y, ys, x, xs, n_in, n_out, nb);
+    return true;
+}
+
 bool model_lora_slot(const model_t *m, int layer, int slot,
                      const float **a, const float **b, int *r, float *scale,
                      int *n_in, int *n_out) {
@@ -13869,46 +14409,55 @@ bool model_lora_slot(const model_t *m, int layer, int slot,
 }
 
 // Whether an adapter can be SERVED on this model at all, as a property of the
-// model and its configuration, before any adapter file is opened. v1 scope,
-// refused by property rather than allowed by accident: the hooks live on the
-// dense-transformer projection sites. `why` receives the sentence the load
-// would print. Shared by the loader and by --adapt-info, so the two cannot
-// disagree.
+// model and its configuration, before any adapter file is opened.
+// The loader and --adapt-info share this check. lora_slot_base then
+// checks each requested projection against its particular layer.
 bool model_lora_serve_supported(const model_t *m, char *why, size_t cap) {
     if (m->ink2) return true;
-    // qwen35 (and clef on its backbone) carries hooks on the DeltaNet
-    // projections as well as on its attention and FFN; the Mamba-2 hybrids
-    // do not yet
-    if (m->granite_hybrid || m->nemotron_h) {
-        snprintf(why, cap, "--lora does not cover Mamba-2 hybrid "
-                 "architectures yet (%s)", m->arch);
+    // Only the Metal device route has hooks for NemoChonk adapters.
+    if (m->nemochonk && model_nemochonk_cuda(m) && !model_nemochonk_device_lora(m)) {
+        snprintf(why, cap, "--lora on nemochonk is served on the CPU route; this load runs on the device, which "
+                 "applies no adapter yet (load with --gpu off)");
         return false;
     }
-    if (m->lfm2) {
-        snprintf(why, cap, "--lora does not cover the short-convolution "
-                 "hybrid yet (%s)", m->arch);
+#ifdef RUNNER_GPU_CUDA
+    // the CUDA Mamba-2 kernels carry no adapter sites: never bind one there silently
+    if ((m->granite_hybrid || m->nemotron_h) && m->gpu) {
+        snprintf(why, cap, "--lora on the Mamba-2 hybrids is served on the CPU and on Metal; on this CUDA build "
+                 "run it with --gpu off");
         return false;
     }
-    if (m->deepseek2) {
-        // the hook sites are attn_q/k/v; multi-head latent attention has
-        // attn_kv_a_mqa and attn_kv_b instead
-        snprintf(why, cap, "--lora does not cover multi-head latent "
-                 "attention yet (%s)", m->arch);
+#endif
+    // lfm2 and lfm2moe: the convolution blocks' shortconv.in_proj and shortconv.out_proj (lfm2_shortconv's hooks, Metal's
+    // metal_enc_lfm2), the attention blocks' q/k/v/output and every dense FFN; CUDA runs the family on the CPU
+#ifdef RUNNER_GPU_CUDA
+    // the CUDA MLA kernels carry no adapter sites: never bind one there silently
+    if (m->deepseek2 && m->gpu) {
+        snprintf(why, cap, "--lora on deepseek2 is served on the CPU and on Metal; on this CUDA build run it "
+                 "with --gpu off");
         return false;
     }
-    if (m->n_removed > 0) {
-        // The hook sites assume every dense projection exists in every
-        // block; an adapter targeting a removed projection would bind to
-        // nothing. Refused until the hooks learn the per-block absence.
-        snprintf(why, cap, "--lora does not cover a model with removed "
-                 "sublayers yet (%d removed by --remove-sublayer)", m->n_removed);
+#endif
+    if (m->deepseek2 && m->mla_absorb) {
+        // the absorbed form folds attn_kv_b into the query and the output, so no adapter can sit on it; a load
+        // that serves or trains an adapter takes the naive form (model_t.mla_naive_why), and only a model
+        // already bound to the absorbed cache lands here
+        snprintf(why, cap, "--lora on deepseek2 needs the naive multi-head latent attention form, chosen when "
+                 "the model loads; this one was loaded for plain inference (absorbed). Load it with the "
+                 "adapter: --lora PATH, or --serve with --adapter NAME=PATH");
         return false;
     }
-    if (m->moe_gemma) {
-        snprintf(why, cap, "--lora does not cover the gemma-4 dual-branch "
-                 "FFN yet");
+    // A removed sublayer's projections are absent from its block: lora_slot_base finds no base there, so the
+    // loader refuses an adapter naming one, and the block's skipped mixer or FFN reaches no hook. The gemma-4
+    // dual-branch FFN takes adapters on its dense branch (gemma_moe_ffn); the routed experts carry none.
+#ifdef RUNNER_GPU_CUDA
+    // the CUDA paths carry no hook on the dual-branch dense MLP: never bind one there silently
+    if (m->moe_gemma && m->gpu) {
+        snprintf(why, cap, "--lora on the gemma-4 dual-branch FFN is served on the CPU and on Metal; on this CUDA "
+                 "build run it with --gpu off");
         return false;
     }
+#endif
     return true;
 }
 
@@ -13948,16 +14497,33 @@ static bool lora_parse_tensor(model_t *m, struct lora_w *tab, gguf_tensor *t,
     char pname[64];
     char side = 0;
     int end = 0;
-    if (sscanf(t->name, "blk.%d.%63[a-z_].weight.lora_%c%n", &l, pname,
-               &side, &end) != 3 || end <= 0 || t->name[end] != '\0' ||
-        (side != 'a' && side != 'b') || l < 0 || l >= nl) {
+    // lfm2 names its convolution projections as its file does (blk.N.shortconv.in_proj / out_proj): those, and not
+    // the Mamba-2 names, are its ssm_in and ssm_out slots
+    int s = -1;
+    bool shortconv = false;
+    if (m->lfm2 && sscanf(t->name, "blk.%d.shortconv.%63[a-z_].weight.lora_%c%n", &l, pname, &side, &end) == 3 &&
+        end > 0 && t->name[end] == '\0' && (side == 'a' || side == 'b') && l >= 0 && l < nl) {
+        shortconv = true;
+        s = !strcmp(pname, "in_proj") ? LW_SSMI : !strcmp(pname, "out_proj") ? LW_SSMO : -1;
+    } else if (sscanf(t->name, "blk.%d.%63[a-z_].weight.lora_%c%n", &l, pname,
+                      &side, &end) != 3 || end <= 0 || t->name[end] != '\0' ||
+               (side != 'a' && side != 'b') || l < 0 || l >= nl) {
         fprintf(stderr, "error: adapter tensor '%s' does not name a "
                 "hooked projection\n", t->name);
         return false;
     }
-    int s = -1;
-    for (int k = 0; k < LW_SLOTS; k++)
-        if (strcmp(pname, lora_slot_name[k]) == 0) { s = k; break; }
+    if (!shortconv)
+        for (int k = 0; k < LW_SLOTS; k++)
+            if (strcmp(pname, lora_slot_name[k]) == 0) { s = k; break; }
+    // nemochonk: a MoE block's up/down slots carry the shared expert's names and only those; a dense block's, the
+    // plain names (lora_slot_label)
+    if (!shortconv && m->nemochonk) {
+        const bool moe = model_nemochonk_block_moe(m, l);
+        if (!strcmp(pname, "ffn_up_shexp")) s = moe ? LW_UP : -1;
+        else if (!strcmp(pname, "ffn_down_shexp")) s = moe ? LW_DOWN : -1;
+        else if ((s == LW_UP || s == LW_DOWN) && moe) s = -1;
+    }
+    if (!shortconv && m->lfm2 && (s == LW_SSMI || s == LW_SSMO)) s = -1;   // no alias of shortconv.* on lfm2
     int64_t s_nin = 0, s_nout = 0;
     char s_name[sizeof(((gguf_tensor *)0)->name)] = "";
     bool has_base = s >= 0 && lora_slot_dims(m, l, s, &s_nin, &s_nout, s_name, sizeof s_name);
@@ -14038,7 +14604,7 @@ static int lora_parse_pairs(const model_t *m, struct lora_w *tab, float alpha,
             if (!lw->a || !lw->b) {
                 fprintf(stderr, "error: adapter has only half of the "
                         "lora_a/lora_b pair for blk.%d.%s\n", l,
-                        lora_slot_name[s]);
+                        lora_slot_label(m, l, s));
                 return -1;
             }
             lw->scale = alpha / (float)lw->r * user_scale;
@@ -14160,12 +14726,14 @@ void model_lora_set_free(lora_set *ls) {
 uint64_t model_lora_set_id(const lora_set *ls) { return ls ? ls->id : 0; }
 
 bool model_lora_use(model_t *m, const lora_set *ls) {
-    // the device path binds an adapter by uploading it; swapping per request
-    // is the host hooks' job only (a GPU model is refused where the server
-    // loads its adapters, and here again)
+    // The full device graph binds one uploaded adapter. The hybrid Qwen4 graph can swap.
     if (m->gpu) return false;
     if (m->lora && !m->lora_borrowed) return false;   // --lora owns the slot
     if (ls && ls->n_layer != lora_n_layer(m)) return false;
+#ifdef RUNNER_GPU_METAL
+    // A switch to the bare model has no adapter hook to invalidate old pairs.
+    if (m->metal_lora.attempted && (!ls || ls->id != m->metal_lora.id)) q4_lora_dev_drop(m);
+#endif
     m->lora = ls ? ls->tab : NULL;
     m->lora_borrowed = ls != NULL;
     m->lora_id = ls ? ls->id : 0;
@@ -14335,8 +14903,12 @@ static bool matvec_t(model_t *m, const gguf_tensor *w, const float *dy,
                      float *dx, int n_in, int n_out, int nb) {
     bool dx_zero = t_mvt_dx_zero;
     t_mvt_dx_zero = false;
-    // the CUDA assist reads raw rows; a scaled tensor stays on the host path
-    if (m->train_gpu && w->scale == 1.0f &&
+    bool device_scale = w->scale == 1.0f;
+#ifdef RUNNER_GPU_METAL
+    // k_tmvt_nvfp4 applies the companion to each decoded element. CUDA reads raw rows.
+    device_scale |= w->type == T_NVFP4;
+#endif
+    if (m->train_gpu && device_scale &&
         (dx_zero ? gpu_train_mvt0(m, w, dy, dx, n_in, n_out, nb)
                  : gpu_train_mvt(m, w, dy, dx, n_in, n_out, nb)))
         return true;
@@ -14376,6 +14948,46 @@ static void rmsnorm_bw(const float *x, const float *w, const float *dy,
     float c = r * r * r / (float)n * dot;
     for (int i = 0; i < n; i++)
         dx[i] += r * (w ? w[i] : 1.0f) * dy[i] - c * x[i];
+}
+
+// The adjoint of xnorm at a hidden-vector norm (k2-horizon's groups: each slice's own RMS against its slice of the
+// weight, as xnorm normalised it), else rmsnorm_bw. The grouped form out of line: the stages that call this are
+// inlined into their callers (NUM_STAGE), and a loop of its own there could change how the rest compiles.
+static __attribute__((noinline)) void xnorm_bw_groups(const model_t *m, const float *x, const float *w,
+                                                       const float *dy, float *dx, int n, float eps) {
+    const int gs = n / m->norm_groups;
+    for (int k = 0; k < m->norm_groups; k++)
+        rmsnorm_bw(x + (size_t)k * gs, w ? w + (size_t)k * gs : NULL, dy + (size_t)k * gs, dx + (size_t)k * gs, gs,
+                   eps);
+}
+// stablelm's LayerNorm, y_i = (x_i - mu) * r * w_i + b_i with r = 1/sqrt(var + eps) (the population variance,
+// layernorm()'s statistics in double): with xh_i = (x_i - mu) * r and g_i = w_i * dy_i,
+// dx_i += r * (g_i - mean(g) - xh_i * mean(g * xh)); the bias, a constant shift, has no adjoint into x
+static __attribute__((noinline)) void layernorm_bw(const float *x, const float *w, const float *dy, float *dx,
+                                                    int n, float eps) {
+    double sum = 0;
+    for (int i = 0; i < n; i++) sum += x[i];
+    const float mean = (float)(sum / n);
+    double var = 0;
+    for (int i = 0; i < n; i++) { double d = x[i] - mean; var += d * d; }
+    const float r = 1.0f / sqrtf((float)(var / n) + eps);
+    double sg = 0, sgx = 0;
+    for (int i = 0; i < n; i++) {
+        const float g = (w ? w[i] : 1.0f) * dy[i];
+        sg += g;
+        sgx += (double)g * ((x[i] - mean) * r);
+    }
+    const float mg = (float)(sg / n), mgx = (float)(sgx / n);
+    for (int i = 0; i < n; i++) {
+        const float g = (w ? w[i] : 1.0f) * dy[i];
+        dx[i] += r * (g - mg - (x[i] - mean) * r * mgx);
+    }
+}
+static inline void xnorm_bw(const model_t *m, const float *x, const float *w, const float *dy, float *dx, int n,
+                            float eps) {
+    if (m->norm_layernorm) layernorm_bw(x, w, dy, dx, n, eps);
+    else if (m->norm_groups > 1 && n == m->n_embd) xnorm_bw_groups(m, x, w, dy, dx, n, eps);
+    else rmsnorm_bw(x, w, dy, dx, n, eps);
 }
 
 // RUNNER_TRAIN_PROF's finer buckets, inside lbw_prof's phases: the DeltaNet
@@ -14619,6 +15231,18 @@ static bool lora_site_bw(model_t *m, int l, int slot, const gguf_tensor *w,
     return true;
 }
 
+// A separate engine's backward (nemochonk): one projection site's adjoint over nb rows, lora_site_bw itself (the
+// frozen base's transposed product into dxin, then, with an adapter on (l, slot), dA/dB accumulated and the adapter's
+// share of dxin); and a frozen projection's transposed product alone. Both add into dxin.
+bool model_lora_site_backward(model_t *m, int l, int slot, const gguf_tensor *w, const float *xin, const float *dy,
+                              float *dxin, int n_in, int n_out, int nb) {
+    return lora_site_bw(m, l, slot, w, xin, dy, dxin, n_in, n_out, nb);
+}
+
+bool model_matvec_t_add(model_t *m, const gguf_tensor *w, const float *dy, float *dx, int n_in, int n_out, int nb) {
+    return matvec_t(m, w, dy, dx, n_in, n_out, nb);
+}
+
 // R8.24.1 B6, for the kernel gate: one site's adapter through the host's own
 // code on caller arrays, serially (the pool's chains do not depend on it):
 // lora_apply (y += s B (A x)), then lora_site_bw's adapter half, the four lsb
@@ -14738,6 +15362,25 @@ static float act_d(int act, float g) {
     return silu_d(g);
 }
 
+// gpt-oss's clamped GLU (gated_act's ACT_SWIGLU_OAI: x = min(g, L), y = clamp(u, -L, L), h = x sigma(a x) (y + 1)),
+// its adjoint as the publisher's torch takes it: torch.clamp passes the gradient where min <= v <= max, inclusive, so
+// d g passes for g <= L and d u for -L <= u <= L, and both are 0 beyond. d g = dh (y + 1) (sigma + a x sigma (1 - sigma)),
+// d u = dh x sigma(a x), the sigmoid as gated_act's (0 below x = -50, where gated_act's guard makes h 0)
+static inline void oai_glu_bw(float g, float u, float dh, float *dg, float *du) {
+    const float alpha = 1.702f, limit = 7.0f;
+    const float x = g < limit ? g : limit;
+    const float y = u < -limit ? -limit : (u > limit ? limit : u);
+    if (x < -50.0f) {
+        *dg = *du = 0.0f;
+        return;
+    }
+    const float den = 1.0f + expf(alpha * -x);
+    const float sg = 1.0f / den, gl = x / den;
+    *dg = g <= limit ? dh * (y + 1.0f) * (sg + alpha * x * sg * (1.0f - sg)) : 0.0f;
+    *du = (u >= -limit && u <= limit) ? dh * gl : 0.0f;
+}
+void model_ffn_oai_bw(float g, float u, float dh, float *dg, float *du) { oai_glu_bw(g, u, dh, dg, du); }
+
 // Test hooks: the forward's own gated activation and the backward's
 // derivative, so the finite-difference gate can check act_d against central
 // differences of gated_act directly. The fixture-level gate alone could not
@@ -14838,7 +15481,12 @@ static void lffn_pool(model_t *m, int kind, int T, int nff, const float *g,
 }
 
 static const char *qwen4_lora_refusal(const model_t *m) {
+#ifdef RUNNER_GPU_METAL
+    // Metal runs the training products separately from the inference backend.
+    if (model_uses_gpu(m)) return "Qwen4 LoRA training requires a CPU-only model load (use --gpu off with --train-gpu)";
+#else
     if (model_uses_gpu(m) || m->train_gpu || m->train_dev) return "Qwen4 LoRA training is CPU-only (use --gpu off)";
+#endif
     if (m->mtp_ready) return "Qwen4 LoRA training does not use MTP (omit --mtp and --mtp-file)";
     if (m->kv_q8 || m->kv_split || m->kv_fp4) return "Qwen4 LoRA training requires f16 or f32 KV";
     if (m->hc_count != 4 || m->n_removed || m->ffn_act != ACT_SILU ||
@@ -14856,6 +15504,22 @@ static const char *qwen4_lora_refusal(const model_t *m) {
 }
 
 static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
+    // Check this engine before inspecting generic router or layer metadata: its own backward
+    // (model_nemochonk_lora_backward) runs on the CPU route, over the hooked trunk projections
+    if (m->nemochonk) {
+        if (model_nemochonk_cuda(m)) {
+            if (why) snprintf(why, cap, "LoRA training on nemochonk runs on the CPU route; this load runs on the "
+                              "device (load with --gpu off)");
+            return false;
+        }
+#ifndef RUNNER_GPU_METAL
+        if (m->train_gpu) {
+            if (why) snprintf(why, cap, "nemochonk requires Metal for --train-gpu");
+            return false;
+        }
+#endif
+        return true;
+    }
     if (m->hyper_conn) {
         const char *r = qwen4_lora_refusal(m);
         if (r && why) snprintf(why, cap, "%s", r);
@@ -14870,40 +15534,43 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     }
     const char *r = NULL;
     if (m->gpu) r = "GPU-resident model (run --gpu off)";
-    else if (m->n_removed > 0) r = "removed sublayers (--remove-sublayer artifact)";
-    // R8.16 (2026-10-23): the Gated DeltaNet layer (qwen35 and clef) trains:
-    // the backward runs through the recurrence (lbw_deltanet_bw). The
-    // Mamba-2 hybrids do not yet.
-    else if (m->granite_hybrid || m->nemotron_h)
-        r = "recurrent architecture (Mamba-2)";
-    else if (m->lfm2) r = "recurrent architecture (short convolution)";
-    else if (m->deepseek2) r = "multi-head latent attention (deepseek2)";
-    else if (m->qwen35 && m->n_expert > 0) r = "MoE on a Gated DeltaNet model";
+    // removed sublayers (--remove-sublayer) train: the backward omits a removed branch as the forward does,
+    // and the adapter has no slot on an absent projection; not on a hyper-connected residual
+    else if (m->n_removed > 0 && m->hyper_conn) r = "removed sublayers on a hyper-connected residual";
+    // Granite H and Gated DeltaNet have separate recurrent backward paths. Nemotron-H's single-sublayer blocks
+    // train (a Mamba-2 block's backward is lora_layer_bw_mamba2's, an attention or MLP block's the removed
+    // sublayer's, its squared-ReLU MLP lbw_relu2_*'s); nemotron_h_moe's MoE blocks take the shared MoE backward
+    // through the frozen sigmoid router and the frozen gate-less experts (routed and shared, lbw_moe_row_bw and
+    // lbw_shexp_bw), the latent pair and each layer's own expert width included
+    // lfm2's short-convolution blocks train (lora_layer_bw_lfm2: shortconv.in_proj, the convolution, the C gate,
+    // shortconv.out_proj); its attention blocks, dense FFNs and lfm2moe's sigmoid router with its selection bias are
+    // the shared backward's
+    // deepseek2 trains in the naive MLA form (a training load takes it: mla_naive_reason), Q through attn_q;
+    // the q-lora pair (attn_q_a -> norm -> attn_q_b) is not in the backward
+    else if (m->deepseek2 && m->mla_absorb) r = "multi-head latent attention in the absorbed form";
+    else if (m->deepseek2 && m->mla_q_lora > 0)
+        r = "multi-head latent attention with a q-lora pair (attn_q_a/attn_q_b)";
     // R17.3 (2026-10-08): an adapter on the ATTENTION of a sparse-MoE model
     // trains, with the backward running through the frozen router and
     // experts (Qwen3-MoE / Mixtral routing: softmax router, top-k, optional
     // renormalization and weight scale). The shapes the backward does not
     // cover yet are refused by name.
-    else if (m->moe_gemma) r = "MoE FFN (gemma-4 dual-branch)";
+    // gemma-4's dual-branch FFN trains: adapters on its dense branch, its experts and router frozen
+    // (lbw_gemma_recompute, lbw_gemma_bw)
+    // the sigmoid router (flint) is in the backward too, with or without renormalisation
     else if (m->n_expert > 0 && m->expert_gating != EXPERT_GATE_SOFTMAX &&
-             m->expert_gating != EXPERT_GATE_SOFTMAX_WEIGHT)
-        r = "MoE router gating other than softmax";
+             m->expert_gating != EXPERT_GATE_SOFTMAX_WEIGHT && m->expert_gating != EXPERT_GATE_SIGMOID)
+        r = "MoE router gating other than softmax or sigmoid";
     else if (m->n_expert > 0 && m->n_expert_groups > 1) r = "group-limited MoE routing";
-    else if (m->n_expert > 0 && m->ffn_relu2) r = "gate-less MoE experts";
     else if (m->kv_q8) r = "q8 KV cache (use --kv f16)";
     // the backward reads K and V rows as f16 (or f32 under --train-kv-f32):
     // k8v4 and fp4 caches reached it and their blocks were read as f16, a
     // non-finite gradient at step 1 (Qwen3-0.6B, main 5dba42b)
     else if (m->kv_split) r = "k8v4 KV cache (use --kv f16)";
     else if (m->kv_fp4) r = "fp4 KV cache (use --kv f16)";
-    // R8.27: Apertus's ungated xIELU FFN is in the backward; gpt-oss's
-    // clamped OAI SwiGLU is not
-    else if (m->ffn_act == ACT_SWIGLU_OAI)
-        r = "FFN activation not in the backward (gpt-oss)";
-    else if (m->attn_gate_heads)
-        r = "per-head attention output gate (spark2_5) not in the backward";
-    else if (m->norm_groups > 1)
-        r = "grouped RMSNorm (k2-horizon) not in the backward";
+    // R8.27: Apertus's ungated xIELU FFN is in the backward; gpt-oss's clamped GLU is too, in the routed experts
+    // (oai_glu_bw), and a dense FFN carrying it is refused per layer below
+    // k2-horizon's grouped RMSNorm is in the backward (xnorm_bw at the hidden-vector norms: attention, FFN, final)
     // R8.9.4 (2026-09-08): head transforms (logit scale, softcap, suppress),
     // muP scalars and the embedding norm, the attention output gate, the
     // sandwich norms, the per-layer output scale and sliding-window
@@ -14924,30 +15591,46 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     // R8.16 (2026-10-23): partial-dimension rope trains (rope_unapply
     // rotates the same rope_dim dims the forward does; gated on llama and
     // neox fixtures rotating half of each head). That refusal had been what
-    // kept stablelm out, and the backward has the RMSNorm adjoint only, so
-    // LayerNorm is refused by name now.
-    else if (m->norm_layernorm) r = "LayerNorm (stablelm)";
+    // kept stablelm out; its LayerNorm (and the norms' biases) is in the
+    // backward now (layernorm_bw at the attention, FFN and final norms).
     for (int l = 0; !r && l < m->n_layer; l++) {
         const layer_t *ly = &m->layers[l];
         bool owner = model_kv_owner(m, l) == l;
         // a DeltaNet layer has no attention: its mixer is lbw_deltanet_bw's,
-        // and only the FFN checks below apply to it
-        bool attn = !ly->recurrent;
+        // and only the FFN checks below apply to it; a removed attention or a removed FFN (--remove-sublayer)
+        // is omitted by the backward as by the forward, so its checks do not apply
+        bool attn = !ly->recurrent && !ly->skip_mixer, ffn = !ly->skip_ffn;
         if (attn && model_kv_is_ring(m, l)) r = "recycled KV rows (RUNNER_KV_RING)";
-        else if (attn && owner && !ly->wv && !m->v_rmsnorm) r = "absent V projection";
-        else if (attn && owner && !ly->wk) r = "absent K projection";
-        else if (ly->n_expert > 0 &&
-                 (ly->exp_probs_b || ly->ffn_gate_inp_b || ly->ffn_gate_exps_b ||
-                  ly->ffn_up_exps_b || ly->ffn_down_exps_b))
-            r = "MoE router or expert biases";
-        else if (ly->n_expert > 0 && ly->post_ffn_norm_w) r = "MoE with a post-FFN norm";
-        else if (ly->n_expert > 0 && ly->ple_gate) r = "MoE with per-layer embeddings";
-        else if (ly->n_expert > 0 && (ly->w_gate_shexp || ly->w_up_shexp || ly->w_down_shexp))
-            r = "MoE shared experts";
-        // R8.27: gate-less is in the backward for xIELU (Apertus) only
-        else if (ly->n_expert == 0 && (!ly->w_up || (!ly->w_gate && m->ffn_act != ACT_XIELU)))
+        // deepseek2's K and V come out of attn_kv_a_mqa and attn_kv_b (lbw_mla_*), which every MLA layer has
+        else if (attn && owner && m->deepseek2 && (!ly->wkv_a || !ly->wkv_b || !ly->wq))
+            r = "multi-head latent attention without attn_q, attn_kv_a_mqa or attn_kv_b";
+        else if (attn && owner && !m->deepseek2 && !ly->wv && !m->v_rmsnorm) r = "absent V projection";
+        else if (attn && owner && !m->deepseek2 && !ly->wk) r = "absent K projection";
+        // a selection bias (exp_probs_b) picks the experts and weighs none, so the backward, which takes the
+        // forward's own selection, needs nothing of it; gpt-oss's router bias (on the logits), gate and up biases
+        // (before the activation) and down bias (in each expert's output, which its routing weight scales) are in
+        // the plain routed path's recompute and adjoint, and still out on the dual-branch, latent and
+        // hyper-connected ones
+        else if (ffn && ly->n_expert > 0 && (ly->moe_gemma || ly->ffn_latent_down || m->hyper_conn) &&
+                 (ly->ffn_gate_inp_b || ly->ffn_gate_exps_b || ly->ffn_up_exps_b || ly->ffn_down_exps_b))
+            r = "MoE router or expert biases on this routed layout";
+        else if (ffn && ly->n_expert <= 0 && m->ffn_act == ACT_SWIGLU_OAI)
+            r = "dense FFN with gpt-oss's clamped GLU";
+        // Trinity's post-norm recomputation needs full-width experts with both gate and up activations.
+        else if (ffn && ly->n_expert > 0 && !ly->moe_gemma && ly->post_ffn_norm_w &&
+                 (m->ad->id != ARCH_AFMOE || ly->ffn_latent_down || m->ffn_relu2))
+            r = "MoE with a post-FFN norm outside Trinity";
+        else if (ffn && ly->n_expert > 0 && ly->ple_gate) r = "MoE with per-layer embeddings";
+        // a gated SiLU shared expert, with or without its scalar sigmoid gate, and the gate-less squared-ReLU one
+        // (nemotron_h_moe) are in the backward (lbw_shexp_bw); a gate-less shared expert of any other activation is not
+        else if (ffn && ly->n_expert > 0 && (ly->w_up_shexp || ly->w_down_shexp) &&
+                 !(ly->w_up_shexp && ly->w_down_shexp && (ly->w_gate_shexp || m->ffn_relu2)))
+            r = "MoE shared expert without a gate projection";
+        // R8.27: gate-less is in the backward for xIELU (Apertus) and the squared ReLU (Nemotron-H)
+        else if (ffn && ly->n_expert == 0 &&
+                 (!ly->w_up || (!ly->w_gate && m->ffn_act != ACT_XIELU && !m->ffn_relu2)))
             r = "ungated FFN";
-        else if (attn && ly->attn_sinks) r = "attention sinks";
+        // attention sinks (flint) are in the backward: one more logit in each softmax's denominator
     }
     if (r && why) snprintf(why, cap, "%s", r);
     return r == NULL;
@@ -15150,6 +15833,7 @@ typedef struct {
     int swa;               // window rows on a sliding layer, else 0
     bool f32;              // R8.25.2 --train-kv-f32: f32 rows, not f16
     train_qsa qsa;
+    const float *sinks;    // per-head sink logits joining each softmax's denominator (flint), or NULL
 } attn_bw_job;
 
 // one cached K or V element in the backward: f16, or f32 under --train-kv-f32
@@ -15201,7 +15885,10 @@ static void attn_bw_p1(void *ctx, int i0, int i1) {
                 sc += qh[i] * kvbw_at(jb, kh, i);
             p[s] = sc * jb->scale;
         }
+        // the forward's own softmax (attn_softmax): a sink is one more logit in the denominator, with no value
+        // row, so with p normalised over it the score adjoint below is unchanged
         if (keep) qsa_softmax(p, t0, t, keep, jb->qsa.ratio, full, true);
+        else if (jb->sinks) softmax_sink(p + t0, t - t0 + 1, jb->sinks[h]);
         else softmax(p + t0, t - t0 + 1);
         float sum_pd = 0.0f;
         for (int s = t0; s <= t; s++) {
@@ -15393,6 +16080,13 @@ typedef struct {
     bool q35;
     float *dqg;
     bool ffn_pinned;   // R8.24.1: g, u, dhact, dgu are the context's blocks
+    // deepseek2's naive multi-head latent attention: kv_a's output and the normed latent the projections'
+    // backward reads, the packed per-head values attn_output takes, and the gradients of each (one allocation)
+    bool mla;
+    float *mla_buf, *mkva, *mdkva, *mlat, *mdlat, *maop, *mdaop, *mdq, *mdkvo;
+    // gemma-4's dual-branch FFN (gemma_moe_ffn): the dense branch's pre-norm output, the routed branch's input and
+    // per-expert outputs and pre-norm sum, the router's norm weights, and the gradients of each (one allocation)
+    float *gbuf, *gmlpraw, *gdmlp, *gxe, *gdxe, *gdrin, *gmoeraw, *gde, *gc, *gtmp;
 } lbw_state;
 
 // The sweep's shapes and buffers, and the layer output scale applied to dx;
@@ -15407,17 +16101,22 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     // a DeltaNet layer owns no KV heads (R3.44) and its backward reads none
     // of the K/V buffers below; it keeps the attention shape it had, so the
     // GQA ratio stays defined and no buffer is a zero-size allocation
-    if (ly->recurrent && kv_dim == 0) kv_dim = m->n_head_kv * hd;
+    // A removed attention (--remove-sublayer) owns no KV rows either, and its backward reads none of them
+    if ((ly->recurrent || ly->skip_mixer) && kv_dim == 0) kv_dim = m->n_head_kv * hd;
     int n_kv = kv_dim / hd, kv_mul = n_head / n_kv;
     int nff = ly->n_ff;
+    // a removed FFN (--remove-sublayer) keeps no FFN planes either: one element, not a zero-size allocation
+    if (ly->skip_ffn && nff < 1) nff = 1;
     // R17.3: a sparse-MoE layer (attention-only adapter) recomputes its
     // routing and the selected experts instead of a dense FFN, and its
     // backward runs through the frozen experts and router; the dense FFN
     // buffers below stay one element wide for it.
     bool moe = ly->n_expert > 0;
     int ne_x = moe ? ly->n_expert : 0, used = moe ? m->n_expert_used : 0;
-    int nfe = moe ? m->n_ff_exp : 0;
-    if (moe) nff = 1;
+    int nfe = moe ? moe_expert_ff(m, ly) : 0;
+    // gemma-4's dual-branch FFN keeps its dense branch beside the experts: the dense planes are full width
+    const bool gem = moe && ly->moe_gemma;
+    if (moe && !gem) nff = 1;
     float scale = model_attn_scale(m, l);
     const uint8_t *kc_l = (const uint8_t *)m->kcache + model_k_byte_off(m, l);
     const uint8_t *vc_l = (const uint8_t *)m->vcache + model_v_byte_off(m, l);
@@ -15435,7 +16134,10 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     int owner_l = model_kv_owner(m, l);
     bool owns = owner_l == l;
     bool vnorm = owns && m->v_rmsnorm;
-    bool vfromk = owns && !ly->wv;           // V is the raw K projection
+    // deepseek2 (naive MLA: a training load takes that form) has no K or V projection: its K and V come out of
+    // attn_kv_a_mqa and attn_kv_b, which lbw_mla_* recompute and take back
+    bool mla = m->deepseek2;
+    bool vfromk = owns && !ly->wv && !mla;   // V is the raw K projection
     bool need_kpre = owns && (ly->knorm_w || vfromk);
     bool ple = ly->ple_gate && ly->ple_proj && m->bw_ple;
     int P = m->n_embd_ple;
@@ -15507,17 +16209,30 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     int   *msel  = moe ? malloc(sizeof(int) * (size_t)T * used) : NULL;
     float *mselw = moe ? malloc(sizeof(float) * (size_t)T * used) : NULL;
     float *mprob = moe ? malloc(sizeof(float) * (size_t)T * ne_x) : NULL;
-    float *mg    = moe ? malloc(sizeof(float) * (size_t)T * used * nfe) : NULL;
+    // Squared-ReLU experts have no gate. Avoid a second T x used x nfe plane.
+    const bool expert_gate = moe && !m->ffn_relu2;
+    float *mg    = expert_gate ? malloc(sizeof(float) * (size_t)T * used * nfe) : NULL;
     float *mu    = moe ? malloc(sizeof(float) * (size_t)T * used * nfe) : NULL;
     float *mh    = moe ? malloc(sizeof(float) * (size_t)nfe) : NULL;
     float *mdh   = moe ? malloc(sizeof(float) * (size_t)nfe) : NULL;
-    float *mdg   = moe ? malloc(sizeof(float) * (size_t)nfe) : NULL;
+    float *mdg   = expert_gate ? malloc(sizeof(float) * (size_t)nfe) : NULL;
     float *mdu   = moe ? malloc(sizeof(float) * (size_t)nfe) : NULL;
-    float *md    = moe ? malloc(sizeof(float) * (size_t)E) : NULL;
+    // One down row and, for LatentMoE, the two latent adjoints reused across rows.
+    size_t md_width = (size_t)E + (ly->ffn_latent_down ? 2u * (size_t)m->moe_latent : 0);
+    float *md    = moe ? malloc(sizeof(float) * md_width) : NULL;
     float *mdr   = moe ? malloc(sizeof(float) * (size_t)ne_x) : NULL;
     float *dqg   = q35 ? malloc(sizeof(float) * (size_t)T * 2 * q_dim) : NULL;
     float *dbr   = malloc(szE);   // a branch output's gradient, per window
     float *dyb   = malloc(sizeof(float) * (size_t)E);  // one scaled row
+    const int mr = mla ? m->mla_kv_lora : 0, mrd = mla ? m->rope_dim : 0, mvd = mla ? m->mla_v_dim : 0;
+    const size_t mkw = (size_t)(mr + mrd), mhv = (size_t)n_head * mvd, mkvb = (size_t)n_head * (hd - mrd + mvd);
+    float *mla_buf = mla ? calloc((size_t)T * (2 * mkw + 2 * (size_t)mr + 2 * mhv + (size_t)q_dim + mkvb),
+                                  sizeof(float)) : NULL;
+    // gemma: [T][E] x 6 (mlpraw, dmlp, xe, dxe, drin, moeraw), [T][used][E] expert outputs, E router weights, and
+    // one row's scratch (2 nfe + 2 E + 2 ne)
+    const size_t gcells = gem ? (size_t)T * E * 6 + (size_t)T * used * E + (size_t)E +
+                                (size_t)2 * nfe + (size_t)2 * E + (size_t)2 * ne_x : 0;
+    float *gbuf = gem ? calloc(gcells, sizeof(float)) : NULL;
     size_t hc_cells = (size_t)T * (width + E + 2 * m->hc_count) + width;
     float *hc_mid = wide ? calloc(hc_cells, sizeof(float)) : NULL;
     bool ok = xn1 && xa && xn2 && q && ao && g && u && dxn1 && dxa && dq &&
@@ -15529,8 +16244,10 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
               (!vnorm || (vpre && dvn)) &&
               (!ple || (xpost && ptt && pga && puu && pdu && pdg && pdx)) &&
               (!wide || hc_mid) &&
-              (!moe || (used <= MOE_USED_MAX && msel && mselw && mprob && mg && mu && mh &&
-                        mdh && mdg && mdu && md && mdr));
+              (!moe || (used <= MOE_USED_MAX && msel && mselw && mprob && mu && mh && mdh &&
+                        (!expert_gate || (mg && mdg)) && mdu && md && mdr)) &&
+              // the absorbed form never trains (a training load is naive: mla_naive_reason)
+              (!mla || (mla_buf && !m->mla_absorb && kv_dim == q_dim)) && (!gem || gbuf);
     // the per-layer output scale multiplies the whole residual stream after
     // the layer, so every gradient inside the layer carries it
     if (ok && os != 1.0f)
@@ -15627,6 +16344,31 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     s->q35 = q35;
     s->dqg = dqg;
     s->ffn_pinned = ffn_pinned;
+    s->gbuf = gbuf;
+    if (gbuf) {
+        const size_t te = (size_t)T * E;
+        s->gmlpraw = gbuf;
+        s->gdmlp = s->gmlpraw + te;
+        s->gxe = s->gdmlp + te;
+        s->gdxe = s->gxe + te;
+        s->gdrin = s->gdxe + te;
+        s->gmoeraw = s->gdrin + te;
+        s->gde = s->gmoeraw + te;
+        s->gc = s->gde + (size_t)T * used * E;
+        s->gtmp = s->gc + E;
+    }
+    s->mla = mla;
+    s->mla_buf = mla_buf;
+    if (mla_buf) {
+        s->mkva  = mla_buf;
+        s->mdkva = s->mkva + (size_t)T * mkw;
+        s->mlat  = s->mdkva + (size_t)T * mkw;
+        s->mdlat = s->mlat + (size_t)T * mr;
+        s->maop  = s->mdlat + (size_t)T * mr;
+        s->mdaop = s->maop + (size_t)T * mhv;
+        s->mdq   = s->mdaop + (size_t)T * mhv;
+        s->mdkvo = s->mdq + (size_t)T * q_dim;
+    }
     return ok;
 }
 
@@ -15665,6 +16407,177 @@ static void lbw_hc_after_mixer(model_t *m, lbw_state *s, int t, const float *out
     lbw_hc_mix_row(m, s, t, true);
 }
 
+// deepseek2, naive MLA (mla_project's order): Q's projection and adapter, laid out [pe | nope] per head for the
+// rope below; kv_a's projection and adapter, kept with its normed latent for the projections' backward. K and V
+// themselves come back from the cache, as for every layer. Called with t_mv_exact set.
+static void lbw_mla_project(model_t *m, int l, int T, lbw_state *s) {
+    const layer_t *ly = s->ly;
+    const int E = s->E, H = s->n_head, hd = s->hd, q_dim = s->q_dim;
+    const int r = m->mla_kv_lora, rd = m->rope_dim, nope = hd - rd, kw = r + rd;
+    float *qraw = s->mdq;   // scratch until phase B2
+    matvec_b(m->tp, qraw, q_dim, ly->wq, s->xn1, E, E, q_dim, NULL, T);
+    matvec_b(m->tp, s->mkva, kw, ly->wkv_a, s->xn1, E, E, kw, NULL, T);
+    lora_site_fw(m, l, LW_Q, qraw, s->xn1, E, q_dim, T);
+    lora_site_fw(m, l, LW_KVA, s->mkva, s->xn1, E, kw, T);
+    for (int t = 0; t < T; t++) {
+        for (int h = 0; h < H; h++) {
+            const float *src = qraw + (size_t)t * q_dim + (size_t)h * hd;
+            float *dst = s->q + (size_t)t * q_dim + (size_t)h * hd;
+            memcpy(dst, src + nope, sizeof(float) * (size_t)rd);
+            memcpy(dst + rd, src, sizeof(float) * (size_t)nope);
+        }
+        rmsnorm(s->mlat + (size_t)t * r, s->mkva + (size_t)t * kw, ly->kv_a_norm_w, r, m->rms_eps);
+    }
+}
+
+// deepseek2, naive MLA, phase B2 after the rope adjoints: dQ back to the publisher's [nope | pe] order and
+// through attn_q; each head's [dK_nope | dV] through attn_kv_b onto the normed latent, then the latent norm's
+// adjoint; the rope key's gradient, summed over the heads that all read it, beside it; both through attn_kv_a_mqa.
+static bool lbw_mla_projections_bw(model_t *m, int l, int T, lbw_state *s) {
+    const layer_t *ly = s->ly;
+    const int E = s->E, H = s->n_head, hd = s->hd, q_dim = s->q_dim, kv_dim = s->kv_dim;
+    const int r = m->mla_kv_lora, rd = m->rope_dim, nope = hd - rd, vd = m->mla_v_dim, kw = r + rd;
+    const int kvw = nope + vd, kvb = H * kvw;
+    for (int t = 0; t < T; t++) {
+        const float *dqt = s->dq + (size_t)t * q_dim;
+        const float *dkt = s->dk + (size_t)t * kv_dim, *dvt = s->dv + (size_t)t * kv_dim;
+        float *dqr = s->mdq + (size_t)t * q_dim, *dkvo = s->mdkvo + (size_t)t * kvb;
+        float *dkva = s->mdkva + (size_t)t * kw;
+        memset(dkva + r, 0, sizeof(float) * (size_t)rd);
+        for (int h = 0; h < H; h++) {
+            const float *dqh = dqt + (size_t)h * hd, *dkh = dkt + (size_t)h * hd, *dvh = dvt + (size_t)h * hd;
+            memcpy(dqr + (size_t)h * hd, dqh + rd, sizeof(float) * (size_t)nope);
+            memcpy(dqr + (size_t)h * hd + nope, dqh, sizeof(float) * (size_t)rd);
+            memcpy(dkvo + (size_t)h * kvw, dkh + rd, sizeof(float) * (size_t)nope);
+            memcpy(dkvo + (size_t)h * kvw + nope, dvh, sizeof(float) * (size_t)vd);
+            for (int i = 0; i < rd; i++) dkva[r + i] += dkh[i];
+        }
+    }
+    bool ok = lora_site_bw0(m, l, LW_Q, ly->wq, s->xn1, s->mdq, s->dxn1, E, q_dim, T);
+    ok = ok && lora_site_bw0(m, l, LW_KVB, ly->wkv_b, s->mlat, s->mdkvo, s->mdlat, r, kvb, T);
+    for (int t = 0; ok && t < T; t++) {
+        float *dkva = s->mdkva + (size_t)t * kw;
+        memset(dkva, 0, sizeof(float) * (size_t)r);
+        rmsnorm_bw(s->mkva + (size_t)t * kw, ly->kv_a_norm_w, s->mdlat + (size_t)t * r, dkva, r, m->rms_eps);
+    }
+    return ok && lora_site_bw(m, l, LW_KVA, ly->wkv_a, s->xn1, s->mdkva, s->dxn1, E, kw, T);
+}
+
+// gemma-4's dual-branch FFN (gemma_moe_ffn), recomputed after the dense branch's gate, up and act(g)*u (the
+// regular dense recompute, whose input xn2 is the branch's ffn_norm output): the dense down projection and its
+// adapter (post_norm1 is taken back from it), the routed branch's pre_norm2 input, the forward's own selection and
+// weights (gemma_route, replay included), each selected expert's gate, up and output, their weighted sum before
+// post_norm2, and the branch output before the post-FFN norm. Row t is position t.
+static void lbw_gemma_recompute(model_t *m, int l, int T, lbw_state *s) {
+    const layer_t *ly = s->ly;
+    const int E = s->E, nff = s->nff, used = s->used, nfe = s->nfe, ne = s->ne_x;
+    bool ex = t_mv_exact;
+    t_mv_exact = true;
+    matvec_b(m->tp, s->gmlpraw, E, ly->w_down, s->hact, nff, nff, E, NULL, T);
+    t_mv_exact = ex;
+    lora_site_fw(m, l, LW_DOWN, s->gmlpraw, s->hact, nff, E, T);
+    // the router's input is the weightless norm of the residual times these per-channel weights (gemma_route)
+    const float inv = 1.0f / sqrtf((float)E);
+    for (int i = 0; i < E; i++) s->gc[i] = inv * (ly->gate_inp_scale ? ly->gate_inp_scale[i] : 1.0f);
+    float *gu2 = s->gtmp, *mlp = gu2 + 2 * nfe, *act = s->mh;
+    for (int t = 0; t < T; t++) {
+        const float *xa = s->xa + (size_t)t * E;
+        rmsnorm(mlp, s->gmlpraw + (size_t)t * E, ly->ffn_post_norm1_w, E, m->rms_eps);
+        float *xe = s->gxe + (size_t)t * E;
+        rmsnorm(xe, xa, ly->ffn_pre_norm2_w, E, m->rms_eps);
+        int *sl = s->msel + (size_t)t * used;
+        float *sw = s->mselw + (size_t)t * used;
+        gemma_route(m, ly, xa, E, ne, used, sl, sw, false, route_replay_ids(t, l, used));
+        float *mr = s->gmoeraw + (size_t)t * E;
+        memset(mr, 0, sizeof(float) * (size_t)E);
+        for (int k = 0; k < used; k++) {
+            const int e = sl[k];
+            gguf_tensor guv = gemma_gate_up_weight(ly, e, E, nfe);
+            matvec_b(m->tp, gu2, 2 * nfe, &guv, xe, E, E, 2 * nfe, NULL, 1);
+            float *gk = s->mg + ((size_t)t * used + k) * nfe, *uk = s->mu + ((size_t)t * used + k) * nfe;
+            memcpy(gk, gu2, sizeof(float) * (size_t)nfe);
+            memcpy(uk, gu2 + nfe, sizeof(float) * (size_t)nfe);
+            for (int j = 0; j < nfe; j++) act[j] = gated_act(ACT_GELU, gk[j], uk[j]);
+            gguf_tensor dv = moe_expert_weight(ly, 2, e, E, nfe);
+            float *de = s->gde + ((size_t)t * used + k) * E;
+            matvec_b(m->tp, de, E, &dv, act, nfe, nfe, E, NULL, 1);
+            float sc = sw[k] * (ly->down_exps_scale ? ly->down_exps_scale[e] : 1.0f);
+            for (int i = 0; i < E; i++) mr[i] += sc * de[i];
+        }
+        // Only the optional outer norm's backward needs the combined output.
+        if (s->fpre) {
+            float *fp = s->fpre + (size_t)t * E;
+            rmsnorm(fp, mr, ly->ffn_post_norm2_w, E, m->rms_eps);
+            for (int i = 0; i < E; i++) fp[i] = mlp[i] + fp[i];
+        }
+    }
+}
+
+// The dual-branch FFN backward from the branch output's gradient dbr: the dense branch through post_norm1 and its
+// three adapter sites onto xn2 (dxn2); the routed branch through post_norm2, the frozen experts onto their input
+// (gdxe), and the router: selw_k = p_k / S, the softmax over every expert renormalised over the selected ones, is
+// the softmax over the selected logits alone, so the logit adjoint is selw_j (s_j - sum_k selw_k s_k) on the
+// selected (s_j = dL/dselw_j) and 0 elsewhere; W_router^T takes it onto the router's input (gdrin). lbw_ffn_and_output adds gdxe and gdrin to dxa through pre_norm2 and
+// the router's weightless norm.
+static bool lbw_gemma_bw(model_t *m, int l, int T, lbw_state *s) {
+    const layer_t *ly = s->ly;
+    const int E = s->E, nff = s->nff, used = s->used, nfe = s->nfe, ne = s->ne_x;
+    for (int t = 0; t < T; t++) {
+        float *dm = s->gdmlp + (size_t)t * E;
+        memset(dm, 0, sizeof(float) * (size_t)E);
+        rmsnorm_bw(s->gmlpraw + (size_t)t * E, ly->ffn_post_norm1_w, s->dbr + (size_t)t * E, dm, E, m->rms_eps);
+    }
+    bool ok = lora_site_bw0(m, l, LW_DOWN, ly->w_down, s->hact, s->gdmlp, s->dhact, nff, E, T);
+    for (int t = 0; ok && t < T; t++) {
+        const float *gt = s->g + (size_t)t * nff, *ut = s->u + (size_t)t * nff, *dht = s->dhact + (size_t)t * nff;
+        float *dgt = s->dgu + (size_t)t * nff;
+        for (int i = 0; i < nff; i++) dgt[i] = dht[i] * ut[i] * act_d(ACT_GELU, gt[i]);
+    }
+    ok = ok && lora_site_bw0(m, l, LW_GATE, ly->w_gate, s->xn2, s->dgu, s->dxn2, E, nff, T);
+    for (int t = 0; ok && t < T; t++) {
+        const float *gt = s->g + (size_t)t * nff, *dht = s->dhact + (size_t)t * nff;
+        float *dgt = s->dgu + (size_t)t * nff;
+        for (int i = 0; i < nff; i++) dgt[i] = dht[i] * act_f(ACT_GELU, gt[i]);
+    }
+    ok = ok && lora_site_bw(m, l, LW_UP, ly->w_up, s->xn2, s->dgu, s->dxn2, E, nff, T);
+    float *dgu2 = s->gtmp, *dmr = dgu2 + 2 * nfe, *dd = dmr + E, *dlogit = dd + E;
+    float *da = s->mdh;
+    for (int t = 0; ok && t < T; t++) {
+        const int *sl = s->msel + (size_t)t * used;
+        const float *sw = s->mselw + (size_t)t * used;
+        memset(dmr, 0, sizeof(float) * (size_t)E);
+        rmsnorm_bw(s->gmoeraw + (size_t)t * E, ly->ffn_post_norm2_w, s->dbr + (size_t)t * E, dmr, E, m->rms_eps);
+        float *dxe = s->gdxe + (size_t)t * E;
+        float sk[MOE_USED_MAX];
+        for (int k = 0; ok && k < used; k++) {
+            const int e = sl[k];
+            const float ds = ly->down_exps_scale ? ly->down_exps_scale[e] : 1.0f, sc = sw[k] * ds;
+            const float *de = s->gde + ((size_t)t * used + k) * E;
+            float acc = 0.0f;
+            for (int i = 0; i < E; i++) acc = fmaf(dmr[i], de[i], acc);
+            sk[k] = ds * acc;
+            for (int i = 0; i < E; i++) dd[i] = sc * dmr[i];
+            gguf_tensor dv = moe_expert_weight(ly, 2, e, E, nfe);
+            memset(da, 0, sizeof(float) * (size_t)nfe);
+            ok = matvec_t(m, &dv, dd, da, nfe, E, 1);
+            const float *gk = s->mg + ((size_t)t * used + k) * nfe, *uk = s->mu + ((size_t)t * used + k) * nfe;
+            for (int j = 0; j < nfe; j++) {
+                dgu2[j] = da[j] * uk[j] * act_d(ACT_GELU, gk[j]);
+                dgu2[nfe + j] = da[j] * act_f(ACT_GELU, gk[j]);
+            }
+            gguf_tensor guv = gemma_gate_up_weight(ly, e, E, nfe);
+            ok = ok && matvec_t(m, &guv, dgu2, dxe, E, 2 * nfe, 1);
+        }
+        if (!ok) return false;   // sk past a failed expert was never written
+        float sbar = 0.0f;
+        for (int k = 0; k < used; k++) sbar += sw[k] * sk[k];
+        memset(dlogit, 0, sizeof(float) * (size_t)ne);
+        for (int k = 0; k < used; k++) dlogit[sl[k]] = sw[k] * (sk[k] - sbar);
+        ok = matvec_t(m, ly->ffn_gate_inp, dlogit, s->gdrin + (size_t)t * E, E, ne, 1);
+    }
+    return ok;
+}
+
 // Phase R: the layer's forward internals recomputed from the tape, attention
 // through the production worker.
 static void attn_dev_why_once(int slot, const char *why);   // below, beside attn_rows
@@ -15684,20 +16597,58 @@ NUM_STAGE void lbw_moe_recompute(model_t *m, int T, lbw_state *s) {
         moe_route_at(m, ly, x2, t, sl, sw, false);
         float *pr = mprob + (size_t)t * ne_x;
         matvec_b(m->tp, pr, ne_x, ly->ffn_gate_inp, x2, E, E, ne_x, NULL, 1);
+        if (ly->ffn_gate_inp_b)   // the router bias on the logits, before the gating, as moe_route adds it
+            for (int e = 0; e < ne_x; e++) pr[e] += ly->ffn_gate_inp_b[e];
         if (m->expert_gating == EXPERT_GATE_SOFTMAX) {
             float mx = pr[0], ssum = 0.0f;
             for (int e = 1; e < ne_x; e++) if (pr[e] > mx) mx = pr[e];
             for (int e = 0; e < ne_x; e++) { pr[e] = expf(pr[e] - mx); ssum += pr[e]; PM_IN_ORDER(ssum); }
             for (int e = 0; e < ne_x; e++) pr[e] /= ssum;
+        } else if (m->expert_gating == EXPERT_GATE_SIGMOID) {
+            // flint's router (moe_route): each expert's own sigmoid, unbiased (the selection bias, where the
+            // layer has one, picks the experts and weighs none)
+            for (int e = 0; e < ne_x; e++) pr[e] = sigmoid_f(pr[e]);
+        }
+        // LatentMoE (nemotron_h_moe's Super and Bolt): the experts read the normed input projected to the latent
+        // width (moe_ffn); a gate-less expert (relu(up)^2) has its up alone
+        const int Ew = moe_expert_dim(m, ly);
+        const float *xe = x2;
+        if (ly->ffn_latent_down) {
+            matvec_b(m->tp, m->moe_lat, Ew, ly->ffn_latent_down, x2, E, E, Ew, NULL, 1);
+            xe = m->moe_lat;
         }
         for (int k = 0; k < used; k++) {
-            gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], E, nfe);
-            gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], E, nfe);
-            matvec_b(m->tp, mg + ((size_t)t * used + k) * nfe, nfe, &gv, x2,
-                     E, E, nfe, NULL, 1);
-            matvec_b(m->tp, mu + ((size_t)t * used + k) * nfe, nfe, &uv, x2,
-                     E, E, nfe, NULL, 1);
+            float *gk = mg ? mg + ((size_t)t * used + k) * nfe : NULL, *uk = mu + ((size_t)t * used + k) * nfe;
+            if (mg) {
+                gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], Ew, nfe);
+                matvec_b(m->tp, gk, nfe, &gv, xe, Ew, Ew, nfe, NULL, 1);
+            }
+            gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], Ew, nfe);
+            matvec_b(m->tp, uk, nfe, &uv, xe, Ew, Ew, nfe, NULL, 1);
+            // the gate and up biases (gpt-oss) before the activation, as moe_expert_act_row adds them
+            if (gk && ly->ffn_gate_exps_b)
+                for (int j = 0; j < nfe; j++) gk[j] += ly->ffn_gate_exps_b[(size_t)sl[k] * nfe + j];
+            if (ly->ffn_up_exps_b)
+                for (int j = 0; j < nfe; j++) uk[j] += ly->ffn_up_exps_b[(size_t)sl[k] * nfe + j];
         }
+    }
+}
+
+// Nemotron-H's gate-less MLP activation, h = max(u, 0)^2 (layer_dense_ffn's loop, so the recompute is serving's
+// value bit for bit), and its adjoint du = dh * 2 max(u, 0). Out of line: the stages that call them are inlined
+// into their callers, and a loop of their own there would change how the callers' other loops compile under
+// fast-math (see NUM_STAGE).
+static __attribute__((noinline)) void lbw_relu2_fw(const float *u, float *h, int n) {
+    for (int i = 0; i < n; i++) {
+        float r = u[i] > 0.0f ? u[i] : 0.0f;
+        h[i] = r * r;
+    }
+}
+
+static __attribute__((noinline)) void lbw_relu2_bw(const float *u, const float *dh, float *du, int n) {
+    for (int i = 0; i < n; i++) {
+        float r = u[i] > 0.0f ? u[i] : 0.0f;
+        du[i] = dh[i] * (2.0f * r);
     }
 }
 
@@ -15733,6 +16684,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     float *u = s->u;
     float *hact = s->hact;
     bool gate = s->gate;
+    const int gate_w = gate && m->attn_gate_heads ? n_head : q_dim;   // spark2_5: one gate per head
     float rs = s->rs;
     int swa = s->swa;
     float *gpre = s->gpre;
@@ -15747,6 +16699,21 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     // values are the per-position recompute's byte for byte. The adapter
     // deltas, norms, rope and attention stay per position, in the forward's
     // order within each position.
+    bool ex = t_mv_exact;
+    if (ly->skip_mixer) {
+        // a removed attention (--remove-sublayer): forward_layer omits the branch, so the residual reaches the
+        // FFN's norm untouched
+        for (int t = 0; ok && t < T; t++) {
+            const float *xt = tape_x + (size_t)t * E;
+            float *xat = xa + (size_t)t * E;
+            memcpy(xat, xt, sizeof(float) * (size_t)E);
+            if (m->post_norm_only)
+                memcpy(xn2 + (size_t)t * E, xat, sizeof(float) * (size_t)E);
+            else
+                xnorm(m, xn2 + (size_t)t * E, xat, ly->ffn_norm_w, ly->ffn_norm_b, E, m->rms_eps);
+        }
+        goto ffn_recompute;
+    }
     float *ob = ok ? malloc(sizeof(float) * (size_t)T * E) : NULL;
     if (!ob) ok = false;
     for (int t = 0; ok && t < T; t++) {
@@ -15757,9 +16724,10 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
             xnorm(m, xn1 + (size_t)t * E, tape_x + (size_t)t * E, ly->attn_norm_w,
                   ly->attn_norm_b, E, m->rms_eps);
     }
-    bool ex = t_mv_exact;
     t_mv_exact = true;
-    if (ok && t_mv_dev == m) {
+    if (ok && s->mla) {
+        lbw_mla_project(m, l, T, s);
+    } else if (ok && t_mv_dev == m) {
         // R8.24.1: under --train-gpu the products of xn1 below in one round
         // trip (matvec_b_parts' device mode), in the same order
         mv_part xp[4];
@@ -15773,7 +16741,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
         if (vnorm && ly->wv)
             xp[np++] = (mv_part){ vpre, kv_dim, ly->wv, kv_dim, ly->bv };
         if (gate && !s->q35)
-            xp[np++] = (mv_part){ gpre, q_dim, ly->wq_gate, q_dim, NULL };
+            xp[np++] = (mv_part){ gpre, gate_w, ly->wq_gate, gate_w, NULL };
         matvec_b_parts(m->tp, xp, np, xn1, E, E, T);
     } else
     if (ok) {
@@ -15788,13 +16756,13 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
         if (vnorm && ly->wv)
             matvec_b(m->tp, vpre, kv_dim, ly->wv, xn1, E, E, kv_dim, ly->bv, T);
         // afmoe/muse: the output gate's own frozen projection of the normed
-        // input (qwen35's comes out of the fused Q projection)
+        // input (qwen35's comes out of the fused Q projection); spark2_5's is one value per head
         if (gate && !s->q35)
-            matvec_b(m->tp, gpre, q_dim, ly->wq_gate, xn1, E, E, q_dim, NULL, T);
+            matvec_b(m->tp, gpre, gate_w, ly->wq_gate, xn1, E, E, gate_w, NULL, T);
     }
     t_mv_exact = ex;
-    // and the adapter deltas on them, every row on the pool
-    if (ok) {
+    // and the adapter deltas on them, every row on the pool (MLA's are lbw_mla_project's)
+    if (ok && !s->mla) {
         if (s->q35)
             lora_site_fw(m, l, LW_Q, s->dqg, xn1, E, 2 * q_dim, T);
         else
@@ -15809,7 +16777,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     // reads only its own q row and the cache, so the order is the same.
     int n_kv_h = hd > 0 ? kv_dim / hd : 0;
     bool dev_attn = false;
-    if (ok && m->train_dev_ffn && t_mv_dev == m) {
+    if (ok && m->train_dev_ffn && t_mv_dev == m && !ly->attn_sinks) {
         const char *why = model_attn_dev_why(m, l, 0, T, hd, n_kv_h, q_dim, q_dim);
         if (why) attn_dev_why_once(2, why);
         dev_attn = !why;
@@ -15854,7 +16822,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
             attn_job aj = { m, kc_l, vc_l, qt, ao + (size_t)t * q_dim, t,
                            attn_window_start(swa, t),
                            hd, kv_dim, k_row_b, v_row_b, 0,
-                           model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL, NULL, 0, 0 };
+                           model_kv_kind_k(m), model_kv_kind_v(m), scale, ly->attn_sinks, NULL, 0, 0 };
             int full = 0;
             const uint8_t *keep = train_qsa_row(qsa, t, &full);
             if (keep) {
@@ -15876,26 +16844,46 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
                 attn_job aj = { m, kc_l, vc_l, q + (size_t)t * q_dim, ao + (size_t)t * q_dim, t,
                                attn_window_start(swa, t),
                                hd, kv_dim, k_row_b, v_row_b, 0,
-                               model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL,
+                               model_kv_kind_k(m), model_kv_kind_v(m), scale, ly->attn_sinks,
                                NULL, 0, 0 };
                 attn_run(m, &aj, n_head);
             }
     }
     for (int t = 0; ok && t < T; t++) {
         if (gate) {
-            // sigmoid gate applied element-wise to the attention output
-            float *gt = gpre + (size_t)t * q_dim;
+            // sigmoid gate applied element-wise to the attention output, or per head over its outputs (spark2_5,
+            // the forward's attn_core order: one sigmoid per head, each output multiplied by it)
+            float *gt = gpre + (size_t)t * gate_w;
             float *aot = ao + (size_t)t * q_dim;
             memcpy(aopre + (size_t)t * q_dim, aot, sizeof(float) * (size_t)q_dim);
-            for (int i = 0; i < q_dim; i++)
-                aot[i] *= sigmoid_f(gt[i]);
+            if (gate_w != q_dim)
+                for (int h = 0; h < n_head; h++) {
+                    float sg = sigmoid_f(gt[h]);
+                    for (int d = 0; d < hd; d++) aot[(size_t)h * hd + d] *= sg;
+                }
+            else
+                for (int i = 0; i < q_dim; i++)
+                    aot[i] *= sigmoid_f(gt[i]);
         }
     }
-    t_mv_exact = true;
-    if (ok)
-        matvec_b(m->tp, ob, E, ly->wo, ao, q_dim, q_dim, E, ly->bo, T);
-    t_mv_exact = ex;
-    if (ok) lora_site_fw(m, l, LW_O, ob, ao, q_dim, E, T);
+    if (ok) {
+        // MLA's output weight reads the value prefix of each padded head.
+        const float *values = ao;
+        int width = q_dim;
+        if (s->mla) {
+            const int vd = m->mla_v_dim;
+            width = n_head * vd;
+            for (int t = 0; t < T; t++)
+                for (int h = 0; h < n_head; h++)
+                    memcpy(s->maop + (size_t)t * width + (size_t)h * vd, ao + (size_t)t * q_dim + (size_t)h * hd,
+                           sizeof(float) * (size_t)vd);
+            values = s->maop;
+        }
+        t_mv_exact = true;
+        matvec_b(m->tp, ob, E, ly->wo, values, width, width, E, ly->bo, T);
+        t_mv_exact = ex;
+        lora_site_fw(m, l, LW_O, ob, values, width, E, T);
+    }
     for (int t = 0; ok && t < T; t++) {
         const float *xt = tape_x + (size_t)t * E;
         float *ot = ob + (size_t)t * E;
@@ -15913,10 +16901,20 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
                   m->rms_eps);
     }
     free(ob);
-    if (ok && moe) lbw_moe_recompute(m, T, s);
-    // a gate-less FFN (Apertus) is up -> xIELU -> down, as serving's
+ffn_recompute:
+    if (ly->skip_ffn) {
+        // a removed FFN: nothing to recompute (lbw_ffn_and_output passes the residual's gradient through)
+        if (lprof) lbw_tick(m, LBW_R, &lt, &s->dt);
+        *okp = ok;
+        s->lt = lt;
+        return;
+    }
+    // gemma-4's dual-branch FFN recomputes its dense branch here as a dense layer, the routed one after it
+    const bool gem = moe && ly->moe_gemma, dense = !moe || gem;
+    if (ok && moe && !gem) lbw_moe_recompute(m, T, s);
+    // a gate-less FFN is up -> xIELU (Apertus) or the squared ReLU (Nemotron-H) -> down, as serving's
     // layer_dense_ffn takes it; any other gate-less activation is not covered
-    if (ok && !moe && !ly->w_gate && m->ffn_act != ACT_XIELU) ok = false;
+    if (ok && dense && !ly->w_gate && m->ffn_act != ACT_XIELU && !m->ffn_relu2) ok = false;
     if (ok && !moe && ly->w_gate && m->train_dev_ffn) {
         // R8.24.1 B: gate, up, their adapters and act(g)*u on the device, kept
         // there for the sites (g, u and hact are not filled on the host)
@@ -15924,7 +16922,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
         if (!ok)
             fprintf(stderr, "error: --train-gpu: layer %d's FFN failed on the device\n", l);
     } else
-    if (ok && !moe && ly->w_gate && t_mv_dev == m) {
+    if (ok && dense && ly->w_gate && t_mv_dev == m) {
         // R8.24.1: gate and up of xn2 in one round trip under --train-gpu
         mv_part gu[2] = { { g, nff, ly->w_gate, nff, NULL },
                           { u, nff, ly->w_up,   nff, NULL } };
@@ -15934,7 +16932,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
         lora_site_fw(m, l, LW_GATE, g, xn2, E, nff, T);
         lora_site_fw(m, l, LW_UP, u, xn2, E, nff, T);
     } else
-    if (ok && !moe) {
+    if (ok && dense) {
         t_mv_exact = true;
         if (ly->w_gate) matvec_b(m->tp, g, nff, ly->w_gate, xn2, E, E, nff, NULL, T);
         matvec_b(m->tp, u, nff, ly->w_up, xn2, E, E, nff, NULL, T);
@@ -15946,15 +16944,17 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     if (lprof) lbw_tick(m, LBW_R, &lt, &s->dt);
     if (ok && !moe && ly->w_gate && m->train_dev_ffn) {
         // R8.24.1 B: act(g)*u is on the device (gpu_train_ffn_recompute)
-    } else if (ok && !moe && ly->w_gate && m->train_dev)
+    } else if (ok && dense && ly->w_gate && m->train_dev)
         lffn_pool(m, LFFN_HACT, T, nff, g, u, NULL, hact);
     else
-    for (int t = 0; ok && !moe && t < T; t++) {
+    for (int t = 0; ok && dense && t < T; t++) {
         const float *gt = g + (size_t)t * nff, *ut = u + (size_t)t * nff;
         float *ht = hact + (size_t)t * nff;
         // gated_act and xielu themselves (not a re-transcription here), so
         // the tape's recomputed forward is bit-identical to serving's
-        if (!ly->w_gate) {
+        if (!ly->w_gate && m->ffn_relu2) {
+            lbw_relu2_fw(ut, ht, nff);
+        } else if (!ly->w_gate) {
             float an = m->xielu_an[l], ap = m->xielu_ap[l];
             float bb = m->xielu_b[l], ep = m->xielu_eps[l];
             for (int i = 0; i < nff; i++) ht[i] = xielu(ut[i], an, ap, bb, ep);
@@ -15962,6 +16962,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
             for (int i = 0; i < nff; i++) ht[i] = gated_act(m->ffn_act, gt[i], ut[i]);
         }
     }
+    if (ok && gem) lbw_gemma_recompute(m, l, T, s);
     *okp = ok;
     s->lt = lt;
 }
@@ -16037,7 +17038,8 @@ NUM_STAGE void lbw_ple_branch(model_t *m, int l, int T, float *dx, lbw_state *s,
 NUM_STAGE void lbw_expert_down(model_t *m, const gguf_tensor *w,
                                const float *g, const float *u, float *h, float *out,
                                int nfe, int E) {
-    for (int j = 0; j < nfe; j++) h[j] = gated_act(m->ffn_act, g[j], u[j]);
+    if (m->ffn_relu2 && !g) lbw_relu2_fw(u, h, nfe);   // nemotron_h_moe: relu(up)^2 (moe_expert_act_row)
+    else for (int j = 0; j < nfe; j++) h[j] = gated_act(m->ffn_act, g[j], u[j]);
     matvec_b(m->tp, out, E, w, h, nfe, nfe, E, NULL, 1);
 }
 
@@ -16062,29 +17064,79 @@ NUM_STAGE bool lbw_moe_row_bw(model_t *m, lbw_state *s, int t, const float *save
     const int *sl = msel + (size_t)t * used;
     const float *sw = mselw + (size_t)t * used;
     float sk[MOE_USED_MAX];
+    // LatentMoE: y = latent_up(sum_k w_k e_k(latent_down(x2))), so the experts' output gradient is latent_up^T dy
+    // and their input gradient goes back through latent_down^T (the router reads x2 itself); dL/dw_k = (latent_up^T
+    // dy) . e_k. Ew is the width the experts read and write
+    const int Ew = moe_expert_dim(m, ly);
+    const bool latent = ly->ffn_latent_down != NULL, gateless = m->ffn_relu2;
+    const float *dye = dyt;
+    float *dxe = dx2;
+    if (latent) {
+        float *dyl = md + E;
+        dxe = dyl + Ew;
+        memset(dyl, 0, sizeof(float) * 2u * (size_t)Ew);
+        if (!matvec_t(m, ly->ffn_latent_up, dyt, dyl, Ew, E, 1)) return false;
+        dye = dyl;
+    }
     for (int k = 0; k < used; k++) {
-        gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], E, nfe);
-        gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], E, nfe);
-        gguf_tensor dvw = moe_expert_weight(ly, 2, sl[k], E, nfe);
-        const float *gk = mg + ((size_t)t * used + k) * nfe;
+        gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], Ew, nfe);
+        gguf_tensor dvw = moe_expert_weight(ly, 2, sl[k], Ew, nfe);
+        const float *gk = gateless ? NULL : mg + ((size_t)t * used + k) * nfe;
         const float *uk = mu + ((size_t)t * used + k) * nfe;
-        const float *down = saved_down ? saved_down + (size_t)k * E : md;
-        if (!saved_down) lbw_expert_down(m, &dvw, gk, uk, mh, md, nfe, E);
+        const float *down = saved_down ? saved_down + (size_t)k * Ew : md;
+        if (!saved_down) lbw_expert_down(m, &dvw, gk, uk, mh, md, nfe, Ew);
         float acc = 0.0f;
-        for (int i = 0; i < E; i++) acc = fmaf(dyt[i], down[i], acc);
+        // the expert's output is its down product plus its down bias (gpt-oss), which the routing weight scales too
+        const float *dbias = ly->ffn_down_exps_b ? ly->ffn_down_exps_b + (size_t)sl[k] * Ew : NULL;
+        if (dbias)
+            for (int i = 0; i < Ew; i++) acc = fmaf(dye[i], down[i] + dbias[i], acc);
+        else
+            for (int i = 0; i < Ew; i++) acc = fmaf(dye[i], down[i], acc);
         sk[k] = acc;
         memset(mdh, 0, sizeof(float) * (size_t)nfe);
-        if (!matvec_t(m, &dvw, dyt, mdh, nfe, E, 1)) return false;
-        for (int j = 0; j < nfe; j++) {
-            float dh = sw[k] * mdh[j];
-            mdg[j] = dh * uk[j] * act_d(m->ffn_act, gk[j]);
-            mdu[j] = dh * act_f(m->ffn_act, gk[j]);
+        if (!matvec_t(m, &dvw, dye, mdh, nfe, Ew, 1)) return false;
+        if (gateless) {
+            // nemotron_h_moe: h = relu(u)^2, du = w dh 2 max(u, 0) (lbw_relu2_bw), the up site alone
+            for (int j = 0; j < nfe; j++) mdh[j] *= sw[k];
+            lbw_relu2_bw(uk, mdh, mdu, nfe);
+            if (!matvec_t(m, &uv, mdu, dxe, Ew, nfe, 1)) return false;
+            continue;
         }
-        if (!matvec_t(m, &gv, mdg, dx2, E, nfe, 1) ||
-            !matvec_t(m, &uv, mdu, dx2, E, nfe, 1)) return false;
+        gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], Ew, nfe);
+        if (m->ffn_act == ACT_SWIGLU_OAI) {
+            for (int j = 0; j < nfe; j++)
+                oai_glu_bw(gk[j], uk[j], sw[k] * mdh[j], &mdg[j], &mdu[j]);
+        } else {
+            for (int j = 0; j < nfe; j++) {
+                float dh = sw[k] * mdh[j];
+                mdg[j] = dh * uk[j] * act_d(m->ffn_act, gk[j]);
+                mdu[j] = dh * act_f(m->ffn_act, gk[j]);
+            }
+        }
+        if (!matvec_t(m, &gv, mdg, dxe, Ew, nfe, 1) ||
+            !matvec_t(m, &uv, mdu, dxe, Ew, nfe, 1)) return false;
     }
+    if (latent && !matvec_t(m, ly->ffn_latent_down, dxe, dx2, E, Ew, 1)) return false;
     memset(mdr, 0, sizeof(float) * (size_t)ne_x);
-    if (over_selected) {
+    if (m->expert_gating == EXPERT_GATE_SIGMOID) {
+        // w_k = c * p_k / D over the selected experts (expert_norm_w; D their summed p, clamped below at the
+        // smallest normal fp16 as moe_route clamps it), or c * p_k; p_j = sigmoid(logit_j), so the logit adjoint
+        // is (c / D) (s_j - sum_k (p_k / D) s_k) p_j (1 - p_j) on the selected experts, c s_j p_j (1 - p_j)
+        // without renormalisation (or with D clamped, a constant), and 0 elsewhere
+        const float *pr = mprob + (size_t)t * ne_x;
+        float D = 0.0f;
+        for (int k = 0; k < used; k++) D += pr[sl[k]];
+        const bool norm = m->expert_norm_w, clamped = norm && D < 6.103515625e-5f;
+        const float Dn = clamped ? 6.103515625e-5f : D;
+        float sbar = 0.0f;
+        if (norm && !clamped)
+            for (int k = 0; k < used; k++) sbar += (pr[sl[k]] / Dn) * sk[k];
+        for (int k = 0; k < used; k++) {
+            float pj = pr[sl[k]];
+            float dw = norm ? (c / Dn) * (sk[k] - sbar) : c * sk[k];
+            mdr[sl[k]] = dw * pj * (1.0f - pj);
+        }
+    } else if (over_selected) {
         float sbar = 0.0f;
         for (int k = 0; k < used; k++) sbar += (sw[k] / c) * sk[k];
         for (int k = 0; k < used; k++)
@@ -16104,6 +17156,14 @@ NUM_STAGE bool lbw_moe_row_bw(model_t *m, lbw_state *s, int t, const float *save
 static bool lbw_shexp_bw(model_t *m, const layer_t *ly, float gate, const float *g,
                          const float *dy, float *dx, float *dh, float *dp) {
     int E = m->n_embd, nf = m->n_ff_shexp;
+    if (m->ffn_relu2 && !ly->w_gate_shexp) {
+        // nemotron_h_moe's gate-less shared expert (shexp_project): down(relu(up)^2), always on, no scalar gate; the
+        // up output is m->shexp_u from the recompute
+        memset(dh, 0, sizeof(float) * (size_t)nf);
+        if (!matvec_t(m, ly->w_down_shexp, dy, dh, nf, E, 1)) return false;
+        lbw_relu2_bw(m->shexp_u, dh, dh, nf);
+        return matvec_t(m, ly->w_up_shexp, dh, dx, E, nf, 1);
+    }
     float dw = 0.0f;
     for (int i = 0; i < E; i++) dw += dy[i] * m->shexp_o[i];
     float dz = dw * gate * (1.0f - gate);
@@ -16112,15 +17172,38 @@ static bool lbw_shexp_bw(model_t *m, const layer_t *ly, float gate, const float 
     for (int i = 0; i < nf; i++) dp[i] = gate * dh[i] * m->shexp_u[i] * act_d(m->ffn_act, g[i]);
     if (!matvec_t(m, ly->w_gate_shexp, dp, dx, E, nf, 1)) return false;
     for (int i = 0; i < nf; i++) dp[i] = gate * dh[i] * act_f(m->ffn_act, g[i]);
+    // an ungated shared expert (deepseek2's, flint's) has no scalar gate to take back
     return matvec_t(m, ly->w_up_shexp, dp, dx, E, nf, 1) &&
-           matvec_t(m, ly->ffn_gate_inp_shexp, &dz, dx, E, 1, 1);
+           (!ly->ffn_gate_inp_shexp || matvec_t(m, ly->ffn_gate_inp_shexp, &dz, dx, E, 1, 1));
+}
+
+// Rebuild the input to the post-FFN norm. Retain each down projection for the
+// router adjoint, then add the shared expert once. Both Trinity and the HC
+// path use gated experts with full-width input and output.
+static float lbw_routed_branch(model_t *m, lbw_state *s, int t, float *branch, float *g) {
+    const layer_t *ly = s->ly;
+    const int E = s->E, nfe = s->nfe;
+    memset(branch, 0, sizeof(float) * (size_t)E);
+    for (int k = 0; k < s->used; k++) {
+        size_t slot = (size_t)t * s->used + k;
+        gguf_tensor down = moe_expert_weight(ly, 2, s->msel[slot], E, nfe);
+        float *out = m->moe_dexp + (size_t)k * E;
+        lbw_expert_down(m, &down, s->mg + slot * nfe, s->mu + slot * nfe, s->mh, out, nfe, E);
+        for (int i = 0; i < E; i++) branch[i] += s->mselw[slot] * out[i];
+    }
+    const float *x = s->xn2 + (size_t)t * E;
+    if (!g) return 0.0f;
+    shexp_project(m, ly, x, 1, g);
+    float gate = shexp_weight(m, ly, x);
+    for (int i = 0; i < E; i++) branch[i] += gate * m->shexp_o[i];
+    return gate;
 }
 
 // Reverse the FFN and both HC combines. dxa becomes the single-stream
 // mixer-output gradient and hc_mixer_i becomes the mixer injection adjoint.
 static bool lbw_hc_moe_bw(model_t *m, int T, float *dx, lbw_state *s) {
     const layer_t *ly = s->ly;
-    const int E = s->E, hc = m->hc_count, nfe = s->nfe, nf = m->n_ff_shexp;
+    const int E = s->E, hc = m->hc_count, nf = m->n_ff_shexp;
     const size_t width = model_lora_tape_width(m);
     const model_hc_weights w = lbw_hc_weights(ly, true);
     float *work = malloc(sizeof(float) * ((size_t)3 * nf + hc));
@@ -16129,18 +17212,7 @@ static bool lbw_hc_moe_bw(model_t *m, int T, float *dx, lbw_state *s) {
     bool ok = true;
     for (int t = 0; ok && t < T; t++) {
         float *branch = m->moe_out;
-        memset(branch, 0, sizeof(float) * (size_t)E);
-        for (int k = 0; k < s->used; k++) {
-            size_t slot = (size_t)t * s->used + k;
-            gguf_tensor down = moe_expert_weight(ly, 2, s->msel[slot], E, nfe);
-            float *out = m->moe_dexp + (size_t)k * E;
-            lbw_expert_down(m, &down, s->mg + slot * nfe, s->mu + slot * nfe, s->mh, out, nfe, E);
-            for (int i = 0; i < E; i++) branch[i] += s->mselw[slot] * out[i];
-        }
-        const float *x = s->xn2 + (size_t)t * E;
-        shexp_project(m, ly, x, 1, g);
-        float gate = shexp_weight(m, ly, x);
-        for (int i = 0; i < E; i++) branch[i] += gate * m->shexp_o[i];
+        float gate = lbw_routed_branch(m, s, t, branch, g);
         if (ly->post_ffn_norm_w) {
             memcpy(s->tmpE, branch, sizeof(float) * (size_t)E);
             rmsnorm(branch, branch, ly->post_ffn_norm_w, E, m->post_norm_eps);
@@ -16200,6 +17272,7 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     float *dxn2 = s->dxn2;
     float *dao = s->dao;
     bool gate = s->gate;
+    const int gate_w = gate && m->attn_gate_heads ? m->n_head : q_dim;   // spark2_5: one gate per head
     float rs = s->rs;
     float *gpre = s->gpre;
     float *aopre = s->aopre;
@@ -16216,6 +17289,12 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
         // changes FP32 rounding in the legacy fast-math training path.
         goto mixer_output;
     }
+    if (ly->skip_ffn) {
+        // a removed FFN (--remove-sublayer): the residual carries the whole gradient past the omitted branch
+        for (int t = 0; ok && t < T; t++)
+            memcpy(dxa + (size_t)t * E, dx + (size_t)t * E, sizeof(float) * (size_t)E);
+        goto mixer_output;
+    }
     // ---- phase B1: FFN backward site-major across the window, then the
     // attention-internal backward per position. Positions are independent
     // through every step here except the dK/dV accumulation, which keeps
@@ -16224,7 +17303,10 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     // the reorganization is a scheduling change, not a numeric one.
     // the FFN branch's output gradient: the residual scale, then the
     // sandwich norm's adjoint against the recomputed pre-norm output
-    if (ok && ly->post_ffn_norm_w) {
+    // afmoe: a routed FFN with the sandwich's post-FFN norm; its pre-norm output (the experts and the shared one) and
+    // the norm's adjoint come a row at a time in the MoE loop below
+    const bool moe_post = moe && !ly->moe_gemma && ly->post_ffn_norm_w;
+    if (ok && ly->post_ffn_norm_w && !ly->moe_gemma && !moe) {   // (the dual-branch FFN's is lbw_gemma_recompute's)
         // the pre-norm FFN output for the window, one exact-columns product
         bool ex = t_mv_exact;
         t_mv_exact = true;
@@ -16235,7 +17317,7 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     for (int t = 0; ok && t < T; t++) {
         const float *dxt = dx + (size_t)t * E;
         float *dbt = dbr + (size_t)t * E;
-        if (ly->post_ffn_norm_w) {
+        if (ly->post_ffn_norm_w && !moe_post) {
             float *ft = fpre + (size_t)t * E;
             for (int i = 0; i < E; i++) dyb[i] = rs * dxt[i];
             memset(dbt, 0, sizeof(float) * (size_t)E);
@@ -16244,8 +17326,35 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
             for (int i = 0; i < E; i++) dbt[i] = rs * dxt[i];
         }
     }
-    if (moe) {
-        for (int t = 0; ok && t < T; t++) ok = lbw_moe_row_bw(m, s, t, NULL);
+    if (moe && ly->moe_gemma) {
+        ok = ok && lbw_gemma_bw(m, l, T, s);
+    } else if (moe) {
+        // the routed experts, then the always-on shared expert beside them (frozen; its input gradient only),
+        // recomputed a row at a time in shexp_add's order
+        const int nfs = m->n_ff_shexp;
+        float *sw = ly->w_up_shexp ? malloc(sizeof(float) * (size_t)3 * nfs) : NULL;
+        if (ly->w_up_shexp && !sw) ok = false;
+        for (int t = 0; ok && t < T; t++) {
+            const float *x2 = xn2 + (size_t)t * E;
+            float *db = dbr + (size_t)t * E;
+            float gw = 0.0f;
+            if (moe_post) {
+                float *fp = fpre + (size_t)t * E;
+                gw = lbw_routed_branch(m, s, t, fp, sw);
+                memcpy(dyb, db, sizeof(float) * (size_t)E);
+                memset(db, 0, sizeof(float) * (size_t)E);
+                rmsnorm_bw(fp, ly->post_ffn_norm_w, dyb, db, E, m->post_norm_eps);
+            }
+            ok = !t_mv_failed && lbw_moe_row_bw(m, s, t, moe_post ? m->moe_dexp : NULL);
+            if (ok && sw) {
+                if (!moe_post) {
+                    shexp_project(m, ly, x2, 1, sw);
+                    gw = shexp_weight(m, ly, x2);
+                }
+                ok = lbw_shexp_bw(m, ly, gw, sw, db, dxn2 + (size_t)t * E, sw + nfs, sw + 2 * (size_t)nfs);
+            }
+        }
+        free(sw);
     } else if (m->train_dev_ffn && ly->w_gate) {
         // R8.24.1 B: the three sites on the device in the order below (down,
         // the activation's adjoint, gate, up); dxn2 comes back
@@ -16257,7 +17366,12 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     } else {
     ok = ok && lora_site_bw0(m, l, LW_DOWN, ly->w_down, hact, dbr, dhact,
                             nff, E, T);
-    if (!ly->w_gate) {
+    if (!ly->w_gate && m->ffn_relu2) {
+        // Nemotron-H's gate-less FFN, hact = max(u, 0)^2: d u = dhact * 2 max(u, 0), then the up site alone
+        for (int t = 0; ok && t < T; t++)
+            lbw_relu2_bw(u + (size_t)t * nff, dhact + (size_t)t * nff, dgu + (size_t)t * nff, nff);
+        ok = ok && lora_site_bw(m, l, LW_UP, ly->w_up, xn2, dgu, dxn2, E, nff, T);
+    } else if (!ly->w_gate) {
         // R8.27: a gate-less FFN, hact = xielu(u): d u = dhact * xielu'(u)
         // at this layer's effective parameters, then the up site alone
         float an = m->xielu_an[l], ap = m->xielu_ap[l];
@@ -16275,7 +17389,14 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
         ok = ok && lora_site_bw(m, l, LW_UP, ly->w_up, xn2, dgu, dxn2,
                                 E, nff, T);
     } else {
-    if (ok && m->train_dev)
+    // On Granite H the pooled pointwise derivative can round differently
+    // under fast-math. Use the CPU trainer's loops on Metal as well.
+    // The weight products on either side still run on the device.
+    bool pool = m->train_dev;
+#ifdef RUNNER_GPU_METAL
+    if (m->granite_hybrid) pool = false;
+#endif
+    if (ok && pool)
         lffn_pool(m, LFFN_DG, T, nff, g, u, dhact, dgu);
     else
     for (int t = 0; ok && t < T; t++) {
@@ -16286,7 +17407,7 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     }
     ok = ok && lora_site_bw0(m, l, LW_GATE, ly->w_gate, xn2, dgu, dxn2,
                             E, nff, T);
-    if (ok && m->train_dev)
+    if (ok && pool)
         lffn_pool(m, LFFN_DU, T, nff, g, NULL, dhact, dgu);
     else
     for (int t = 0; ok && t < T; t++) {
@@ -16307,14 +17428,19 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
             const float *dn = dxn2 + (size_t)t * E;
             for (int i = 0; i < E; i++) dxat[i] += dn[i];
         } else
-            rmsnorm_bw(xa + (size_t)t * E, ly->ffn_norm_w, dxn2 + (size_t)t * E,
+            xnorm_bw(m, xa + (size_t)t * E, ly->ffn_norm_w, dxn2 + (size_t)t * E,
                        dxat, E, m->rms_eps);
+        if (moe && ly->moe_gemma) {
+            // the routed branch's input (pre_norm2) and the router's (its weightless norm, scaled per channel)
+            rmsnorm_bw(xa + (size_t)t * E, ly->ffn_pre_norm2_w, s->gdxe + (size_t)t * E, dxat, E, m->rms_eps);
+            rmsnorm_bw(xa + (size_t)t * E, s->gc, s->gdrin + (size_t)t * E, dxat, E, m->rms_eps);
+        }
     }
 mixer_output:
     // attention output projection, whole window at once, fed by the branch
     // gradient (residual scale, then the sandwich norm's adjoint); a
-    // DeltaNet layer's mixer output is lbw_deltanet_bw's
-    if (ly->recurrent) {
+    // DeltaNet layer's mixer output is lbw_deltanet_bw's, and a removed attention has none
+    if (ly->recurrent || ly->skip_mixer) {
         if (lprof) lbw_tick(m, LBW_SITES, &lt, &s->dt);
         *okp = ok;
         s->lt = lt;
@@ -16332,8 +17458,36 @@ mixer_output:
             for (int i = 0; i < E; i++) dbt[i] = rs * dxat[i];
         }
     }
-    ok = ok && lora_site_bw0(m, l, LW_O, ly->wo, ao, dbr, dao, q_dim, E, T);
-    if (ok && gate) {
+    if (s->mla) {
+        // MLA: attn_output read the packed values; their gradient goes back to each head's first mla_v_dim
+        // (V's zero pad gets none)
+        const int vd = m->mla_v_dim, hv = s->n_head * vd, hd = s->hd;
+        ok = ok && lora_site_bw0(m, l, LW_O, ly->wo, s->maop, dbr, s->mdaop, hv, E, T);
+        for (int t = 0; ok && t < T; t++)
+            for (int h = 0; h < s->n_head; h++)
+                memcpy(dao + (size_t)t * q_dim + (size_t)h * hd, s->mdaop + (size_t)t * hv + (size_t)h * vd,
+                       sizeof(float) * (size_t)vd);
+    } else {
+        ok = ok && lora_site_bw0(m, l, LW_O, ly->wo, ao, dbr, dao, q_dim, E, T);
+    }
+    if (ok && gate && gate_w != q_dim) {
+        // spark2_5's per-head gate: out[h][d] = pre[h][d] * sigmoid(g[h]): d pre = dao * s; d g[h] = s(1-s) times
+        // the sum over the head's outputs of dao * pre (ascending d)
+        const int hdg = q_dim / gate_w;
+        for (int t = 0; t < T; t++)
+            for (int h = 0; h < gate_w; h++) {
+                float sg = sigmoid_f(gpre[(size_t)t * gate_w + h]), acc = 0.0f;
+                float *dah = dao + (size_t)t * q_dim + (size_t)h * hdg;
+                const float *aph = aopre + (size_t)t * q_dim + (size_t)h * hdg;
+                for (int d = 0; d < hdg; d++) {
+                    acc += dah[d] * aph[d];
+                    dah[d] *= sg;
+                }
+                dg[(size_t)t * gate_w + h] = acc * sg * (1.0f - sg);
+            }
+        ok = matvec_t(m, ly->wq_gate, dg, dxg, E, gate_w, T);
+        for (size_t i = 0; ok && i < (size_t)T * E; i++) dxn1[i] += dxg[i];
+    } else if (ok && gate) {
         // out = pre * sigmoid(g): d pre = dao * s; d g = dao * pre * s(1-s);
         // the gate projection is frozen, so its adjoint lands on the normed
         // input through one transposed matvec of the base weight
@@ -16391,11 +17545,13 @@ NUM_STAGE void lbw_attention(model_t *m, int l, int T, float *dx, lbw_state *s, 
     // the CPU runs it when the device call fails, noted once)
     tab_args ta = { T, n_head, kv_mul, hd, q_dim, kv_dim, swa,
                     (unsigned long long)k_row_b, (unsigned long long)v_row_b, scale };
-    if (ok && !(t_mv_dev == m &&
+    // a layer with sinks keeps this backward on the host (the device's twin has no sink term)
+    const float *sinks = s->ly->attn_sinks;
+    if (ok && !(t_mv_dev == m && !sinks &&
                 gpu_train_attn_bw(m, &ta, kc_l, vc_l, q, dao, dq, dk, dv))) {
         attn_bw_job aj = { kc_l, vc_l, q, dao, dq, dk, dv, T, n_head,
                            kv_mul, hd, q_dim, kv_dim, k_row_b, v_row_b, scale, swa,
-                           model_kv_kind_k(m) == 3, train_qsa_layer(m, l) };
+                           model_kv_kind_k(m) == 3, train_qsa_layer(m, l), sinks };
         ok = attn_bw_run(m->tp, &aj);
     }
     // Shared KV (R8.9.6): a sharing layer attended over its owner's cached
@@ -16509,6 +17665,11 @@ NUM_STAGE void lbw_projections(model_t *m, int l, int T, float *dx, lbw_state *s
             }
         }
     }
+    if (ok && s->mla) {
+        ok = lbw_mla_projections_bw(m, l, T, s);
+        *okp = ok;
+        return;
+    }
     // projection backwards, each site one batched call over the window; a
     // sharing layer has no K/V projections of its own
     if (s->q35) {
@@ -16551,12 +17712,13 @@ NUM_STAGE void lbw_input_grad(model_t *m, int l, int T, float *dx, lbw_state *s,
     for (int t = 0; ok && t < T; t++) {
         float *out = dx + (size_t)t * E;
         memcpy(out, dxa + (size_t)t * E, sizeof(float) * (size_t)E);
+        if (ly->skip_mixer) continue;   // a removed attention: the residual alone reaches the layer input
         if (m->post_norm_only) {   // olmo2: no attention pre-norm, so its input's gradient adds straight through
             const float *dn = dxn1 + (size_t)t * E;
             for (int i = 0; i < E; i++) out[i] += dn[i];
         } else
-            rmsnorm_bw(tape_x + (size_t)t * E, ly->attn_norm_w,
-                       dxn1 + (size_t)t * E, out, E, m->rms_eps);
+            xnorm_bw(m, tape_x + (size_t)t * E, ly->attn_norm_w,
+                     dxn1 + (size_t)t * E, out, E, m->rms_eps);
     }
 
     if (lprof) lbw_tick(m, LBW_B2B3, &lt, &s->dt);
@@ -16566,6 +17728,8 @@ NUM_STAGE void lbw_input_grad(model_t *m, int l, int T, float *dx, lbw_state *s,
 // Every buffer lbw_state_init allocated.
 static void lbw_state_free(lbw_state *s) {
     free(s->hc_mid);
+    free(s->mla_buf);
+    free(s->gbuf);
     // R8.24.1: the pinned planes belong to the training context
     if (s->ffn_pinned) s->g = s->u = s->dhact = s->dgu = NULL;
     float *qpre = s->qpre;
@@ -16975,7 +18139,9 @@ NUM_STAGE void lbw_recompute_deltanet(model_t *m, int l, int T, lbw_state *s,
               m->rms_eps);
     }
     free(ob);
-    if (wide) {
+    // Qwen4 and qwen35moe use the same routed FFN recompute as attention blocks.
+    // lbw_ffn_and_output also needs the shared expert and its gate for the backward pass.
+    if (wide || s->moe) {
         if (ok) lbw_moe_recompute(m, T, s);
         if (s->lprof) lbw_tick(m, LBW_R, &s->lt, &s->dt);
         *okp = ok;
@@ -17132,8 +18298,446 @@ NUM_STAGE void lbw_deltanet_bw(model_t *m, int l, int T, lbw_state *s, lbw_dn *d
     *okp = ok;
 }
 
+// ---- the Mamba-2 block's backward (granitehybrid): its forward recomputed from the tape as mamba2_ssd_step and
+// its serial core compute it (the conv, the gates, the scan and the gated norm under SSM_PRECISE_SCOPE, so the
+// values are the forward's bits), the scan's states checkpointed every S = ceil(sqrt(T)) positions and each segment
+// recomputed from its checkpoint in the reverse sweep; then the reverse sweep through out_proj, the grouped norm,
+// the silu(z) gate, the scan (the state's gradient carried back through exp(dt A)), dt's softplus, the causal conv
+// and in_proj. A, D, dt's bias, the conv and the norm are frozen; the adapter sits on ssm_in and ssm_out.
+// Reuse the forward scan's floating-point scope when recomputing its states.
+typedef struct {
+    int nh, hd, ds, ng, gsz, inner, cd, dpw, K, S, nseg;
+    size_t SZ;                                   // one state, nh * hd * ds
+    float *buf;
+    float *proj, *pre, *xbc, *dt, *dA, *y, *yg, *o;   // the recompute, [T][..]
+    float *ck, *seg;                              // the checkpoints [nseg][SZ]; a segment's states [S + 2][SZ]
+    float *dout, *dyg, *dy, *dxbc, *ddt, *dproj, *dS;
+} lbw_m2;
+
+static bool lbw_m2_init(const model_t *m, int T, lbw_m2 *d) {
+    d->nh = m->ssm.v_heads; d->inner = m->ssm.inner; d->ds = m->ssm.state; d->ng = m->ssm.groups;
+    if (T < 1 || d->nh < 1 || d->ng < 1 || d->inner % d->nh || d->nh % d->ng || m->ssm.conv_kernel < 1 ||
+        m->ssm.conv_kernel > SSM_MAX_CONV_KERNEL) return false;
+    d->hd = d->inner / d->nh; d->gsz = d->nh / d->ng; d->cd = d->inner + 2 * d->ng * d->ds;
+    d->dpw = 2 * d->inner + 2 * d->ng * d->ds + d->nh; d->K = m->ssm.conv_kernel;
+    int S = 1;
+    while ((int64_t)S * S < (int64_t)T) S++;
+    d->S = S; d->nseg = (int)(((int64_t)T + S - 1) / S);
+    d->SZ = (size_t)d->nh * d->hd * d->ds;
+    const size_t TT = (size_t)T;
+    size_t cells = TT * d->dpw * 2 + TT * d->cd * 3 + TT * d->nh * 3 + TT * d->inner * 6 +
+                   (size_t)d->nseg * d->SZ + (size_t)(S + 2) * d->SZ + d->SZ;
+    d->buf = calloc(cells, sizeof(float));
+    if (!d->buf) return false;
+    float *p = d->buf;
+    d->proj = p;  p += TT * d->dpw;   d->dproj = p; p += TT * d->dpw;
+    d->pre = p;   p += TT * d->cd;    d->xbc = p;   p += TT * d->cd;   d->dxbc = p; p += TT * d->cd;
+    d->dt = p;    p += TT * d->nh;    d->dA = p;    p += TT * d->nh;   d->ddt = p;  p += TT * d->nh;
+    d->y = p;     p += TT * d->inner; d->yg = p;    p += TT * d->inner; d->o = p;   p += TT * d->inner;
+    d->dout = p;  p += TT * d->inner; d->dyg = p;   p += TT * d->inner; d->dy = p;  p += TT * d->inner;
+    d->ck = p;    p += (size_t)d->nseg * d->SZ;
+    d->seg = p;   p += (size_t)(S + 2) * d->SZ;
+    d->dS = p;
+    return true;
+}
+
+// the conv (bias, the current tap, then the history oldest to newest, zeros before the window), silu, dt and dA
+SSM_PRECISE_ATTR
+static void lbw_m2_conv_gates(const model_t *m, const layer_t *ly, lbw_m2 *d, int T) {
+    SSM_PRECISE_SCOPE
+    const int cd = d->cd, histn = d->K - 1, inner = d->inner, nh = d->nh, dpw = d->dpw;
+    const size_t wrs = ggml_row_size(ly->ssm_conv->type, d->K);
+    float cw[SSM_MAX_CONV_KERNEL];
+    for (int c = 0; c < cd; c++) {
+        dequant_row(ly->ssm_conv->type, (const uint8_t *)ly->ssm_conv->data + (size_t)c * wrs, cw, d->K);
+        for (int t = 0; t < T; t++) {
+            float sum = ly->ssm_conv1d_b[c] + cw[histn] * d->proj[(size_t)t * dpw + inner + c];
+            for (int k = 0; k < histn; k++) {
+                const int tt = t - histn + k;
+                sum += cw[k] * (tt >= 0 ? d->proj[(size_t)tt * dpw + inner + c] : 0.0f);
+            }
+            d->pre[(size_t)t * cd + c] = sum;
+            d->xbc[(size_t)t * cd + c] = silu_f(sum);
+        }
+    }
+    for (int t = 0; t < T; t++)
+        for (int h = 0; h < nh; h++) {
+            float dt = softplus_f32(d->proj[(size_t)t * dpw + inner + cd + h] + ly->ssm_dt[h]);
+            d->dt[(size_t)t * nh + h] = dt;
+            d->dA[(size_t)t * nh + h] = expf(dt * ly->ssm_a[h]);
+        }
+}
+
+// the scan over [t0, t1) from the state in st (updated in place), the core's op order; y written when asked, each
+// step's state copied to keep when given
+SSM_PRECISE_ATTR
+static void lbw_m2_scan(const layer_t *ly, lbw_m2 *d, int t0, int t1, float *st, float *keep, bool write_y) {
+    SSM_PRECISE_SCOPE
+    const int inner = d->inner, nh = d->nh, hd = d->hd, ds = d->ds, gsz = d->gsz;
+    for (int t = t0; t < t1; t++) {
+        const float *xh = d->xbc + (size_t)t * d->cd, *Bb = xh + inner, *Cb = Bb + (size_t)d->ng * ds;
+        float *y = d->y + (size_t)t * inner;
+        for (int h = 0; h < nh; h++) {
+            const int g = h / gsz;
+            const float *Bg = Bb + (size_t)g * ds, *Cg = Cb + (size_t)g * ds;
+            const float dt = d->dt[(size_t)t * nh + h], dA = d->dA[(size_t)t * nh + h], D = ly->ssm_d[h];
+            float *sh = st + (size_t)h * hd * ds;
+            for (int p = 0; p < hd; p++) {
+                const float x_dt = xh[(size_t)h * hd + p] * dt;
+                float *sp = sh + (size_t)p * ds;
+                float sumf = 0.0f;
+                for (int j = 0; j < ds; j++) {
+                    float sv = sp[j] * dA + Bg[j] * x_dt;
+                    sumf += sv * Cg[j];
+                    sp[j] = sv;
+                }
+                if (write_y) y[(size_t)h * hd + p] = sumf + D * xh[(size_t)h * hd + p];
+            }
+        }
+        if (keep) memcpy(keep + (size_t)(t - t0) * d->SZ, st, sizeof(float) * d->SZ);
+    }
+}
+
+// the silu(z) gate and the grouped RMS norm (double accumulation, as the core)
+SSM_PRECISE_ATTR
+static void lbw_m2_gate_norm(const model_t *m, const layer_t *ly, lbw_m2 *d, int T) {
+    SSM_PRECISE_SCOPE
+    const int inner = d->inner, per_g = inner / d->ng;
+    for (int t = 0; t < T; t++) {
+        const float *z = d->proj + (size_t)t * d->dpw, *y = d->y + (size_t)t * inner;
+        float *yg = d->yg + (size_t)t * inner, *o = d->o + (size_t)t * inner;
+        for (int i = 0; i < inner; i++) yg[i] = y[i] * silu_f(z[i]);
+        for (int g = 0; g < d->ng; g++) {
+            const float *ygg = yg + (size_t)g * per_g, *wg = ly->ssm_norm_w + (size_t)g * per_g;
+            double ss = 0.0;
+            for (int i = 0; i < per_g; i++) ss += (double)(ygg[i] * ygg[i]);
+            float mean = (float)(ss / per_g), scale = 1.0f / sqrtf(mean + m->rms_eps);
+            for (int i = 0; i < per_g; i++) o[(size_t)g * per_g + i] = ygg[i] * scale * wg[i];
+        }
+    }
+}
+
+#undef SSM_PRECISE_SCOPE
+#undef SSM_PRECISE_ATTR
+
+static void lbw_recompute_mamba2(model_t *m, int l, int T, lbw_state *s, lbw_m2 *d, bool *okp) {
+    layer_t *ly = s->ly;
+    const int E = s->E, nff = s->nff;
+    bool ok = *okp;
+    for (int t = 0; ok && t < T; t++)
+        xnorm(m, s->xn1 + (size_t)t * E, s->tape_x + (size_t)t * E, ly->attn_norm_w, ly->attn_norm_b, E,
+              m->rms_eps);
+    bool ex = t_mv_exact;
+    t_mv_exact = true;
+    if (ok) matvec_b(m->tp, d->proj, d->dpw, ly->ssm_in, s->xn1, E, E, d->dpw, NULL, T);
+    t_mv_exact = ex;
+    if (ok) lora_site_fw(m, l, LW_SSMI, d->proj, s->xn1, E, d->dpw, T);
+    if (ok) {
+        lbw_m2_conv_gates(m, ly, d, T);
+        float *run = d->seg + (size_t)(d->S + 1) * d->SZ;
+        memset(run, 0, sizeof(float) * d->SZ);   // a window starts from a zero state
+        for (int sg = 0; sg < d->nseg; sg++) {
+            const int t0 = sg * d->S, t1 = T - t0 < d->S ? T : t0 + d->S;
+            memcpy(d->ck + (size_t)sg * d->SZ, run, sizeof(float) * d->SZ);
+            lbw_m2_scan(ly, d, t0, t1, run, NULL, true);
+        }
+        lbw_m2_gate_norm(m, ly, d, T);
+    }
+    float *ob = ok ? malloc(sizeof(float) * (size_t)T * E) : NULL;
+    if (!ob) ok = false;
+    t_mv_exact = true;
+    if (ok) matvec_b(m->tp, ob, E, ly->ssm_out, d->o, d->inner, d->inner, E, NULL, T);
+    t_mv_exact = ex;
+    if (ok) lora_site_fw(m, l, LW_SSMO, ob, d->o, d->inner, E, T);
+    for (int t = 0; ok && t < T; t++) {
+        const float *xt = s->tape_x + (size_t)t * E;
+        float *otE = ob + (size_t)t * E;
+        if (ly->post_attn_norm_w) {
+            memcpy(s->opre + (size_t)t * E, otE, sizeof(float) * (size_t)E);
+            rmsnorm(otE, otE, ly->post_attn_norm_w, E, m->post_norm_eps);
+        }
+        float *xat = s->xa + (size_t)t * E;
+        for (int i = 0; i < E; i++) xat[i] = xt[i] + s->rs * otE[i];
+        if (!ly->skip_ffn)
+            xnorm(m, s->xn2 + (size_t)t * E, xat, ly->ffn_norm_w, ly->ffn_norm_b, E, m->rms_eps);
+    }
+    free(ob);
+    // a Nemotron-H Mamba-2 block has no FFN: the residual is the block's output (lbw_ffn_and_output passes its
+    // gradient through)
+    if (ly->skip_ffn) {
+        if (s->lprof) lbw_tick(m, LBW_R, &s->lt, &s->dt);
+        *okp = ok;
+        return;
+    }
+    // the block's FFN: granite's sparse experts (with its shared expert) as any MoE layer's (lbw_moe_recompute,
+    // and lbw_ffn_and_output's MoE backward), or its dense gated one as the DeltaNet layer's
+    if (s->moe) {
+        if (ok) lbw_moe_recompute(m, T, s);
+        if (s->lprof) lbw_tick(m, LBW_R, &s->lt, &s->dt);
+        *okp = ok;
+        return;
+    }
+    if (ok && !ly->w_gate) ok = false;
+    t_mv_exact = true;
+    if (ok) {
+        matvec_b(m->tp, s->g, nff, ly->w_gate, s->xn2, E, E, nff, NULL, T);
+        matvec_b(m->tp, s->u, nff, ly->w_up, s->xn2, E, E, nff, NULL, T);
+    }
+    t_mv_exact = ex;
+    if (ok) {
+        lora_site_fw(m, l, LW_GATE, s->g, s->xn2, E, nff, T);
+        lora_site_fw(m, l, LW_UP, s->u, s->xn2, E, nff, T);
+    }
+    for (int t = 0; ok && t < T; t++) {
+        const float *gt = s->g + (size_t)t * nff, *ut = s->u + (size_t)t * nff;
+        float *ht = s->hact + (size_t)t * nff;
+        for (int i = 0; i < nff; i++) ht[i] = gated_act(m->ffn_act, gt[i], ut[i]);
+    }
+    if (s->lprof) lbw_tick(m, LBW_R, &s->lt, &s->dt);
+    *okp = ok;
+}
+
+static void lbw_mamba2_bw(model_t *m, int l, int T, lbw_state *s, lbw_m2 *d, bool *okp) {
+    layer_t *ly = s->ly;
+    const int E = s->E, inner = d->inner, nh = d->nh, hd = d->hd, ds = d->ds, gsz = d->gsz, cd = d->cd;
+    const int dpw = d->dpw, histn = d->K - 1, per_g = inner / d->ng;
+    bool ok = *okp;
+    for (int t = 0; ok && t < T; t++) {
+        const float *dxat = s->dxa + (size_t)t * E;
+        float *dbt = s->dbr + (size_t)t * E;
+        if (ly->post_attn_norm_w) {
+            for (int i = 0; i < E; i++) s->dyb[i] = s->rs * dxat[i];
+            memset(dbt, 0, sizeof(float) * (size_t)E);
+            rmsnorm_bw(s->opre + (size_t)t * E, ly->post_attn_norm_w, s->dyb, dbt, E, m->post_norm_eps);
+        } else {
+            for (int i = 0; i < E; i++) dbt[i] = s->rs * dxat[i];
+        }
+    }
+    ok = ok && lora_site_bw(m, l, LW_SSMO, ly->ssm_out, d->o, s->dbr, d->dout, inner, E, T);
+    // the grouped norm, then the gate: yg = y silu(z)
+    for (int t = 0; ok && t < T; t++) {
+        const float *z = d->proj + (size_t)t * dpw, *y = d->y + (size_t)t * inner;
+        float *dyg = d->dyg + (size_t)t * inner, *dy = d->dy + (size_t)t * inner;
+        float *dz = d->dproj + (size_t)t * dpw;
+        for (int g = 0; g < d->ng; g++)
+            rmsnorm_bw(d->yg + (size_t)t * inner + (size_t)g * per_g, ly->ssm_norm_w + (size_t)g * per_g,
+                       d->dout + (size_t)t * inner + (size_t)g * per_g, dyg + (size_t)g * per_g, per_g, m->rms_eps);
+        for (int i = 0; i < inner; i++) {
+            dy[i] = dyg[i] * silu_f(z[i]);
+            dz[i] = dyg[i] * y[i] * silu_d(z[i]);
+        }
+    }
+    // the scan in reverse, a segment at a time from its checkpoint: y_t = s_t C_t + D x_t, and
+    // s_t = exp(dt A) s_{t-1} + dt B_t x_t
+    memset(d->dS, 0, sizeof(float) * d->SZ);
+    float *run = d->seg + (size_t)(d->S + 1) * d->SZ;
+    for (int sg = d->nseg - 1; ok && sg >= 0; sg--) {
+        const int t0 = sg * d->S, t1 = T - t0 < d->S ? T : t0 + d->S;
+        memcpy(d->seg, d->ck + (size_t)sg * d->SZ, sizeof(float) * d->SZ);   // slot 0: the state before t0
+        memcpy(run, d->seg, sizeof(float) * d->SZ);
+        lbw_m2_scan(ly, d, t0, t1, run, d->seg + d->SZ, false);              // slot k + 1: the state after t0 + k
+        for (int t = t1 - 1; t >= t0; t--) {
+            const float *sprev = d->seg + (size_t)(t - t0) * d->SZ, *scur = sprev + d->SZ;
+            const float *xh = d->xbc + (size_t)t * cd, *Bb = xh + inner, *Cb = Bb + (size_t)d->ng * ds;
+            float *dxh = d->dxbc + (size_t)t * cd, *dBb = dxh + inner, *dCb = dBb + (size_t)d->ng * ds;
+            const float *dy = d->dy + (size_t)t * inner;
+            for (int h = 0; h < nh; h++) {
+                const int g = h / gsz;
+                const float *Bg = Bb + (size_t)g * ds, *Cg = Cb + (size_t)g * ds;
+                float *dBg = dBb + (size_t)g * ds, *dCg = dCb + (size_t)g * ds;
+                const float dt = d->dt[(size_t)t * nh + h], dA = d->dA[(size_t)t * nh + h];
+                const float A = ly->ssm_a[h], D = ly->ssm_d[h];
+                float ddt = 0.0f;
+                for (int p = 0; p < hd; p++) {
+                    const size_t hp = (size_t)h * hd + p;
+                    const float dyv = dy[hp], xv = xh[hp];
+                    float *dSp = d->dS + hp * ds;
+                    const float *sc = scur + hp * ds, *sp = sprev + hp * ds;
+                    float dxacc = 0.0f;
+                    for (int j = 0; j < ds; j++) {
+                        dSp[j] += dyv * Cg[j];
+                        dCg[j] += dyv * sc[j];
+                        dBg[j] += dSp[j] * xv * dt;
+                        dxacc += dSp[j] * Bg[j];
+                        ddt += dSp[j] * (Bg[j] * xv + sp[j] * A * dA);
+                        dSp[j] *= dA;
+                    }
+                    dxh[hp] += D * dyv + dxacc * dt;
+                }
+                d->ddt[(size_t)t * nh + h] = ddt;
+            }
+        }
+    }
+    // dt = softplus(dt_raw + bias); the conv: xbc = silu(pre), pre = bias + sum_k w_k xBC0_{t - histn + k}
+    for (int t = 0; ok && t < T; t++)
+        for (int h = 0; h < nh; h++)
+            d->dproj[(size_t)t * dpw + inner + cd + h] =
+                d->ddt[(size_t)t * nh + h] * sigmoid_f(d->proj[(size_t)t * dpw + inner + cd + h] + ly->ssm_dt[h]);
+    if (ok) {
+        const size_t wrs = ggml_row_size(ly->ssm_conv->type, d->K);
+        float cw[SSM_MAX_CONV_KERNEL];
+        for (int c = 0; c < cd; c++) {
+            dequant_row(ly->ssm_conv->type, (const uint8_t *)ly->ssm_conv->data + (size_t)c * wrs, cw, d->K);
+            for (int t = 0; t < T; t++) {
+                const float dp = d->dxbc[(size_t)t * cd + c] * silu_d(d->pre[(size_t)t * cd + c]);
+                d->dproj[(size_t)t * dpw + inner + c] += cw[histn] * dp;
+                for (int k = 0; k < histn; k++) {
+                    const int tt = t - histn + k;
+                    if (tt >= 0) d->dproj[(size_t)tt * dpw + inner + c] += cw[k] * dp;
+                }
+            }
+        }
+    }
+    ok = ok && lora_site_bw(m, l, LW_SSMI, ly->ssm_in, s->xn1, d->dproj, s->dxn1, E, dpw, T);
+    *okp = ok;
+}
+
+// One Mamba-2 block's reverse sweep (lbw_recompute_mamba2, the FFN's, lbw_mamba2_bw, the input gradient). Not
+// inlined: NUM_STAGE's stages compile into their caller, and a caller of its own keeps the other layers' code (and
+// its fast-math arithmetic) as it was.
+static __attribute__((noinline)) bool lora_layer_bw_mamba2(model_t *m, int l, int T, float *dx) {
+    lbw_state s;
+    bool ok = lbw_state_init(m, l, T, dx, &s, false);
+    lbw_m2 d = {0};
+    if (ok) ok = lbw_m2_init(m, T, &d);
+    if (ok) lbw_recompute_mamba2(m, l, T, &s, &d, &ok);
+    lbw_ffn_and_output(m, l, T, dx, &s, &ok, false);
+    if (ok) lbw_mamba2_bw(m, l, T, &s, &d, &ok);
+    lbw_input_grad(m, l, T, dx, &s, &ok);
+    free(d.buf);
+    lbw_state_free(&s);
+    return ok;
+}
+
+// lfm2's short-convolution block, recomputed from the layer's input as lfm2_shortconv runs it over a window that
+// starts from a zero ring: [B | C | x] = in_proj(norm(x)), bx = B x, sum_t = sum_k w_k bx_{t - histn + k} (oldest tap
+// first, the newest last), y = C sum, out = out_proj(y); then the residual and the block's FFN (dense, or lfm2moe's
+// routed one: lbw_moe_recompute). Its own function, as lora_layer_bw_mamba2 is: NUM_STAGE's stages compile into
+// their caller, and a caller of its own keeps every other layer's compiled arithmetic as it was.
+static __attribute__((noinline)) bool lora_layer_bw_lfm2(model_t *m, int l, int T, float *dx) {
+    lbw_state s;
+    bool ok = lbw_state_init(m, l, T, dx, &s, false);
+    layer_t *ly = s.ly;
+    const int E = s.E, nff = s.nff, K = m->ssm.conv_kernel, histn = K - 1, E3 = 3 * E;
+    const size_t TE = (size_t)T * E;
+    // proj [T][3E], sum and y [T][E], the block output [T][E], dy [T][E], dproj [T][3E], dbx [T][E]: all zeros, as
+    // lora_site_bw adds into its input gradient
+    float *buf = ok ? calloc(TE * 11, sizeof(float)) : NULL;
+    if (!buf) ok = false;
+    float *proj = buf, *sum = buf ? proj + 3 * TE : NULL, *y = buf ? sum + TE : NULL, *ob = buf ? y + TE : NULL;
+    float *dy = buf ? ob + TE : NULL, *dproj = buf ? dy + TE : NULL, *dbx = buf ? dproj + 3 * TE : NULL;
+    const float *w = ly->ssm_conv_w;   // [E][K]
+    if (ok && !w) ok = false;
+    for (int t = 0; ok && t < T; t++)
+        xnorm(m, s.xn1 + (size_t)t * E, s.tape_x + (size_t)t * E, ly->attn_norm_w, ly->attn_norm_b, E, m->rms_eps);
+    bool ex = t_mv_exact;
+    t_mv_exact = true;
+    if (ok) matvec_b(m->tp, proj, E3, ly->ssm_in, s.xn1, E, E, E3, NULL, T);
+    t_mv_exact = ex;
+    if (ok) lora_site_fw(m, l, LW_SSMI, proj, s.xn1, E, E3, T);
+    for (int t = 0; ok && t < T; t++) {
+        const float *Cv = proj + (size_t)t * E3 + E;
+        for (int c = 0; c < E; c++) {
+            const float *wc = w + (size_t)c * K;
+            float acc = 0.0f;
+            for (int k = 0; k < histn; k++) {
+                const int tt = t - histn + k;
+                const float bx = tt >= 0 ? proj[(size_t)tt * E3 + c] * proj[(size_t)tt * E3 + 2 * E + c] : 0.0f;
+                acc += wc[k] * bx;
+            }
+            acc += wc[histn] * (proj[(size_t)t * E3 + c] * proj[(size_t)t * E3 + 2 * E + c]);
+            sum[(size_t)t * E + c] = acc;
+            y[(size_t)t * E + c] = Cv[c] * acc;
+        }
+    }
+    t_mv_exact = true;
+    if (ok) matvec_b(m->tp, ob, E, ly->ssm_out, y, E, E, E, NULL, T);
+    t_mv_exact = ex;
+    if (ok) lora_site_fw(m, l, LW_SSMO, ob, y, E, E, T);
+    // the residual and the FFN's recompute, as the Mamba-2 block's (lbw_recompute_mamba2)
+    for (int t = 0; ok && t < T; t++) {
+        const float *xt = s.tape_x + (size_t)t * E;
+        float *otE = ob + (size_t)t * E;
+        if (ly->post_attn_norm_w) {
+            memcpy(s.opre + (size_t)t * E, otE, sizeof(float) * (size_t)E);
+            rmsnorm(otE, otE, ly->post_attn_norm_w, E, m->post_norm_eps);
+        }
+        float *xat = s.xa + (size_t)t * E;
+        for (int i = 0; i < E; i++) xat[i] = xt[i] + s.rs * otE[i];
+        if (!ly->skip_ffn) xnorm(m, s.xn2 + (size_t)t * E, xat, ly->ffn_norm_w, ly->ffn_norm_b, E, m->rms_eps);
+    }
+    if (ok && !ly->skip_ffn && s.moe) lbw_moe_recompute(m, T, &s);
+    else if (ok && !ly->skip_ffn) {
+        if (!ly->w_gate) ok = false;
+        t_mv_exact = true;
+        if (ok) {
+            matvec_b(m->tp, s.g, nff, ly->w_gate, s.xn2, E, E, nff, NULL, T);
+            matvec_b(m->tp, s.u, nff, ly->w_up, s.xn2, E, E, nff, NULL, T);
+        }
+        t_mv_exact = ex;
+        if (ok) {
+            lora_site_fw(m, l, LW_GATE, s.g, s.xn2, E, nff, T);
+            lora_site_fw(m, l, LW_UP, s.u, s.xn2, E, nff, T);
+        }
+        for (int t = 0; ok && t < T; t++) {
+            const float *gt = s.g + (size_t)t * nff, *ut = s.u + (size_t)t * nff;
+            float *ht = s.hact + (size_t)t * nff;
+            for (int i = 0; i < nff; i++) ht[i] = gated_act(m->ffn_act, gt[i], ut[i]);
+        }
+    }
+    if (s.lprof) lbw_tick(m, LBW_R, &s.lt, &s.dt);
+    lbw_ffn_and_output(m, l, T, dx, &s, &ok, false);
+    // the block output's gradient (through a post-mixer norm when there is one), then out_proj
+    for (int t = 0; ok && t < T; t++) {
+        const float *dxat = s.dxa + (size_t)t * E;
+        float *dbt = s.dbr + (size_t)t * E;
+        if (ly->post_attn_norm_w) {
+            for (int i = 0; i < E; i++) s.dyb[i] = s.rs * dxat[i];
+            memset(dbt, 0, sizeof(float) * (size_t)E);
+            rmsnorm_bw(s.opre + (size_t)t * E, ly->post_attn_norm_w, s.dyb, dbt, E, m->post_norm_eps);
+        } else {
+            for (int i = 0; i < E; i++) dbt[i] = s.rs * dxat[i];
+        }
+    }
+    ok = ok && lora_site_bw0(m, l, LW_SSMO, ly->ssm_out, y, s.dbr, dy, E, E, T);
+    // y = C sum: dC = dy sum, dsum = dy C; the taps carry dsum back to the bx it read (each t in ascending order)
+    for (int t = 0; ok && t < T; t++) {
+        const float *Cv = proj + (size_t)t * E3 + E;
+        float *dC = dproj + (size_t)t * E3 + E;
+        for (int c = 0; c < E; c++) {
+            const float *wc = w + (size_t)c * K;
+            const float dyv = dy[(size_t)t * E + c], ds = dyv * Cv[c];
+            dC[c] = dyv * sum[(size_t)t * E + c];
+            for (int k = 0; k < histn; k++) {
+                const int tt = t - histn + k;
+                if (tt >= 0) dbx[(size_t)tt * E + c] += wc[k] * ds;
+            }
+            dbx[(size_t)t * E + c] += wc[histn] * ds;
+        }
+    }
+    // bx = B x
+    for (int t = 0; ok && t < T; t++) {
+        const float *Bv = proj + (size_t)t * E3, *xv = Bv + 2 * E;
+        float *dB = dproj + (size_t)t * E3, *dxv = dB + 2 * E;
+        for (int c = 0; c < E; c++) {
+            const float g = dbx[(size_t)t * E + c];
+            dB[c] = g * xv[c];
+            dxv[c] = g * Bv[c];
+        }
+    }
+    ok = ok && lora_site_bw(m, l, LW_SSMI, ly->ssm_in, s.xn1, dproj, s.dxn1, E, E3, T);
+    lbw_input_grad(m, l, T, dx, &s, &ok);
+    free(buf);
+    lbw_state_free(&s);
+    return ok;
+}
+
 NUM_STAGE bool lora_layer_bw_impl(model_t *m, int l, const int32_t *toks, int T,
                           float *dx, bool wide) {
+    // a Mamba-2 block: its own function, so the stages it inlines do not change this one's compiled arithmetic
+    if (m->layers[l].recurrent && !wide && (m->granite_hybrid || m->nemotron_h))
+        return lora_layer_bw_mamba2(m, l, T, dx);
+    if (m->layers[l].recurrent && !wide && m->lfm2) return lora_layer_bw_lfm2(m, l, T, dx);
     lbw_state s;
     bool ok = lbw_state_init(m, l, T, dx, &s, wide);
     if (m->layers[l].recurrent) {
@@ -17152,9 +18756,10 @@ NUM_STAGE bool lora_layer_bw_impl(model_t *m, int l, const int32_t *toks, int T,
     lbw_ple_branch(m, l, T, dx, &s, &ok);
     lbw_ffn_and_output(m, l, T, dx, &s, &ok, wide);
     double p0 = s.lprof ? plat_now() : 0;
-    lbw_attention(m, l, T, dx, &s, &ok);
+    // a removed attention (--remove-sublayer) has no attention or projections to take back
+    if (!m->layers[l].skip_mixer) lbw_attention(m, l, T, dx, &s, &ok);
     if (s.lprof) lbw_sub[3] += plat_now() - p0;
-    lbw_projections(m, l, T, dx, &s, &ok);
+    if (!m->layers[l].skip_mixer) lbw_projections(m, l, T, dx, &s, &ok);
     if (wide) ok = ok && lbw_hc_finish(m, T, dx, &s);
     else lbw_input_grad(m, l, T, dx, &s, &ok);
     lbw_state_free(&s);
@@ -17355,6 +18960,70 @@ bool model_qwen4_train_workspace(const model_t *m, int window, int batch, int ra
     return out->total != UINT64_MAX && out->total < SIZE_MAX;
 }
 
+// deepseek2 (naive MLA, lbw_state_init's planes): the tape, the adapter with its gradients and moments, the widest
+// layer's backward planes over the window (the MLA rows and the selected experts' included), the attention
+// scores, the head's logits, and the naive form's KV beyond the absorbed rows
+static bool mla_train_workspace(const model_t *m, int window, int batch, int rank, int n_ctx, bool kv_f32,
+                                model_train_workspace *out) {
+    *out = (model_train_workspace){0};
+    if (!m->deepseek2 || m->mla_absorb || window < 2 || rank < 1 || rank > LORA_R_MAX || n_ctx < 1) return false;
+    const uint64_t T = (uint64_t)window, E = (uint64_t)m->n_embd, V = (uint64_t)m->n_vocab, H = (uint64_t)m->n_head;
+    const uint64_t r = (uint64_t)m->mla_kv_lora, rd = (uint64_t)m->rope_dim, vd = (uint64_t)m->mla_v_dim;
+    uint64_t params = 0, max_rank = 0, layer_max = 0, kv_naive = 0;
+    for (int l = 0; l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        const uint64_t q = (uint64_t)model_q_dim(m, l), kv = (uint64_t)model_kv_dim(m, l);
+        const uint64_t hd = (uint64_t)model_head_dim(m, l), nope = hd > rd ? hd - rd : 0;
+        for (int s = 0; s < LW_SLOTS; s++) {
+            const gguf_tensor *w = lora_slot_base(m, l, s);
+            if (!w) continue;
+            params = train_bytes_add(params, train_bytes_mul((uint64_t)rank, w->ne[0] + w->ne[1]));
+            max_rank = (uint64_t)rank;
+        }
+        const bool moe = ly->n_expert > 0;
+        const uint64_t nff = moe ? 1 : (uint64_t)ly->n_ff, used = moe ? (uint64_t)m->n_expert_used : 0;
+        const uint64_t nfe = moe ? (uint64_t)m->n_ff_exp : 0, ne = moe ? (uint64_t)ly->n_expert : 0;
+        // per token: the residual and norm planes and their gradients, Q/K/V and the attention output with
+        // theirs, the dense FFN's five planes, the routing and the selected experts, the MLA rows
+        uint64_t per = 8 * E + 4 * q + 2 * kv + 5 * nff + used * (2 * nfe + 2) + ne +
+                       2 * (r + rd) + 2 * r + 2 * H * vd + q + H * (nope + vd);
+        if (per > layer_max) layer_max = per;
+        kv_naive = train_bytes_add(kv_naive, 2 * kv);
+    }
+    out->window = window;
+    out->activation_tape = train_bytes_mul(sizeof(float) * ((uint64_t)m->n_layer + 1) * E, T);
+    out->adapter = train_bytes_add(train_bytes_mul(4 * sizeof(float), params),
+                                   sizeof(struct lora_w) * (uint64_t)m->n_layer * LW_SLOTS);
+    const uint64_t B = (uint64_t)train_fw_rows(batch, false);
+    const uint64_t attn = train_bytes_mul(2 * (T < ATB ? T : ATB) * H, T);
+    const uint64_t logits = (4 * B + 1) * V + B * (E + 1);
+    uint64_t scratch = train_bytes_add(train_bytes_mul(layer_max, T), attn);
+    scratch = train_bytes_add(scratch, logits + 4 * E + 3 * (uint64_t)m->n_ff_shexp + 2 * max_rank);
+    out->scratch = train_bytes_mul(sizeof(float), scratch);
+    // a naive layer's K and V, each [H * key_length], against the absorbed form's one shared [kv_lora + rope] row
+    // a layer, in the rows' own width (f16, or f32 under --kv f32 / --train-kv-f32); nothing where the plain
+    // load's fit is already naive (RUNNER_MLA_NAIVE=1), whose KV line holds these rows
+    const bool plain_naive = !mla_absorb_wanted(&(model_params){0});
+    const uint64_t absorbed = (uint64_t)m->n_layer * (r + rd), elem = kv_f32 ? 4 : 2;
+    out->kv_form = !plain_naive && kv_naive > absorbed
+                 ? train_bytes_mul(elem * (kv_naive - absorbed), (uint64_t)n_ctx) : 0;
+    out->total = train_bytes_add(train_bytes_add(out->activation_tape, out->scratch),
+                                 train_bytes_add(out->adapter, out->kv_form));
+    return out->total != UINT64_MAX && out->total < SIZE_MAX;
+}
+
+bool model_fit_mla_train(gguf_file *g, int window, int batch, int rank, int n_ctx, bool kv_f32,
+                         model_train_workspace *out) {
+    *out = (model_train_workspace){0};
+    model_t pm;
+    if (!fit_plan_ex(g, &pm, false, NULL, false, true)) return false;
+    char why[160];
+    bool ok = pm.deepseek2 && lora_bw_supported(&pm, why, sizeof why) &&
+              mla_train_workspace(&pm, window, batch, rank, n_ctx, kv_f32, out);
+    model_free_weights(&pm);
+    return ok;
+}
+
 bool model_fit_qwen4_train(gguf_file *g, int window, int batch, int rank,
                            model_train_workspace *out) {
     model_t pm;
@@ -17539,8 +19208,8 @@ NUM_STAGE bool head_rows_bw(model_t *m, const int32_t *toks, int T,
         }
     } else for (int c = 0; c < nc; c++) {
         const float *x = m->tape + ((size_t)L * T + tmap[c]) * E;
-        rmsnorm_bw(x, m->out_norm_w, dhn + (size_t)c * E,
-                   dx + (size_t)tmap[c] * E, E, m->rms_eps);
+        xnorm_bw(m, x, m->out_norm_w, dhn + (size_t)c * E,
+                 dx + (size_t)tmap[c] * E, E, m->rms_eps);
     }
     return true;
 }
@@ -17762,11 +19431,17 @@ static bool lbw_dn_settle(model_t *m) {
 // and if so each FFN site's adapter pushed, its gradients' chains continuing
 // on the device from the host's values
 static const int lbw_ffn_slot[3] = { LW_GATE, LW_UP, LW_DOWN };
-// once a run: why the FFN stays on the host
+// The whole-FFN step is separate from dispatch of individual weight products.
 static void lbw_dev_ffn_why(const char *why) {
     static _Atomic int said;
-    if (!said++)
-        fprintf(stderr, "train-gpu: the FFN stays on the host: %s\n", why);
+    if (said++) return;
+#ifdef RUNNER_GPU_METAL
+    (void)why;
+    fprintf(stderr, "train-gpu: Metal placement is per weight product. "
+                    "The host handles FFN activations and adapter updates.\n");
+#else
+    fprintf(stderr, "train-gpu: the FFN stays on the host: %s\n", why);
+#endif
 }
 static bool lbw_dev_ffn_begin(model_t *m) {
     m->train_dev_ffn = false;
@@ -17961,12 +19636,30 @@ static bool lora_backward(model_t *m, const int32_t *toks, int T,
                           const float *pos_w, const lora_teacher *tch,
                           double *loss_out) {
     if (!lora_backward_admit(m, T)) return false;
+    if (m->nemochonk) {
+        if (tch) {
+            fprintf(stderr, "error: teacher distillation (KD) does not cover nemochonk yet\n");
+            return false;
+        }
+        return model_nemochonk_lora_backward(m, toks, T, pos_w, loss_out);
+    }
     if (m->ink2) {
         if (tch) {
             fprintf(stderr, "error: teacher distillation (KD) does not cover inkling2_loop yet\n");
             return false;
         }
-        return model_inkling2_lora_backward(m, toks, T, pos_w, loss_out);
+        // RUNNER_TRAIN_PROF under --train-gpu: the step and its device share, in the format every device step prints
+        const bool prof = m->train_gpu && getenv("RUNNER_TRAIN_PROF") != NULL;
+        const double pt0 = prof ? plat_now() : 0;
+        const bool ok = model_inkling2_lora_backward(m, toks, T, pos_w, loss_out);
+        if (ok && prof) {
+            double dmm, dmvt, kmm, kmvt;
+            long nmm, nmvt;
+            gpu_train_prof(m, &dmm, &nmm, &dmvt, &nmvt, &kmm, &kmvt);
+            fprintf(stderr, "train-prof: inkling2 step %.2fs device: mm %.2fs/%ld (kernel %.2f) mvt %.2fs/%ld "
+                    "(kernel %.2f)\n", plat_now() - pt0, dmm, nmm, kmm, dmvt, nmvt, kmvt);
+        }
+        return ok;
     }
     return lora_backward_run(m, toks, T, pos_w, tch, loss_out);
 }
@@ -18154,8 +19847,11 @@ bool model_lora_train_init(model_t *m, int rank, float alpha, uint64_t seed) {
 }
 
 // One AdamW step over every adapter parameter from the accumulated
-// gradients. Plain elementwise loops in fixed order: byte-deterministic.
-static void adam_buf(float *th, const float *g, float *mo, float *vo,
+// gradients. The parameters, gradients and two moments are disjoint.
+// Without restrict, a runtime alias check can choose scalar or vector
+// arithmetic based on buffer spacing, which can change after a resume.
+static void adam_buf(float *restrict th, const float *restrict g,
+                     float *restrict mo, float *restrict vo,
                      size_t n, float lr, float b1, float b2, float eps,
                      float wd, float bc1, float bc2) {
     for (size_t i = 0; i < n; i++) {
@@ -18772,12 +20468,12 @@ bool model_lora_optim_read(model_t *m, FILE *f, char *why, size_t cap) {
             size_t nb = (size_t)lw->r * (size_t)n_out;
             uint32_t h[4];
             if (fread(h, sizeof h, 1, f) != 1) {
-                snprintf(why, cap, "it ends before layer %d's %s", l, lora_slot_name[s]);
+                snprintf(why, cap, "it ends before layer %d's %s", l, lora_slot_label(m, l, s));
                 return false;
             }
             if (h[0] != (uint32_t)l || h[1] != (uint32_t)s || h[2] != na || h[3] != nb) {
                 snprintf(why, cap, "it was written for another adapter (layer %d %s)",
-                         l, lora_slot_name[s]);
+                         l, lora_slot_label(m, l, s));
                 return false;
             }
             if (!adam_state(&lw->ma, na) || !adam_state(&lw->va, na) ||
@@ -18789,7 +20485,7 @@ bool model_lora_optim_read(model_t *m, FILE *f, char *why, size_t cap) {
                 fread(lw->va, sizeof(float), na, f) != na ||
                 fread(lw->mb, sizeof(float), nb, f) != nb ||
                 fread(lw->vb, sizeof(float), nb, f) != nb) {
-                snprintf(why, cap, "it ends inside layer %d's %s", l, lora_slot_name[s]);
+                snprintf(why, cap, "it ends inside layer %d's %s", l, lora_slot_label(m, l, s));
                 return false;
             }
         }
@@ -18896,14 +20592,14 @@ static bool lora_write_gguf(model_t *m, FILE *f) {
             uint64_t n_in = (uint64_t)s_nin, n_out = (uint64_t)s_nout;
             char nm[160];
             snprintf(nm, sizeof nm, "blk.%d.%s.weight.lora_a", l,
-                     lora_slot_name[s]);
+                     lora_slot_label(m, l, s));
             put_str(f, nm); put_u32(f, 2);
             put_u64(f, n_in); put_u64(f, (uint64_t)lw->r);
             put_u32(f, 0 /*F32*/); put_u64(f, off);
             off = (off + sizeof(float) * (uint64_t)lw->r * n_in + 31)
                   & ~31ull;
             snprintf(nm, sizeof nm, "blk.%d.%s.weight.lora_b", l,
-                     lora_slot_name[s]);
+                     lora_slot_label(m, l, s));
             put_str(f, nm); put_u32(f, 2);
             put_u64(f, (uint64_t)lw->r); put_u64(f, n_out);
             put_u32(f, 0); put_u64(f, off);
@@ -19497,7 +21193,8 @@ NUM_STAGE void layer_recurrent(model_t *m, fwd_layer *c) {
 
 // deepseek2: Q, K and V for every row in the naive multi-head latent
 // attention, laid out [pe | nope] (Q, K) and [v | 0] (V) in head_dim-wide
-// heads (bind_meta_deepseek2). Adapters are refused on this path.
+// heads (bind_meta_deepseek2). Adapters: attn_q (a file without q-lora), attn_kv_a_mqa and attn_kv_b here,
+// attn_output at the output; the absorbed form takes none (model_lora_serve_supported).
 NUM_STAGE void mla_project(model_t *m, const fwd_layer *c) {
     const layer_t *ly = c->ly;
     const int l = c->l, n = c->n, n_embd = c->n_embd, xdim = c->xdim;
@@ -19555,8 +21252,10 @@ NUM_STAGE void mla_project(model_t *m, const fwd_layer *c) {
         for (int b = 0; b < n; b++)
             rmsnorm(qa + (size_t)b * ql, qa + (size_t)b * ql, ly->q_a_norm_w, ql, m->rms_eps);
         matvec_b(m->tp, m->k_tmp, kv_dim, ly->wq, qa, ql, ql, q_dim, NULL, n);
-    } else
+    } else {
         matvec_b(m->tp, m->k_tmp, kv_dim, ly->wq, m->xb, xdim, n_embd, q_dim, NULL, n);
+        LORA_HOOK(LW_Q, m->k_tmp, kv_dim, m->xb, xdim, n_embd, q_dim, n);
+    }
     for (int b = 0; b < n; b++)
         for (int h = 0; h < H; h++) {
             const float *src = m->k_tmp + (size_t)b * kv_dim + (size_t)h * hd;
@@ -19567,9 +21266,11 @@ NUM_STAGE void mla_project(model_t *m, const fwd_layer *c) {
     // the latent and the shared rope key, the latent normed, then per head
     // [k_nope | v] from kv_b
     matvec_b(m->tp, kva, r + rd, ly->wkv_a, m->xb, xdim, n_embd, r + rd, NULL, n);
+    LORA_HOOK(LW_KVA, kva, r + rd, m->xb, xdim, n_embd, r + rd, n);
     for (int b = 0; b < n; b++)
         rmsnorm(lat + (size_t)b * r, kva + (size_t)b * (r + rd), ly->kv_a_norm_w, r, m->rms_eps);
     matvec_b(m->tp, kvo, kvb, ly->wkv_b, lat, r, r, kvb, NULL, n);
+    LORA_HOOK(LW_KVB, kvo, kvb, lat, r, r, kvb, n);
     for (int b = 0; b < n; b++) {
         const float *pe = kva + (size_t)b * (r + rd) + r;
         for (int h = 0; h < H; h++) {
@@ -19700,7 +21401,7 @@ NUM_STAGE void attn_rope_store(model_t *m, const fwd_layer *c) {
         int kk = model_kv_kind_k(m), vk = model_kv_kind_v(m);
         const float *ksrc = m->k_tmp + (size_t)b * kv_dim;
         const float *vsrc = m->v_tmp + (size_t)b * kv_dim;
-        if (m->kv_tap && pos + b < m->kv_tap->n_pos) {   // R6.161.1: the floats the quantiser reads
+        if (m->kv_tap && l < m->n_layer && pos + b < m->kv_tap->n_pos) {   // R6.161.1: the floats the quantiser reads
             float *t = m->kv_tap->buf + (((size_t)l * m->kv_tap->n_pos + (size_t)(pos + b)) * 2) * m->kv_tap->stride;
             memcpy(t, ksrc, sizeof(float) * (size_t)kv_dim);
             memcpy(t + m->kv_tap->stride, model_kv_v_shared(m) ? ksrc : vsrc, sizeof(float) * (size_t)kv_dim);
@@ -19709,13 +21410,13 @@ NUM_STAGE void attn_rope_store(model_t *m, const fwd_layer *c) {
         else if (kk == 2) fp4_quant_row(ksrc, kc, kv_dim);
         else if (kk == 1) q8_quant_row(ksrc, kc, kv_dim);
         else for (int i = 0; i < kv_dim; i++) ((f16_t *)kc)[i] = f32_to_f16(ksrc[i]);
-        if (m->kv_tap && m->kv_tap->hook) m->kv_tap->hook(m->kv_tap->ctx, l, pos + b, 0, kc, ksrc, kv_dim);
+        if (m->kv_tap && l < m->n_layer && m->kv_tap->hook) m->kv_tap->hook(m->kv_tap->ctx, l, pos + b, 0, kc, ksrc, kv_dim);
         if (model_kv_v_shared(m)) continue;   // V is the row K's store just wrote
         if (vk == 3)      memcpy(vc, vsrc, sizeof(float) * (size_t)kv_dim);
         else if (vk == 2) fp4_quant_row(vsrc, vc, kv_dim);
         else if (vk == 1) q8_quant_row(vsrc, vc, kv_dim);
         else for (int i = 0; i < kv_dim; i++) ((f16_t *)vc)[i] = f32_to_f16(vsrc[i]);
-        if (m->kv_tap && m->kv_tap->hook) m->kv_tap->hook(m->kv_tap->ctx, l, pos + b, 1, vc, vsrc, kv_dim);
+        if (m->kv_tap && l < m->n_layer && m->kv_tap->hook) m->kv_tap->hook(m->kv_tap->ctx, l, pos + b, 1, vc, vsrc, kv_dim);
     }
     if (dbg && owns_kv) {
         dbg_stat("q-post-rope", l, m->q + (size_t)(n - 1) * q_dim, q_dim);
@@ -20116,6 +21817,44 @@ static void attn_dev_why_once(int slot, const char *why) {
                 slot == 2 ? "recompute's" : "forward's", why);
 }
 
+#ifdef RUNNER_GPU_METAL
+// In CPU order only, use the device for the two matrix products and the
+// CPU's own softmax for the full and sparse attention probabilities.
+typedef struct { model_t *m; const fwd_layer *c; attn_job aj; } q4attn_ctx;
+static void q4attn_heads(void *vp, int h0, int h1) {
+    const q4attn_ctx *x = vp;
+    for (int h = h0; h < h1; h++) attn_softmax(&x->aj, h);
+}
+// one row's softmax on the host: its scores into m->att at their positions, attn_softmax per head (the CPU's own
+// compiled function, which reads only the row's attended positions), the probabilities back over the scores
+static void q4attn_softmax_row(void *vp, int b, const uint32_t *map, float *probs, int keys) {
+    q4attn_ctx *x = vp;
+    model_t *m = x->m;
+    const int count = (int)map[0], heads = m->n_head;
+    x->aj = attn_row_job(m, x->c, b);
+    for (int h = 0; h < heads; h++) {
+        float *att = m->att + (size_t)h * m->n_ctx;
+        const float *s = probs + (size_t)h * keys;
+        for (int j = 0; j < count; j++) att[map[j + 1]] = s[j];
+    }
+    tpool_run(m->tp, q4attn_heads, x, heads);
+    for (int h = 0; h < heads; h++) {
+        const float *att = m->att + (size_t)h * m->n_ctx;
+        float *p = probs + (size_t)h * keys;
+        for (int j = 0; j < count; j++) p[j] = att[map[j + 1]];
+    }
+    q4_attn_softmax += (unsigned long)heads;
+    if (x->aj.gkeep) q4_attn_softmax_qsa += (unsigned long)heads;
+}
+// TEST-ONLY RUNNER_TEST_QWEN4_ATTN_CHECK=1: each exact call's output compared value for value with the CPU's own
+// attention over the same rows and cache (the device's stays the run's); reported at exit
+static _Atomic unsigned long q4ac_calls, q4ac_rows, q4ac_diff;
+static void q4ac_report(void) {
+    fprintf(stderr, "qwen4 attention check: calls=%lu rows=%lu out_differing=%lu\n", (unsigned long)q4ac_calls,
+            (unsigned long)q4ac_rows, (unsigned long)q4ac_diff);
+}
+#endif
+
 NUM_STAGE void attn_rows(model_t *m, const fwd_layer *c) {
     const layer_t *ly = c->ly;
     const int l = c->l, n = c->n, xdim = c->xdim;
@@ -20130,14 +21869,58 @@ NUM_STAGE void attn_rows(model_t *m, const fwd_layer *c) {
     // the host's passes below run whole
     bool dev = false;
 #ifdef RUNNER_GPU_METAL
-    if (m->metal_products && !dbg) {
+    if (m->metal_products) {
         if (t_mv_failed) return;
-        int result = gpu_qwen4_metal_attn(m, l, c->pos, n, xdim, c->scale);
+        // Activation tracing forces the host attention path on the selected pass.
+        const bool ordered = q4co_mode() > 0;
+        q4attn_ctx qx = { m, c, { 0 } };
+        int result = dbg ? 0 : !ordered ? gpu_qwen4_metal_attn(m, l, c->pos, n, xdim, c->scale)
+                   : gpu_qwen4_metal_attn_exact(m, l, c->pos, n, xdim, c->scale, q4attn_softmax_row, &qx);
         if (result < 0) {
             t_mv_failed = true;
             return;
         }
         dev = result > 0;
+        static _Atomic int check = -1;
+        if (check < 0) { const char *e = getenv("RUNNER_TEST_QWEN4_ATTN_CHECK"); check = e && !strcmp(e, "1"); }
+        if (dev && ordered && check) {
+            const size_t bytes = sizeof(float) * (size_t)n * xdim;
+            float *dv = malloc(bytes);
+            if (dv) {
+                memcpy(dv, m->xb2, bytes);
+                const long runs = m->attn_batch_runs;
+                if (n > 1 && m->attn_batch >= 0) {
+                    attn_batch_job bj = { m, c };
+                    tpool_run(m->tp, attn_batch_items, &bj, m->n_head);
+                } else {
+                    for (int b = 0; b < n; b++) {
+                        attn_job aj = attn_row_job(m, c, b);
+                        attn_run(m, &aj, m->n_head);
+                    }
+                }
+                m->attn_batch_runs = runs;
+                unsigned long d = 0;
+                for (int b = 0; b < n; b++)
+                    for (int i = 0; i < q_dim; i++)
+                        d += memcmp(&dv[(size_t)b * xdim + i], &m->xb2[(size_t)b * xdim + i], sizeof(float)) != 0;
+                memcpy(m->xb2, dv, bytes);
+                static _Atomic bool registered;
+                if (!atomic_exchange(&registered, true)) atexit(q4ac_report);
+                q4ac_calls++;
+                q4ac_rows += (unsigned long)n;
+                q4ac_diff += d;
+            } else {
+                fprintf(stderr, "error: Qwen4 attention check could not copy the device output\n");
+                t_mv_failed = true;
+                return;
+            }
+            free(dv);
+        }
+        if (!dev) q4_host_attn++;
+        if (t_mtp_scope) {
+            if (dev) mtp_metal_attn++;
+            else mtp_host_attn++;
+        }
     }
 #endif
     if (m->train_dev_ffn && t_mv_dev == m && !dbg) {
@@ -20218,7 +22001,7 @@ NUM_STAGE void attn_output(model_t *m, const fwd_layer *c) {
                 memmove(o + (size_t)h * vd, o + (size_t)h * hd, sizeof(float) * vd);
         }
         matvec_b(m->tp, m->xb, xdim, ly->wo, m->xb2, xdim, m->n_head * vd, n_embd, ly->bo, n);
-        (void)l;
+        LORA_HOOK(LW_O, m->xb, xdim, m->xb2, xdim, m->n_head * vd, n_embd, n);
         return;
     }
     matvec_b(m->tp, m->xb, xdim, ly->wo, m->xb2, xdim, q_dim, n_embd, ly->bo, n);
@@ -21328,6 +23111,7 @@ static bool model_clef_bind(model_t *m, gguf_file *g, const char *arch) {
 }
 
 static bool mtp_alloc(model_t *m) {
+    if (m->mtp_alloc_failed) return false;
     if (m->mtp_h) return true;
     const size_t E = (size_t)m->n_embd, B = (size_t)m->n_batch;
     const size_t HW = (size_t)m->mtp_hw, S = m->hyper_conn ? (size_t)m->hc_count : 1;
@@ -21342,7 +23126,7 @@ static bool mtp_alloc(model_t *m) {
     if (!m->mtp_h || !m->mtp_tok || !m->mtp_pending || !m->mtp_cat || !m->mtp_res ||
         !m->mtp_logits || !m->mtp_hid || (m->hyper_conn && !m->mtp_hmix)) {
         fprintf(stderr, "mtp: out of memory for the head's buffers; drafts off\n");
-        m->mtp_ready = false;
+        m->mtp_alloc_failed = true;
         return false;
     }
     m->mtp_logits_pos = -1;
@@ -21352,9 +23136,8 @@ static bool mtp_alloc(model_t *m) {
 bool model_mtp_ready(const model_t *m) {
     if (m && m->nemochonk) return model_nemochonk_mtp_ready(m);
     // The head reads the backbone's residual rows: on the host out of m->x /
-    // m->x_hc, on a CUDA backend out of the device's x_hc through the
-    // device head (gpu_mtp_bound: a full split).
-    return m->mtp_ready && (!m->gpu || gpu_mtp_bound(m));
+    // m->x_hc, on a device through gpu_mtp_note_row on a full split.
+    return m->mtp_ready && !m->mtp_alloc_failed && (!m->gpu || gpu_mtp_bound(m));
 }
 
 // The hidden the head pairs with the next token is row `b` of the forward
@@ -21450,20 +23233,35 @@ NUM_STAGE void mtp_head(model_t *m, int n) {
 
 // Run n pairs (h rows, tokens) through the head at positions pos..pos+n-1,
 // writing their KV slots; want_logits computes the last row's head output.
+// TEST-ONLY: RUNNER_TEST_MTP_HEAD_FAIL=N fails the head's Nth run in this process (the host's or the device's, from 1)
+// before its work, as a device or allocation failure would: the run is counted as failed, its drafts stop, the text
+// is the target's (model_mtp_route_report says what ran where, the failure included)
+bool model_test_mtp_head_fail(void) {
+    static _Atomic long runs;
+    const char *v = getenv("RUNNER_TEST_MTP_HEAD_FAIL");
+    if (!v || !*v) return false;
+    return ++runs == strtol(v, NULL, 10);
+}
+
 static bool mtp_run(model_t *m, const float *h, size_t h_stride,
                     const int32_t *tok, int n, int pos, bool want_logits) {
     if (n < 1 || n > m->n_batch || pos < 0 || pos + n > m->n_ctx) return false;
-    if (!mv_begin(m)) return false;
+    if (model_test_mtp_head_fail() || !mv_begin(m)) { mtp_host_failed++; return false; }
     double dt_m0 = dbg_time_on() ? dt_now() : 0;
     model_t *previous = mv_metal_scope(m);
+    const bool scope = t_mtp_scope;
+    t_mtp_scope = true;
     mtp_inputs(m, h, h_stride, tok, n);
     if (mv_end(m)) mtp_block(m, n, pos);
     if (mv_end(m) && want_logits) {
         mtp_head(m, n);
         m->mtp_logits_pos = pos + n;
     }
+    t_mtp_scope = scope;
     t_mv_metal = previous;
     if (dbg_time_on()) { dt_mtp_t += dt_now() - dt_m0; dt_mtp_n++; dt_mtp_rows += n; }
+    if (mv_end(m)) mtp_host_runs++;
+    else mtp_host_failed++;
     return mv_end(m);
 }
 
@@ -21572,6 +23370,29 @@ float *model_mtp_step(model_t *m, const float *h, int32_t tok, int pos) {
     float *lg = mtp_step_run(m, h, tok, pos);
     if (lg) route_ran(m, RP_MTP, 1);
     return lg;
+}
+
+// Where the head's work ran in this process, said once at the end of a drafting run (the engine's spec summary):
+// on the Qwen4 products route the head's products and attention, each on Metal or on the host as counted at the work;
+// else the device head's runs (gpu_mtp_bound), or the host head
+void model_mtp_route_report(const model_t *m) {
+    if (!m || m->nemochonk || !m->mtp_ready) return;
+    const unsigned long hr = mtp_host_runs, hf = mtp_host_failed;
+    if (m->metal_products)
+        fprintf(stderr, "mtp-head: Qwen4 products route: %lu runs, %lu failed; projections %lu on Metal, %lu on the "
+                "host; block attention %lu on Metal, %lu on the host\n", hr, hf, (unsigned long)mtp_metal_proj,
+                (unsigned long)mtp_host_proj, (unsigned long)mtp_metal_attn, (unsigned long)mtp_host_attn);
+#ifdef RUNNER_GPU_METAL
+    else if (m->gpu && gpu_mtp_bound(m)) {
+        unsigned long rows = 0, failed = 0, runs = gpu_metal_mtp_runs(&rows, &failed);
+        fprintf(stderr, "mtp-head: Metal device head: %lu runs, %lu rows, %lu failed; host head %lu runs, %lu "
+                "failed\n", runs, rows, failed, hr, hf);
+    }
+#endif
+    else if (m->gpu && gpu_mtp_bound(m))
+        fprintf(stderr, "mtp-head: device head; host head %lu runs, %lu failed\n", hr, hf);
+    else if (!m->gpu)
+        fprintf(stderr, "mtp-head: host: %lu runs, %lu failed\n", hr, hf);
 }
 
 const float *model_mtp_hidden(const model_t *m) {

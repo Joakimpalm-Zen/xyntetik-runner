@@ -29,6 +29,13 @@ LORA_TARGETS=all puts the adapter on all seven dense projections of block 0;
 LORA_TARGETS=qwen35 on a qwen35 (or clef) base puts it on the first Gated
 DeltaNet layer's five projections (attn_qkv, attn_gate, ssm_beta, ssm_alpha,
 ssm_out) and its FFN, and on the first full-attention layer's q/k/v/output.
+LORA_TARGETS=mla on a deepseek2 base puts it on block 0's multi-head latent attention projections under their
+own names (attn_q, attn_kv_a_mqa, attn_kv_b, attn_output) and its dense FFN.
+LORA_TARGETS=mamba2 on a granitehybrid or nemotron_h base puts it on every projection of every block that has
+it: the Mamba-2 blocks' ssm_in and ssm_out, the attention blocks' q/k/v/output, and the FFN.
+LORA_TARGETS=nemochonk on a nemochonk base puts it on every trunk projection the engine hooks: each GDP block's
+seven (attn_q, attn_k, attn_v, attn_gate, attn_output, ssm_alpha, ssm_beta), the MQA block's four, the dense FFN's
+up/down and each MoE block's shared expert up/down (ffn_up_shexp, ffn_down_shexp); not the MTP block.
 LORA_ARCH overrides the architecture the adapter declares (a qwen35 adapter
 for a clef base is what llama.cpp's converter writes from the backbone).
 """
@@ -66,13 +73,28 @@ def read_base(path):
         # refuses a mismatch); granite and muse-glimmer fixtures are not llama
         BASE_ARCH = arch
     tens = [[name, dims, ttype, toff] for name, dims, ttype, toff in directory]
+    if BASE_ARCH == "spark2_5":
+        # spark2_5 fuses [Q rows | K rows | V rows] in attn_qkv; the loader slices it, and an adapter names the
+        # slices attn_q / attn_k / attn_v: each a view of its rows (an F32 base's merged reference lands in them)
+        hd = kv[f"{arch}.attention.key_length"]
+        q_rows, kv_rows = kv[f"{arch}.attention.head_count"] * hd, kv[f"{arch}.attention.head_count_kv"] * hd
+        for name, dims, ttype, toff in list(tens):
+            if name.endswith(".attn_qkv.weight") and dims[1] == q_rows + 2 * kv_rows:
+                pre, row = name[:-len("attn_qkv.weight")], dims[0] * 4
+                tens += [[pre + "attn_q.weight", [dims[0], q_rows], ttype, toff],
+                         [pre + "attn_k.weight", [dims[0], kv_rows], ttype, toff + q_rows * row],
+                         [pre + "attn_v.weight", [dims[0], kv_rows], ttype, toff + (q_rows + kv_rows) * row]]
     data0 = (end + 31) & ~31
     return d, tens, data0
 
 
 raw, tens, data0 = read_base(BASE)
 Q35_SLOTS = ("attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha", "ssm_out")
-targets = {"blk.0.attn_q.weight": None, "blk.0.ffn_down.weight": None}
+# A model with the first attention removed may still have the first FFN.
+# The full adapter below follows the individual projections in each block.
+first_q = min((int(name.split(".")[1]) for name, *_ in tens
+               if name.startswith("blk.") and name.endswith(".attn_q.weight")), default=0)
+targets = {f"blk.{first_q}.attn_q.weight": None, "blk.0.ffn_down.weight": None}
 # LORA_TARGETS=all puts the adapter (and so the merged reference) on every
 # projection a backend hooks in block 0, so a device path is held to the
 # definition at all seven sites and not only at the default two.
@@ -91,6 +113,33 @@ if os.environ.get("LORA_TARGETS") == "qwen35":
                if n in Q35_SLOTS or f"blk.{dn}.{n}.weight" in present}
     targets.update({f"blk.{fa}.{n}.weight": None
                     for n in ("attn_q", "attn_k", "attn_v", "attn_output")})
+if os.environ.get("LORA_TARGETS") == "mla":
+    targets = {f"blk.0.{n}.weight": None
+               for n in ("attn_q", "attn_kv_a_mqa", "attn_kv_b", "attn_output",
+                         "ffn_gate", "ffn_up", "ffn_down")}
+if os.environ.get("LORA_TARGETS") == "mamba2":
+    present = {t[0] for t in tens}
+    targets = {n: None for n in sorted(present) if n.startswith("blk.") and n.rsplit(".", 2)[-2] in
+               ("ssm_in", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")
+               and n.endswith(".weight")}
+if os.environ.get("LORA_TARGETS") == "lfm2":
+    # every lfm2 block's own projections: a convolution block's shortconv.in_proj and shortconv.out_proj, an
+    # attention block's q/k/v/output, every dense FFN (an lfm2moe block's routed experts carry none)
+    present = {t[0] for t in tens}
+    targets = {n: None for n in sorted(present) if n.startswith("blk.") and n.endswith(".weight") and
+               (n.split(".", 2)[2][:-len(".weight")] in ("shortconv.in_proj", "shortconv.out_proj") or
+                n.rsplit(".", 2)[-2] in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up",
+                                         "ffn_down"))}
+if os.environ.get("LORA_TARGETS") == "nemochonk":
+    # every trunk block's hooked projections: a GDP block's attn_q/k/v, attn_gate, attn_output, ssm_alpha, ssm_beta;
+    # an MQA block's attn_q/k/v/output; a dense FFN's up/down; a MoE block's shared expert up/down. The MTP block
+    # (the one carrying nextn.*) has none
+    present = {t[0] for t in tens}
+    mtp = {n.split(".")[1] for n in present if n.startswith("blk.") and ".nextn." in n}
+    targets = {n: None for n in sorted(present) if n.startswith("blk.") and n.endswith(".weight") and
+               len(n.split(".")) == 4 and n.split(".")[1] not in mtp and   # blk.N.<proj>.weight, not the indexer's
+               n.rsplit(".", 2)[-2] in ("attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "ssm_alpha",
+                                        "ssm_beta", "ffn_up", "ffn_down", "ffn_up_shexp", "ffn_down_shexp")}
 targets_f32 = True
 for name, dims, ttype, toff in tens:
     if name in targets:
@@ -102,23 +151,30 @@ for name, dims, ttype, toff in tens:
 # (R17.3), so a default target the base lacks is dropped, not refused --
 # but attn_q, the one every base carries, must be there
 # LORA_ONLY=<proj> targets that one projection of block 0 alone (a test of
-# what a loader does with a single name, hooked or not)
+# what a loader does with a single name, hooked or not); LORA_ONLY=blk.<N>.<proj>
+# names the block too (a projection block 0 lacks: a hybrid's attention block)
 if os.environ.get("LORA_ONLY"):
-    only = f"blk.0.{os.environ['LORA_ONLY']}.weight"
+    o = os.environ["LORA_ONLY"]
+    only = f"{o}.weight" if o.startswith("blk.") else f"blk.0.{o}.weight"
     targets = {only: next(((t[1], t[3]) for t in tens if t[0] == only), None)}
     assert targets[only], f"base lacks {only}"
     targets_f32 = next(t[2] for t in tens if t[0] == only) == T_F32
-if os.environ.get("LORA_TARGETS") == "qwen35" or os.environ.get("LORA_ONLY"):
+if os.environ.get("LORA_TARGETS") in ("qwen35", "mla", "mamba2", "lfm2", "nemochonk") or os.environ.get("LORA_ONLY"):
     missing = [k for k, v in targets.items() if not v]
     assert not missing, f"base lacks {missing}"
 else:
-    assert targets.get("blk.0.attn_q.weight"), "base lacks blk.0.attn_q.weight"
+    assert any(v for k, v in targets.items() if k.endswith(".attn_q.weight")), "base lacks an attn_q"
 targets = {k: v for k, v in targets.items() if v}
 ANCHOR = next(iter(targets))   # the hostile variants' tensor
 
 
 def pack_f(vals):
     return struct.pack("<%df" % len(vals), *vals)
+
+
+# LORA_RENAME=OLD=NEW writes the adapter of the base's OLD projection under NEW (a loader's refusal of a name the
+# model does not take, e.g. lfm2's blk.0.shortconv.in_proj written as blk.0.ssm_in)
+RENAME = dict([os.environ["LORA_RENAME"].split("=", 1)]) if os.environ.get("LORA_RENAME") else {}
 
 
 def adapter_tensors(zero_b):
@@ -128,6 +184,7 @@ def adapter_tensors(zero_b):
         a = [rnd() for _ in range(RANK * nin)]
         b = [0.0 if zero_b else rnd() for _ in range(nout * RANK)]
         base = name[:-len(".weight")]
+        base = RENAME.get(base, base)
         out.append((f"{base}.weight.lora_a", [nin, RANK], pack_f(a)))
         out.append((f"{base}.weight.lora_b", [RANK, nout], pack_f(b)))
     return out
@@ -199,9 +256,18 @@ def all_target_dims():
     n_layers = 1 + max(int(n.split(".")[1]) for n in names if n.startswith("blk."))
     slots = ["attn_q", "attn_k", "attn_v", "attn_output",
              "ffn_gate", "ffn_up", "ffn_down"]
-    if BASE_ARCH in ("qwen35", "clef", "qwen4exp"):
+    if BASE_ARCH in ("qwen35", "qwen35moe", "clef", "qwen4exp"):
         # hooked only on that backbone; afmoe's own attn_gate is not
         slots += list(Q35_SLOTS)
+    if BASE_ARCH == "deepseek2":
+        # multi-head latent attention's own projections (it has no attn_k or attn_v)
+        slots += ["attn_kv_a_mqa", "attn_kv_b"]
+    if BASE_ARCH in ("granitehybrid", "nemotron_h", "nemotron_h_moe"):
+        # the Mamba-2 blocks' in_proj and out_proj
+        slots += ["ssm_in", "ssm_out"]
+    if BASE_ARCH in ("lfm2", "lfm2moe"):
+        # the short-convolution blocks' in_proj and out_proj, under the file's names
+        slots += ["shortconv.in_proj", "shortconv.out_proj"]
     out = []
     for l in range(n_layers):
         for sname in slots:

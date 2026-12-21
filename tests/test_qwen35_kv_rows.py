@@ -255,3 +255,30 @@ def test_every_partial_cuda_split_of_a_hybrid_runs_on_the_device(runner_bin, fx,
         # test-cuda-qwen4exp's bound: reduction-order residue on these fixtures is about 5e-7
         assert len(cpu["logprobs"]) == len(gpu["logprobs"]) and d < 2e-5, (fam, gl, d)
         assert cpu["argmax"] == gpu["argmax"], (fam, gl)
+
+
+@pytest.mark.parametrize("fam", ["qwen35", "qwen35moe", "clef", "granitehybrid", "nemotron_h", "nemotron_h_moe"])
+def test_metal_fit_and_load_agree_on_explicit_hybrid_splits(runner_bin, fx, fam):
+    """The Metal recurrent state stays on one backend. A partial layer request uses CPU."""
+    caps = json.loads(subprocess.check_output([runner_bin, "--caps"], timeout=30))
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("no Metal backend on this machine")
+    if fam == "nemotron_h_moe":
+        out = fx["d"] / fam
+        subprocess.run([sys.executable, ROOT / "scripts/make-test-hybrid.py", out, "--arch", fam, "--latent", "16"],
+                       check=True, stdout=subprocess.DEVNULL)
+        path = out.with_suffix(".gguf")
+    else:
+        path = fx[fam]
+    for layers in (1, 99):
+        cmd = [runner_bin, "-m", path, "--gpu", str(layers), "-c", "128"]
+        info = json.loads(subprocess.check_output([*cmd, "--info", "fit", "--format", "json"], timeout=60))
+        result = subprocess.run([*cmd, "--score", "-p", PROMPT], capture_output=True, timeout=60, check=True)
+        route = json.loads(result.stdout)["score_route"]
+        reasons = [n["message"] for n in info["notes"] if n["code"] == "runs_on_cpu"]
+        if layers == 1:
+            assert route["backend"] == "cpu" and b"partial split" in result.stderr
+            assert len(reasons) == 1 and "partial split" in reasons[0], reasons
+            assert reasons[0].encode() in result.stderr
+        else:
+            assert route["backend"] == "metal" and not reasons

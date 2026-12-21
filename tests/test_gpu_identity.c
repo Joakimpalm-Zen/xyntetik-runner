@@ -67,7 +67,11 @@
 #endif
 
 
-enum { STEPS = 24, MAX_TOK = 512, N_TOK = 96, N_BATCH = 32 };
+enum { LOGIT_WINDOW = 24, MAX_TOK = 1024, N_TOK = 96, N_BATCH = 32 };
+
+// An optional fifth argument extends decode without moving the prefill
+// boundary when the prompt grows by the same amount.
+static int g_steps = LOGIT_WINDOW;
 
 // Prompt length, settable (fourth argument) for a route that only a wide
 // prefill reaches: the context is the prompt plus eight, and the device's
@@ -138,6 +142,13 @@ static int g_gpu_layers = 0;
 
 // set by run(): the model's routed experts a token, 0 for a dense model
 static int g_expert_used;
+static bool g_ink2;
+
+// Inkling owns its device handle outside m->gpu. Other architectures still
+// require the ordinary backend here, even if they can offload a few products.
+static bool identity_device(const model_t *m) {
+    return m->ink2 ? model_uses_gpu(m) : m->gpu != NULL;
+}
 
 // Deliberately not the tolerance-gate corpus: this runs on toy fixtures whose
 // vocabularies are tiny, so the text only has to tokenize, not to be prose.
@@ -155,12 +166,23 @@ static bool g_kv_dropped;
 static kvs_capture *g_cap;
 static const char *g_kv_force;
 
+// Select the adapter before binding weights so the geometry probe and
+// every run use the serving layout. MLA has a different cache for LoRA.
+static void identity_adapter(model_params *p) {
+    const char *path = getenv("GPU_ID_LORA");
+    if (path && *path) {
+        p->lora_path = path;
+        p->lora_scale = 1.0f;
+    }
+}
+
 static float *run(const char *path, int gpu_mode, int *n_vocab_out,
                   bool *used_gpu, const int32_t *toks, int n_tok) {
     model_t m;
     memset(&m, 0, sizeof(m));
     model_params p;
     memset(&p, 0, sizeof(p));
+    identity_adapter(&p);
     p.gpu_mode = gpu_mode;
     p.n_ctx    = n_tok + 8;
     p.n_batch  = g_n_batch;
@@ -202,10 +224,11 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
         fprintf(stderr, "cannot load %s\n", path);
         return NULL;
     }
-    *used_gpu = m.gpu != NULL;
+    g_ink2 = m.ink2 != NULL;
+    *used_gpu = identity_device(&m);
     *n_vocab_out = m.n_vocab;
     g_expert_used = m.n_expert > 0 ? m.n_expert_used : 0;
-    const bool loaded_on_gpu = m.gpu != NULL;
+    const bool loaded_on_gpu = *used_gpu;
     // R4.50.5: a GPU_ID_KV cache the load did not take (it keeps f16 with a
     // note: a head width the format's blocks do not divide, or a backend
     // without its kernels) would compare f16 rows under that cache's name
@@ -213,10 +236,10 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
         (p.kv_f32 && !m.kv_f32))
         g_kv_dropped = true;
 
-    float *out = malloc(sizeof(float) * (size_t)STEPS * (size_t)m.n_vocab);
+    float *out = malloc(sizeof(float) * (size_t)g_steps * (size_t)m.n_vocab);
     if (!out) { model_free(&m); return NULL; }
 
-    int prefill = n_tok - STEPS;
+    int prefill = n_tok - g_steps;
     float *lg = NULL;
     for (int off = 0; off < prefill; off += g_n_batch) {
         int n = prefill - off < g_n_batch ? prefill - off : g_n_batch;
@@ -225,7 +248,7 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
     if (!lg) { model_free(&m); free(out); return NULL; }
     memcpy(out, lg, sizeof(float) * (size_t)m.n_vocab);
 
-    for (int s = 1; s < STEPS; s++) {
+    for (int s = 1; s < g_steps; s++) {
         lg = model_forward(&m, toks[prefill + s - 1], prefill + s - 1);
         if (!lg) { model_free(&m); free(out); return NULL; }
         memcpy(out + (size_t)s * m.n_vocab, lg,
@@ -236,7 +259,7 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
     // it compared the CPU with itself for the rest of the steps. That is a
     // failure of the device route, not a skip: the Q3_K decode GEMV faulted
     // on every misaligned block this way and the comparison still read ok.
-    if (loaded_on_gpu && !m.gpu) g_fell_back = true;
+    if (loaded_on_gpu && !identity_device(&m)) g_fell_back = true;
     if (g_cap && !kvs_capture_take(g_cap, &m)) {
         fprintf(stderr, "kv tap: the stored rows could not be captured\n");
         model_free(&m);
@@ -254,8 +277,8 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
 // report_only: over the limit prints the numbers and returns 2 instead of
 // failing (a MoE file's free-routing arm); a non-finite or all-zero run still
 // fails, since neither is a routing outcome.
-static int compare_logits(const float *cpu, const float *gpu, int nv, int steps,
-                          double limit, bool last, bool report_only) {
+static int compare_logit_window(const float *cpu, const float *gpu, int nv, int steps,
+                                double limit, bool last, bool report_only) {
     size_t n = (size_t)steps * (size_t)nv;
 
     // Non-finite logits on EITHER side fail before any reduction. Until
@@ -341,6 +364,21 @@ static int compare_logits(const float *cpu, const float *gpu, int nv, int steps,
     return 0;
 }
 
+static int compare_logits(const float *cpu, const float *gpu, int nv, int steps,
+                          double limit, bool last, bool report_only) {
+    // Keep the original 24-position test intact. A longer run must pass
+    // every following window independently, including a partial last one.
+    int result = 0;
+    for (int i = 0; i < steps; i += LOGIT_WINDOW) {
+        int count = steps - i < LOGIT_WINDOW ? steps - i : LOGIT_WINDOW;
+        size_t off = (size_t)i * nv;
+        int rc = compare_logit_window(cpu + off, gpu + off, nv, count, limit, last && i + count == steps, report_only);
+        if (rc == 1) return 1;
+        if (rc == 2) result = 2;
+    }
+    return result;
+}
+
 // `--self-test`: the verdict function under the flags this binary was built
 // with, on inputs a model run cannot be asked to produce on demand. Each
 // case is one deliberate defect class or one legitimate agreement; the
@@ -393,9 +431,121 @@ static int self_test(void) {
             fail = 1;
         }
     }
+    // A bad tail position would pass averaged over all 25 positions.
+    float x[2 * (LOGIT_WINDOW + 1)], y[2 * (LOGIT_WINDOW + 1)];
+    for (int i = 0; i < 2 * (LOGIT_WINDOW + 1); i++) x[i] = y[i] = (float)(i % 2);
+    y[2 * LOGIT_WINDOW] = 0.01f;
+    if (compare_logits(x, y, 2, LOGIT_WINDOW + 1, GPU_DEV_FRAC, false, true) != 2) {
+        printf("SELF-TEST FAIL: a bad partial window was lost\n");
+        fail = 1;
+    }
     printf(fail ? "gpu-identity self-test: FAILED\n"
                 : "gpu-identity self-test: ok (%zu cases)\n",
-           sizeof cases / sizeof *cases);
+           1 + sizeof cases / sizeof *cases);
+    return fail;
+}
+
+// GPU_ID_F16_REPLAY=1: the default f16 cache's device arm against the CPU, at the codes (kv_straddle.h, rules
+// F1-F5), for a backend that holds no f32 rows (gpu_kv_f32_ok false: Metal), where GPU_ID_KV=f32 cannot take
+// the f16 rounding away. Opt-in, for the fixture lines that name it (make test-metal-gemma4-identity); the CPU is run
+// again adopting the device's code at each adjacent f16 straddle, and the logits limit is taken against that
+// replay, the direct figure printed beside it.
+//
+// GPU_ID_F16_REPLAY_PERTURB (negative controls, each must FAIL): float (one device value moved 128 ulps of its
+// row's amax, its code re-rounded: F2), code (one device code two f16 steps off its float: F1, not adopted),
+// step (one device code ONE step off its float, an adjacent difference the device did not round: F1, not
+// adopted), nan (one device code a NaN: F1 and nonfinite), nanfloat (one device pre-store float a NaN, its code
+// kept: the bit test of fpclass.h, which -ffast-math cannot fold away), partial (the replay skips one position's
+// rows: F5).
+static bool kv_f16_perturb(kvs_capture *cd, const char *how) {
+    int l = -1;
+    for (int k = cd->n_layer / 2; k < cd->n_layer && l < 0; k++) if (cd->owns[k]) l = k;
+    for (int k = 0; k < cd->n_layer && l < 0; k++) if (cd->owns[k]) l = k;
+    if (l < 0) return false;
+    int p = cd->n_pos / 2, kd = cd->kv_dim[l];
+    float *x = (float *)kvs_cap_x(cd, l, p, 0);
+    uint16_t *c = (uint16_t *)kvs_cap_codes(cd, l, p, 0);
+    int j = 0;
+    float amax = 0;
+    for (int k = 0; k < kd; k++) {
+        if (fabsf(x[k]) > fabsf(x[j])) j = k;
+        amax = fmaxf(amax, fabsf(x[k]));
+    }
+    if (!strcmp(how, "float")) {
+        x[j] += (float)(128.0 * ((double)nextafterf(amax, FLT_MAX) - (double)amax)) * (x[j] < 0 ? -1.0f : 1.0f);
+        c[j] = f32_to_f16(x[j]);
+    } else if (!strcmp(how, "code")) {
+        c[j] = (uint16_t)(c[j] + 2);
+    } else if (!strcmp(how, "step")) {
+        c[j] = (uint16_t)(c[j] + 1);
+    } else if (!strcmp(how, "nan")) {
+        c[j] = 0x7e00;
+    } else if (!strcmp(how, "nanfloat")) {
+        uint32_t qnan = 0x7fc00000u;
+        memcpy(&x[j], &qnan, sizeof qnan);
+    } else {
+        printf("  perturbation %s: unknown (float, code, step, nan, nanfloat, partial)\n", how);
+        return false;
+    }
+    printf("  perturbation %s: device layer %d pos %d K[%d]\n", how, l, p, j);
+    return true;
+}
+
+static int kv_f16_stage(const char *path, const int32_t *toks, int n_tok, int nv,
+                        const kvs_capture *cc, kvs_capture *cd, float **replay) {
+    long rows, elems;
+    if (cc->kind_k != KVS_F16 || cc->kind_v != KVS_F16 || cd->kind_k != KVS_F16 || cd->kind_v != KVS_F16 ||
+        !kvs_f16_coverage(cc, cd, &rows, &elems) || rows == 0) {
+        printf("FAIL: the f16 replay needs two f16 captures of one geometry (kinds %d/%d against %d/%d)\n",
+               cc->kind_k, cc->kind_v, cd->kind_k, cd->kind_v);
+        return 1;
+    }
+    const char *how = getenv("GPU_ID_F16_REPLAY_PERTURB");
+    bool partial = how && !strcmp(how, "partial");
+    if (how && *how && !partial && !kv_f16_perturb(cd, how)) return 1;
+    int fail = 0;
+    kvs_f16_stats d;
+    kvs_f16_init(&d);
+    d.want_rows = rows;
+    d.want_elems = elems;
+    kvs_f16_compare(&d, cc, cd);
+    // direct: F1, the finite codes and the coverage gate here; the counts are printed (the replay judges them)
+    kvs_f16_report(&d, "direct", false);
+    if (d.rule1_cpu || d.rule1_dev || d.nonfinite || d.rows != rows || d.elems != elems) {
+        printf("FAIL: the direct comparison: stored codes not their own floats' f16 (CPU %ld, device %ld), "
+               "%ld nonfinite, or partial coverage\n", d.rule1_cpu, d.rule1_dev, d.nonfinite);
+        fail = 1;
+    }
+    kvs_f16_replay rp;
+    memset(&rp, 0, sizeof rp);
+    kvs_f16_init(&rp.st);
+    rp.st.want_rows = rows;
+    rp.st.want_elems = elems;
+    rp.dev = cd;
+    rp.drop_pos = partial ? cd->n_pos / 2 : -1;
+    if (partial) printf("  perturbation partial: the replay skips position %d\n", rp.drop_pos);
+    kvs_capture cr;
+    if (!kvs_capture_init(&cr, cc->n_layer, cc->n_pos, cc->tap.stride)) {
+        printf("FAIL: f16 replay tap allocation\n");
+        return 1;
+    }
+    cr.tap.hook = kvs_f16_replay_hook;
+    cr.tap.ctx = &rp;
+    g_cap = &cr;
+    int nvr = 0;
+    bool ur = false;
+    *replay = run(path, GPU_OFF, &nvr, &ur, toks, n_tok);
+    g_cap = NULL;
+    kvs_capture_free(&cr);
+    if (!*replay || nvr != nv) {
+        printf("FAIL: the f16 replay did not run\n");
+        return 1;
+    }
+    if (!kvs_f16_report(&rp.st, "replay", true)) {
+        printf("FAIL: the device's stored f16 rows differ from the CPU's by more than adjacent rounding straddles "
+               "within the bounds, or the replay did not judge every stored row (see the f16 replay line)\n");
+        fail = 1;
+    }
     return fail;
 }
 
@@ -487,7 +637,17 @@ int main(int argc, char **argv) {
     if (argc > 3) g_n_batch = atoi(argv[3]) > 0 ? atoi(argv[3]) : N_BATCH;
     if (argc > 4) {
         int n = atoi(argv[4]);
-        g_n_tok = n < STEPS + 8 ? STEPS + 8 : n > MAX_TOK ? MAX_TOK : n;
+        g_n_tok = n < g_steps + 8 ? g_steps + 8 : n > MAX_TOK ? MAX_TOK : n;
+    }
+
+    if (argc > 5) {
+        char *end;
+        long n = strtol(argv[5], &end, 10);
+        if (*end || n < LOGIT_WINDOW || n > g_n_tok - 8) {
+            fprintf(stderr, "teacher-forced positions must be in [%d, %d]\n", LOGIT_WINDOW, g_n_tok - 8);
+            return 1;
+        }
+        g_steps = (int)n;
     }
 
     f16_init();
@@ -518,13 +678,29 @@ int main(int argc, char **argv) {
     n_tok = g_n_tok;
 
     printf("gpu-identity: %s | %d tokens, %d teacher-forced positions, "
-           "prefill batch %d\n", path, n_tok, STEPS, g_n_batch);
+           "prefill batch %d\n", path, n_tok, g_steps, g_n_batch);
 
     int nv_cpu = 0, nv_gpu = 0;
     bool cpu_used_gpu = false, gpu_used_gpu = false;
     // R6.161.1: a quantised cache's arms are tapped (kv_straddle_stage, below)
     const char *kvq = getenv("GPU_ID_KV");
-    bool straddles = kvq && (!strcmp(kvq, "q8") || !strcmp(kvq, "fp4") || !strcmp(kvq, "k8v4"));
+    const char *f16e = getenv("GPU_ID_F16_REPLAY");
+    bool f16rep = f16e && *f16e && strcmp(f16e, "0") != 0;
+    const char *perturb = getenv("GPU_ID_F16_REPLAY_PERTURB");
+    if (perturb && *perturb && !f16rep) {
+        printf("FAIL: an f16 perturbation requires GPU_ID_F16_REPLAY=1\ngpu-identity: FAILED\n");
+        return 1;
+    }
+    if (f16rep && kvq && *kvq) {
+        printf("FAIL: GPU_ID_F16_REPLAY replays the f16 cache; it takes no GPU_ID_KV (%s)\ngpu-identity: FAILED\n", kvq);
+        return 1;
+    }
+    if (f16rep && gpu_kv_f32_ok()) {
+        printf("FAIL: GPU_ID_F16_REPLAY is for a backend without f32 KV rows; this one holds them: use "
+               "GPU_ID_KV=f32, which takes the f16 rounding away\ngpu-identity: FAILED\n");
+        return 1;
+    }
+    bool straddles = f16rep || (kvq && (!strcmp(kvq, "q8") || !strcmp(kvq, "fp4") || !strcmp(kvq, "k8v4")));
     static kvs_capture cap_cpu, cap_dev;
     if (straddles) {
         // the geometry the taps are sized by, from a CPU load of the file
@@ -532,6 +708,7 @@ int main(int argc, char **argv) {
         memset(&pr, 0, sizeof pr);
         model_params pp;
         memset(&pp, 0, sizeof pp);
+        identity_adapter(&pp);
         pp.gpu_mode = GPU_OFF;
         pp.n_ctx = n_tok + 8;
         pp.n_batch = g_n_batch;
@@ -553,6 +730,11 @@ int main(int argc, char **argv) {
     float *cpu = run(path, GPU_OFF, &nv_cpu, &cpu_used_gpu, toks, n_tok);
     model_moe_pin_record(false);
     if (!cpu) { printf("gpu-identity: FAILED (cpu run)\n"); return 1; }
+    if (cpu_used_gpu) {
+        printf("FAIL: the CPU comparison ran on the device\ngpu-identity: FAILED\n");
+        free(cpu);
+        return 1;
+    }
     g_cap = straddles ? &cap_dev : NULL;
     float *gpu = run(path, GPU_AUTO, &nv_gpu, &gpu_used_gpu, toks, n_tok);
     g_cap = NULL;
@@ -580,6 +762,13 @@ int main(int argc, char **argv) {
     const char *req = getenv("GPU_ID_REQUIRE_SPLITK");
     bool want_splitk = req && *req && strcmp(req, "0") != 0;
     if (!gpu_used_gpu) {
+        if (f16rep) {
+            printf("FAIL: f16 replay requires a device run\ngpu-identity: FAILED\n");
+            kvs_capture_free(&cap_cpu);
+            kvs_capture_free(&cap_dev);
+            free(cpu); free(gpu);
+            return 1;
+        }
         if (want_splitk) {
             printf("FAIL: GPU_ID_REQUIRE_SPLITK is set but the model ran on the CPU\n"
                    "gpu-identity: FAILED\n");
@@ -593,11 +782,23 @@ int main(int argc, char **argv) {
         free(cpu); free(gpu);
         return 0;
     }
-    if (straddles) {
+    if (f16rep) {
+        // Keep the normal device bound on the unmodified logits. The replay
+        // also has to meet the stricter fixture limit below.
+        printf("  before the replay: direct f16 logits\n");
+        float *replay = NULL;
+        int rc = nv_cpu != nv_gpu || compare_logits(cpu, gpu, nv_cpu, g_steps, GPU_DEV_FRAC, false, false) ||
+                 kv_f16_stage(path, toks, n_tok, nv_cpu, &cap_cpu, &cap_dev, &replay);
+        kvs_capture_free(&cap_cpu);
+        kvs_capture_free(&cap_dev);
+        free(cpu);
+        if (rc) { free(gpu); free(replay); printf("gpu-identity: FAILED\n"); return 1; }
+        cpu = replay;
+    } else if (straddles) {
         // the direct figure, before the replay (printed, not gated)
         double sum = 0, rsum = 0;
-        for (size_t i = 0; i < (size_t)STEPS * (size_t)nv_cpu; i++) sum += fabs((double)cpu[i] - (double)gpu[i]);
-        for (int s2 = 0; s2 < STEPS; s2++) {
+        for (size_t i = 0; i < (size_t)g_steps * (size_t)nv_cpu; i++) sum += fabs((double)cpu[i] - (double)gpu[i]);
+        for (int s2 = 0; s2 < g_steps; s2++) {
             double lo = 1e300, hi = -1e300;
             for (int v = 0; v < nv_cpu; v++) {
                 double x = (double)cpu[(size_t)s2 * nv_cpu + v];
@@ -607,7 +808,7 @@ int main(int argc, char **argv) {
             }
             if (hi > lo) rsum += hi - lo;
         }
-        double before = rsum > 0 ? (sum / ((double)STEPS * nv_cpu)) / (rsum / STEPS) : 0;
+        double before = rsum > 0 ? (sum / ((double)g_steps * nv_cpu)) / (rsum / g_steps) : 0;
         float *replay = NULL;
         int rc = kv_straddle_stage(path, toks, n_tok, nv_cpu, &cap_cpu, &cap_dev, &replay);
         kvs_capture_free(&cap_cpu);
@@ -625,7 +826,7 @@ int main(int argc, char **argv) {
         bool again_used = false;
         float *again = launched ? run(path, GPU_AUTO, &nv_again, &again_used, toks, n_tok) : NULL;
         bool same = again && again_used && nv_again == nv_gpu &&
-                    memcmp(again, gpu, sizeof(float) * (size_t)STEPS * (size_t)nv_gpu) == 0;
+                    memcmp(again, gpu, sizeof(float) * (size_t)g_steps * (size_t)nv_gpu) == 0;
         free(again);
         if (!launched || !same) {
             printf("FAIL: %s\ngpu-identity: FAILED\n", !launched
@@ -689,7 +890,7 @@ int main(int argc, char **argv) {
         if (pairs[pi].tc) gpu_tc_force(0);
         if (pairs[pi].quiet) setenv_compat(pairs[pi].quiet, quiet_was);   // "" reads as unset
         bool same = off && on && off_used && on_used && nv_off == nv_on &&
-                    memcmp(off, on, sizeof(float) * (size_t)STEPS * (size_t)nv_on) == 0;
+                    memcmp(off, on, sizeof(float) * (size_t)g_steps * (size_t)nv_on) == 0;
         free(off); free(on);
         printf("  %s: %lu launches (forced-off arm %lu), %s\n", pairs[pi].what,
                d2 - d1, d1 - d0, same ? "byte-identical to the route it replaces" : "DIFFERENT");
@@ -714,15 +915,19 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (!g_expert_used) {
-        int rc = compare_logits(cpu, gpu, nv_cpu, STEPS, gpu_dev_limit(GPU_DEV_FRAC), true, false);
+    // Inkling routes inside its own loop. The generic MoE recorder has
+    // no choices to replay. Hold the actual routed output to the stricter
+    // direct limit and fail on a miss, even when an expert choice changes.
+    if (!g_expert_used || g_ink2) {
+        if (g_ink2) printf("  inkling2_loop: direct comparison with free routing\n");
+        int rc = compare_logits(cpu, gpu, nv_cpu, g_steps, gpu_dev_limit(GPU_DEV_FRAC), true, false);
         free(cpu); free(gpu);
         return rc;
     }
 
     // A MoE file: free routing at the routed bound, then the pinned arm.
     printf("  free routing (the device's own expert choices):\n");
-    int rc_free = compare_logits(cpu, gpu, nv_cpu, STEPS,
+    int rc_free = compare_logits(cpu, gpu, nv_cpu, g_steps,
                                  gpu_dev_limit(GPU_DEV_FRAC_ROUTED), false, true);
     free(gpu);
     if (rc_free == 1) { free(cpu); return 1; }
@@ -769,7 +974,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("  pinned routing (the CPU run's expert choices):\n");
-    int rc = compare_logits(cpu, pin, nv_cpu, STEPS, gpu_dev_limit(GPU_DEV_FRAC), true, false);
+    int rc = compare_logits(cpu, pin, nv_cpu, g_steps, gpu_dev_limit(GPU_DEV_FRAC), true, false);
     free(cpu); free(pin);
     return rc;
 }

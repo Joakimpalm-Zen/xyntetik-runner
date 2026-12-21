@@ -1,0 +1,51 @@
+{
+  "row": "stablelm-2-1.6b-chat-q8_0",
+  "token_ids": [
+    8144,
+    264,
+    11944,
+    11,
+    11919,
+    16540,
+    369,
+    264
+  ],
+  "status": "pass",
+  "runner": "1.26.0",
+  "build": {
+    "binary_sha256": "8fa748cefbbbff06e490c05057cd51cd21fe08587c0b020aefcf46c19a614d8d",
+    "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+    "os": "macos",
+    "arch": "arm64",
+    "flavor": "default",
+    "math": "libc",
+    "commit": "0139edbaa54292d8a8eb0b516ea51c72bb5ca1c5",
+    "dirty": false
+  },
+  "model_sha256": "70fa97127815cffc3e5dd004976c8986fca1011c74bb8fd581c784cdc00b9760",
+  "adapter_sha256": "a72f4128fc384a15f146938f5fee03ae42715a8090fd445d70bd3cf57b4da57b",
+  "cpu_adapter_sha256": "a72f4128fc384a15f146938f5fee03ae42715a8090fd445d70bd3cf57b4da57b",
+  "device": "metal",
+  "weight_placement": "metal",
+  "tensors_on_device": 169,
+  "tensors_on_cpu": 0,
+  "min_mm_calls": 265,
+  "min_mvt_calls": 169,
+  "loss_cpu": [
+    4.597034,
+    3.876165,
+    3.090185,
+    2.254737
+  ],
+  "loss_metal": [
+    4.597034,
+    3.876165,
+    3.090185,
+    2.254737
+  ],
+  "max_relative_loss_delta": 0.0,
+  "adapter_backend": "metal",
+  "adapter_effect": 6.087927820000001,
+  "adapter_score_delta": 0.0,
+  "date": "2026-12-20"
+}

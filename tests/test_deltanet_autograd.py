@@ -93,7 +93,7 @@ def f16_st(x):
     return x + (x.to(torch.float16).to(torch.float64) - x).detach()
 
 
-def reference(base, adapter):
+def reference(base, adapter, *, kvf32=False):
     meta, W = read_gguf(base)
     ameta, A = read_gguf(adapter)
     arch = meta["general.architecture"]
@@ -188,7 +188,8 @@ def reference(base, adapter):
             qh = rms(qh, W[f"blk.{l}.attn_q_norm.weight"], eps)
             kk = rms(kk, W[f"blk.{l}.attn_k_norm.weight"], eps)
             qh, kk = rope(qh), rope(kk)
-            kk, vv = f16_st(kk), f16_st(vv)
+            if not kvf32:
+                kk, vv = f16_st(kk), f16_st(vv)
             mul = H // KV
             heads = []
             mask = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
@@ -200,8 +201,21 @@ def reference(base, adapter):
             out = lin(att.reshape(T, H * hd), l, "attn_output")
         x = x + out
         xn2 = rms(x, W[f"blk.{l}.post_attention_norm.weight"], eps)
-        gg = lin(xn2, l, "ffn_gate")
-        x = x + lin(gg * torch.sigmoid(gg) * lin(xn2, l, "ffn_up"), l, "ffn_down")
+        if arch == "qwen35moe":
+            logits = lin(xn2, l, "ffn_gate_inp")
+            vals, ids = logits.topk(P("expert_used_count"), dim=-1)
+            probs = torch.softmax(vals, dim=-1)
+            def bank(name, x, layer=l, idx=ids):
+                return torch.einsum("tkoi,tki->tko", W[f"blk.{layer}.ffn_{name}_exps.weight"][idx], x)
+            z = xn2[:, None, :].expand(-1, ids.shape[1], -1)
+            hidden = torch.nn.functional.silu(bank("gate", z)) * bank("up", z)
+            routed = (probs[..., None] * bank("down", hidden)).sum(1)
+            mix = torch.sigmoid(xn2 @ W[f"blk.{l}.ffn_gate_inp_shexp.weight"])
+            hidden = torch.nn.functional.silu(lin(xn2, l, "ffn_gate_shexp")) * lin(xn2, l, "ffn_up_shexp")
+            x = x + routed + mix[:, None] * lin(hidden, l, "ffn_down_shexp")
+        else:
+            gg = lin(xn2, l, "ffn_gate")
+            x = x + lin(gg * torch.sigmoid(gg) * lin(xn2, l, "ffn_up"), l, "ffn_down")
     logits = rms(x, W["output_norm.weight"], eps) @ emb.T
     lp = torch.log_softmax(logits, -1)
     loss = -sum(lp[t, toks[t + 1]] for t in range(T - 1))
@@ -215,15 +229,19 @@ def reference(base, adapter):
     return float(loss.detach()), grads
 
 
-def runner_grads(base, adapter, tmp):
+def runner_grads(base, adapter, tmp, *modes):
     exe = ROOT / ("test-lora-grad.exe" if sys.platform == "win32" else "test-lora-grad")
     if not exe.exists():
         pytest.skip("test-lora-grad not built")
     dump = tmp / "grads.bin"
-    p = subprocess.run([str(exe), str(base), str(adapter)], cwd=ROOT,
+    dump.unlink(missing_ok=True)
+    p = subprocess.run([str(exe), str(base), str(adapter), *modes], cwd=ROOT,
                        env=dict(os.environ, RUNNER_GRAD_DUMP=str(dump)),
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
+    assert dump.is_file(), f"expected a fresh gradient dump: {p.stdout[-500:]!r}"
+    if "RUNNER_TEST_TRAIN_DEV" in os.environ:
+        assert b"lora-grad: device mode" in p.stdout, p.stdout[-500:]
     b = dump.read_bytes()
     loss = struct.unpack_from("<d", b, 0)[0]
     off, out = 8, {}
@@ -236,17 +254,25 @@ def runner_grads(base, adapter, tmp):
     return loss, out
 
 
-@pytest.mark.parametrize("gen", ["make-test-ornith.py", "make-test-clef.py"])
+@pytest.mark.parametrize("gen", ["make-test-ornith.py", "make-test-clef.py", "mimo"])
 def test_qwen35_backward_matches_autograd(tmp_path, gen):
     base = tmp_path / "base.gguf"
-    subprocess.run([sys.executable, ROOT / "scripts" / gen, str(base)], check=True,
-                   cwd=ROOT, stdout=subprocess.DEVNULL)
+    env = os.environ.copy()
+    script = gen
+    if gen == "mimo":
+        script = "make-test-ornith.py"
+        env.update(ORNITH_TEST_STATE="64", ORNITH_TEST_FF="256", ORNITH_TEST_ROPE="16")
+    subprocess.run([sys.executable, ROOT / "scripts" / script, str(base)], check=True,
+                   cwd=ROOT, stdout=subprocess.DEVNULL, env=env)
     subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(base),
                     str(tmp_path / "fx")], check=True, cwd=ROOT, stdout=subprocess.DEVNULL,
                    env=dict(os.environ, LORA_TARGETS="qwen35"))
     adapter = tmp_path / "fx.full.gguf"
-    rloss, rg = runner_grads(base, adapter, tmp_path)
-    tloss, tg = reference(base, adapter)
+    # MiMo uses the same float32 cache as its finite difference test.
+    # Rounding the perturbed keys to half changes the numerical derivative.
+    modes = ("strict,kvf32,slots",) if gen == "mimo" else ()
+    rloss, rg = runner_grads(base, adapter, tmp_path, *modes)
+    tloss, tg = reference(base, adapter, kvf32=gen == "mimo")
     assert abs(rloss - tloss) <= 1e-4 * abs(tloss), (rloss, tloss)
     assert set(rg) == set(tg), sorted(set(rg) ^ set(tg))
     worst = 0.0
@@ -256,3 +282,34 @@ def test_qwen35_backward_matches_autograd(tmp_path, gen):
         worst = max(worst, rel)
         assert rel <= 1e-2, f"layer {key[0]} {SLOT_NAMES[key[1]]} {'AB'[key[2]]}: rel {rel:.3g}"
     print(f"{gen}: loss {rloss:.6f} vs {tloss:.6f}; {len(tg)} buffers, worst rel L2 {worst:.3g}")
+
+
+@pytest.mark.parametrize("width", [8, 40, 72, 128])
+def test_qwen35moe_backward_matches_autograd(tmp_path, width):
+    base = tmp_path / "moe.gguf"
+    env = dict(os.environ, ORNITH_TEST_MOE="1", ORNITH_TEST_STATE=str(width),
+               LORA_TARGETS="qwen35", LORA_ALPHA="4")
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-ornith.py", base],
+                   check=True, stdout=subprocess.DEVNULL, env=env)
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", base, tmp_path / "ad"],
+                   check=True, stdout=subprocess.DEVNULL, env=env)
+    # Every DeltaNet block has five projections and full attention has four.
+    adapter = tmp_path / "ad.full.gguf"
+    expected, ref = reference(base, adapter, kvf32=True)
+    assert len(ref) == 2 * (3 * 5 + 4)
+    loss, grads = runner_grads(base, adapter, tmp_path, "strict,kvf32,slots")
+    assert abs(loss - expected) < 1e-5 * abs(expected)
+    assert grads.keys() == ref.keys()
+    errors = {key: ((grads[key] - v).norm() / v.norm().clamp_min(1e-30)).item() for key, v in ref.items()}
+    print(f"width {width}, {len(errors)} gradients, worst relative error {max(errors.values()):.3g}")
+    assert max(errors.values()) < 1e-3, errors
+
+
+def test_device_skip_cannot_reuse_cpu_gradients(tmp_path, monkeypatch):
+    # A missing GPU can make the gradient binary exit zero without writing a dump.
+    (tmp_path / "grads.bin").write_bytes(struct.pack("<d4if", 3.0, 0, 0, 0, 1, 0.5))
+    monkeypatch.setenv("RUNNER_TEST_TRAIN_DEV", "1")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a[0], 0, stdout=b"lora-grad: device unavailable, skipping", stderr=b""))
+    with pytest.raises(AssertionError, match="fresh gradient dump"):
+        runner_grads("model", "adapter", tmp_path, "strict")

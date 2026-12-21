@@ -173,7 +173,7 @@ def test_inkling_cuda_opt_in_reaches_the_server_and_the_pin_and_record(world):
     assert r.returncode == 0, r.stdout
     cell = mt.load(world["roster"])["rows"][0]["backends"]["cuda"]
     assert cell["result"] == "pass"
-    assert cell["ran"].startswith("env RUNNER_INKLING2_CUDA=1 runner ")
+    assert cell["ran"].startswith("env RUNNER_GPU_FALLBACK=fail RUNNER_INKLING2_CUDA=1 runner ")
     assert result(world)["banner"].startswith("inkling2_loop: the weights on CUDA (")
     # Changing only the backend environment changes the pin's contract.
     man["rows"]["toy-q8_0"]["backend_env"]["cuda"]["RUNNER_INKLING2_CUDA"] = "0"
@@ -204,7 +204,8 @@ def test_inkling_cuda_is_never_recorded_from_a_default_or_fallback(
         world, opt_in, architecture, fallback, ambient):
     env = inkling_cuda(world, opt_in, architecture)
     env.update(RUNNER_INKLING2_CUDA=ambient, FAKE_RUNNER_FALLBACK="1" if fallback else None)
-    assert smoke(world, "--backend", "cuda", "--pin", env=env).returncode == 0
+    pin = smoke(world, "--backend", "cuda", "--pin", env=env)
+    assert pin.returncode != 0 and "banner" in pin.stdout, pin.stdout
     r = smoke(world, "--backend", "cuda", "--record", env=env)
     assert r.returncode != 0 and "banner" in r.stdout, r.stdout
     assert mt.load(world["roster"])["rows"][0]["backends"]["cuda"] is None
@@ -218,28 +219,81 @@ def nemochonk_cuda(world, where, architecture="nemochonk"):
     return env
 
 
-def test_the_nemochonk_load_summary_records_a_cuda_cell(world):
-    env = nemochonk_cuda(world, "cuda(sm_120)+cpu(warm)")
+@pytest.mark.parametrize("where", ["cuda(sm_120)+cpu(warm)",   # hot experts on the device, warm on the CPU
+                                   "cuda(sm_120)"])            # every expert hot: the device's alone
+def test_the_nemochonk_load_summary_records_a_cuda_cell(world, where):
+    env = nemochonk_cuda(world, where)
     assert smoke(world, "--backend", "cuda", "--pin", env=env).returncode == 0
     r = smoke(world, "--backend", "cuda", "--record", env=env)
     assert r.returncode == 0, r.stdout
     assert mt.load(world["roster"])["rows"][0]["backends"]["cuda"]["result"] == "pass"
     assert result(world)["banner"].startswith("nemochonk: 40 trunk blocks ")
-    assert "backend=cuda(sm_120)+cpu(warm)" in result(world)["banner"]
+    assert f"backend={where}," in result(world)["banner"]
 
 
 @pytest.mark.parametrize("where,architecture,fallback", [
     ("cpu", "nemochonk", False),                      # the family's host route says so itself
     ("cuda(sm_120)+cpu(warm)", "llama", False),       # another architecture's line is not evidence
     ("cuda(sm_120)+cpu(warm)", "nemochonk", True),    # a load that fell back, whatever printed
+    ("metal+cpu(warm)", "nemochonk", False),          # a Metal load cannot verify CUDA
+    ("metal", "nemochonk", False),
 ])
 def test_nemochonk_cuda_is_never_recorded_from_the_host_route(world, where, architecture, fallback):
     env = nemochonk_cuda(world, where, architecture)
     env["FAKE_RUNNER_FALLBACK"] = "1" if fallback else None
-    assert smoke(world, "--backend", "cuda", "--pin", env=env).returncode == 0
+    pin = smoke(world, "--backend", "cuda", "--pin", env=env)
+    assert pin.returncode != 0 and "banner" in pin.stdout, pin.stdout
     r = smoke(world, "--backend", "cuda", "--record", env=env)
     assert r.returncode != 0 and "banner" in r.stdout, r.stdout
     assert mt.load(world["roster"])["rows"][0]["backends"]["cuda"] is None
+
+
+def nemochonk_metal(world, architecture="nemochonk"):
+    roster = mt.load(world["roster"])
+    roster["rows"][0]["architecture"] = architecture
+    mt.save(roster, world["roster"])
+    manifest = json.loads(world["manifest"].read_text())
+    manifest["rows"]["toy-q8_0"] = {"backend_args": {"metal": ["--hot-experts", "512"]}}
+    world["manifest"].write_text(json.dumps(manifest))
+
+
+def test_nemochonk_metal_records_all_experts_on_device(world):
+    nemochonk_metal(world)
+    env = {"FAKE_RUNNER_NEMOCHONK": "metal"}
+    assert smoke(world, "--backend", "metal", "--pin", env=env).returncode == 0
+    run = smoke(world, "--backend", "metal", "--record", env=env)
+    assert run.returncode == 0, run.stdout
+    cell = mt.load(world["roster"])["rows"][0]["backends"]["metal"]
+    assert cell["result"] == "pass" and "--hot-experts 512" in cell["ran"]
+    assert "14336 on the device, 0 on the CPU" in result(world)["banner"]
+
+
+@pytest.mark.parametrize("where,architecture,fallback", [
+    ("cpu", "nemochonk", False),
+    ("cuda(sm_120)", "nemochonk", False),
+    ("metal+cpu(warm)", "nemochonk", False),
+    ("metal", "llama", False),
+    ("metal", "nemochonk", True),
+    (None, "nemochonk", False),  # A generic Metal banner cannot confirm this engine's placement.
+])
+def test_nemochonk_metal_refuses_an_unproven_full_placement(world, where, architecture, fallback):
+    nemochonk_metal(world, architecture)
+    env = {"FAKE_RUNNER_NEMOCHONK": where, "FAKE_RUNNER_FALLBACK": "1" if fallback else None}
+    pin = smoke(world, "--backend", "metal", "--pin", env=env)
+    assert pin.returncode != 0 and "banner" in pin.stdout, pin.stdout
+    run = smoke(world, "--backend", "metal", "--record", env=env)
+    assert run.returncode != 0 and "banner" in run.stdout, run.stdout
+    assert mt.load(world["roster"])["rows"][0]["backends"]["metal"] is None
+
+
+def test_nemochonk_rejects_an_inconsistent_device_total(world):
+    nemochonk_metal(world)
+    env = {"FAKE_RUNNER_NEMOCHONK": "metal", "FAKE_RUNNER_NC_PLACED": "14335"}
+    pin = smoke(world, "--backend", "metal", "--pin", env=env)
+    assert pin.returncode != 0 and "banner" in pin.stdout, pin.stdout
+    run = smoke(world, "--backend", "metal", "--record", env=env)
+    assert run.returncode != 0 and "banner" in run.stdout, run.stdout
+    assert mt.load(world["roster"])["rows"][0]["backends"]["metal"] is None
 
 
 def test_the_nemochonk_host_route_records_a_cpu_cell(world):
@@ -288,7 +342,8 @@ def test_inkling_metal_records_the_bind(world, opt_in):
 def test_qwen4_metal_requires_projections_attention_and_recurrence(world, recurrence, crlf, offloaded, opt_in):
     set_metal_opt_in(world, "qwen4exp", "RUNNER_QWEN4_METAL" if opt_in else None)
     env = {"FAKE_RUNNER_QWEN4": recurrence, "FAKE_RUNNER_CRLF": crlf, "RUNNER_QWEN4_METAL": None}
-    assert smoke(world, "--backend", "metal", "--pin", env=env).returncode == 0
+    pin = smoke(world, "--backend", "metal", "--pin", env=env)
+    assert (pin.returncode == 0) == offloaded, pin.stdout
     run = smoke(world, "--backend", "metal", "--record", env=env)
     if offloaded:
         assert run.returncode == 0, run.stdout
@@ -383,6 +438,48 @@ def test_a_metal_run_that_fell_back_to_the_cpu_cannot_record(world):
     assert r.returncode != 0
     assert "banner" in r.stdout
     assert mt.load(world["roster"])["rows"][0]["backends"]["metal"] is None
+
+
+@pytest.mark.parametrize("backend", ["metal", "cuda", "cpu"])
+def test_device_gate_owns_the_runtime_fallback_policy(world, tmp_path, backend):
+    env = inkling_cuda(world) if backend == "cuda" else {}
+    log = tmp_path / "policy.txt"
+    env.update(RUNNER_GPU_FALLBACK="allow", FAKE_RUNNER_FALLBACK_LOG=str(log))
+    man = json.loads(world["manifest"].read_text())
+    row = man["rows"].setdefault("toy-q8_0", {})
+    row.setdefault("backend_env", {}).setdefault(backend, {})["RUNNER_GPU_FALLBACK"] = "allow"
+    world["manifest"].write_text(json.dumps(man))
+    r = smoke(world, "--backend", backend, "--pin", env=env)
+    assert r.returncode == 0, r.stdout
+    assert log.read_text() == ("allow" if backend == "cpu" else "fail")
+
+
+@pytest.mark.parametrize("message", [
+    " - releasing the backend, continuing on CPU",
+    " - falling back to CPU",
+    " - this run finished on the CPU",
+    " - RUNNER_GPU_FALLBACK=fail ends the process (exit status 3)",
+    ": continuing on the CPU, which reads the same rows and pages",
+])
+def test_device_release_after_the_banner_never_pins_or_records(world, message):
+    # A runner that ignores the fail switch can still give the expected answer.
+    env = {"FAKE_RUNNER_RUNTIME_FALLBACK": message}
+    before = world["manifest"].read_bytes()
+    r = smoke(world, "--backend", "metal", "--pin", env=env)
+    assert r.returncode != 0 and "fallback" in r.stdout, r.stdout
+    assert world["manifest"].read_bytes() == before and not list(world["pins"].glob("*.txt"))
+    assert smoke(world, "--backend", "metal", "--pin").returncode == 0
+    before = world["roster"].read_bytes()
+    for extra in ([], ["--record"]):
+        r = smoke(world, "--backend", "metal", *extra, env=env)
+        assert r.returncode != 0 and "fallback" in r.stdout, r.stdout
+    assert world["roster"].read_bytes() == before
+
+
+def test_possible_future_kv_fallback_does_not_invalidate_the_device(world):
+    env = {"FAKE_RUNNER_RUNTIME_FALLBACK": " - a grow that does not fit in RAM continues on the CPU"}
+    r = smoke(world, "--backend", "metal", "--pin", env=env)
+    assert r.returncode == 0, r.stdout
 
 
 def test_the_pin_manifest_records_what_was_pinned(world):

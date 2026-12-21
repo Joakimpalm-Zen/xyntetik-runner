@@ -1,0 +1,51 @@
+{
+  "row": "xyntetik-kvist-14b-q5_0-mix",
+  "token_ids": [
+    10064,
+    262,
+    15044,
+    24,
+    24649,
+    20966,
+    393,
+    262
+  ],
+  "status": "pass",
+  "runner": "1.26.0",
+  "build": {
+    "binary_sha256": "ad3ad926d05688cb617089db79c0d1dd8f90f91ebd8aca19ac471dd7d24bfbf4",
+    "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+    "os": "macos",
+    "arch": "arm64",
+    "flavor": "default",
+    "math": "libc",
+    "commit": "e17e8d06a8d4efd9aab54a7310aacdfdc603eef2",
+    "dirty": false
+  },
+  "model_sha256": "37af54b4cef4445bbbf23e8fbf0ceec8dc9b01b38dab0dc7f9e2bd2fd79f3a56",
+  "adapter_sha256": "a2c1d7b9ae0989b5b28c79e5bfae9775cb6d3c180ca8ec5108ab559bab7f30f4",
+  "cpu_adapter_sha256": "a2c1d7b9ae0989b5b28c79e5bfae9775cb6d3c180ca8ec5108ab559bab7f30f4",
+  "device": "metal",
+  "weight_placement": "metal",
+  "tensors_on_device": 417,
+  "tensors_on_cpu": 0,
+  "min_mm_calls": 781,
+  "min_mvt_calls": 417,
+  "loss_cpu": [
+    3.483037,
+    3.117552,
+    2.615073,
+    2.0396
+  ],
+  "loss_metal": [
+    3.483037,
+    3.117552,
+    2.615073,
+    2.0396
+  ],
+  "max_relative_loss_delta": 0.0,
+  "adapter_backend": "metal",
+  "adapter_effect": 3.78498459,
+  "adapter_score_delta": 0.0,
+  "date": "2026-12-20"
+}

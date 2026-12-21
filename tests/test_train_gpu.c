@@ -17,8 +17,10 @@
 //
 // R8.21 adds the DeltaNet recurrence's device calls (dn_check below).
 //
-// Skips (not passes) without a CUDA device. Prints each type's throughput.
+// Skips (not passes) without a CUDA device. Prints each type's throughput. A Metal build runs its own arm instead
+// (metal_products_gate, below): the supported types against double references and the CPU kernels.
 #include "runner.h"
+#include "nemochonk_model.h"
 #include "pmath.h"
 #include "train_lr.h"
 #include "dn_ref.h"
@@ -2164,6 +2166,1023 @@ static int r829_lr_schedule_checks(void) {
 }
 
 #include "test_stdout.h"
+#ifdef RUNNER_GPU_METAL
+// Metal training, first slice (--train-gpu on the Apple GPU): the weight products of a step on the device, device
+// mode only. For every type with both Metal kernels (k_mv_* forward, k_tmvt_* transposed) and several shapes (a
+// single row and column, a row block's tail, a column tile of 8 and one past it, the CUDA arm's 512 x 100 x 77):
+//   assist      outside device mode gpu_train_mvt declines and leaves dx as it was: RUNNER_TRAIN_GPU promises the
+//               CPU chain's bytes, and no Metal kernel is held to them
+//   transposed  device mode: batch-invariant (a column alone, in a 5-column call and in the whole call, memcmp) and
+//               dx0 + W^T dy within 2^-16 of |dx0| + sum|w dy| of a double-precision reference (mvt_dev_check, the
+//               absolute anchor); a zero start cleared on the device is the zeros sent, bit for bit. The chain must
+//               match the CPU in these cases.
+//   forward     batch-invariant the same way, and within 2^-16 of sum|w x| of the double reference; a type with a
+//               CPU-order forward kernel (k_tmm_neon_*) gives vec_dot's bytes, the CPU trainer's own product, in
+//               every column (required), the others print whether they do
+// with deterministic boundary blocks beside the random ones: each type's extreme codes, its top code, a zero block,
+// the largest and smallest finite fp16 scales (65504, 2^-24). A type without a Metal transposed kernel is declined by
+// both products, so its tensor trains on the CPU whole. The CUDA context's other device calls (DeltaNet, the
+// attention backward, the resident step, the optimizer) are not on Metal: their entries decline, and the trainer
+// runs them on the CPU.
+static void metal_edge_blocks(int type, uint8_t *w, uint64_t nbytes) {
+    size_t ts = ggml_type_size(type), nb = (size_t)(nbytes / ts);
+    for (size_t k = 0; k < nb; k++) {
+        uint8_t *b = w + k * ts;
+        int v = (int)(k % 6);
+        if (type == T_Q4_0) {
+            if (v == 1) memset(b + 2, 0xFF, 16);                 // every code 15: the top value 7
+            if (v == 2) memset(b + 2, 0x00, 16);                 // every code 0: -8, the other extreme
+            if (v == 3) memset(b + 2, 0x88, 16);                 // every code 8: a zero block
+            if (v == 4) put16(b, 0x7BFF);                        // the largest fp16 scale
+            if (v == 5) put16(b, 0x0001);                        // the smallest
+        } else if (type == T_Q4_1) {
+            // block_q4_1: fp16 d, fp16 m, 16 bytes of nibbles; each value q * d + m
+            if (v == 1) memset(b + 4, 0xFF, 16);                 // every code 15: the top value 15 d + m
+            if (v == 2) memset(b + 4, 0x00, 16);                 // every code 0: the min alone
+            if (v == 3) { put16(b, 0x0000); put16(b + 2, 0x0000); }   // a zero block (d = m = 0)
+            if (v == 4) { put16(b, 0x7BFF); put16(b + 2, 0xFBFF); }   // the largest scale, the most negative min
+            if (v == 5) { put16(b, 0x0001); put16(b + 2, 0x0001); }   // the smallest scale and min
+        } else if (type == T_Q5_0 || type == T_Q5_1) {
+            // block_q5_0: fp16 d, qh, nibbles, each value (q - 16) d; block_q5_1: fp16 d, fp16 m, qh, nibbles, q d + m
+            const size_t o = type == T_Q5_1 ? 4 : 2;   // qh, then the nibbles at o + 4
+            const bool odd = (k / 6) % 2;
+            if (v == 1) { memset(b + o, odd ? 0x00 : 0xFF, 4); memset(b + o + 4, 0xFF, 16); }   // codes 15 / 31
+            if (v == 2) { memset(b + o, odd ? 0xFF : 0x00, 4); memset(b + o + 4, 0x00, 16); }   // codes 16 / 0
+            if (v == 3) { put16(b, 0x0000); if (type == T_Q5_1) put16(b + 2, 0x0000); }   // a zero scale (and min)
+            if (v == 4) { put16(b, 0x7BFF); if (type == T_Q5_1) put16(b + 2, odd ? 0x7BFF : 0xFBFF); }
+            if (v == 5) { put16(b, 0x0001); if (type == T_Q5_1) put16(b + 2, 0x0001); }
+        } else if (type == T_Q8_0) {
+            if (v == 1) memset(b + 2, 127, 32);                  // the top code
+            if (v == 2) memset(b + 2, 0x80, 32);                 // -128, the other extreme
+            if (v == 3) memset(b + 2, 0, 32);                    // a zero block
+            if (v == 4) put16(b, 0x7BFF);                        // the largest fp16 scale
+            if (v == 5) put16(b, 0x0001);                        // the smallest
+        } else if (type == T_Q4_K || type == T_Q5_K) {
+            if (v == 1) { memset(b + 4, 0xFF, ts - 4); }            // every scale and min 63, every code 15 or 31
+            if (v == 2) { memset(b + 4, 0x00, ts - 4); }            // a zero block (scales, mins, codes 0)
+            if (v == 3) { put16(b, 0x7BFF); put16(b + 2, 0x7BFF); }
+            if (v == 4) { put16(b, 0x0001); put16(b + 2, 0x0001); }
+        } else if (type == T_NVFP4) {
+            // Sweep all UE4M3 bytes with all 16 E2M1 codes in each sub-block.
+            // Swap the low/high halves on alternate blocks. Leave later blocks random.
+            if (k < 256) {
+                for (int j = 0; j < 4; j++) b[j] = (uint8_t)(k + 47 * j);
+                for (int j = 0; j < 32; j++) {
+                    int lo = (j & 7) + ((k & 1) ? 8 : 0);
+                    b[4 + j] = (uint8_t)(lo | ((15 - lo) << 4));
+                }
+            } else if (k == 256) memset(b, 0, ts);
+        } else if (type == T_MXFP4) {
+            // block_mxfp4: the E8M0 exponent e, 16 code bytes; each value kvalues_mxfp4_i8[code] * 2^(e - 128)
+            const bool odd = (k / 6) % 2;
+            if (v == 1) memset(b + 1, odd ? 0x77 : 0xFF, 16);    // every code 7 / 15: +12 / -12, the extremes
+            if (v == 2) memset(b + 1, odd ? 0x88 : 0x00, 16);    // every code 8 / 0: -0 and +0, a zero block
+            if (v == 3) { b[0] = 0; memset(b + 1, odd ? 0x88 : 0x00, 16); }   // the quantizer's empty block (e 0)
+            if (v == 4) b[0] = odd ? 228 : 28;                   // large and small finite halved scales, 2^100, 2^-100
+        } else if (type == T_Q2_K || type == T_Q3_K) {
+            size_t d = type == T_Q2_K ? 80 : 108;
+            if (v == 1 || v == 2) memset(b, v == 1 ? 0xFF : 0, d);
+            if (v == 3) memset(b, 0, ts);
+            if (v >= 4) {
+                put16(b + d, v == 4 ? 0x7BFF : 1);
+                if (type == T_Q2_K) put16(b + 82, v == 4 ? 1 : 0x7BFF);
+            }
+        } else if (type == T_IQ1_M) {
+            // The four high nibbles of the scale words form one fp16 value.
+            if (v == 1 || v == 2) {
+                memset(b, v == 1 ? 0xFF : 0, 48);
+                for (int j = 0; j < 4; j++) {
+                    uint8_t *word = b + 48 + 2 * j;
+                    put16(word, (get16(word) & 0xF000) | (v == 1 ? 0xFFF : 0));
+                }
+            }
+            if (v == 3) memset(b, 0, ts);
+            if (v >= 4) {
+                uint16_t scale = v == 4 ? 0x7BFF : 1;
+                for (int j = 0; j < 4; j++) {
+                    uint8_t *word = b + 48 + 2 * j;
+                    put16(word, (get16(word) & 0xFFF) | (((scale >> (4 * j)) & 15) << 12));
+                }
+            }
+        } else if (type == T_IQ3_S || type == T_IQ2_XXS || type == T_IQ2_XS || type == T_IQ2_S ||
+                   type == T_IQ1_S || type == T_IQ4_NL || type == T_IQ4_XS || type == T_IQ3_XXS || type == T_Q2_0) {
+            // The first and last grid entries, all sign bits and both scale extremes.
+            if (v == 1) memset(b + 2, 0xFF, ts - 2);
+            if (v == 2) memset(b + 2, 0, ts - 2);
+            if (v == 3) put16(b, 0);
+            if (v == 4) put16(b, 0x7BFF);
+            if (v == 5) put16(b, 0x0001);
+        } else if (type == T_Q6_K) {
+            if (v == 1) { memset(b, 0xFF, 192); memset(b + 192, 127, 16); }   // code 31, scale 127
+            if (v == 2) { memset(b, 0x00, 192); memset(b + 192, 0x80, 16); }  // code -32, scale -128
+            if (v == 3) put16(b + 208, 0x7BFF);
+            if (v == 4) put16(b + 208, 0x0001);
+        }
+    }
+    if (type == T_F32 || type == T_F16 || type == T_BF16) {
+        size_t es = type == T_F32 ? 4 : 2, n = (size_t)(nbytes / es);
+        for (size_t e = 0; e < n; e += 7) {
+            int v = (int)(e / 7 % 4);
+            if (type == T_F32) {
+                float f = v == 0 ? 65504.0f : v == 1 ? ldexpf(1.0f, -24) : v == 2 ? 0.0f : -1.0f;
+                memcpy(w + 4 * e, &f, 4);
+            } else if (type == T_F16) {
+                put16(w + 2 * e, v == 0 ? 0x7BFF : v == 1 ? 0x0001 : v == 2 ? 0x0000 : 0xBC00);
+            } else {
+                put16(w + 2 * e, v == 0 ? 0x477F : v == 1 ? 0x3380 : v == 2 ? 0x0000 : 0xBF80);
+            }
+        }
+    }
+}
+
+// NemoChonk's routed experts in Metal training (MXFP4 slices): the transposed product (nc_tr_tmvt_mxfp4) against the
+// CPU chain, element for element, and the expert forward on canonical Q8 rows (gpu_train_nc_mxfp4, with and without
+// the activation) against the engine's reference product, to the bit. Random codes and normal scales over block
+// counts on either side of the forward's eight lanes (one to thirty-two blocks, a lane with two, a partial last
+// round) and the transposed product's eight-column tile; the context is NemoChonk's (its expert products are compiled
+// only for it). Other models use the generic float32 activation kernels.
+static int metal_nc_mxfp4_gate(void) {
+    // sub: scales 2^-126 .. 2^-115 and the incoming dx near the bottom of the normals, so decoded weights, products
+    // and chains are subnormal (the guarded multiply and fused multiply-add's case)
+    static const struct { int n_in, n_out, rows; bool sub; } SH[] = {
+        { 32, 64, 4, false }, { 64, 96, 5, false }, { 96, 33, 7, false }, { 256, 40, 9, false }, { 288, 17, 3, false },
+        { 1024, 72, 11, false }, { 768, 256, 17, false }, { 96, 33, 7, true }, { 256, 40, 9, true },
+    };
+    static int nc_tag;
+    int cases = 0;
+    for (size_t s = 0; s < sizeof SH / sizeof *SH; s++) {
+        model_t m;
+        memset(&m, 0, sizeof m);
+        m.train_gpu_budget = (uint64_t)1 << 30;
+        m.nemochonk = &nc_tag;   // the context reads only whether it is NemoChonk's
+        if (!gpu_train_init(&m)) { CHECK(0, "nc mxfp4: no Metal training context"); return 1; }
+        m.train_dev = true;
+        const int n_in = SH[s].n_in, n_out = SH[s].n_out, R = SH[s].rows, nb = n_in / 32;
+        const size_t wb = (size_t)n_out * (size_t)nb * 17u;
+        uint8_t *w = malloc(wb);
+        float *x = malloc(sizeof(float) * (size_t)R * n_in), *y = malloc(sizeof(float) * (size_t)R * n_out);
+        float *yr = malloc(sizeof(float) * (size_t)R * n_out), *dy = malloc(sizeof(float) * (size_t)R * n_out);
+        float *dxa = malloc(sizeof(float) * (size_t)R * n_in), *dxc = malloc(sizeof(float) * (size_t)R * n_in);
+        nc_q8_block *xq = malloc(sizeof *xq * (size_t)R * nb);
+        if (!w || !x || !y || !yr || !dy || !dxa || !dxc || !xq) { CHECK(0, "nc mxfp4: allocation"); return 1; }
+        for (size_t i = 0; i < wb; i++) w[i] = (uint8_t)rnd32();
+        for (size_t i = 0; i < wb; i += 17)
+            w[i] = SH[s].sub ? (uint8_t)(1u + rnd32() % 12u) : (uint8_t)(118u + rnd32() % 17u);   // 2^-9 .. 2^7
+        for (int i = 0; i < R * n_in; i++) { x[i] = frnd(); dxa[i] = dxc[i] = SH[s].sub ? frnd() * 0x1p-120f : frnd(); }
+        for (int i = 0; i < R * n_out; i++) dy[i] = i % 7 == 0 ? 0.0f : frnd();
+        nc_quantize_q8_cpu(x, xq, n_in, R);
+        gguf_tensor t;
+        memset(&t, 0, sizeof t);
+        snprintf(t.name, sizeof t.name, "mxfp4.%dx%d%s", n_out, n_in, SH[s].sub ? ".sub" : "");
+        t.type = T_MXFP4;
+        t.n_dims = 2;
+        t.ne[0] = (uint64_t)n_in; t.ne[1] = (uint64_t)n_out; t.ne[2] = t.ne[3] = 1;
+        t.nbytes = wb;
+        t.data = w;
+        t.scale = 1.0f;
+        for (int act = 0; act < 2; act++) {
+            for (int r = 0; r < R; r++)
+                nc_test_mxfp4_matvec_q8(w, xq + (size_t)r * nb, yr + (size_t)r * n_out, n_in, n_out, act != 0);
+            const bool ran = gpu_train_nc_mxfp4(&m, &t, xq, R, y, n_in, n_out, act != 0);
+            CHECK(ran, "nc mxfp4: %s forward (act %d) did not run on the device", t.name, act);
+            CHECK(!ran || !memcmp(y, yr, sizeof(float) * (size_t)R * n_out),
+                  "nc mxfp4: %s forward (act %d) differs from the engine's CPU product", t.name, act);
+        }
+        const bool ran = gpu_train_mvt(&m, &t, dy, dxa, n_in, n_out, R);
+        cpu_mvt(&t, dy, dxc, n_in, n_out, R);
+        CHECK(ran, "nc mxfp4: %s transposed product did not run on the device", t.name);
+        CHECK(!ran || !memcmp(dxa, dxc, sizeof(float) * (size_t)R * n_in),
+              "nc mxfp4: %s transposed product differs from the CPU chain", t.name);
+        cases++;
+        gpu_train_free(&m);   // the context knows the slice by its address: close it before the slice goes
+        free(w); free(x); free(y); free(yr); free(dy); free(dxa); free(dxc); free(xq);
+    }
+    // another family's context: NemoChonk's canonical-Q8 MXFP4 path is not the device's there; that family's MXFP4
+    // takes the generic f32 route (k_tmm_neon_mxfp4, k_tmvt_mxfp4; the type gate below holds their bytes)
+    model_t mo;
+    memset(&mo, 0, sizeof mo);
+    mo.train_gpu_budget = (uint64_t)1 << 30;
+    if (gpu_train_init(&mo)) {
+        mo.train_dev = true;
+        uint8_t w1[17 * 2] = { 127, 0x21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                               127, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        gguf_tensor t;
+        memset(&t, 0, sizeof t);
+        snprintf(t.name, sizeof t.name, "mxfp4.other");
+        t.type = T_MXFP4; t.n_dims = 2; t.ne[0] = 32; t.ne[1] = 2; t.ne[2] = t.ne[3] = 1;
+        t.nbytes = sizeof w1; t.data = w1; t.scale = 1.0f;
+        float dyo[2] = { 1.0f, 1.0f }, dxo[32] = { 0 };
+        nc_q8_block xo[1];
+        float xf[32] = { 1.0f }, yo[2];
+        nc_quantize_q8_cpu(xf, xo, 32, 1);
+        CHECK(!gpu_train_nc_mxfp4(&mo, &t, xo, 1, yo, 32, 2, false),
+              "nc mxfp4: another family's MXFP4 ran on NemoChonk's Q8 path");
+        CHECK(gpu_train_mvt(&mo, &t, dyo, dxo, 32, 2, 1), "nc mxfp4: another family's MXFP4 missed the generic route");
+        gpu_train_free(&mo);
+    }
+    printf("ok: nc mxfp4 training products on Metal = the CPU's, %d cases (forward with and without the "
+           "activation, transposed; subnormal scales and chains among them)\n", cases);
+    return g_fail;
+}
+
+// Nemotron 3.5 Bolt's training products on Metal: IQ2_XXS (its experts) and two-level NVFP4 (its SSM projections,
+// with and without a scale companion), forward and transposed, against the CPU trainer's own products to the bit:
+// vec_dot (times the companion, as mv_rows: dot * scale + bias) and matvec_t's chain (each decoded row times the
+// companion, then the ascending-row fmaf chain, a zero dy skipped). Random blocks (IQ2_XXS's grid indices and signs
+// decode whatever their bits; NVFP4's UE4M3 bytes all decode), rows that are no multiple of the tiles
+static int metal_bolt_types_gate(void) {
+    static const struct { int type; const char *name; int f16; float sc; int n_in, n_out, B; } C[] = {
+        { T_IQ2_XXS, "iq2_xxs", 0, 1.0f, 256, 7, 5 }, { T_IQ2_XXS, "iq2_xxs", 0, 1.0f, 512, 33, 9 },
+        { T_IQ2_XXS, "iq2_xxs", 0, 1.0f, 768, 17, 8 },
+        { T_NVFP4, "nvfp4", -1, 1.0f, 64, 257, 7 }, { T_NVFP4, "nvfp4", -1, 1.0f, 128, 33, 9 },
+        { T_NVFP4, "nvfp4", -1, 0.00390625f, 192, 17, 8 }, { T_NVFP4, "nvfp4", -1, 3.7e-5f, 256, 75, 11 },
+    };
+    model_t ctx = {0};
+    model_t *m = &ctx;
+    m->train_gpu_budget = (uint64_t)1 << 30;
+    if (!gpu_train_init(m)) { CHECK(0, "bolt types: no Metal training context"); return 1; }
+    void *keep[sizeof C / sizeof *C] = {0};
+    int cases = 0;
+    for (size_t k = 0; k < sizeof C / sizeof *C; k++) {
+        const int n_in = C[k].n_in, n_out = C[k].n_out, B = C[k].B;
+        const int f16[2] = { C[k].f16, -1 };
+        gguf_tensor w;
+        memset(&w, 0, sizeof w);
+        snprintf(w.name, sizeof w.name, "%s.%dx%d%s", C[k].name, n_out, n_in, C[k].sc != 1.0f ? ".scaled" : "");
+        w.type = (uint32_t)C[k].type;
+        w.n_dims = 2;
+        w.ne[0] = (uint64_t)n_in; w.ne[1] = (uint64_t)n_out; w.ne[2] = w.ne[3] = 1;
+        w.scale = C[k].sc;
+        w.data = make_rows(C[k].type, f16, n_in, n_out, &w.nbytes);
+        const size_t rs = ggml_row_size(w.type, n_in);
+        float *x = malloc(sizeof(float) * (size_t)B * n_in), *y = malloc(sizeof(float) * (size_t)B * n_out);
+        float *dy = malloc(sizeof(float) * (size_t)B * n_out), *dxa = malloc(sizeof(float) * (size_t)B * n_in);
+        float *dxc = malloc(sizeof(float) * (size_t)B * n_in), *row = malloc(sizeof(float) * (size_t)n_in);
+        if (!w.data || !x || !y || !dy || !dxa || !dxc || !row) { CHECK(0, "bolt types: allocation"); return 1; }
+        for (int i = 0; i < B * n_in; i++) { x[i] = frnd(); dxa[i] = dxc[i] = frnd(); }
+        for (int i = 0; i < B * n_out; i++) dy[i] = i % 7 == 0 ? 0.0f : frnd();
+        metal_edge_blocks(C[k].type, (uint8_t *)w.data, w.nbytes);
+        keep[k] = (void *)w.data;   // the context identifies each tensor by address
+        m->train_dev = true;
+        const bool fw = gpu_train_mm(m, &w, x, n_in, y, n_out, n_in, n_out, NULL, B);
+        const bool tr = gpu_train_mvt(m, &w, dy, dxa, n_in, n_out, B);
+        int fw_bad = 0, tr_bad = 0;
+        for (int c = 0; fw && c < B; c++)
+            for (int j = 0; j < n_out; j++) {
+                const float v = vec_dot(w.type, (const uint8_t *)w.data + (size_t)j * rs, x + (size_t)c * n_in, n_in);
+                const float want = w.scale != 1.0f ? v * w.scale + 0.0f : v;
+                fw_bad += memcmp(&want, &y[(size_t)c * n_out + j], 4) != 0;
+            }
+        if (w.scale != 1.0f) {
+            // A nonzero bias distinguishes scale-before-bias from scaling the whole result.
+            const bool biased = gpu_train_mm(m, &w, x, n_in, y, n_out, n_in, n_out, dy, B);
+            int bad = 0;
+            for (int c = 0; biased && c < B; c++)
+                for (int j = 0; j < n_out; j++) {
+                    const float v = vec_dot(w.type, (const uint8_t *)w.data + (size_t)j * rs, x + (size_t)c * n_in, n_in);
+                    const float want = fmaf(v, w.scale, dy[j]);
+                    bad += memcmp(&want, &y[(size_t)c * n_out + j], 4) != 0;
+                }
+            CHECK(biased && !bad, "bolt types: %s scaled product with bias (%d differences)", w.name, bad);
+        }
+        m->train_dev = false;
+        for (int t = 0; t < B; t++)
+            for (int j = 0; j < n_out; j++) {
+                const float d = dy[(size_t)t * n_out + j];
+                if (d == 0.0f) continue;
+                dequant_row(w.type, (const uint8_t *)w.data + (size_t)j * rs, row, n_in);
+                if (w.scale != 1.0f)
+                    for (int i = 0; i < n_in; i++) row[i] *= w.scale;
+                for (int i = 0; i < n_in; i++)
+                    dxc[(size_t)t * n_in + i] = fmaf(row[i], d, dxc[(size_t)t * n_in + i]);
+            }
+        tr_bad = tr ? memcmp(dxa, dxc, sizeof(float) * (size_t)B * n_in) != 0 : 1;
+        CHECK(fw && !fw_bad, "bolt types: %s forward %s (%d of %d values differ from the CPU's)", w.name,
+              fw ? "ran" : "declined", fw_bad, B * n_out);
+        CHECK(tr && !tr_bad, "bolt types: %s transposed product %s the CPU chain", w.name,
+              tr ? "differs from" : "declined, not");
+        cases++;
+        free(x); free(y); free(dy); free(dxa); free(dxc); free(row);
+    }
+    gpu_train_free(m);
+    for (int i = 0; i < cases; i++) free(keep[i]);
+    printf("ok: IQ2_XXS and NVFP4 (scaled and not) training products on Metal = the CPU's, %d cases\n", cases);
+    return g_fail;
+}
+
+// E2M1 is sign, two exponent bits and one fractional bit. In a block with
+// exponent byte e, scale each code by 2^(e-127). Identity inputs in both
+// directions expose the individual values without using the CPU decoder.
+static void metal_mxfp4_basis(model_t *m) {
+    enum { I = 32, O = 253 };
+    static const float pos[] = { 0, 0.5f, 1, 1.5f, 2, 3, 4, 6 };
+    uint8_t bytes[O][17] = {{0}};
+    float expected[O][I], x[I][I] = {{0}}, y[I][O], dx[O][I] = {{0}};
+    float *dy = calloc(O * O, sizeof(float));
+    CHECK(dy, "MXFP4 identity allocation");
+    if (!dy) return;
+    for (int i = 0; i < I; i++) x[i][i] = 1;
+    for (int j = 0; j < O; j++) {
+        const int e = j + 2;  // 2 through 254 have normal halved scales
+        bytes[j][0] = (uint8_t)e;
+        dy[j * O + j] = 1;
+        for (int i = 0; i < I; i++) {
+            // The final two exponents admit only some finite codes.
+            int code = (i + j + (i >= 16 ? 7 : 0)) % 16;
+            int mag = (code & 7) % (e == 254 ? 4 : e == 253 ? 6 : 8);
+            bytes[j][1 + i % 16] |= (uint8_t)(((code & 8) | mag) << (i >= 16 ? 4 : 0));
+            expected[j][i] = ldexpf(code & 8 ? -pos[mag] : pos[mag], e - 127);
+        }
+    }
+    gguf_tensor w = {0};
+    w.type = T_MXFP4; w.ne[0] = I; w.ne[1] = O; w.scale = 1;
+    w.data = bytes; w.nbytes = sizeof bytes;
+    bool ok = gpu_train_mm(m, &w, *x, I, *y, O, I, O, NULL, I) &&
+              gpu_train_mvt(m, &w, dy, *dx, I, O, O);
+    CHECK(ok, "MXFP4 identity product refused");
+    int bad = 0;
+    for (int j = 0; ok && j < O; j++)
+        for (int i = 0; i < I; i++)
+            bad += y[i][j] != expected[j][i] || dx[j][i] != expected[j][i];
+    CHECK(!bad, "MXFP4 identity products disagree with %d E2M1 values", bad);
+    free(dy);
+}
+
+static int metal_products_gate(model_t *m) {
+    static const struct { int type; const char *name; int f16[2]; bool cpu_order; } MT[] = {
+        { T_F32, "f32", {-1, -1}, true }, { T_F16, "f16", {-1, -1}, true }, { T_BF16, "bf16", {-1, -1}, true },
+        { T_Q8_0, "q8_0", {0, -1}, true }, { T_Q4_0, "q4_0", {0, -1}, true },
+        { T_Q4_1, "q4_1", {0, 2}, true },   // flint's published type (vec_dot's generic block decode)
+        { T_Q5_0, "q5_0", {0, -1}, true }, { T_Q5_1, "q5_1", {0, 2}, true },   // Mellum's down banks (the same)
+        { T_Q4_K, "q4_K", {0, 2}, true }, { T_Q6_K, "q6_K", {208, -1}, true },
+        { T_Q5_K, "q5_K", {0, 2}, true }, { T_IQ3_S, "iq3_s", {0, -1}, true },
+        { T_Q2_K, "q2_K", {80, 82}, true }, { T_Q3_K, "q3_K", {108, -1}, true },
+        { T_IQ2_XXS, "iq2_xxs", {0, -1}, true }, { T_IQ2_XS, "iq2_xs", {0, -1}, true },
+        { T_IQ2_S, "iq2_s", {0, -1}, true }, { T_IQ1_S, "iq1_s", {0, -1}, true },
+        { T_IQ1_M, "iq1_m", {-1, -1}, true }, { T_IQ3_XXS, "iq3_xxs", {0, -1}, true },
+        { T_IQ4_NL, "iq4_nl", {0, -1}, true }, { T_IQ4_XS, "iq4_xs", {0, -1}, true },
+        { T_Q2_0, "q2_0", {0, -1}, true },
+        { T_MXFP4, "mxfp4", {-1, -1}, true },   // gpt-oss's experts: dot_mxfp4_neon on f32 activations
+    };
+    static const struct { int n_in, n_out, B; } SH[] = {
+        { 256, 1, 1 }, { 256, 7, 8 }, { 256, 33, 9 }, { 768, 100, 16 }, { 512, 100, 77 },
+        // A single 32-value block and odd block counts on either side of the eight-row tile.
+        { 32, 3, 5 }, { 96, 17, 7 }, { 160, 63, 8 }, { 288, 33, 9 },
+        { 64, 3, 5 }, { 192, 17, 8 },   // one and three Q2_0 blocks
+        { 77, 5, 9 },   // the float types only: a row past the last 16-element step (the dots' scalar tail)
+    };
+    enum { MAXB = 77, MAXI = 768, MAXO = 100 };
+    float *dy = malloc(sizeof(float) * MAXB * MAXO), *dx0 = malloc(sizeof(float) * MAXB * MAXI);
+    float *dxa = malloc(sizeof(float) * MAXB * MAXI), *dxc = malloc(sizeof(float) * MAXB * MAXI);
+    float *x = malloc(sizeof(float) * MAXB * MAXI), *y = malloc(sizeof(float) * MAXB * MAXO);
+    float *y5 = malloc(sizeof(float) * 5 * MAXO), *y1 = malloc(sizeof(float) * MAXO), *row = malloc(sizeof(float) * MAXI);
+    float *z0 = malloc(sizeof(float) * MAXB * MAXI), *zp = malloc(sizeof(float) * MAXB * MAXI);
+    for (int i = 0; i < MAXB * MAXO; i++) dy[i] = i % 7 == 0 ? 0.0f : frnd();   // the chain's zero skip
+    for (int i = 0; i < MAXB * MAXI; i++) { dx0[i] = frnd(); x[i] = frnd(); }
+    void *keep[(sizeof MT / sizeof *MT) * (sizeof SH / sizeof *SH) + 1] = {0};
+    int nk = 0;
+    for (size_t k = 0; k < sizeof MT / sizeof *MT; k++) {
+        double worst_t = 0, worst_f = 0;
+        int chain_same = 0, cases = 0, fw_same = 0;
+        for (size_t s = 0; s < sizeof SH / sizeof *SH; s++) {
+            const int n_in = SH[s].n_in, n_out = SH[s].n_out, B = SH[s].B;
+            if (n_in % ggml_block_size(MT[k].type)) continue;   // a shape no row of this type has
+            gguf_tensor w;
+            memset(&w, 0, sizeof w);
+            snprintf(w.name, sizeof w.name, "%s.%dx%d", MT[k].name, n_out, n_in);
+            w.type = (uint32_t)MT[k].type;
+            w.ne[0] = (uint64_t)n_in; w.ne[1] = (uint64_t)n_out;
+            w.scale = 1.0f;
+            w.data = make_rows(MT[k].type, MT[k].f16, n_in, n_out, &w.nbytes);
+            metal_edge_blocks(MT[k].type, (uint8_t *)w.data, w.nbytes);
+            keep[nk++] = w.data;   // the context knows a tensor by its address: keep each alive
+            const size_t nx = (size_t)B * n_in;
+            // the assist declines and touches nothing
+            memcpy(dxa, dx0, sizeof(float) * nx);
+            m->train_dev = false;
+            CHECK(!gpu_train_mvt(m, &w, dy, dxa, n_in, n_out, B) && !memcmp(dxa, dx0, sizeof(float) * nx),
+                  "%s: the assist (not device mode) took the transposed product on Metal", w.name);
+            // transposed, device mode
+            if (B >= 8) {
+                double e = mvt_dev_check(m, &w, dy, dx0, n_in, n_out, B, w.name);
+                if (e > worst_t) worst_t = e;
+            } else {
+                m->train_dev = true;
+                memcpy(dxa, dx0, sizeof(float) * nx);
+                bool ok = gpu_train_mvt(m, &w, dy, dxa, n_in, n_out, B);
+                CHECK(ok, "%s: device-mode transposed declined", w.name);
+                double ew = 0;
+                for (int c = 0; ok && c < B; c++)
+                    for (int i = 0; i < n_in; i++) {
+                        double r = dx0[(size_t)c * n_in + i], a = fabs(r);
+                        for (int j = 0; j < n_out; j++) {
+                            dequant_row(w.type, (const uint8_t *)w.data + (size_t)j * ggml_row_size(w.type, n_in),
+                                        row, n_in);
+                            r += (double)row[i] * dy[(size_t)c * n_out + j];
+                            a += fabs((double)row[i] * dy[(size_t)c * n_out + j]);
+                        }
+                        double e = a > 0 ? fabs(dxa[(size_t)c * n_in + i] - r) / a : 0;
+                        if (e > ew) ew = e;
+                    }
+                CHECK(ew < 1.0 / 65536, "%s: device transposed is not dx0 + W^T dy (%.3g)", w.name, ew);
+                if (ew > worst_t) worst_t = ew;
+                m->train_dev = false;
+            }
+            // Match the CPU chain for this shape.
+            memcpy(dxc, dx0, sizeof(float) * nx);
+            memcpy(dxa, dx0, sizeof(float) * nx);
+            cpu_mvt(&w, dy, dxc, n_in, n_out, B);
+            m->train_dev = true;
+            if (gpu_train_mvt(m, &w, dy, dxa, n_in, n_out, B)) chain_same += !memcmp(dxa, dxc, sizeof(float) * nx);
+            // a zero start cleared on the device is the zeros sent
+            memset(z0, 0, sizeof(float) * nx);
+            memset(zp, 0xFF, sizeof(float) * nx);
+            bool za = gpu_train_mvt(m, &w, dy, z0, n_in, n_out, B), zb = gpu_train_mvt0(m, &w, dy, zp, n_in, n_out, B);
+            CHECK(za && zb && !memcmp(z0, zp, sizeof(float) * nx), "%s: a zero start cleared on the device differs "
+                  "from the zeros sent", w.name);
+            // forward: invariant columns, and the product
+            bool ok = gpu_train_mm(m, &w, x, n_in, y, n_out, n_in, n_out, NULL, B);
+            CHECK(ok, "%s: gpu_train_mm declined", w.name);
+            if (ok && B >= 8) {
+                bool ok5 = gpu_train_mm(m, &w, x + (size_t)3 * n_in, n_in, y5, n_out, n_in, n_out, NULL, 5);
+                CHECK(ok5 && !memcmp(y5, y + (size_t)3 * n_out, sizeof(float) * 5 * n_out),
+                      "%s: forward columns 3..7 differ between a %d- and a 5-column call", w.name, B);
+            }
+            for (int c = 0; ok && c < B; c++) {
+                bool one = gpu_train_mm(m, &w, x + (size_t)c * n_in, n_in, y1, n_out, n_in, n_out, NULL, 1);
+                CHECK(one && !memcmp(y1, y + (size_t)c * n_out, sizeof(float) * n_out),
+                      "%s: forward column %d alone differs from the %d-column call", w.name, c, B);
+                for (int j = 0; j < n_out; j++) {
+                    dequant_row(w.type, (const uint8_t *)w.data + (size_t)j * ggml_row_size(w.type, n_in), row, n_in);
+                    double sum = 0, a = 0;
+                    for (int i = 0; i < n_in; i++) {
+                        sum += (double)row[i] * x[(size_t)c * n_in + i];
+                        a += fabs((double)row[i] * x[(size_t)c * n_in + i]);
+                    }
+                    double e = a > 0 ? fabs(y[(size_t)c * n_out + j] - sum) / a : 0;
+                    if (b_nonfin(y[(size_t)c * n_out + j]) || d_nonfin(sum)) e = 1;
+                    if (e > worst_f) worst_f = e;
+                }
+            }
+            // the CPU trainer's own product: vec_dot, column by column
+            int fw_bad = 0;
+            for (int c = 0; ok && c < B; c++)
+                for (int j = 0; j < n_out; j++) {
+                    float v = vec_dot(w.type, (const uint8_t *)w.data + (size_t)j * ggml_row_size(w.type, n_in),
+                                      x + (size_t)c * n_in, n_in);
+                    fw_bad += memcmp(&v, &y[(size_t)c * n_out + j], 4) != 0;
+                }
+            fw_same += ok && !fw_bad;
+            CHECK(!MT[k].cpu_order || (ok && !fw_bad), "%s: the CPU-order forward differs from vec_dot in %d of %d "
+                  "values", w.name, fw_bad, B * n_out);
+            // The embedding projection recomputed for the backward uses
+            // mv_rows' dequantized four-lane sum from eight columns on.
+            // Compare the same boundary blocks with that CPU product and
+            // with a double accumulation independent of the tile order.
+            if (B >= 8) {
+                bool tile_ok = gpu_train_ple_mm(m, &w, x, n_in, y, n_out, n_in, n_out, NULL, B);
+                int bad = 0;
+                for (int j = 0; tile_ok && j < n_out; j++) {
+                    float ref[MAXB];
+                    dequant_row(w.type, (const uint8_t *)w.data + (size_t)j * ggml_row_size(w.type, n_in), row, n_in);
+                    vec_dot_f32_multi(row, x, n_in, B, n_in, ref);
+                    for (int c = 0; c < B; c++) {
+                        float got = y[(size_t)c * n_out + j];
+                        double sum = 0, mag = 0;
+                        for (int i = 0; i < n_in; i++) {
+                            double term = (double)row[i] * x[(size_t)c * n_in + i];
+                            sum += term;
+                            mag += fabs(term);
+                        }
+                        bad += b_nonfin(got) || d_nonfin(sum) || memcmp(&ref[c], &got, sizeof got) ||
+                               fabs(got - sum) > mag / 65536;
+                    }
+                }
+                CHECK(tile_ok && !bad, "%s: PLE recompute declined or differed at %d of %d values", w.name,
+                      bad, B * n_out);
+            }
+            m->train_dev = false;
+            cases++;
+        }
+        CHECK(cases > 0 && chain_same == cases, "%s: transposed differs from the CPU chain", MT[k].name);
+        CHECK(worst_f < 1.0 / 65536, "%s: forward is not the product (relative error %.3g of sum|w x|)",
+              MT[k].name, worst_f);
+        printf("train-gpu metal %-5s %d shapes: transposed and forward batch-invariant, err %.2g / %.2g of the "
+               "double reference (bound %.2g); transposed the CPU chain's bytes in %d of %d, forward vec_dot's in "
+               "%d of %d%s\n", MT[k].name, cases, worst_t, worst_f, 1.0 / 65536, chain_same, cases, fw_same, cases,
+               MT[k].cpu_order ? " (required: the CPU-order kernel)" : "");
+    }
+    // MXFP4's block scales outside the device's float range (tm_mxfp4_in_range): a nonzero code at e 0 or 1 (a
+    // subnormal halved scale, 2^-128, 2^-127, which the device would flush) or any block at e 255 keeps the tensor on
+    // the CPU, both products declined and the tensor counted there; the quantizer's empty block (e 0, zero codes)
+    // stays on the device, the forward vec_dot's bytes and the transposed product the CPU chain's
+    {
+        model_t mr;
+        memset(&mr, 0, sizeof mr);
+        mr.train_gpu_budget = (uint64_t)1 << 30;
+        CHECK(gpu_train_init(&mr), "mxfp4 range: no training context");
+        mr.train_dev = true;
+        enum { SI = 96, SO = 9, SB = 8 };
+        float sx[SB * SI], sy[SB * SO], sdy[SB * SO], sdg[SB * SI], sdc[SB * SI];
+        for (int i = 0; i < SB * SI; i++) sx[i] = frnd();
+        for (int i = 0; i < SB * SO; i++) sdy[i] = frnd();
+        // 0: subnormal scales with codes, 1: one block at e 255, 2: one code at e 1 among normal blocks, 3: empty blocks
+        static const char *what[] = { "subnormal", "infinite", "one-subnormal", "empty" };
+        gguf_tensor rw[4];
+        uint64_t dev_bytes = 0, cpu_bytes = 0;
+        for (int v = 0; v < 4; v++) {
+            gguf_tensor *w = &rw[v];
+            memset(w, 0, sizeof *w);
+            snprintf(w->name, sizeof w->name, "mxfp4.%s", what[v]);
+            w->type = T_MXFP4; w->n_dims = 2; w->ne[0] = SI; w->ne[1] = SO; w->ne[2] = w->ne[3] = 1; w->scale = 1.0f;
+            int f16[2] = {-1, -1};
+            w->data = make_rows(T_MXFP4, f16, SI, SO, &w->nbytes);
+            uint8_t *q = (uint8_t *)w->data;
+            const uint64_t nblk = w->nbytes / 17;
+            for (uint64_t b = 0; b < nblk; b++) {
+                if (v == 0) q[b * 17] = (uint8_t)(b % 2);
+                if (v == 3) { q[b * 17] = 0; memset(q + b * 17 + 1, b % 2 ? 0x88 : 0x00, 16); }
+            }
+            if (v == 1) q[17 * (nblk / 2)] = 255;
+            if (v == 2) { q[17 * (nblk - 1)] = 1; memset(q + 17 * (nblk - 1) + 1, 0, 16); q[17 * (nblk - 1) + 9] = 0x10; }
+            const bool in_range = v == 3;
+            bool ok = gpu_train_mm(&mr, w, sx, SI, sy, SO, SI, SO, NULL, SB);
+            memset(sdg, 0, sizeof sdg);
+            bool okt = gpu_train_mvt(&mr, w, sdy, sdg, SI, SO, SB);
+            CHECK(ok == in_range && okt == in_range, "%s: the products %s (forward %d, transposed %d)", w->name,
+                  in_range ? "declined an in-range tensor" : "took a tensor out of the device's range", ok, okt);
+            if (in_range) {
+                dev_bytes += w->nbytes;
+                int bad = 0;
+                for (int c = 0; ok && c < SB; c++)
+                    for (int j = 0; j < SO; j++) {
+                        float r = vec_dot(T_MXFP4, q + (size_t)j * ggml_row_size(T_MXFP4, SI), sx + (size_t)c * SI, SI);
+                        bad += memcmp(&r, &sy[(size_t)c * SO + j], 4) != 0;
+                    }
+                memset(sdc, 0, sizeof sdc);
+                cpu_mvt(w, sdy, sdc, SI, SO, SB);
+                CHECK(!bad && !memcmp(sdg, sdc, sizeof sdc), "%s: the device's products differ from the CPU's "
+                      "(%d forward values)", w->name, bad);
+            } else cpu_bytes += w->nbytes;
+        }
+        int on_dev, on_cpu; size_t db, cb, bud; bool bs;
+        gpu_train_placement(&mr, &on_dev, &db, &on_cpu, &cb, &bud, &bs);
+        CHECK(on_dev == 1 && db == dev_bytes && on_cpu == 3 && cb == cpu_bytes, "mxfp4 range: placement %d on the "
+              "device (%zu bytes), %d on the CPU (%zu bytes)", on_dev, db, on_cpu, cb);
+        metal_mxfp4_basis(&mr);
+        gpu_train_free(&mr);
+        for (int i = 0; i < 4; i++) free((void *)rw[i].data);
+        printf("train-gpu metal mxfp4: block scales outside the device's range (subnormal with codes, one infinite, "
+               "one subnormal block) train on the CPU, counted there; the empty block's tensor stays on the device "
+               "with the CPU's bytes\n");
+    }
+    // Hide only the training forward pipeline at initialization. The ordinary
+    // inference matvec still exists, but its sum order changes adapter bytes.
+    {
+        model_t missing = {0};
+        missing.train_gpu_budget = (uint64_t)1 << 30;
+        CHECK(plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", "no-kernel:MXFP4") == 0, "could not hide MXFP4");
+        CHECK(gpu_train_init(&missing), "mxfp4: missing forward pipeline prevented context creation");
+        CHECK(plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", "") == 0, "could not clear the MXFP4 injection");
+        gguf_tensor w;
+        memset(&w, 0, sizeof w);
+        snprintf(w.name, sizeof w.name, "mxfp4.declined");
+        w.type = T_MXFP4; w.ne[0] = 256; w.ne[1] = 4; w.scale = 1.0f;
+        int f16[2] = {-1, -1};
+        w.data = make_rows(T_MXFP4, f16, 256, 4, &w.nbytes);
+        missing.train_dev = true;
+        CHECK(!gpu_train_mm(&missing, &w, x, 256, y, 4, 256, 4, NULL, 1) &&
+              !gpu_train_mvt(&missing, &w, dy, dxa, 256, 4, 1), "mxfp4: used a tensor without its training forward kernel");
+        int on_dev, on_cpu; size_t db, cb, bud; bool bs;
+        gpu_train_placement(&missing, &on_dev, &db, &on_cpu, &cb, &bud, &bs);
+        CHECK(!on_dev && !db && on_cpu == 1 && cb == w.nbytes, "mxfp4: wrong placement after missing forward kernel");
+        gpu_train_free(&missing);
+        free((void *)w.data);
+        printf("train-gpu metal: missing MXFP4 forward pipeline leaves both products on CPU\n");
+    }
+    printf("train-gpu metal: the CUDA context's DeltaNet, attention backward, resident step and optimizer are not "
+           "on Metal; the trainer runs them on the CPU\n");
+    gpu_train_free(m);
+    for (int i = 0; i < nk; i++) free(keep[i]);
+    free(dy); free(dx0); free(dxa); free(dxc); free(x); free(y); free(y5); free(y1); free(row); free(z0); free(zp);
+    if (g_fail) { printf("train-gpu: FAILED\n"); return 1; }
+    printf("train-gpu: ok\n");
+    return 0;
+}
+#endif
+
+#ifdef RUNNER_GPU_METAL
+#include "inkling2.h"
+#include "compat.h"
+// Inkling 2 Mini's --train-gpu products (gpu_train_ink2_*, src/kernels_ink2.metal k_ink2_tr_rows and k_ink2_tr_mvT):
+// the device's outputs, with every output the guard flags recomputed by the host references (src/inkling2.c
+// ink2_ref_dot, ink2_ref_mvT_one), are the host loops' bits on every input class: normal, subnormal-heavy (the device
+// flushes subnormals: the raw device output must differ there, or the guard is untested), specials (+-0, +-inf,
+// NaN, huge) and raw bit patterns (NaN bits included). Normal data raises no flag. Then the contract around the
+// calls: a failed transpose leaves the caller's dx as it was and demotes the matrix; a block past the rows, a
+// wrapping row offset and a short stride are refused; the same rows placed twice are held and charged once; a matrix
+// the budget cannot take is skipped and the next one still placed.
+static float ink2g_draw(int mode) {
+    switch (mode) {
+    case 0: return frnd();
+    case 1: {
+        uint32_t r = rnd32() % 4;
+        if (r == 0) { uint32_t b = (rnd32() & 0x007fffffu) | ((rnd32() & 1u) << 31); float f; memcpy(&f, &b, 4); return f; }
+        return frnd() * (r == 1 ? 1e-20f : r == 2 ? 1e-19f : 1e-37f);
+    }
+    case 2: {   // the specials by their bits (this file builds with -ffast-math)
+        static const uint32_t SPECIAL[5] = { 0x00000000u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00000u };
+        uint32_t r = rnd32() % 10;
+        if (r < 5) { float f; memcpy(&f, &SPECIAL[r], 4); return f; }
+        if (r == 5) return frnd() * 3e38f;
+        return frnd();
+    }
+    default: { uint32_t b = rnd32(); float f; memcpy(&f, &b, 4); return f; }
+    }
+}
+// Inkling's expert products (gpu_train_ink2_expert_*): the rows product and the experts' transposed chain (every term,
+// a zero dy included, from a nonzero running dx, -0.0 among its values) against the host references; slots keyed by
+// (layer, stack, expert), never by the host address (one buffer refilled with another expert's rows reads the new
+// expert); a two-slot bound evicting and re-uploading byte for byte within it; a failed call leaving dx and the output
+// as they were and turning the device experts off.
+static int ink2_expert_gate(void) {
+    model_t m;
+    memset(&m, 0, sizeof m);
+    m.ink2 = &m;
+    m.train_gpu_budget = (uint64_t)1 << 30;
+    if (!gpu_train_init(&m)) { CHECK(0, "ink2 experts: no Metal training context"); return 1; }
+    m.train_dev = true;
+    enum { NO = 24, NI = 40, TT = 3 };
+    static float W[4][NO * NI];
+    float x[TT * NI], y[TT * NO], dy[TT * NO], dx[TT * NI], dxo[TT * NI], keep[TT * NI];
+    unsigned char fl[TT * NI > TT * NO ? TT * NI : TT * NO];
+    for (int k = 0; k < 4; k++) for (int e = 0; e < NO * NI; e++) W[k][e] = frnd();
+    for (int e = 0; e < TT * NI; e++) { x[e] = frnd(); dx[e] = e % 5 == 0 ? -0.0f : frnd(); }
+    for (int e = 0; e < TT * NO; e++) dy[e] = e % 4 == 0 ? (e % 8 == 0 ? 0.0f : -0.0f) : frnd();
+    for (int o = 0; o < NO; o++) dy[(TT - 1) * NO + o] = 0.0f;   // a position whose dy is all zero: there a skipping
+                                                                // chain keeps dx's -0.0 and the every-term one does not
+    gpu_train_ink2_expert_cap(&m, (size_t)1 << 20);
+    long bad = 0, skip_differs = 0;
+    for (int k = 0; k < 4; k++) {
+        int rc = gpu_train_ink2_expert_rows(&m, 0, 0, k, W[k], NO, NI, TT, x, y, fl);
+        CHECK(rc == 0, "ink2 experts: rows call %d returned %d", k, rc);
+        for (int t = 0; rc == 0 && t < TT; t++)
+            for (int o = 0; o < NO; o++) {
+                float want = ink2_ref_dot(W[k] + (size_t)o * NI, x + (size_t)t * NI, NI), got = y[t * NO + o];
+                if (fl[t * NO + o]) got = want;
+                bad += memcmp(&got, &want, 4) != 0;
+            }
+        rc = gpu_train_ink2_expert_mvT(&m, 0, 1, k, W[k], NO, NI, TT, dy, dx, dxo, fl);
+        CHECK(rc == 0, "ink2 experts: transposed call %d returned %d", k, rc);
+        for (int t = 0; rc == 0 && t < TT; t++)
+            for (int i = 0; i < NI; i++) {
+                const float want = ink2_ref_mvT_one_all(W[k], NO, NI, i, dy + (size_t)t * NO, dx[t * NI + i]);
+                const float skip = ink2_ref_mvT_one(W[k], NO, NI, i, dy + (size_t)t * NO, dx[t * NI + i]);
+                float got = dxo[t * NI + i];
+                if (fl[t * NI + i]) got = want;
+                bad += memcmp(&got, &want, 4) != 0;
+                skip_differs += memcmp(&skip, &want, 4) != 0;
+            }
+    }
+    CHECK(bad == 0, "ink2 experts: %ld outputs differ from the host references", bad);
+    CHECK(skip_differs > 0, "ink2 experts: the skipping chain never differed from the every-term one here (the "
+          "no-skip check is untested)");
+    // identity, not address: one buffer holding expert 0's rows, then expert 3's under expert 3's key
+    static float buf[NO * NI];
+    memcpy(buf, W[0], sizeof buf);
+    long up0, ev0; size_t pk, cap; bool off;
+    gpu_train_ink2_expert_stats(&m, &up0, &ev0, &pk, &cap, &off);
+    int rc = gpu_train_ink2_expert_rows(&m, 7, 0, 0, buf, NO, NI, TT, x, y, fl);
+    memcpy(buf, W[3], sizeof buf);
+    rc |= gpu_train_ink2_expert_rows(&m, 7, 0, 3, buf, NO, NI, TT, x, y, fl);
+    long ident_bad = 0;
+    for (int t = 0; rc == 0 && t < TT; t++)
+        for (int o = 0; o < NO; o++) {
+            float want = ink2_ref_dot(W[3] + (size_t)o * NI, x + (size_t)t * NI, NI), got = y[t * NO + o];
+            if (fl[t * NO + o]) got = want;
+            ident_bad += memcmp(&got, &want, 4) != 0;
+        }
+    long up1, ev1;
+    gpu_train_ink2_expert_stats(&m, &up1, &ev1, &pk, &cap, &off);
+    CHECK(rc == 0 && ident_bad == 0 && up1 == up0 + 2, "ink2 experts: a refilled host buffer read a stale slot (%ld "
+          "differ, %ld uploads)", ident_bad, up1 - up0);
+    gpu_train_free(&m);
+    // a two-slot bound: every call re-uploads and evicts, byte for byte, never past the bound
+    model_t mb;
+    memset(&mb, 0, sizeof mb);
+    mb.ink2 = &mb;
+    mb.train_gpu_budget = (uint64_t)1 << 30;
+    if (gpu_train_init(&mb)) {
+        mb.train_dev = true;
+        gpu_train_ink2_expert_cap(&mb, 2 * sizeof(W[0]) + 16);
+        long tb = 0;
+        for (int round = 0; round < 3; round++)
+            for (int k = 0; k < 4; k++) {
+                rc = gpu_train_ink2_expert_rows(&mb, 1, 0, k, W[k], NO, NI, TT, x, y, fl);
+                for (int t = 0; rc == 0 && t < TT; t++)
+                    for (int o = 0; o < NO; o++) {
+                        float want = ink2_ref_dot(W[k] + (size_t)o * NI, x + (size_t)t * NI, NI), got = y[t * NO + o];
+                        if (fl[t * NO + o]) got = want;
+                        tb += memcmp(&got, &want, 4) != 0;
+                    }
+                CHECK(rc == 0, "ink2 experts: a call under the two-slot bound returned %d", rc);
+            }
+        long up, ev;
+        gpu_train_ink2_expert_stats(&mb, &up, &ev, &pk, &cap, &off);
+        CHECK(tb == 0 && up == 12 && ev == 10 && pk <= cap && cap == 2 * sizeof(W[0]) + 16, "ink2 experts: the two-slot "
+              "bound (%ld differ, %ld uploads, %ld evictions, peak %zu of %zu)", tb, up, ev, pk, cap);
+        gpu_train_free(&mb);
+    } else CHECK(0, "ink2 experts: no second context");
+    // a failed call: dx and the output as they were, the device experts off (the next call declines)
+    CHECK(plat_setenv("RUNNER_TEST_INK2_TRAIN_EXP_FAIL", "1") == 0, "could not inject expert failure");
+    model_t mf;
+    memset(&mf, 0, sizeof mf);
+    mf.ink2 = &mf;
+    mf.train_gpu_budget = (uint64_t)1 << 30;
+    const bool up = gpu_train_init(&mf);
+    CHECK(plat_setenv("RUNNER_TEST_INK2_TRAIN_EXP_FAIL", "") == 0, "could not clear expert failure");
+    if (up) {
+        mf.train_dev = true;
+        gpu_train_ink2_expert_cap(&mf, (size_t)1 << 20);
+        memcpy(keep, dx, sizeof dx);
+        for (int e = 0; e < TT * NI; e++) dxo[e] = -7.0f;
+        rc = gpu_train_ink2_expert_mvT(&mf, 0, 1, 0, W[0], NO, NI, TT, dy, dx, dxo, fl);
+        bool same = !memcmp(dx, keep, sizeof dx);
+        for (int e = 0; e < TT * NI; e++) same = same && dxo[e] == -7.0f;
+        gpu_train_ink2_expert_stats(&mf, &up0, &ev0, &pk, &cap, &off);
+        const int next = gpu_train_ink2_expert_rows(&mf, 0, 0, 1, W[1], NO, NI, TT, x, y, fl);
+        CHECK(rc == -1 && same && off && next == 1, "ink2 experts: a failed call (rc %d) changed dx or its "
+              "output, or left the experts on (off %d, next %d)", rc, (int)off, next);
+        gpu_train_free(&mf);
+    } else CHECK(0, "ink2 experts: no failing context");
+    printf("train-gpu metal inkling2 experts: rows and every-term chains byte-equal (%ld skip/no-skip differences "
+           "seen), identity slots, a two-slot bound, a failed call kept dx and turned them off\n", skip_differs);
+    return g_fail;
+}
+
+static int ink2_train_gate(void) {
+    model_t m;
+    memset(&m, 0, sizeof m);
+    m.ink2 = &m;   // any non-NULL: the context builds the Inkling training kernels
+    m.train_gpu_budget = (uint64_t)1 << 30;
+    if (!gpu_train_init(&m)) { CHECK(0, "ink2: no Metal training context"); return 1; }
+    m.train_dev = true;
+    static const int SH[][3] = { {1, 1, 1}, {7, 3, 2}, {33, 31, 3}, {64, 1000, 4}, {300, 513, 2} };
+    static const char *const MODE[4] = { "normal", "subnormal", "specials", "raw bits" };
+    // the context knows a matrix by its address (a run's matrices live as long as it): every placed one stays alive
+    float *held[4 * 5 * 6];
+    int n_held = 0;
+    for (int mode = 0; mode < 4; mode++) {
+        long rows_n = 0, rows_flag = 0, rows_raw_diff = 0, mvt_n = 0, mvt_flag = 0, mvt_raw_diff = 0, bad = 0;
+        for (size_t k = 0; k < sizeof SH / sizeof *SH; k++)
+            for (int rep = 0; rep < 6; rep++) {
+                const int n_out = SH[k][0], n_in = SH[k][1], T = SH[k][2];
+                const size_t nw = (size_t)n_out * n_in, nx = (size_t)T * n_in, ny = (size_t)T * n_out;
+                float *W = malloc(sizeof(float) * nw), *x = malloc(sizeof(float) * nx), *y = malloc(sizeof(float) * ny);
+                float *dy = malloc(sizeof(float) * ny), *dx = malloc(sizeof(float) * nx), *dxo = malloc(sizeof(float) * nx);
+                unsigned char *fl = malloc(ny > nx ? ny : nx);
+                for (size_t e = 0; e < nw; e++) W[e] = ink2g_draw(mode);
+                for (size_t e = 0; e < nx; e++) { x[e] = ink2g_draw(mode == 3 ? 0 : mode); dx[e] = ink2g_draw(mode == 3 ? 0 : mode); }
+                for (size_t e = 0; e < ny; e++) dy[e] = rnd32() % 5 == 0 ? (rnd32() & 1 ? 0.0f : -0.0f) : ink2g_draw(mode == 3 ? 0 : mode);
+                const int slot = gpu_train_ink2_place(&m, W, nw, "ink2.gate");
+                CHECK(slot >= 0, "ink2: a %dx%d matrix was not placed", n_out, n_in);
+                if (slot >= 0 && gpu_train_ink2_rows(&m, slot, 0, n_out, n_in, T, x, (size_t)n_in, y, (size_t)n_out, fl) == 0) {
+                    for (int t = 0; t < T; t++)
+                        for (int o = 0; o < n_out; o++) {
+                            const size_t e = (size_t)t * n_out + o;
+                            const float want = ink2_ref_dot(W + (size_t)o * n_in, x + (size_t)t * n_in, n_in);
+                            rows_raw_diff += memcmp(&y[e], &want, 4) != 0;
+                            if (fl[e]) { rows_flag++; y[e] = ink2_ref_dot(W + (size_t)o * n_in, x + (size_t)t * n_in, n_in); }
+                            bad += memcmp(&y[e], &want, 4) != 0;
+                            rows_n++;
+                        }
+                } else CHECK(0, "ink2: the rows call failed (%dx%d, T %d)", n_out, n_in, T);
+                if (slot >= 0 && gpu_train_ink2_mvT(&m, slot, 0, n_out, n_in, T, dy, dx, dxo, fl) == 0) {
+                    for (int t = 0; t < T; t++)
+                        for (int i = 0; i < n_in; i++) {
+                            const size_t e = (size_t)t * n_in + i;
+                            const float want = ink2_ref_mvT_one(W, n_out, n_in, i, dy + (size_t)t * n_out, dx[e]);
+                            float got = dxo[e];
+                            mvt_raw_diff += memcmp(&got, &want, 4) != 0;
+                            if (fl[e]) { mvt_flag++; got = ink2_ref_mvT_one(W, n_out, n_in, i, dy + (size_t)t * n_out, dx[e]); }
+                            bad += memcmp(&got, &want, 4) != 0;
+                            mvt_n++;
+                        }
+                } else CHECK(0, "ink2: the transposed call failed (%dx%d, T %d)", n_out, n_in, T);
+                held[n_held++] = W;
+                free(x); free(y); free(dy); free(dx); free(dxo); free(fl);
+            }
+        printf("train-gpu metal inkling2 %-9s rows %ld (%ld flagged, %ld raw differences), transposed %ld (%ld flagged, "
+               "%ld raw differences): %ld differ after the guard\n", MODE[mode], rows_n, rows_flag, rows_raw_diff, mvt_n,
+               mvt_flag, mvt_raw_diff, bad);
+        CHECK(bad == 0, "ink2 %s: %ld outputs differ from the host loops after the guard", MODE[mode], bad);
+        if (mode == 0) CHECK(rows_flag == 0 && mvt_flag == 0, "ink2 normal: %ld + %ld flags on normal data", rows_flag, mvt_flag);
+        if (mode == 1) CHECK(rows_raw_diff > 0 && mvt_raw_diff > 0, "ink2 subnormal: the raw device output never "
+                             "differed (rows %ld, transposed %ld): the guard is untested", rows_raw_diff, mvt_raw_diff);
+    }
+    // the contract around the calls
+    {
+        enum { NO = 4, NI = 8, TT = 2 };
+        float W[NO * NI], x[TT * NI], y[TT * NO], dy[TT * NO], dx[TT * NI], dxo[TT * NI], keep[TT * NI];
+        unsigned char fl[TT * NI];
+        for (int e = 0; e < NO * NI; e++) W[e] = frnd();
+        for (int e = 0; e < TT * NI; e++) { x[e] = frnd(); dx[e] = frnd(); }
+        for (int e = 0; e < TT * NO; e++) dy[e] = frnd();
+        int on0, oc0; size_t db0, cb0, bu; bool bs;
+        gpu_train_placement(&m, &on0, &db0, &oc0, &cb0, &bu, &bs);
+        const int a = gpu_train_ink2_place(&m, W, NO * NI, "ink2.tied"), b = gpu_train_ink2_place(&m, W, NO * NI, "ink2.tied");
+        int on1, oc1; size_t db1, cb1;
+        gpu_train_placement(&m, &on1, &db1, &oc1, &cb1, &bu, &bs);
+        CHECK(a >= 0 && a == b && on1 == on0 + 1 && db1 == db0 + sizeof W, "ink2: the same rows placed twice are not "
+              "one slot charged once (slots %d %d, +%d tensors, +%zu bytes)", a, b, on1 - on0, db1 - db0);
+        CHECK(gpu_train_ink2_rows(&m, a, 3, 2, NI, TT, x, NI, y, NO, fl) == -1, "ink2: a block past the rows was taken");
+        CHECK(gpu_train_ink2_rows(&m, a, SIZE_MAX / 2, 1, NI, TT, x, NI, y, NO, fl) == -1, "ink2: a wrapping row offset was taken");
+        CHECK(gpu_train_ink2_rows(&m, a, 0, NO, NI, TT, x, NI - 1, y, NO, fl) == -1, "ink2: a short x stride was taken");
+        CHECK(gpu_train_ink2_rows(&m, a, 0, NO, NI, TT, x, NI, y, NO - 1, fl) == -1, "ink2: a short y stride was taken");
+        CHECK(gpu_train_ink2_place(&m, W, SIZE_MAX / 2, "ink2.huge") == -1, "ink2: a float count past SIZE_MAX was taken");
+        // a failed transposed call (TEST-ONLY seam: the next device call fails) leaves dx and dx_out as they were
+        memcpy(keep, dx, sizeof dx);
+        for (int e = 0; e < TT * NI; e++) dxo[e] = -7.0f;
+        CHECK(plat_setenv("RUNNER_TEST_INK2_TRAIN_FAIL", "1") == 0, "ink2: could not inject the failure");
+        model_t mf;
+        memset(&mf, 0, sizeof mf);
+        mf.ink2 = &mf;
+        mf.train_gpu_budget = (uint64_t)1 << 30;
+        const bool up = gpu_train_init(&mf);
+        CHECK(plat_setenv("RUNNER_TEST_INK2_TRAIN_FAIL", "") == 0, "ink2: could not clear failure injection");
+        CHECK(up, "ink2: no second training context");
+        if (up) {
+            mf.train_dev = true;
+            const int s = gpu_train_ink2_place(&mf, W, NO * NI, "ink2.fail");
+            const int rc = gpu_train_ink2_mvT(&mf, s, 0, NO, NI, TT, dy, dx, dxo, fl);
+            bool same = !memcmp(dx, keep, sizeof dx);
+            for (int e = 0; e < TT * NI; e++) same = same && dxo[e] == -7.0f;
+            int on, oc; size_t dbb, cbb;
+            gpu_train_placement(&mf, &on, &dbb, &oc, &cbb, &bu, &bs);
+            CHECK(s >= 0 && rc == -1 && same && on == 0 && oc == 1, "ink2: a failed transposed call (rc %d) changed dx "
+                  "or its output, or left the matrix on the device (%d on the device, %d on the CPU)", rc, on, oc);
+            CHECK(gpu_train_ink2_rows(&mf, s, 0, NO, NI, TT, x, NI, y, NO, fl) == -1, "ink2: a demoted matrix still ran");
+            gpu_train_free(&mf);
+        }
+        // the budget: a matrix that does not fit is skipped, the next that fits still placed
+        model_t mb;
+        memset(&mb, 0, sizeof mb);
+        mb.ink2 = &mb;
+        mb.train_gpu_budget = sizeof W + sizeof W / 2;
+        if (gpu_train_init(&mb)) {
+            static float big[3 * NO * NI];
+            const int s1 = gpu_train_ink2_place(&mb, big, 3 * NO * NI, "ink2.big");
+            const int s2 = gpu_train_ink2_place(&mb, W, NO * NI, "ink2.small");
+            int on, oc; size_t dbb, cbb;
+            gpu_train_placement(&mb, &on, &dbb, &oc, &cbb, &bu, &bs);
+            CHECK(s1 == -1 && s2 >= 0 && on == 1 && oc == 1 && dbb == sizeof W && cbb == sizeof big, "ink2: the budget "
+                  "did not skip the big matrix and place the small one (%d %d; %d on the device, %d on the CPU)", s1, s2,
+                  on, oc);
+            gpu_train_free(&mb);
+        } else CHECK(0, "ink2: no budgeted training context");
+    }
+    gpu_train_free(&m);
+    for (int i = 0; i < n_held; i++) free(held[i]);
+    return g_fail;
+}
+
+// The engine's forward keeps subnormal values. The same applies to the gradient,
+// including a nonzero incoming dx, dy below FLT_MIN, cancellation and a partial tile.
+static int nc_train_transpose_gate(void) {
+    model_t m = {0};
+    m.nemochonk = &m;
+    m.train_dev = true;
+    if (!gpu_train_init(&m)) return 1;
+    enum { NI = 32, NO = 3, N = 9 };
+    uint8_t q[NO][34];
+    uint16_t bf[NO][NI];
+    float dy[N][NO] = {
+        { 0x1p-149f, 0, 0 }, { 0, -0x1p-145f, 0 }, { 0x1p-126f, -0x1.000002p-126f, 0 },
+        { 0, 0, 0.25f }, { 0, 0, 1 }, { -0.0f, 0, 0 }, { 0x1p-126f, 0, 0 },
+        { 1, -1, 0 }, { 0x1p-129f, 0x1p-149f, 0 }
+    };
+    for (int j = 0; j < NO; j++) {
+        put16(q[j], j == 2 ? 0x0001 : 0x3c00);
+        for (int i = 0; i < NI; i++) {
+            q[j][i + 2] = (uint8_t)(i % 2 ? -1 : 1);
+            bf[j][i] = (uint16_t)((j == 2 ? i + 1 : 0x3f80) | (i % 2 ? 0x8000 : 0));
+        }
+    }
+    for (int k = 0; k < 2; k++) {
+        gguf_tensor w = {0};
+        w.type = k ? T_BF16 : T_Q8_0;
+        w.scale = 1.0f;
+        w.ne[0] = NI;
+        w.ne[1] = NO;
+        w.data = k ? (void *)bf : (void *)q;
+        w.nbytes = k ? sizeof bf : sizeof q;
+        float cpu[N][NI] = {0}, dev[N][NI];
+        for (int i = 0; i < NI; i++) cpu[6][i] = -0x1p-149f;
+        memcpy(dev, cpu, sizeof cpu);
+        cpu_mvt(&w, *dy, *cpu, NI, NO, N);
+        CHECK(cpu[0][0] == 0x1p-149f && cpu[2][0] == -0x1p-149f, "NemoChonk: CPU lost subnormals");
+        CHECK(gpu_train_mvt(&m, &w, *dy, *dev, NI, NO, N), "NemoChonk: missing device transpose");
+        for (int t = 0; t < N; t++)
+            CHECK(!memcmp(cpu[t], dev[t], sizeof cpu[t]), "NemoChonk %s: gradient mismatch at row %d",
+                  ggml_type_name(w.type), t);
+    }
+    // Each finite E8M0 scale with both halves of a block in opposite nibble order.
+    // At the two highest scales restrict the magnitudes so decoded weights stay finite.
+    enum { SCALES = 255, WIDTH = 32 * SCALES };
+    uint8_t mx[SCALES][17];
+    const int twice[] = {0, 1, 2, 3, 4, 6, 8, 12};
+    float grad[N] = {1, -1, 0x1p-149f, 0, 0.75f, -0.5f, 0x1p-126f, -0.0f, -0x1p-145f};
+    float *want = calloc(N * WIDTH, sizeof(float)), *got = calloc(N * WIDTH, sizeof(float));
+    CHECK(want && got, "NemoChonk: no space for MXFP4 gradient test");
+    if (want && got) {
+        for (int e = 0; e < SCALES; e++) {
+            mx[e][0] = (uint8_t)e;
+            for (int i = 0; i < 16; i++) {
+                int code = i;
+                if (e >= 253) code = (i & 8) | ((i & 7) % (e == 253 ? 6 : 4));
+                mx[e][1 + i] = (uint8_t)(code | ((code ^ 8) << 4));
+                for (int h = 0; h < 2; h++) {
+                    int mag = twice[code & 7];
+                    float w = ldexpf((float)(mag && ((code >> 3) ^ h) ? -mag : mag), e - 128);
+                    for (int t = 0; t < N; t++) {
+                        int ix = t * WIDTH + 32 * e + h * 16 + i;
+                        // Keep fmaf(w, grad, +0) from folding to a multiply under fast math.
+                        // Adding +0 to an exact negative zero gives +0.
+                        volatile float dx = t & 1 ? -0x1p-149f : 0.0f;
+                        got[ix] = dx;
+                        want[ix] = grad[t] == 0 ? dx : fmaf(w, grad[t], dx);
+                    }
+                }
+            }
+        }
+        gguf_tensor bank = {0};
+        bank.type = T_MXFP4;
+        bank.ne[0] = WIDTH;
+        bank.ne[1] = 1;
+        bank.scale = 1;
+        bank.data = mx;
+        bank.nbytes = sizeof mx;
+        float *host = malloc(N * WIDTH * sizeof(float));
+        CHECK(host, "no space for CPU MXFP4 gradient");
+        if (host) {
+            memcpy(host, got, N * WIDTH * sizeof(float));
+            cpu_mvt(&bank, grad, host, WIDTH, 1, N);
+            for (int i = 0; i < N * WIDTH; i++)
+                if (memcmp(want + i, host + i, sizeof(float))) {
+                    CHECK(0, "NemoChonk: CPU MXFP4 transpose at scale %d, element %d, row %d: %a vs %a",
+                          i % WIDTH / 32, i % 32, i / WIDTH, host[i], want[i]);
+                    break;
+                }
+            free(host);
+        }
+        bool ran = gpu_train_mvt(&m, &bank, grad, got, WIDTH, 1, N);
+        CHECK(ran, "NemoChonk: missing device MXFP4 transpose");
+        for (int i = 0; ran && i < N * WIDTH; i++)
+            if (memcmp(want + i, got + i, sizeof(float))) {
+                CHECK(0, "NemoChonk: MXFP4 transpose at scale %d, element %d, row %d: %a vs %a",
+                      i % WIDTH / 32, i % 32, i / WIDTH, got[i], want[i]);
+                break;
+            }
+    }
+    free(want);
+    free(got);
+    gpu_train_free(&m);
+    return g_fail;
+}
+
+#endif
+
+// A resume can place the four Adam buffers at different distances. Compare
+// packed, allocator-padded and widely separated layouts at the same length.
+static int adam_layout_check(void) {
+    for (size_t n = 1; n <= 32; n++) {
+        for (size_t stride = n; stride <= n + 4; stride += 4) {
+            float near_buf[4 * 36] = {0}, far_buf[4 * 64] = {0};
+            for (int step = 1; step <= 8; step++) {
+                for (size_t i = 0; i < n; i++) {
+                    int k = ((int)i * 37 + step * 17) % 101 - 50;
+                    near_buf[stride+i] = far_buf[64+i] = (float)k * 0.0007f;
+                }
+                float bc1 = model_adam_bias_corr(0.9f, step);
+                float bc2 = model_adam_bias_corr(0.999f, step);
+                model_adam_ref(near_buf, near_buf + stride, near_buf + 2*stride,
+                               near_buf + 3*stride, n, 1e-4f, 0.9f, 0.999f, 1e-8f, 0.01f, bc1, bc2);
+                model_adam_ref(far_buf, far_buf + 64, far_buf + 128, far_buf + 192,
+                               n, 1e-4f, 0.9f, 0.999f, 1e-8f, 0.01f, bc1, bc2);
+                for (size_t j = 0; j < 4; j++) {
+                    if ((step == 1 && near_buf[j*stride] == 0.0f) ||
+                        memcmp(near_buf + j*stride, far_buf + j*64, n * sizeof(float))) {
+                        fprintf(stderr, "FAIL: Adam layout n=%zu stride=%zu step=%d buffer=%zu\n",
+                                n, stride, step, j);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     test_stdout_by_line();
     f16_init();
@@ -2174,6 +3193,7 @@ int main(void) {
     if (b_scope_checks()) return 1;   // no device needed
     if (b_resident_scope_checks()) return 1;
     if (r4_bias_corr_checks()) return 1;   // no device needed
+    if (adam_layout_check()) return 1;
     if (r830_rope_checks()) return 1;      // no device needed
     if (r829_lr_schedule_checks()) return 1;   // no device needed
     if (!gpu_train_init(&m)) {
@@ -2181,6 +3201,14 @@ int main(void) {
         printf("train-gpu: no CUDA device, skipping (not passing)\n");
         return 0;
     }
+#ifdef RUNNER_GPU_METAL
+    if (nc_train_transpose_gate()) return 1;
+    if (ink2_train_gate()) { printf("train-gpu: FAILED\n"); return 1; }
+    if (ink2_expert_gate()) { printf("train-gpu: FAILED\n"); return 1; }
+    if (metal_nc_mxfp4_gate()) { printf("train-gpu: FAILED\n"); return 1; }
+    if (metal_bolt_types_gate()) { printf("train-gpu: FAILED\n"); return 1; }
+    return metal_products_gate(&m);   // the Metal context's own arm (above); the rest is CUDA's
+#endif
     // 77 positions: two of k_tmvt's 64-position tiles and three of k_tmmw's
     // 32-column tiles, each with a remainder
     enum { N_IN = 512, N_OUT = 100, B = 77 };   // 100 rows: a partial row block

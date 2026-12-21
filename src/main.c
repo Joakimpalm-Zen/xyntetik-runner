@@ -32,6 +32,7 @@
 #include "api.h"
 #include "derive.h"
 #include "nemochonk.h"
+#include "nemochonk_model.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -515,7 +516,7 @@ static int train_eot_id(tokenizer *tok, int tmpl) {
     case TMPL_K2H: s = "<|ifm|im_end|>"; break;
     case TMPL_GEMMA: s = "<end_of_turn>"; break;
     case TMPL_GEMMA4: case TMPL_GEMMA4_MAINLINE: case TMPL_GEMMA4_BOLT: s = "<turn|>"; break;
-    case TMPL_MUSE: s = "<|eot|>"; break;
+    case TMPL_MUSE: case TMPL_MUSE15: s = "<|eot|>"; break;
     case TMPL_PHI3: case TMPL_PHI4: s = "<|end|>"; break;
     case TMPL_HARMONY: s = "<|return|>"; break;
     case TMPL_INKLING2: s = "<|content_model_end_sampling|>"; break;
@@ -1322,7 +1323,7 @@ static void usage_to(FILE *f, const char *prog) {
         "                 apertus|apertus15|ornith|qwen35|qwen35-nothink|qwen36|nemotron|\n"
         "                 nemotron35|hermes4|granite|granite4|granite42|\n"
         "                 qwen38|qwen3-coder|mellum|minicpmv|minicpmv-fixed|\n"
-        "                 muse|harmony|raw\n"
+        "                 muse|muse15|harmony|raw\n"
         "                 (default: auto). Applies to chat and --serve; not\n"
         "                 valid with a multi-model -m swap set\n"
         "  --no-bos       do not add BOS token\n"
@@ -1416,23 +1417,23 @@ static void usage_to(FILE *f, const char *prog) {
         "                 there, and off elsewhere, where the same A/B\n"
         "                 measured nothing on fast storage\n"
         "  --hot-experts N  nemochonk hybrid placement: number of hot routed\n"
-        "                 experts per trunk MoE sublayer held in GPU VRAM\n"
+        "                 experts per trunk MoE sublayer held in device memory\n"
         "                 (default: file's nemochonk.expert_hot_count, 60/512)\n"
         "  --pcie-frac F  nemochonk dual-bus streaming: fraction [0.0..1.0] of\n"
         "                 missed DDR5 warm-expert groups per MoE sublayer\n"
-        "                 streamed over async PCIe 5.0 x8 DMA to sm_120 CUDA\n"
+        "                 streamed to the device (CUDA or Metal)\n"
         "                 concurrently with CPU AVX2/AVX-512 workers (0 = off)\n"
         "  --mtp-vocab N  nemochonk MTP drafter: optional vocabulary prefix\n"
         "                 size evaluated by the draft LM head (0 = full vocab;\n"
         "                 e.g. 32768 trims draft LM-head bandwidth 8x)\n"
-        "  --no-mtp       nemochonk: omit charging or binding the Depth-3 MTP\n"
-        "                 drafter block when sizing or loading\n"
+        "  --no-mtp       nemochonk: never bind the Depth-3 MTP drafter block\n"
+        "                 (fit charges it only where --draft mtp binds it)\n"
         "  --draft SOURCE  speculative decoding from one source per run: PATH\n"
         "                 (a small same-vocab GGUF; one-shot, chat and\n"
         "                 single-model --serve), mtp (the model's own\n"
-        "                 NextN/MTP head, on the CPU or on CUDA with the whole\n"
-        "                 trunk on the device), mtp:FILE (that head from a\n"
-        "                 companion GGUF, an MTP-only export, when the\n"
+        "                 NextN/MTP head, on the CPU, or on CUDA or Metal\n"
+        "                 with the whole trunk on the device), mtp:FILE (that\n"
+        "                 head from a companion GGUF, an MTP-only export, when the\n"
         "                 model file carries none) or lookup (n-gram matches in\n"
         "                 the context itself: no weights, no draft forward),\n"
         "                 or off (none, not even a default: on CUDA with every\n"
@@ -1572,7 +1573,7 @@ static void usage_attest_verb_to(FILE *f, const char *verb) {
 }
 
 // `runner train DATA -m MODEL ...`: AdamW LoRA training on the CPU, or on a
-// CUDA GPU with --train-gpu. The short option names below are rewritten to
+// CUDA GPU or (its weight products) the Apple GPU with --train-gpu. The short option names below are rewritten to
 // the runner's training flags (cli_expand_subcommand).
 static void usage_train_to(FILE *f) {
     fprintf(f,
@@ -1622,20 +1623,21 @@ static void usage_train_to(FILE *f) {
         "  --kill-at S --kill-metric LABEL --kill-min-rel R  at step S stop\n"
         "                 (exit 3) unless LABEL's loss fell by R from step 0\n"
         "  --stop-file F  after a step, if F exists: save and exit 75\n"
-        "  --train-gpu    every weight product of a step (and a Gated DeltaNet\n"
-        "                 model's recurrence) on a CUDA GPU. The adapter\n"
-        "                 matches a CPU run within tolerance, not byte for byte\n"
+        "  --train-gpu    run supported weight products on CUDA or Metal.\n"
+        "                 CUDA also runs the Gated DeltaNet recurrence.\n"
+        "                 Adapter bytes can differ from a CPU run.\n"
         "  --gpu-budget BYTES  the device memory --train-gpu's weights may\n"
-        "                 take (default: the free memory); which weights fit\n"
-        "                 decides the adapter's bits, the record names it\n"
+        "                 take (default: the free memory, or Metal's working\n"
+        "                 set); which weights fit decides the adapter's bits,\n"
+        "                 the record names it\n"
         "  --full         train every dense projection (attn q/k/v/o, ffn\n"
         "                 gate/up/down) of an F32 file, not an adapter: --out\n"
         "                 is a variant with the -m file's layout and every other\n"
         "                 byte unchanged; quantize it afterwards with --rewrite\n"
         "                 --quant. CPU only\n"
-        "  --kv-f32       an f32 KV cache for this run (CPU only), so the\n"
-        "                 gradient matches fp32 autograd (--kv f32 is the\n"
-        "                 same cache for inference)\n"
+        "  --kv-f32       keep the training KV cache in f32 on the host.\n"
+        "                 Works with CPU and Metal training products.\n"
+        "                 Use --kv f32 for inference.\n"
         "  --unlearn REC  retrain without some rows (R17.9): the recipe of the\n"
         "                 training record REC, from -m, on DATA (REC's data,\n"
         "                 JSONL rows) with every line of --drop removed; the\n"
@@ -1732,10 +1734,8 @@ static void fit_gib(char *buf, size_t n, uint64_t bytes) {
     snprintf(buf, n, "%.2f GiB", (double)bytes / (double)(1ull << 30));
 }
 
-// nemotron_h_moe's LatentMoE (Nemotron 3.5 Super and Bolt) and per-layer
-// expert widths (Bolt) have no device path: cuda_admit refuses them by name
-// and Metal refuses the family, so such a file loads on the CPU. Read from the
-// header, as the fit reads everything (R4.27.4.4 S2).
+#ifndef RUNNER_GPU_METAL
+// CUDA declines latent experts and variable expert widths even when the experts stay on the host.
 static const char *fit_nh_moe_cpu_why(gguf_file *g, const char *arch) {
     char key[96];
     snprintf(key, sizeof key, "%s.moe_latent_size", arch);
@@ -1753,6 +1753,8 @@ static const char *fit_nh_moe_cpu_why(gguf_file *g, const char *arch) {
     }
     return NULL;
 }
+
+#endif
 
 // ---- --info fit --format json (R10.32; MANUAL "Fit check as JSON") ----
 // The JSON is written from the same computed fit as the text report: the
@@ -1918,6 +1920,8 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     fj_u64(w, "cpu_matvec_scratch_bytes", f->cpu_mv_bytes);
     if (f->qwen4_metal_workspace)
         fj_u64(w, "qwen4_metal_workspace_bytes", f->qwen4_metal_workspace * slots);
+    if (f->metal_mtp_workspace)
+        fj_u64(w, "metal_mtp_workspace_bytes", f->metal_mtp_workspace * slots);
     fj_u64_or_null(w, "row_gathered_bytes", f->gathered > 0, f->gathered);
     fj_u64(w, "slots", slots);
     fj_obj(w, "kv_flat_bytes");
@@ -1931,6 +1935,7 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
         fj_u64(w, "qsa_tape_bytes", training->qsa_tape);
         fj_u64(w, "scratch_bytes", training->scratch);
         fj_u64(w, "adapter_bytes", training->adapter);
+        if (training->kv_form) fj_u64(w, "kv_naive_form_bytes", training->kv_form);
         fj_u64(w, "workspace_bytes", training->total);
         fj_end(w);
     }
@@ -2125,14 +2130,20 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     snprintf(akey, sizeof akey, "%s.attention.group_norm_groups", farch);
     const char *cpu_why = model_gpu_cpu_only_why(farch, (int)gguf_get_u32(&g, akey, 1));
     char wwhy[192];
-    if (!cpu_why) cpu_why = model_gpu_weights_why(farch, &g, wwhy, sizeof wwhy);
-    const arch_id fid = arch_find(farch)->id;
-    if (!cpu_why && fid == ARCH_NEMOTRON_H_MOE) cpu_why = fit_nh_moe_cpu_why(&g, farch);
+    if (!cpu_why) cpu_why = model_gpu_weights_why(farch, &g, wwhy, sizeof wwhy, mp->gpu_layers_override, f.n_layer);
+#ifndef RUNNER_GPU_METAL
+    if (!cpu_why && arch_find(farch)->id == ARCH_NEMOTRON_H_MOE) cpu_why = fit_nh_moe_cpu_why(&g, farch);
+#endif
     // a router past the device's caps keeps its experts off the device, in the
     // load's words (R6.68.67); --cpu-moe keeps them on the host anyway
     if (!cpu_why && f.route_why[0] && !mp->cpu_moe) cpu_why = f.route_why;
     // an odd attention head width, in the load's words (R6.68.112)
     if (!cpu_why && f.head_why[0]) cpu_why = f.head_why;
+    if (!cpu_why && f.nh_metal_declined)
+        cpu_why = "Metal does not support this Nemotron-H MoE layout or weight type";
+    // gpu_mtp_bound requires full offload. A host head still needs its KV rows.
+    if (cpu_why || (mp->gpu_layers_override > 0 && mp->gpu_layers_override < f.n_layer))
+        f.metal_mtp_workspace = 0;
     // R3.50: the KV ring the load would turn on (f.n_batch was set in
     // model_fit_report by the load's own batch rule)
     f.kv_ring_mode = mp->kv_ring;
@@ -2187,6 +2198,13 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         if (batch > f.n_ctx) batch = f.n_ctx;
         if (!model_fit_qwen4_train(&g, window, batch, rank, &training))
             training.total = 0;
+    } else if (!strcmp(f.arch, "deepseek2") && !mp->kv_q8 && !mp->kv_split && !mp->kv_fp4) {
+        // a training load takes the naive MLA form: its workspace and the KV that form adds
+        int window = train_window < f.n_ctx ? train_window : f.n_ctx;
+        int batch = mp->n_batch > 0 ? mp->n_batch : model_batch_default(GPU_OFF, plat_ram_bytes());
+        if (batch > f.n_ctx) batch = f.n_ctx;
+        if (!model_fit_mla_train(&g, window, batch, rank, f.n_ctx, mp->kv_f32, &training))
+            training.total = 0;
     }
     if (w) {
         // the text's own probe, for a load the CPU keeps (its gpu line)
@@ -2231,7 +2249,14 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     if (f.qwen4_metal_workspace)
         printf("  Qwen4 Metal workspace %.2f MiB (%d slots)\n",
                f.qwen4_metal_workspace * f.n_seq / 1048576.0, f.n_seq);
-    if (training.total)
+    if (f.metal_mtp_workspace)
+        printf("  Metal MTP head workspace %.2f MiB (%d slots)\n",
+               f.metal_mtp_workspace * f.n_seq / 1048576.0, f.n_seq);
+    if (training.total && training.kv_form)
+        printf("  CPU LoRA training workspace %llu bytes at %d tokens, including %llu extra bytes "
+               "for expanded MLA at the requested KV precision\n",
+               (unsigned long long)training.total, training.window, (unsigned long long)training.kv_form);
+    else if (training.total)
         printf("  CPU LoRA training workspace %llu bytes at %d tokens, in addition to the model and KV\n",
                (unsigned long long)training.total, training.window);
     if (f.n_seq > 1)
@@ -2307,7 +2332,7 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
                    kv_fp4_all = f.kv_fp4 * slots + qsa_all;
     const char *fewer = f.n_seq > 1 ? ", fewer --parallel slots" : "";
     const uint64_t host_fixed = f.hot + f.cpu_mv_bytes +
-        f.qwen4_metal_workspace * f.n_seq;
+        (f.qwen4_metal_workspace + f.metal_mtp_workspace) * f.n_seq;
     model_fit_decision decision = model_fit_decide(&f, f.gpu);
     printf("  verdict       %s", model_fit_verdict_text(decision));
     if (decision.code == FIT_MTP_PARTIAL_SPLIT) {
@@ -2805,7 +2830,7 @@ typedef struct {
     const char *train_resume, *stop_file, *kill_metric;
     const char *eval_spec[8];
     const char *recipe_flag;   // the first R8.17 flag given, for refusals
-    bool train_gpu;            // R8.19 --train-gpu: every product on CUDA
+    bool train_gpu;            // --train-gpu: CUDA or Metal products
     bool gpu_requested;        // explicit --gpu auto or positive layer count
     bool train_full;           // R8.25.2 --train-full: every dense projection, no adapter
     bool train_kv_f32;         // R8.25.2 --train-kv-f32: an f32 KV cache for a training run
@@ -3383,7 +3408,7 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
                 return false;
             }
         }
-        else if (!strcmp(a, "--train-kv-f32") && recipe_flag(o, a)) { o->train_kv_f32 = true; o->mp.kv_f32 = true; }
+        else if (!strcmp(a, "--train-kv-f32")) { o->train_kv_f32 = true; o->mp.kv_f32 = true; }
         else if (!strcmp(a, "--train-gpu-budget")) {
             o->train_gpu_budget = u64_arg(a, cli_next(a, argc, argv, &i));
             if (!o->train_gpu_budget) {
@@ -5526,13 +5551,36 @@ static int run_adapt_info(const cli_opts *o, cli_run *rt) {
     else { sb_lit(&r, "\""); sb_esc(&r, why_s, strlen(why_s)); sb_lit(&r, "\""); }
     // the device applies the adapter on its own blocks where the
     // backend has the kernels; otherwise serving means --gpu off
-    sb_fmt(&r, ",\"device_kernels\":%s},\"training\":{\"supported\":%s,\"reason\":",
-           !can_s || !gpu_there || rt->m.ink2 || (rt->m.qwen35 && !gpu_qwen35_ok()) ? "null"
-#ifdef __APPLE__
-           : "\"metal\"",
-#else
-           : "\"cuda\"",
+    // inkling2_loop: Metal's fast route adds the deltas on the device (dev_lora); elsewhere they are host code
+    bool can_device = can_s && gpu_there && (!rt->m.ink2 || model_inkling2_lora_device(&rt->m)) &&
+                      (!rt->m.qwen35 || gpu_qwen35_ok());
+    // nemochonk's Metal device route applies the adapter itself (gpu_nc_lora_apply); its CUDA route serves it on the
+    // host
+#ifndef RUNNER_GPU_METAL
+    if (rt->m.nemochonk) can_device = false;
 #endif
+#ifdef RUNNER_GPU_METAL
+    // Metal can serve the direct query projection, but not the split q-lora pair.
+    if (rt->m.deepseek2 && rt->m.mla_q_lora) can_device = false;
+    // Check the whole hybrid. Its mixer may have hooks even when the
+    // expert layers force the model onto the CPU.
+    if (rt->m.granite_hybrid || rt->m.nemotron_h) can_device = can_device && gpu_takes(&rt->m, false);
+    // qwen35's adapter rides the device forward, so only where the backend takes the model (not qwen4exp's
+    // hyper-connections, an MTP draft, a wide head or a Q bias)
+    if (rt->m.qwen35) can_device = can_device && gpu_takes(&rt->m, false);
+    // qwen4exp's products route adds the deltas on the device beside its products (model_qwen4_lora_device: the route
+    // requested for this file, and not the TEST-ONLY host-delta control); without it they are host code
+    if (!strcmp(rt->m.arch, "qwen4exp")) can_device = can_s && gpu_there && model_qwen4_lora_device(&rt->m);
+    const char *device = "metal";
+#else
+    if (rt->m.deepseek2 || rt->m.moe_gemma || rt->m.granite_hybrid || rt->m.nemotron_h || rt->m.lfm2)
+        can_device = false;
+    const char *device = "cuda";
+#endif
+    sb_lit(&r, ",\"device_kernels\":");
+    if (can_device) sb_fmt(&r, "\"%s\"", device);
+    else sb_lit(&r, "null");
+    sb_fmt(&r, "},\"training\":{\"supported\":%s,\"reason\":",
            can_t ? "true" : "false");
     if (can_t) sb_lit(&r, "null");
     else { sb_lit(&r, "\""); sb_esc(&r, why_t, strlen(why_t)); sb_lit(&r, "\""); }
@@ -5570,6 +5618,10 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
     if (o->adapt_info) o->mp.gpu_mode = GPU_OFF;
     if (o->serve) o->mp.n_seq = o->parallel;
     o->mp.lora_path = o->lora_path;
+    // adapters that arrive after the load (--adapter with --serve), and --info adapter, which answers for the
+    // load an adapter would get: a model whose cheapest form cannot carry one (deepseek2's absorbed MLA) loads
+    // the form that can
+    o->mp.lora_requests = o->n_adapters > 0 || o->adapt_info;
     o->mp.lora_sig = o->lora_sig;
     o->mp.lora_scale = o->lora_scale;
     if (!registry) {
@@ -5878,11 +5930,39 @@ static const char train_inkling_cpu_reason[] =
     "inkling2_loop uses the serial float32 CPU reference route for training";
 
 static bool train_prepare(cli_opts *o, cli_run *rt) {
+    // nemochonk trains its adapters on its CPU route (model_nemochonk_lora_backward), cross-entropy only; on Metal
+    // --train-gpu runs the step's weight products on the device in the CPU's order. The rest is refused here, before
+    // any step
+    if (rt->m.nemochonk) {
+        const char *refusal = NULL;
+#ifndef RUNNER_GPU_METAL
+        const char *tg = getenv("RUNNER_TRAIN_GPU");
+        if (o->train_gpu || (tg && *tg && strcmp(tg, "0")))
+            refusal = "requires Metal for --train-gpu";
+        else
+#endif
+        if (o->train_full)
+            refusal = "trains adapters only (omit --train-full)";
+        else if (o->train_teacher || o->dpo_path)
+            refusal = "supports cross-entropy only (omit --train-teacher and --train-dpo)";
+        if (refusal) {
+            fprintf(stderr, "error: nemochonk LoRA training %s\n", refusal);
+            return false;
+        }
+    }
     if (!strcmp(rt->m.arch, "qwen4exp")) {
         const char *tg = getenv("RUNNER_TRAIN_GPU");
         const char *refusal = NULL;
+#ifdef RUNNER_GPU_METAL
+        // The inference backend stays off. Only --train-gpu starts the Metal training context.
+        if (o->gpu_requested)
+            refusal = "requires a CPU-only model load (use --gpu off with --train-gpu)";
+        else if (!o->train_gpu && tg && *tg && strcmp(tg, "0"))
+            refusal = "cannot use the CUDA assist on Metal (unset RUNNER_TRAIN_GPU and use --train-gpu)";
+#else
         if (o->train_gpu || o->gpu_requested || (tg && *tg && strcmp(tg, "0")))
             refusal = "is CPU-only (use --gpu off without --train-gpu or RUNNER_TRAIN_GPU)";
+#endif
         else if (o->mtp_on || rt->m.mtp_ready)
             refusal = "does not use MTP (omit --mtp and --mtp-file)";
         else if (o->train_full)
@@ -5932,10 +6012,23 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
         fprintf(stderr, "error: DPO training does not cover inkling2_loop yet\n");
         return false;
     }
-    if (o->train_kv_f32 && (o->train_gpu || rt->m.gpu || !rt->m.kv_f32)) {
-        fprintf(stderr, "error: --train-kv-f32 keeps an f32 KV cache on the CPU path only "
-                "(run with --gpu off, without --train-gpu, without --kv q8, k8v4 or fp4)\n");
-        return false;
+    // Metal offloads the weight products. Attention still uses the host KV rows.
+    // CUDA training attention reads f16 rows on the device.
+    if (o->train_kv_f32) {
+#ifndef RUNNER_GPU_METAL
+        if (o->train_gpu) {
+            fprintf(stderr, "error: --train-kv-f32 keeps an f32 KV cache on the CPU path only "
+                    "with this backend. Run without --train-gpu.\n");
+            return false;
+        }
+#endif
+        // Check the requested format too. Unsupported head widths can
+        // discard a compressed cache before the model reports its format.
+        if (rt->m.gpu || !rt->m.kv_f32 || o->mp.kv_q8 || o->mp.kv_split || o->mp.kv_fp4) {
+            fprintf(stderr, "error: --train-kv-f32 keeps an f32 KV cache on the host. "
+                    "Use --gpu off and omit --kv q8, k8v4 or fp4.\n");
+            return false;
+        }
     }
     if (o->train_full && !rt->m.gpu) return train_full_prepare(o, rt);
     if (rt->m.gpu) {
@@ -5955,35 +6048,57 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
                 o->lora_rank, rt->m.hyper_conn ? "mixer " : "",
                 (double)(2.0f * o->lora_rank));
     }
-    // Inkling's reference engine has no training device path.
+    // Inkling's reference engine: on Metal, --train-gpu runs its float32 matrices' products on the device in the
+    // CPU route's exact arithmetic (model_inkling2_train_gpu), as any model's --train-gpu: asked for by name, so no
+    // device is an error, and a budget that holds part of the matrices leaves the rest on the CPU. Elsewhere it has
+    // no training device path. Without --train-gpu nothing changes.
     if (rt->m.ink2) {
-        if (o->train_gpu)
-            fprintf(stderr, "train-gpu: %s; --train-gpu has no effect\n", train_inkling_cpu_reason);
+        if (!o->train_gpu) return true;
+#ifdef RUNNER_GPU_METAL
+        rt->m.train_gpu_budget = o->train_gpu_budget;
+        if (!gpu_train_init(&rt->m)) {
+            if (rt->m.train_gpu_err != 2)
+                fprintf(stderr, "error: --train-gpu needs a usable Metal GPU (macOS 15 or later); none is usable "
+                        "here\n");
+            return false;
+        }
+        rt->m.train_dev = true;
+        return model_inkling2_train_gpu(&rt->m);
+#else
+        fprintf(stderr, "train-gpu: %s; --train-gpu has no effect\n", train_inkling_cpu_reason);
         return true;
+#endif
     }
     // R8.19 --train-gpu: the weight products of a step (the forward, the
     // heads, the recompute, the transposed products) on the device. Asked
     // for by name, so no device is an error, not a quiet CPU run.
     if (o->train_gpu) {
-        // olmo2 (R4.50.5): CUDA runs its forward, but its gradient gate (test-lora-grad slots,kvf32) needs
-        // the f32 KV rows the GPU trainer does not keep (--train-kv-f32 is the CPU's): with f16 rows the
-        // finite differences leave 63 of 168 coordinates unresolved on the fixture, so no gate holds a
-        // device step's gradient yet
+#ifndef RUNNER_GPU_METAL
+        // OLMo's gradient check requires f32 KV rows. Metal can run the
+        // device products in that check with attention on the host.
         if (rt->m.ad && rt->m.ad->id == ARCH_OLMO2) {
             fprintf(stderr, "error: --train-gpu: olmo2's backward runs on the CPU only: its gradient gate needs "
                     "f32 KV rows, which the GPU trainer does not keep yet; train without --train-gpu\n");
             return false;
         }
+#endif
         rt->m.train_gpu_budget = o->train_gpu_budget;
         if (!gpu_train_init(&rt->m)) {
             // a budget the device cannot give has said so itself
             if (rt->m.train_gpu_err != 2)
+#ifdef RUNNER_GPU_METAL
+                fprintf(stderr, "error: --train-gpu needs a usable Metal GPU (macOS 15 or "
+                        "later); none is usable here\n");
+#else
                 fprintf(stderr, "error: --train-gpu needs a CUDA build and an "
                         "NVIDIA GPU; none is usable here\n");
+#endif
             return false;
         }
         rt->m.train_dev = true;
+#ifndef RUNNER_GPU_METAL
         model_train_pin_scratch(&rt->m);   // R8.24.1: faster copies only
+#endif   // Metal: the host's memory is the device's (unified), nothing to pin
         return true;
     }
     // D8 slice 2, opt-in: run the backward's transposed matvec on the
@@ -5993,9 +6108,20 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
     // (no CUDA) just stays on the CPU without a word beyond this one.
     {
         const char *tg = getenv("RUNNER_TRAIN_GPU");
+#ifdef RUNNER_GPU_METAL
+        // The assist's adapter is the CPU's byte for byte because its CUDA
+        // kernel is the CPU chain's; no Metal kernel is held to that chain, so
+        // a Metal build keeps the assist's product on the CPU (--train-gpu
+        // runs the products on Metal, within tolerance)
+        if (tg && *tg && strcmp(tg, "0") != 0)
+            fprintf(stderr, "train-gpu: no usable CUDA device for RUNNER_TRAIN_GPU's byte-exact "
+                    "product (no Metal kernel is held to the CPU's chain; --train-gpu runs the "
+                    "products on Metal within tolerance) — training on the CPU\n");
+#else
         if (tg && *tg && strcmp(tg, "0") != 0 && !gpu_train_init(&rt->m))
             fprintf(stderr, "train-gpu: no usable CUDA device — "
                     "training on the CPU\n");
+#endif
     }
     return true;
 }
@@ -6933,9 +7059,9 @@ static bool train_common_reasons(sbuf *why) {
 // decides its bytes is in the record and is the same on every ISA: no RUNNER_
 // switch outside the inert set, and a build whose source is a clean commit.
 static const char *train_determinism(const cli_opts *o, const cli_run *rt,
-                                     const train_teacher *tt, bool cuda_products, sbuf *why) {
+                                     const train_teacher *tt, bool device_products, sbuf *why) {
     if (rt->m.train_dev) {
-        train_reason(why, cuda_products ? "--train-gpu: products ran on the GPU"
+        train_reason(why, device_products ? "--train-gpu: products ran on the GPU"
                     : "--train-gpu: device mode was on; no product was recorded on the device");
         return "gpu-within-tolerance";
     }
@@ -6991,7 +7117,15 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
         gpu_train_dn_counts(&rt->m, &dn_dev, &dn_failed);
         gpu_train_attn_counts(&rt->m, &ab_dev, &ab_failed);
     }
-    bool cuda_products = on_dev > 0 || dn_dev > 0 || ab_dev > 0
+    long ink2_xdev = 0;   // Inkling's expert products the device ran (their stacks are resident on the CPU)
+    if (rt->m.ink2 && rt->m.train_dev) {
+        long xh = 0, xf = 0;
+        model_inkling2_train_expert_counts(&rt->m, &ink2_xdev, &xh, &xf);
+    }
+    long ncc[8] = { 0 };   // NemoChonk's products by kind and side (model_nemochonk_train_counts)
+    if (rt->m.nemochonk && rt->m.train_dev) model_nemochonk_train_counts(&rt->m, ncc);
+    bool device_products = on_dev > 0 || dn_dev > 0 || ab_dev > 0 || ink2_xdev > 0
+                      || ncc[0] > 0 || ncc[2] > 0 || ncc[4] > 0 || ncc[6] > 0
                       || rt->m.train_res_steps > 0 || rt->m.train_res_adam_steps > 0;
     // The running binary's own hash and build identity, so a report tells
     // "same executable" from "same source": determinism is artifact-level (same
@@ -7054,7 +7188,7 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
     sb_lit(&rec, "},");   // close the build object
     train_record_platform_json(&rec, host_libc, host_version);
     sb_lit(&rec, ",\"determinism\":\"");
-    const char *word = train_determinism(o, rt, tt, cuda_products, &why);
+    const char *word = train_determinism(o, rt, tt, device_products, &why);
     sb_lit(&rec, word);
     sb_lit(&rec, "\"");
     if (why.n) {
@@ -7156,14 +7290,43 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
     // R8.19: a device-mode run names its device; its adapter is the CPU's
     // within tolerance, so a reader comparing two records must know
     if (rt->m.train_dev) {
-        char gname[128] = "CUDA GPU";
+        // the build's device: CUDA, or (Metal training) the Apple GPU
+        const char *dev_word = !strcmp(FIT_GPU_BACKEND, "metal") ? "Metal" : "CUDA";
+        char gname[128];
+        snprintf(gname, sizeof gname, "%s GPU", dev_word);
         gpu_available(gname, (int)sizeof gname);
-        if (cuda_products)
-            fprintf(stderr, "train-gpu: training products ran on CUDA (%d weight tensors on the device); "
-                    "the adapter matches a CPU run within tolerance, with possible byte differences\n", on_dev);
+        int k_placed = 0, k_mats = 0, k_exp = 0;
+        size_t k_exp_b = 0;
+        long k_out = 0, k_guard = 0, k_fail = 0, kx_dev = 0, kx_host = 0, kx_fail = 0, kx_up = 0, kx_ev = 0;
+        size_t kx_peak = 0, kx_cap = 0;
+        bool kx_off = false;
+        if (rt->m.ink2) {
+            model_inkling2_train_counts(&rt->m, &k_placed, &k_mats, &k_exp, &k_exp_b, &k_out, &k_guard, &k_fail);
+            model_inkling2_train_expert_counts(&rt->m, &kx_dev, &kx_host, &kx_fail);
+            gpu_train_ink2_expert_stats(&rt->m, &kx_up, &kx_ev, &kx_peak, &kx_cap, &kx_off);
+        }
+        // the experts' products: all on the device, mixed, or the CPU's (their stacks resident on the CPU either way)
+        const char *kx_where = kx_dev > 0 && kx_host == 0 ? "device" : kx_dev > 0 ? "mixed" : "cpu";
+        if (device_products && rt->m.ink2)
+            fprintf(stderr, "train-gpu: training products ran on %s (%d of %d float32 matrices on the device; the "
+                    "%d expert stacks resident on the CPU, their products %s: %ld device calls, %ld host); every device "
+                    "output is the CPU route's bits (%ld guarded outputs recomputed on the host, %ld failed calls "
+                    "recomputed whole)\n", dev_word, k_placed, k_mats, k_exp, kx_where, kx_dev, kx_host, k_guard,
+                    k_fail + kx_fail);
+        else if (device_products && rt->m.nemochonk)
+            fprintf(stderr, "train-gpu: training products ran on %s, its kernels in the CPU's order (%d weight tensors "
+                    "and expert slices on the device): forward, trunk and head %ld device calls and %ld on the CPU, "
+                    "experts %ld and %ld; transposed, trunk and head %ld and %ld, experts %ld and %ld; the adapter "
+                    "deltas on the CPU\n", dev_word, on_dev, ncc[0], ncc[1], ncc[2], ncc[3], ncc[4], ncc[5], ncc[6],
+                    ncc[7]);
+        else if (device_products)
+            fprintf(stderr, "train-gpu: training products ran on %s (%d weight tensors on the device); "
+                    "the adapter matches a CPU run within tolerance, with possible byte differences\n",
+                    dev_word, on_dev);
         else
             fprintf(stderr, "train-gpu: device mode was on; no product was recorded on the device\n");
-        sb_lit(&rec, "\"products\":{\"device\":\"cuda\",\"name\":\"");
+        sb_fmt(&rec, "\"products\":{\"device\":\"%s\",\"name\":\"",
+               !strcmp(FIT_GPU_BACKEND, "metal") ? "metal" : "cuda");
         sb_esc(&rec, gname, strlen(gname));
         // which weights the device held: a tensor the VRAM budget kept on the
         // CPU takes the CPU's order, so two runs whose free VRAM differed can
@@ -7175,11 +7338,32 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
                      "\"tensors_on_cpu\":%d,\"cpu_bytes\":%llu,"
                      "\"deltanet_device_calls\":%ld,\"deltanet_failed_calls\":%ld,"
                      "\"attention_device_calls\":%ld,\"attention_failed_calls\":%ld,"
-                     "\"resident_steps\":%ld,\"resident_adam_steps\":%ld},",
-               (unsigned long long)bud, bud_set ? "--train-gpu-budget" : "free memory",
+                     "\"resident_steps\":%ld,\"resident_adam_steps\":%ld",
+               (unsigned long long)bud, bud_set ? "--train-gpu-budget"
+                   : !strcmp(FIT_GPU_BACKEND, "metal") ? "device working set" : "free memory",
                on_dev, (unsigned long long)dev_b, on_cpu, (unsigned long long)cpu_b,
                dn_dev, dn_failed, ab_dev, ab_failed, rt->m.train_res_steps,
                rt->m.train_res_adam_steps);
+        // Inkling 2 Mini reports CPU-resident stacks separately from the device products of their decoded rows.
+        // NemoChonk: its products by kind and side, the run's (the profile's counts reset each window, these do not)
+        if (rt->m.nemochonk)
+            sb_fmt(&rec, ",\"nemochonk\":{\"forward_device_calls\":%ld,\"forward_host_calls\":%ld,"
+                         "\"expert_forward_device_calls\":%ld,\"expert_forward_host_calls\":%ld,"
+                         "\"transposed_device_calls\":%ld,\"transposed_host_calls\":%ld,"
+                         "\"expert_transposed_device_calls\":%ld,\"expert_transposed_host_calls\":%ld,"
+                         "\"adapter_deltas\":\"cpu\"}",
+                   ncc[0], ncc[1], ncc[2], ncc[3], ncc[4], ncc[5], ncc[6], ncc[7]);
+        if (rt->m.ink2)
+            sb_fmt(&rec, ",\"inkling2\":{\"route\":\"reference\",\"matrices_on_device\":%d,\"matrices\":%d,"
+                         "\"experts\":\"%s\",\"expert_stacks_on_cpu\":%d,\"expert_bytes\":%llu,"
+                         "\"expert_device_calls\":%ld,\"expert_host_calls\":%ld,\"expert_failed_calls\":%ld,"
+                         "\"expert_uploads\":%ld,\"expert_evictions\":%ld,\"expert_device_bytes_peak\":%llu,"
+                         "\"expert_device_bytes_cap\":%llu,\"experts_device_off\":%s,"
+                         "\"device_outputs\":%ld,\"guard_host_outputs\":%ld,\"failed_calls\":%ld}",
+                   k_placed, k_mats, kx_where, k_exp, (unsigned long long)k_exp_b, kx_dev, kx_host, kx_fail, kx_up, kx_ev,
+                   (unsigned long long)kx_peak, (unsigned long long)kx_cap, kx_off ? "true" : "false", k_out, k_guard,
+                   k_fail + kx_fail);
+        sb_lit(&rec, "},");
     } else if (rt->m.ink2 && o->train_gpu) {
         const char *reason = train_inkling_cpu_reason;
         sb_lit(&rec, "\"products\":{\"device\":\"cpu\",\"reason\":\"");
@@ -9989,6 +10173,9 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     if (o->fit_path || o->fit_no_model) {
         cli_resolve_threads(o);
         o->mp.n_threads = o->n_threads;
+        o->mp.lora_path = o->lora_path;
+        o->mp.fit_adapter_paths = o->adapter_paths;
+        o->mp.fit_adapter_count = o->n_adapters;
         return run_fit_check(o->fit_path, o->mp.n_ctx, &o->mp, o->parallel,
                              o->train_ctx, o->lora_rank, o->fit_json);
     }
@@ -10055,6 +10242,10 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     if (o->train_gpu_budget && !o->train_gpu) {
         fprintf(stderr, "error: --train-gpu-budget sets --train-gpu's device "
                 "memory; pass it with --train-gpu\n");
+        return 1;
+    }
+    if (o->train_kv_f32 && !o->train_path && !o->dpo_path) {
+        fprintf(stderr, "error: --train-kv-f32 requires --train or --train-dpo\n");
         return 1;
     }
     if (o->recipe_flag && !o->train_path) {

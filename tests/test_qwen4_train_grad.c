@@ -226,11 +226,36 @@ static bool mixer_direction(model_t *m, const int32_t *tokens, int l, int slot, 
     return ok && near(name, norm, (plus - minus) / (2 * h), 1.8e-4);
 }
 
+static bool mixer_backward(model_t *m, const int32_t *tokens, double *loss) {
+    bool ok = model_lora_backward(m, tokens, MIX_T, loss);
+#ifdef RUNNER_GPU_METAL
+    if (m->train_dev) {
+        double f, t, kf, kt;
+        long nf, nt;
+        gpu_train_prof(m, &f, &nf, &t, &nt, &kf, &kt);
+        printf("Metal training products: %ld forward and %ld transposed\n", nf, nt);
+        int on_device, on_cpu;
+        size_t dev, host, budget;
+        bool limited;
+        gpu_train_placement(m, &on_device, &dev, &on_cpu, &host, &budget, &limited);
+        ok = ok && nf > 0 && nt > 0 && on_device > 0 && on_cpu == 0;
+        m->train_dev = false;
+        gpu_train_free(m);
+    }
+#endif
+    return ok;
+}
+
 static bool mixer_gradient(model_t *m, const int32_t *tokens, const char *adapter) {
     if (m->n_expert != 256 || m->n_expert_used != 8 || !model_lora_load(m, adapter, 1.0f)) return false;
+    // Device runs keep the original scales so the expert products also run on Metal.
+    bool device = false;
+#ifdef RUNNER_GPU_METAL
+    device = getenv("RUNNER_TEST_TRAIN_DEV") != NULL;
+#endif
     // Strengthen both mixture derivatives on the small fixture. Keep each
     // tensor's original codes and exercise the real per-tensor scale path.
-    for (int l = 0; l < m->n_layer; l++) {
+    for (int l = 0; !device && l < m->n_layer; l++) {
         layer_t *ly = &m->layers[l];
         ly->ffn_gate_inp->scale *= 4.0f;
         ly->ffn_gate_exps->scale *= 8.0f;
@@ -242,8 +267,14 @@ static bool mixer_gradient(model_t *m, const int32_t *tokens, const char *adapte
         ly->ffn_gate_inp_shexp->scale *= 8.0f;
     }
     double taped = 0.0, solo = 0.0;
-    bool ok = model_lora_backward(m, tokens, MIX_T, &taped) &&
-              model_seq_nll(m, tokens, MIX_T, NULL, &solo) && taped == solo;
+#ifdef RUNNER_GPU_METAL
+    if (device) {
+        if (!gpu_train_init(m)) return false;
+        m->train_dev = true;
+    }
+#endif
+    bool ok = mixer_backward(m, tokens, &taped);
+    ok = ok && model_seq_nll(m, tokens, MIX_T, NULL, &solo) && taped == solo;
     if (!ok) fprintf(stderr, "Qwen4 mixer tape loss %.10g, solo loss %.10g\n", taped, solo);
     int checks = 0;
     for (int l = 0; ok && l < m->n_layer; l++) {
@@ -265,7 +296,7 @@ static bool mixer_gradient(model_t *m, const int32_t *tokens, const char *adapte
 }
 
 #ifdef RUNNER_GPU_METAL
-static bool metal_refuses_cpu_training(const char *path) {
+static bool metal_admission(const char *path, const char *adapter) {
     model_t m;
     model_params p = {.n_ctx = 40, .n_batch = 8, .n_threads = 2,
                       .kv_f32 = true, .gpu_mode = GPU_OFF};
@@ -277,8 +308,19 @@ static bool metal_refuses_cpu_training(const char *path) {
     if (!model_load(&m, path, &p)) return false;
     bool metal = !strcmp(model_backend_name(&m), "metal");
     bool refused = !model_lora_train_supported(&m, why, sizeof why) &&
-                   strstr(why, "Qwen4 LoRA training is CPU-only");
+                   strstr(why, "requires a CPU-only model load");
+    // A switch to the bare model must release the borrowed adapter's
+    // device storage even if there is never another adapted forward.
+    lora_set *ls = model_lora_set_load(&m, adapter, 1.0f);
+    bool active = ls && model_lora_use(&m, ls) && model_forward(&m, 1, 0) &&
+                  gpu_ink2_lora_pairs_live() > 0;
+    bool released = model_lora_use(&m, NULL) && gpu_ink2_lora_pairs_live() == 0;
     model_free(&m);
+    model_lora_set_free(ls);
+    if (!active || !released) {
+        fprintf(stderr, "Qwen4 device pairs on adapter switch: active %d, released %d\n", active, released);
+        return false;
+    }
     if (!cpu || !metal || !refused)
         fprintf(stderr, "Qwen4 LoRA admission: CPU supported %d, Metal active %d, refusal %d (%s)\n",
                 cpu, metal, refused, why);
@@ -286,19 +328,59 @@ static bool metal_refuses_cpu_training(const char *path) {
 }
 #endif
 
+// The publisher comparison needs the file's original weights and live
+// discrete choices on both backends. Write the same records as test-lora-grad.
+static bool dump_grads(model_t *m, const int32_t *tokens, const char *adapter, const char *path) {
+    if (!model_lora_load(m, adapter, 1.0f)) return false;
+    if (getenv("RUNNER_TEST_TRAIN_DEV")) {
+#ifdef RUNNER_GPU_METAL
+        if (!gpu_train_init(m)) return false;
+        m->train_dev = true;
+#else
+        return false;
+#endif
+    }
+    int32_t sequence[MIX_T];
+    for (int i = 0; i < MIX_T; i++) sequence[i] = tokens[i % T];
+    double loss = 0;
+    if (!mixer_backward(m, sequence, &loss)) return false;
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fwrite(&loss, sizeof loss, 1, f) == 1;
+    for (int l = 0; l < m->n_layer; l++) {
+        for (int slot = 0; slot < LW_SLOTS; slot++) {
+            for (int side = 0; side < 2; side++) {
+                int n = 0;
+                const float *g = model_lora_gradbuf(m, l, slot, side, &n);
+                if (!g || n <= 0) continue;
+                int32_t header[] = { l, slot, side, n };
+                ok = ok && fwrite(header, sizeof header, 1, f) == 1 &&
+                     fwrite(g, sizeof *g, (size_t)n, f) == (size_t)n;
+            }
+        }
+    }
+    return fclose(f) == 0 && ok;
+}
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
-    if (argc < 2 || argc > 4 || (argc == 4 && strcmp(argv[3], "sparse"))) return 2;
     f16_init();
 #ifdef RUNNER_GPU_METAL
-    if (argc == 3 && !strcmp(argv[2], "metal-admission"))
-        return metal_refuses_cpu_training(argv[1]) ? 0 : 1;
+    if (argc == 4 && !strcmp(argv[2], "metal-admission"))
+        return metal_admission(argv[1], argv[3]) ? 0 : 1;
 #endif
+    bool dump = argc == 5 && !strcmp(argv[3], "dump");
+    if (!dump && (argc < 2 || argc > 4 || (argc == 4 && strcmp(argv[3], "sparse")))) return 2;
     model_params p = {.n_ctx = argc >= 3 ? 40 : 64, .n_batch = 8, .n_threads = 2,
                       .kv_f32 = argc >= 3, .gpu_mode = GPU_OFF};
     model_t m;
     if (!model_load(&m, argv[1], &p)) return 1;
     const int32_t tokens[T] = {3, 73, 81, 33, 2, 55, 17, 81, 9, 3, 65, 16, 97};
+    if (dump) {
+        bool written = dump_grads(&m, tokens, argv[2], argv[4]);
+        model_free(&m);
+        return written ? 0 : 1;
+    }
     const layer_t *layer = &m.layers[1];
     model_hc_weights attn = {layer->hc_attn_norm, layer->hc_attn_down, layer->hc_attn_up, layer->hc_attn_inject};
     model_hc_weights ffn = {layer->hc_ffn_norm, layer->hc_ffn_down, layer->hc_ffn_up, layer->hc_ffn_inject};

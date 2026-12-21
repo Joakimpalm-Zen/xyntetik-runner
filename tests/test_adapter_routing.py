@@ -144,3 +144,33 @@ def test_models_and_refusals(runner_bin, fx):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=60)
         assert p.returncode != 0 and needle in p.stderr, p.stderr[-400:]
+
+
+def test_mla_routing_and_reload(runner_bin, tmp_path):
+    """Fixed and routed adapters must select the expanded MLA cache, even after unload.
+    The zero delta is an identity. Compare it to a fixed zero on the same cache layout.
+    """
+    import os
+    base = tmp_path / "ds.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--arch", "deepseek2", base],
+                   check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", base, tmp_path / "ad"],
+                   env=dict(os.environ, LORA_ONLY="attn_kv_b"), check=True, stdout=subprocess.DEVNULL)
+    tuned, zero = tmp_path / "ad.adapter.gguf", tmp_path / "ad.zero.gguf"
+    caps = json.loads(subprocess.check_output([runner_bin, "--caps"]))
+    metal = (caps.get("gpu") or {}).get("backend") == "metal"
+    for gpu in (["off", "99"] if metal else ["off"]):
+        args = ["--gpu", gpu, "-t", "2"]
+        with RunnerServer(runner_bin, base, extra_args=[*args, "--lora", str(zero)], ctx=256) as srv:
+            bare = _answer(srv)[0]
+        with RunnerServer(runner_bin, base, extra_args=[*args, "--lora", str(tuned)], ctx=256) as srv:
+            adapted = _answer(srv)[0]
+            assert adapted != bare
+            urllib.request.urlopen(urllib.request.Request(srv.base_url + "/unload", data=b""), timeout=30).close()
+            assert _answer(srv)[0] == adapted
+        if gpu == "off":
+            with RunnerServer(runner_bin, base, parallel=2, ctx=256,
+                              extra_args=[*args, "--adapter", f"tuned={tuned}"]) as srv:
+                for name, ref in [("ds.gguf:tuned", adapted), (None, bare), ("ds.gguf:tuned", adapted)]:
+                    text, logprobs = _answer(srv, name)[0]
+                    assert text == ref[0] and logprobs == pytest.approx(ref[1], abs=1e-4)

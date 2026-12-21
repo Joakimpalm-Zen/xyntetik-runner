@@ -362,23 +362,37 @@ def test_requires_quantize_out(runner_bin, parent):
     assert b"--remove-sublayer shapes a rewrite and requires --rewrite OUT" in p.stderr
 
 
-def test_adapters_and_training_refuse_a_removed_model(runner_bin, parent, tmp_path):
+@pytest.mark.parametrize("spec", ["attn:1", "mlp:1", "attn:1,mlp:1"])
+def test_adapter_on_a_surviving_block_matches_the_merged_parent(runner_bin, parent, tmp_path, spec):
     a = tmp_path / "a.gguf"
-    assert _remove(runner_bin, parent, a, "attn:1").returncode == 0
+    assert _remove(runner_bin, parent, a, spec).returncode == 0
     fx = tmp_path / "fx"
     subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py",
-                    str(parent), str(fx)], check=True, cwd=ROOT,
-                   stdout=subprocess.DEVNULL)
-    p = _run(runner_bin, ["-m", a, "--score", "-p", PROMPT, "--gpu", "off",
-                          "--lora", fx.with_suffix(".adapter.gguf")])
-    assert p.returncode != 0
-    assert b"removed" in p.stderr
+                    str(parent), str(fx)], check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+    merged = tmp_path / "merged.gguf"
+    assert _remove(runner_bin, fx.with_suffix(".merged.gguf"), merged, spec).returncode == 0
+    lora = ["--lora", fx.with_suffix(".adapter.gguf")]
+    served = _score(runner_bin, a, lora)
+    assert served == pytest.approx(_score(runner_bin, merged), rel=0, abs=1e-4)
+    base = _score(runner_bin, a)
+    assert base == _score(runner_bin, a, [*lora, "--lora-scale", "0"])
+    assert max(abs(x - y) for x, y in zip(base, served)) > 1e-3
+
+
+@pytest.mark.parametrize("spec", ["attn:1", "mlp:1", "attn:1,mlp:0"])
+def test_train_and_reload_with_removed_sublayers(runner_bin, parent, tmp_path, spec):
+    a = tmp_path / "a.gguf"
+    assert _remove(runner_bin, parent, a, spec).returncode == 0
     corpus = tmp_path / "c.txt"
     corpus.write_text(PROMPT + "\n")
-    p = _run(runner_bin, ["-m", a, "--train", corpus, "--train-steps", "1",
-                          "--train-out", tmp_path / "o.gguf", "--gpu", "off"])
-    assert p.returncode != 0
-    assert b"removed" in p.stderr
+    adapter = tmp_path / "trained.gguf"
+    p = _run(runner_bin, ["-m", a, "--train", corpus, "--train-steps", "2",
+                          "--train-out", adapter, "--gpu", "off"])
+    assert p.returncode == 0, p.stderr.decode(errors="replace")[-800:]
+    base = _score(runner_bin, a)
+    served = _score(runner_bin, a, ["--lora", adapter])
+    assert len(base) == len(served) > 0
+    assert max(abs(x - y) for x, y in zip(base, served)) > 1e-6
 
 
 @pytest.fixture(scope="module")

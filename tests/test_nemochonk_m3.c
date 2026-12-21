@@ -7,9 +7,14 @@
 #include "nemochonk_model.h"
 #include "test_stdout.h"
 #include "compat.h"
+#include "envelope.h"
+#include "tokenizer.h"
+#include "fitjson.h"
 #include "fp16.h"
 #include "gpu.h"
+#include "json.h"
 #include "model.h"
+#include "nemochonk.h"
 #include "pmath.h"
 #include "quants.h"
 
@@ -21,6 +26,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifdef RUNNER_GPU_METAL
+#define NC_TEST_DEVICE "Metal"
+#else
+#define NC_TEST_DEVICE "sm_120 CUDA"
+#endif
 
 static uint16_t f32_to_bf16_t(float f) {
     uint32_t u;
@@ -211,21 +222,21 @@ static void test_mxfp4_canonical_zero_ulp(void) {
         }
     }
 
-    bool ran_cuda = nc_test_mxfp4_expert_cuda(w1, w2, zq, out_cuda, lat, n_ff);
-    if (ran_cuda) {
+    bool ran_device = nc_test_mxfp4_expert_cuda(w1, w2, zq, out_cuda, lat, n_ff);
+    if (ran_device) {
         for (int i = 0; i < lat; i++) {
             uint32_t ur, uc;
             memcpy(&ur, &out_ref[i], 4);
             memcpy(&uc, &out_cuda[i], 4);
             if (ur != uc) {
-                fprintf(stderr, "FAIL: MXFP4 ref vs sm_120 CUDA mismatch at %d: ref=%08x (%g) cuda=%08x (%g)\n",
+                fprintf(stderr, "FAIL: MXFP4 ref vs " NC_TEST_DEVICE " mismatch at %d: ref=%08x (%g) device=%08x (%g)\n",
                         i, ur, out_ref[i], uc, out_cuda[i]);
                 assert(ur == uc);
             }
         }
     }
     printf("ok: MXFP4 x canonical-Q8 768->4096->768 0-ULP parity (ref == SIMD%s)\n",
-           ran_cuda ? " == sm_120 CUDA" : ", no sm_120 device");
+           ran_device ? " == " NC_TEST_DEVICE : ", device comparison unavailable");
 
     free(w1); free(w2); free(z_in); free(zq);
     free(out_ref); free(out_simd); free(out_cuda);
@@ -319,8 +330,8 @@ static void test_gdp_recurrence_and_wy(void) {
     assert(max_wy_o < 1e-5f && max_wy_s < 1e-5f);
 
     // Test sm_120 register-fused CUDA kernel in two stateful halves (T=12 then T=12)
-    bool ran_cuda = nc_test_gdp_recur_cuda(q, k, v, dec, bet, gate, nrm, S_cuda, O_cuda, 1e-5f, H, K, V, 12, true);
-    if (ran_cuda) {
+    bool ran_device = nc_test_gdp_recur_cuda(q, k, v, dec, bet, gate, nrm, S_cuda, O_cuda, 1e-5f, H, K, V, 12, true);
+    if (ran_device) {
         bool ok2 = nc_test_gdp_recur_cuda(
             q + 12 * H * K,
             k + 12 * 3 * H * K,
@@ -337,7 +348,7 @@ static void test_gdp_recurrence_and_wy(void) {
             memcpy(&ur, &O_ref[i], 4);
             memcpy(&uc, &O_cuda[i], 4);
             if (ur != uc) {
-                fprintf(stderr, "O mismatch at i=%zu (t=%zu,h=%zu,v=%zu): ref=%08x (%.9g) cuda=%08x (%.9g) diff=%.9g\n",
+                fprintf(stderr, "O mismatch at i=%zu (t=%zu,h=%zu,v=%zu): ref=%08x (%.9g) device=%08x (%.9g) diff=%.9g\n",
                         i, i / (size_t)(H * V), (i / (size_t)V) % (size_t)H, i % (size_t)V,
                         ur, O_ref[i], uc, O_cuda[i], O_ref[i] - O_cuda[i]);
                 break;
@@ -348,7 +359,7 @@ static void test_gdp_recurrence_and_wy(void) {
             memcpy(&ur, &S_ref[i], 4);
             memcpy(&uc, &S_cuda[i], 4);
             if (ur != uc) {
-                fprintf(stderr, "S mismatch at i=%zu: ref=%08x (%.9g) cuda=%08x (%.9g) diff=%.9g\n",
+                fprintf(stderr, "S mismatch at i=%zu: ref=%08x (%.9g) device=%08x (%.9g) diff=%.9g\n",
                         i, ur, S_ref[i], uc, S_cuda[i], S_ref[i] - S_cuda[i]);
                 break;
             }
@@ -358,7 +369,7 @@ static void test_gdp_recurrence_and_wy(void) {
     }
     printf("ok: Depth-3 GDP H=24,K=128,V=64 parity (WY max_diff=%.2e%s)\n",
            (double)(max_wy_o > max_wy_s ? max_wy_o : max_wy_s),
-           ran_cuda ? ", sm_120 register-fused CUDA == C-ref 0-ULP" : "");
+           ran_device ? ", " NC_TEST_DEVICE " == C-ref 0-ULP" : "");
 
     free(q); free(k); free(v); free(dec); free(bet); free(gate); free(nrm);
     free(S_ref); free(O_ref); free(S_wy); free(O_wy); free(S_cuda); free(O_cuda);
@@ -368,7 +379,8 @@ static void test_gdp_recurrence_and_wy(void) {
 // 3. End-to-end synthetic NemoChonk GGUF forward pass:
 //    W=1 solo decode == T=16 batched keep-forward == --hot-experts {0,3,6,12,16} == --gpu off
 // -----------------------------------------------------------------------------
-static void run_model_arm(const char *gguf_path, int hot_exp, bool gpu_off, bool solo_steps,
+// returns whether the engine ran on a device (model_nemochonk_cuda)
+static bool run_model_arm(const char *gguf_path, int hot_exp, bool gpu_off, bool solo_steps,
                           const int32_t *toks, int n_toks, float *out_all, int n_vocab) {
     model_t m;
     memset(&m, 0, sizeof m);
@@ -384,6 +396,25 @@ static void run_model_arm(const char *gguf_path, int hot_exp, bool gpu_off, bool
     }
 
     assert(model_load(&m, gguf_path, &mp));
+#ifdef RUNNER_GPU_METAL
+    if (gpu_off || model_nemochonk_cuda(&m))
+        assert(m.route_fallback[0] == 0);
+    else
+        assert(strstr(m.route_fallback, "Metal"));
+#endif
+    if (!model_nemochonk_cuda(&m)) {
+        assert(model_nemochonk_moe_layers(&m) == 2);
+        assert(model_nemochonk_moe_host_layers(&m) == model_nemochonk_moe_layers(&m));
+        assert(model_nemochonk_moe_hot_total(&m) == 0);
+    } else if (hot_exp >= 0) {
+        // on the device: each MoE layer's hot experts there, its warm ones on the CPU; all-hot leaves no host layer
+        // and puts the whole model on the device
+        const int nl = model_nemochonk_moe_layers(&m), hot = hot_exp < 16 ? hot_exp : 16;
+        assert(nl == 2);
+        assert(model_nemochonk_moe_hot_total(&m) == nl * hot);
+        assert(model_nemochonk_moe_host_layers(&m) == (hot < 16 ? nl : 0));
+        assert(model_weights_on_device(&m) == (hot == 16));
+    }
     if (solo_steps) {
         for (int t = 0; t < n_toks; t++) {
             float *lg = model_forward(&m, toks[t], t);
@@ -398,24 +429,266 @@ static void run_model_arm(const char *gguf_path, int hot_exp, bool gpu_off, bool
             memcpy(out_all + (size_t)t * (size_t)n_vocab, lg, sizeof(float) * (size_t)n_vocab);
         }
     }
+    const bool on_device = model_nemochonk_cuda(&m);
     model_free(&m);
+    return on_device;
 }
 
-static void test_end_to_end_hot_warm_invariance(void) {
-    char dir_tmpl[] = "/tmp/test-nemochonk-m3-XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
-    assert(dir);
+#ifdef RUNNER_GPU_METAL
+// The first two squares sum to 1 + 2^-24, a binary32 midpoint. Each
+// following 2^-54 rounds away in binary64. In reverse order the five
+// small squares together move the sum above the midpoint. With epsilon
+// one binary32 ulp at 1/256 the rounded inverse RMS values differ.
+static void test_metal_norm_order(gpu_nc *g) {
+    enum { D = 256, T = 2 };
+    float x[3 * D * T] = {0}, out[D * T];
+    uint16_t w[D], read[3] = { 0x3f80, 0, 0 };
+    for (int i = 0; i < D; ++i) w[i] = 0x3f80;  // bfloat16 one
+    uint64_t dx, dw, dr, dy;
+    assert(gpu_nc_alloc(g, &dx, sizeof x) && gpu_nc_alloc(g, &dw, sizeof w));
+    assert(gpu_nc_alloc(g, &dr, sizeof read) && gpu_nc_alloc(g, &dy, sizeof out));
+    assert(gpu_nc_htod(g, dw, w, sizeof w) && gpu_nc_htod(g, dr, read, sizeof read));
+    float eps = 0x1p-31f;
+    int width = D, rows = T;
+    void *plain[] = { &dx, &dw, &dy, &eps, &width, &rows };
+    void *hc[] = { &dx, &dr, &dw, &dy, &eps, &width, &rows };
+    for (int h = 0; h <= 1; ++h) {
+        memset(x, 0, sizeof x);
+        int end = (h ? 4 : 2) * D - 1;
+        x[0] = x[end] = 1.0f;
+        x[1] = x[end - 1] = 0x1p-12f;
+        for (int i = 2; i < 7; ++i) x[i] = x[end - i] = 0x1p-27f;
+        assert(gpu_nc_htod(g, dx, x, sizeof x));
+        assert(gpu_nc_launch(g, h ? GPU_NC_K_HC_READ : GPU_NC_K_RMSNORM,
+                             T, 1, 1, 256, 1, 1, 0, 0, h ? hc : plain));
+        assert(gpu_nc_dtoh(g, out, dy, sizeof out));
+        assert(out[0] == 16.0f && out[2 * D - 1] == 0x1.fffffcp+3f);
+    }
+    gpu_nc_free_ptr(g, dx);
+    gpu_nc_free_ptr(g, dw);
+    gpu_nc_free_ptr(g, dr);
+    gpu_nc_free_ptr(g, dy);
+    puts("ok: both Metal RMS reductions distinguish opposite orders at a rounding midpoint");
+}
 
-    const int D = 64, FF = 128, V = 128;
+// The published router has 512 candidates, ten picks and 768 latent
+// values. All sigmoid scores are 1/2 here. The bias changes selection
+// alone, so a scale of ten gives each winner exactly unit weight.
+static void test_metal_router(gpu_nc *g) {
+    enum { E = 512, K = 10, L = 768 };
+    uint16_t perm[E], slots[K];
+    float logits[E] = {0}, bias[E] = {0}, z[L] = {0}, weights[K];
+    nc_q8_block blocks[L / 32], expected[L / 32] = {0};
+    for (int i = 0; i < E; ++i) perm[i] = (uint16_t)(E - 1 - i);
+    bias[511] = 2.0f;
+    bias[255] = bias[256] = 1.0f;
+    z[L - 32] = 127.0f;
+    z[L - 1] = -127.0f;
+    expected[L / 32 - 1].d = 1.0f;
+    expected[L / 32 - 1].qs[0] = 127;
+    expected[L / 32 - 1].qs[31] = -127;
+    uint64_t dl, db, dp, dz, ds, dw, dq;
+    assert(gpu_nc_alloc(g, &dl, sizeof logits) && gpu_nc_alloc(g, &db, sizeof bias));
+    assert(gpu_nc_alloc(g, &dp, sizeof perm) && gpu_nc_alloc(g, &dz, sizeof z));
+    assert(gpu_nc_alloc(g, &ds, sizeof slots) && gpu_nc_alloc(g, &dw, sizeof weights));
+    assert(gpu_nc_alloc(g, &dq, sizeof blocks));
+    assert(gpu_nc_htod(g, dl, logits, sizeof logits) && gpu_nc_htod(g, dp, perm, sizeof perm));
+    assert(gpu_nc_htod(g, dz, z, sizeof z) && gpu_nc_htod(g, db, bias, sizeof bias));
+    float scale = 10.0f;
+    int ne = E, k = K, width = L, rows = 1;
+    const int picks[K] = { 511, 255, 256, 0, 1, 2, 3, 4, 5, 6 };
+    for (int biased = 1; biased >= 0; --biased) {
+        uint64_t b = biased ? db : 0;
+        void *args[] = { &dl, &b, &dp, &dz, &ds, &dw, &dq, &scale, &ne, &k, &width, &rows };
+        assert(gpu_nc_launch(g, GPU_NC_K_MOE_ROUTE, 1, 1, 1, 256, 1, 1, 0, 0, args));
+        assert(gpu_nc_dtoh(g, slots, ds, sizeof slots) && gpu_nc_dtoh(g, weights, dw, sizeof weights));
+        assert(gpu_nc_dtoh(g, blocks, dq, sizeof blocks));
+        for (int i = 0; i < K; ++i) {
+            assert(slots[i] == perm[biased ? picks[i] : i]);
+            assert(weights[i] == 1.0f);
+        }
+        assert(!memcmp(blocks, expected, sizeof blocks));
+    }
+    const uint64_t bufs[] = { dl, db, dp, dz, ds, dw, dq };
+    for (size_t i = 0; i < sizeof bufs / sizeof *bufs; ++i) gpu_nc_free_ptr(g, bufs[i]);
+    puts("ok: Metal 512-way router, ties, bias, permutation and canonical Q8");
+}
+
+// Handles belong to one device context. An interior slice may reach the
+// last byte of a live allocation, but cannot cross it or survive its free.
+// The large expert comparison mixes normal and subnormal scales, so a flushed term can disappear
+// in the sum. Isolate all 16 codes in W2, with each scale contributing to the output by itself.
+static void test_metal_expert_scales(gpu_nc *g) {
+    enum { ROWS = 32 };
+    uint8_t w[ROWS][17] = {0};
+    nc_q8_block q = { .d = 1.0f, .sum_q = 128, .qs = { [0] = 1, [31] = 127 } };
+    int32_t task[4] = {0};
+    uint32_t got[ROWS];
+    const int twice[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+    for (int i = 0; i < ROWS; ++i) {
+        w[i][0] = (uint8_t)(i / 16);
+        w[i][1] = (uint8_t)(i % 16);
+    }
+    uint64_t dw, dq, dt, dout;
+    assert(gpu_nc_alloc(g, &dw, sizeof w) && gpu_nc_alloc(g, &dq, sizeof q));
+    assert(gpu_nc_alloc(g, &dt, sizeof task) && gpu_nc_alloc(g, &dout, sizeof got));
+    assert(gpu_nc_htod(g, dw, w, sizeof w) && gpu_nc_htod(g, dq, &q, sizeof q));
+    assert(gpu_nc_htod(g, dt, task, sizeof task));
+    int width = 32, rows = ROWS, picks = 1, tasks = 1;
+    void *args[] = { &dw, &dq, &dt, &dout, &width, &rows, &picks, &tasks };
+    assert(gpu_nc_launch(g, GPU_NC_K_MXFP4_W2, 1, 1, 1, 256, 1, 1, 0, 0, args));
+    assert(gpu_nc_dtoh(g, got, dout, sizeof got));
+    for (int i = 0; i < ROWS; ++i) {
+        // E8M0 0 and 1 mean 2^-127 and 2^-126. The E2M1 grid above uses half units.
+        const int magnitude = twice[i & 7];
+        float want = (float)((i & 8) && magnitude ? -magnitude : magnitude) * (i < 16 ? 0x1p-128f : 0x1p-127f);
+        uint32_t bits;
+        memcpy(&bits, &want, sizeof bits);
+        assert(got[i] == bits);
+    }
+    gpu_nc_free_ptr(g, dw);
+    gpu_nc_free_ptr(g, dq);
+    gpu_nc_free_ptr(g, dt);
+    gpu_nc_free_ptr(g, dout);
+    puts("ok: Metal MXFP4 expert output preserves isolated E8M0 scales 0 and 1");
+}
+
+static void test_metal_buffer_lifetime(void) {
+    gpu_nc *a = gpu_nc_open();
+    if (!a) return;
+    gpu_nc *b = gpu_nc_open();
+    assert(b);
+    test_metal_norm_order(a);
+    test_metal_router(a);
+    test_metal_expert_scales(a);
+    long start = gpu_live_buffers();
+    uint64_t x = 0, y = 0, z = 1;
+    assert(gpu_nc_alloc(a, &x, 16) && gpu_nc_alloc(b, &y, 16));
+    assert(gpu_live_buffers() == start + 2);
+    uint32_t v[4] = { 11, 22, 33, 44 }, got[4] = {0};
+    assert(gpu_nc_htod(a, x, v, sizeof v));
+    assert(!gpu_nc_dtoh(b, got, x, sizeof got));
+    assert(!gpu_nc_memset_zero(a, y, 4));
+    assert(!gpu_nc_alloc(a, &z, SIZE_MAX) && z == 0);
+    assert(!gpu_nc_htod(a, x + 13, v, 4));
+    assert(!gpu_nc_dtoh(a, got, x + 16, 1));
+    assert(!gpu_nc_dtoh(a, got, x + 1, SIZE_MAX));
+    assert(!gpu_nc_dtod_async(a, x + 8, x, 9, 0));
+    assert(gpu_nc_dtod_async(a, x + 4, x, 12, 1));
+    assert(gpu_nc_memset_zero(a, x + 12, 4));
+    assert(gpu_nc_dtoh_async(a, got, x, sizeof got, 1) && gpu_nc_sync(a));
+    assert(got[0] == 11 && got[1] == 11 && got[2] == 22 && got[3] == 0);
+    gpu_nc_free_ptr(a, x);
+    assert(!gpu_nc_dtoh(a, got, x, 1));
+    assert(gpu_nc_alloc(a, &z, 16) && z != x);
+    gpu_nc_free_ptr(a, x);
+    assert(gpu_live_buffers() == start + 2);
+    assert(gpu_nc_htod_async(a, z, v, sizeof v, 0));
+    gpu_nc_free_ptr(a, z);
+    gpu_nc_close(a);
+    gpu_nc_close(b);  // close owns the remaining allocation
+    assert(gpu_live_buffers() == 0);
+    puts("ok: Metal buffer ownership, slice bounds and teardown");
+}
+#endif
+
+// Fit charges what the load takes (both from nemochonk_layout_compute). For each choice (the file's split, --draft
+// mtp, --pcie-frac, all-hot, the trunk alone, --gpu off with the drafter), --info fit's JSON (model_nemochonk_fit_print)
+// must plan the route the load took; its host runtime charge must equal the runtime's counted host allocations; on
+// the device its device total (less a discrete device's driver headroom) must equal the load's layout, and on Metal
+// the device bytes actually allocated across the load (gpu_nc_live_bytes) must equal it too: a buffer the load made
+// that fit does not charge, or a charge with no buffer, fails here.
+static void test_fit_charges_match_load(const char *path) {
+    static const struct { int hot; bool mtp; float pcie; bool off; const char *what; } cfg[] = {
+        { -1, false, 0.0f, false, "the file's split" },  { -1, true, 0.0f, false, "--draft mtp" },
+        { -1, false, 0.5f, false, "--pcie-frac 0.5" },   { 16, false, 0.0f, false, "all-hot" },
+        { 0, false, 0.0f, false, "the trunk alone" },    { -1, true, 0.0f, true, "--gpu off --draft mtp" },
+        { -1, false, 0.0f, true, "--gpu off" },
+    };
+    uint64_t host_only[2] = {0, 0};
+    for (size_t i = 0; i < sizeof cfg / sizeof *cfg; i++) {
+        model_params mp;
+        memset(&mp, 0, sizeof mp);
+        mp.n_ctx = 64;
+        mp.n_batch = 16;
+        mp.n_threads = 4;
+        mp.gpu_mode = cfg[i].off ? GPU_OFF : GPU_AUTO;
+        mp.mtp = cfg[i].mtp;
+        mp.pcie_frac = cfg[i].pcie;
+        if (cfg[i].hot >= 0) {
+            mp.hot_experts = cfg[i].hot;
+            mp.hot_experts_given = true;
+        }
+        gguf_file g;
+        assert(gguf_open(&g, path));
+        fj w;
+        fj_begin(&w, path);
+        (void)model_nemochonk_fit_print(&g, path, 64, &mp, 1, &w);
+        fj_finish(&w);
+        assert(w.b.s && !w.b.failed);
+        jv *j = json_parse(w.b.s, w.b.n);
+        assert(j);
+        jv *det = jv_get(jv_get(j, "detail"), "nemochonk");
+        assert(det);
+        const bool plan_dev = !strcmp(jv_str(jv_get(jv_get(j, "verdict"), "plan"), ""), "device");
+        const bool unified = !strcmp(jv_str(jv_get(det, "memory"), ""), "unified");
+        jv *plans = jv_get(j, "plans");
+        const uint64_t host = (uint64_t)jv_num(jv_get(jv_get(plans, "host"), "required_host_bytes"), -1);
+        assert(host > 0 && host != UINT64_MAX);
+        // The CPU-only alternative has no expert split. It must cost the
+        // same as --gpu off even when the selected route uses every expert on Metal.
+        if (cfg[i].off) assert(host == (uint64_t)jv_num(jv_get(det, "ram_locked_total_bytes"), -1));
+        uint64_t *same = &host_only[cfg[i].mtp ? 1 : 0];
+        if (*same) assert(host == *same);
+        *same = host;
+        if (plan_dev && unified) {
+            jv *device = jv_get(plans, "device");
+            jv *where = jv_get(device, "placement");
+            assert(!strcmp(jv_str(jv_get(where, "backend"), ""), "metal"));
+            assert(jv_num(jv_get(device, "required_host_bytes"), -1) ==
+                   jv_num(jv_get(det, "ram_locked_total_bytes"), -1) + jv_num(jv_get(where, "device_bytes"), -1));
+        }
+        const uint64_t fit_dev = (uint64_t)jv_num(jv_get(det, "vram_total_bytes"), -1);
+        const uint64_t fit_host = (uint64_t)jv_num(jv_get(det, "host_runtime_bytes"), -1);
+        jv_free(j);
+        free(w.b.s);
+        gguf_close(&g);
+
+        const long long live0 = gpu_nc_live_bytes();
+        model_t m;
+        memset(&m, 0, sizeof m);
+        assert(model_load(&m, path, &mp));
+        const long long live1 = gpu_nc_live_bytes();
+        const bool dev = model_nemochonk_cuda(&m);
+        const uint64_t load_dev = model_nemochonk_device_bytes(&m), load_host = model_nemochonk_host_bytes(&m);
+        if (dev != plan_dev || load_host != fit_host ||
+            (dev && load_dev + (unified ? 0ULL : (224ULL << 20)) != fit_dev) ||
+            (dev && live0 >= 0 && live1 >= 0 && (uint64_t)(live1 - live0) != load_dev)) {
+            fprintf(stderr, "FAIL: fit vs load (%s): plan %s / route %s; host %" PRIu64 " / %" PRIu64 "; device %" PRIu64
+                            " / %" PRIu64 " (allocated %lld)\n", cfg[i].what, plan_dev ? "device" : "host",
+                    dev ? "device" : "host", fit_host, load_host, fit_dev, load_dev, live1 - live0);
+            assert(0);
+        }
+        model_free(&m);
+        assert(gpu_nc_live_bytes() == live0);
+    }
+    printf("ok: --info fit charges what each load takes (the file's split, --draft mtp, --pcie-frac, all-hot, the "
+           "trunk alone, --gpu off): route, host runtime, device total%s\n",
+           gpu_nc_live_bytes() >= 0 ? " and the device bytes allocated" : "");
+}
+
+// Synthetic GDP, MQA, dense FFN, shortcut MoE and MTP blocks shared with the adapter CLI tests.
+enum { M3_VOCAB = 128, M3_EXPERTS = 16 };
+static void nc_m3_synth(const char *dir, const char *out_path) {
+    const int D = 64, FF = 128, V = M3_VOCAB;
     const int H_mqa = 4, HKV = 1, HD = 32;
     const int IDX_H = 2, IDX_D = 32;
     const int GDP_H = 2, GDP_QK = 32, GDP_V = 32, GDP_K = 4;
-    const int E = 16, E_USED = 4, E_FF = 64, LAT = 32;
+    const int E = M3_EXPERTS, E_USED = 4, E_FF = 64, LAT = 32;
 
-    char params_path[512], st_path[512], out_path[512];
+    char params_path[512], st_path[512];
     snprintf(params_path, sizeof params_path, "%s/params.json", dir);
     snprintf(st_path, sizeof st_path, "%s/consolidated.safetensors", dir);
-    snprintf(out_path, sizeof out_path, "%s/m3-synth.gguf", dir);
 
     FILE *pf = fopen(params_path, "wb");
     assert(pf);
@@ -548,6 +821,170 @@ static void test_end_to_end_hot_warm_invariance(void) {
         .no_mtp = false,
     };
     assert(nemochonk_derive_ingest(&dopts) == 0);
+}
+
+// the derive source nc_m3_synth wrote into dir, and dir
+static void nc_m3_synth_clean(const char *dir) {
+    char p[600];
+    snprintf(p, sizeof p, "%s/consolidated.safetensors", dir); unlink(p);
+    snprintf(p, sizeof p, "%s/params.json", dir); unlink(p);
+    rmdir(dir);
+}
+
+// LoRA training on the CPU route (model_nemochonk_lora_backward), on the synthetic model with an adapter on every
+// hooked projection (rank 4, B filled so every site acts):
+//  1. the training forward is the inference forward: its logits equal the batched inference logits bit for bit, at
+//     T = 14 (every attention dense) and T = 80 (past the indexer's top-64: the last 16 rows attend over a selection);
+//  2. the backward's loss is the summed cross-entropy of those logits (in double, as computed here);
+//  3. its gradient is the loss's: under RUNNER_TEST_NC_BW_EXACT (no FP8 cache, no Q8 expert inputs, the selections
+//     and expert choices of the first call kept) a central difference on chosen A and B entries matches dA/dB at one
+//     site of every kind: each GDP projection (the recurrence carries the early tokens' A entries across time), the
+//     MQA projections (at T = 80 their keys reach the selected rows), the dense FFN and the shared expert, within
+//     2e-2 of the gradient's scale; a dropped or mis-signed adjoint is off by its whole size.
+static double nc_ce_sum(const float *lg, const int32_t *toks, int T, int V) {
+    double tot = 0.0;
+    for (int t = 0; t + 1 < T; t++) {
+        const float *r = lg + (size_t)t * V;
+        float mx = r[0];
+        for (int j = 1; j < V; j++) if (r[j] > mx) mx = r[j];
+        double sum = 0.0;
+        for (int j = 0; j < V; j++) sum += exp((double)r[j] - (double)mx);
+        tot += ((double)mx + log(sum)) - (double)r[toks[t + 1]];
+    }
+    return tot;
+}
+
+static void test_lora_training(const char *path) {
+    enum { TMAX = 80, V = M3_VOCAB };
+    model_t m;
+    memset(&m, 0, sizeof m);
+    model_params mp;
+    memset(&mp, 0, sizeof mp);
+    mp.n_ctx = 128;
+    mp.n_batch = 128;
+    mp.n_threads = 4;
+    mp.gpu_mode = GPU_OFF;
+    assert(model_load(&m, path, &mp));
+    assert(model_lora_train_init(&m, 4, 8.0f, 7));
+    uint64_t st = 0x9E3779B97F4A7C15ull;
+    int sites = 0;
+    for (int l = 0; l < model_nemochonk_n_block(&m); l++)
+        for (int sl = 0; sl < LW_SLOTS; sl++) {
+            int cnt = 0;
+            float *bp = model_lora_param(&m, l, sl, 1, &cnt);
+            if (!bp) continue;
+            sites++;
+            for (int i = 0; i < cnt; i++) {
+                st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+                bp[i] = ((float)(int32_t)(uint32_t)(st >> 32) / 2147483648.0f) * 0.05f;
+            }
+        }
+    assert(sites == 31);
+    int32_t toks[TMAX];
+    for (int t = 0; t < TMAX; t++) toks[t] = (int32_t)(t == 0 ? 1 : 1 + (t * 37 + 11) % (V - 1));
+    float *a = malloc(sizeof(float) * TMAX * V), *b = malloc(sizeof(float) * TMAX * V);
+    assert(a && b);
+    static const int Ts[2] = { 14, TMAX };
+    for (int ti = 0; ti < 2; ti++) {
+        const int T = Ts[ti];
+        assert(model_forward_batch_keep(&m, toks, T, 0));
+        for (int t = 0; t < T; t++) memcpy(a + (size_t)t * V, model_spec_row_logits(&m, t), sizeof(float) * V);
+        assert(model_nemochonk_train_logits(&m, toks, T, b));
+        if (memcmp(a, b, sizeof(float) * (size_t)T * V) != 0) {
+            fprintf(stderr, "FAIL: T=%d: the training forward's logits differ from the inference forward's\n", T);
+            assert(0);
+        }
+        double loss = 0.0;
+        model_lora_grad_zero(&m);
+        assert(model_lora_backward(&m, toks, T, &loss));
+        const double want = nc_ce_sum(a, toks, T, V);
+        if (loss != want) {
+            fprintf(stderr, "FAIL: T=%d: backward loss %.17g, cross-entropy of the logits %.17g\n", T, loss, want);
+            assert(0);
+        }
+    }
+    // the gradient against central differences, exact mode
+    plat_setenv("RUNNER_TEST_NC_BW_EXACT", "1");
+    // A longer window must discard all earlier choices before the first
+    // layer starts caching new ones. Compare to an explicit fresh window.
+    assert(model_nemochonk_train_logits(&m, toks, Ts[0], a));
+    assert(model_nemochonk_train_logits(&m, toks, TMAX, a));
+    model_nemochonk_bw_unfreeze(&m);
+    assert(model_nemochonk_train_logits(&m, toks, TMAX, b));
+    assert(memcmp(a, b, sizeof(float) * TMAX * V) == 0);
+    typedef struct { int l, slot; const char *name; } nc_fd_site;
+    static const nc_fd_site fd_sites[] = {
+        { 0, LW_Q, "GDP attn_q" }, { 0, LW_K, "GDP attn_k" }, { 0, LW_V, "GDP attn_v" }, { 1, LW_ZGATE, "GDP attn_gate" },
+        { 0, LW_ALPHA, "GDP ssm_alpha" }, { 3, LW_BETA, "GDP ssm_beta" }, { 1, LW_O, "GDP attn_output" },
+        { 2, LW_Q, "MQA attn_q" }, { 2, LW_K, "MQA attn_k" }, { 2, LW_V, "MQA attn_v" }, { 2, LW_O, "MQA attn_output" },
+        { 0, LW_UP, "dense ffn_up" }, { 0, LW_DOWN, "dense ffn_down" },
+        { 2, LW_UP, "shared ffn_up_shexp" }, { 3, LW_DOWN, "shared ffn_down_shexp" },
+    };
+    double worst = 0.0;
+    for (int ti = 0; ti < 2; ti++) {
+        const int T = Ts[ti];
+        model_nemochonk_bw_unfreeze(&m);
+        double l0 = 0.0;
+        model_lora_grad_zero(&m);
+        assert(model_lora_backward(&m, toks, T, &l0));   // freezes the selections and expert choices
+        for (size_t k = 0; k < sizeof fd_sites / sizeof *fd_sites; k++)
+            for (int which = 0; which < 2; which++) {
+                int cnt = 0, gcnt = 0;
+                float *pp = model_lora_param(&m, fd_sites[k].l, fd_sites[k].slot, which, &cnt);
+                // the gradient fresh (the differences' own calls below add into every site's buffers)
+                model_lora_grad_zero(&m);
+                assert(model_lora_backward(&m, toks, T, &l0));
+                const float *g = model_lora_gradbuf(&m, fd_sites[k].l, fd_sites[k].slot, which, &gcnt);
+                assert(pp && g && cnt == gcnt);
+                double gscale = 0.0;
+                for (int i = 0; i < cnt; i++) if (fabs(g[i]) > gscale) gscale = fabs(g[i]);
+                float *gsave = malloc(sizeof(float) * (size_t)cnt);
+                assert(gsave);
+                memcpy(gsave, g, sizeof(float) * (size_t)cnt);
+                for (int pick = 0; pick < 3; pick++) {
+                    int i = 0;   // the largest gradient entry, then two spread ones
+                    if (pick == 0) { for (int j = 1; j < cnt; j++) if (fabs(gsave[j]) > fabs(gsave[i])) i = j; }
+                    else i = (int)((uint64_t)(pick * 7919 + k * 131 + which * 17) % (uint64_t)cnt);
+                    const float keep = pp[i], h = 1e-2f;
+                    double lp = 0.0, lm = 0.0;
+                    pp[i] = keep + h;
+                    assert(model_lora_backward(&m, toks, T, &lp));
+                    pp[i] = keep - h;
+                    assert(model_lora_backward(&m, toks, T, &lm));
+                    pp[i] = keep;
+                    const double fd = (lp - lm) / (2.0 * (double)h), an = gsave[i];
+                    const double err = fabs(fd - an) / (gscale > 1e-6 ? gscale : 1e-6);
+                    if (err > worst) worst = err;
+                    if (err > 2e-2) {
+                        fprintf(stderr, "FAIL: T=%d %s %s[%d]: analytic %.6g, central difference %.6g (scale %.3g)\n", T,
+                                fd_sites[k].name, which ? "B" : "A", i, an, fd, gscale);
+                        assert(0);
+                    }
+                }
+                free(gsave);
+            }
+    }
+    plat_setenv("RUNNER_TEST_NC_BW_EXACT", "0");
+    model_nemochonk_bw_unfreeze(&m);
+    free(a); free(b);
+    model_free(&m);
+    printf("ok: nemochonk LoRA training (CPU): the training forward == the inference forward and the loss == its "
+           "cross-entropy at T=14 and T=80 (sparse past top-64); dA/dB == central differences at 15 sites (GDP x7, MQA "
+           "x4, dense up/down, shared up/down), worst %.2e of the gradient's scale\n", worst);
+}
+
+static void test_end_to_end_hot_warm_invariance(void) {
+#ifdef RUNNER_GPU_METAL
+    test_metal_buffer_lifetime();
+#endif
+    char dir_tmpl[] = "/tmp/test-nemochonk-m3-XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir);
+    char out_path[512];
+    snprintf(out_path, sizeof out_path, "%s/m3-synth.gguf", dir);
+    nc_m3_synth(dir, out_path);
+    const int V = M3_VOCAB;
+    test_lora_training(out_path);
 
     const int n_toks = 12;
     const int32_t toks[12] = { 1, 41, 52, 63, 74, 85, 96, 107, 118, 45, 58, 79 };
@@ -565,6 +1002,14 @@ static void test_end_to_end_hot_warm_invariance(void) {
     assert(lg_base && lg_arm);
 
     // Reference arm: default hot=6, W=1 solo decode steps
+    test_fit_charges_match_load(out_path);
+#ifdef RUNNER_GPU_METAL
+    if (bufs_before == 0) {
+        assert(!plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", "device"));
+        test_fit_charges_match_load(out_path);
+        assert(!plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", "0"));
+    }
+#endif
     run_model_arm(out_path, 6, false, true, toks, n_toks, lg_base, V);
     for (size_t i = 0; i < total_f; i++) assert(isfinite(lg_base[i]));
 
@@ -592,6 +1037,47 @@ static void test_end_to_end_hot_warm_invariance(void) {
     run_model_arm(out_path, 0, true, false, toks, n_toks, lg_arm, V);
     assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
 
+#ifdef RUNNER_GPU_METAL
+    // The Metal device path: the trunk on the device and the
+    // routed experts on the CPU (--hot-experts 0), solo decode and batched prefill; then 3, 6 and 16 of the 16 experts
+    // hot on the device (MXFP4), the rest on the CPU.
+    // Each must have run on the device and give the CPU's logits, 0 ULP.
+    if (bufs_before == 0) {
+        static const int dev_hot[] = { 0, 0, 3, 6, 16 };   // the trunk alone, then experts on the device too
+        for (int a = 0; a < 5; a++) {
+            const int solo = a == 1 || a == 3;
+            const bool dev = run_model_arm(out_path, dev_hot[a], false, solo != 0, toks, n_toks, lg_arm, V);
+            assert(dev);
+            if (memcmp(lg_base, lg_arm, sizeof(float) * total_f) != 0) {
+                size_t nd = 0;
+                for (size_t i = 0; i < total_f; i++)
+                    if (memcmp(&lg_base[i], &lg_arm[i], 4) != 0 && nd++ < 5)
+                        fprintf(stderr, "FAIL: metal %s idx %zu (token %zu): cpu=%a metal=%a\n",
+                                solo ? "solo" : "batched", i, i / (size_t)V, lg_base[i], lg_arm[i]);
+                fprintf(stderr, "FAIL: metal hot=%d %s: %zu of %zu logits differ from the CPU\n", dev_hot[a],
+                        solo ? "solo" : "batched", nd, total_f);
+                assert(0);
+            }
+        }
+        printf("ok: Metal device trunk (experts on the CPU) == CPU 0-ULP, solo and batched; hot experts on the "
+               "device (MXFP4) at 3, 6 and 16 of 16 == CPU 0-ULP\n");
+
+        // Device creation and an allocation after the first weight upload.
+        const char *faults[] = { "device", "state" };
+        for (size_t i = 0; i < sizeof faults / sizeof faults[0]; i++) {
+            assert(!plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", faults[i]));
+            assert(!run_model_arm(out_path, M3_EXPERTS, false, false, toks, n_toks, lg_arm, V));
+            assert(!plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", "0"));
+            assert(gpu_live_buffers() == bufs_before);
+            assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
+        }
+    }
+#endif
+
+    // An all-hot request with --gpu off must still count every MoE layer on the host.
+    run_model_arm(out_path, M3_EXPERTS, true, true, toks, n_toks, lg_arm, V);
+    assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
+
     long bufs_after = gpu_live_buffers();
     assert(bufs_before == bufs_after);
 
@@ -606,15 +1092,137 @@ static void test_end_to_end_hot_warm_invariance(void) {
     snprintf(rm_path, sizeof rm_path, "%s.derive.json", out_path); unlink(rm_path);
     snprintf(rm_path, sizeof rm_path, "%s.README.md", out_path); unlink(rm_path);
     unlink(out_path);
-    unlink(st_path);
-    unlink(params_path);
-    rmdir(dir);
+    nc_m3_synth_clean(dir);
 }
 
-int main(void) {
+// Optional published-file check. Each digest covers the sequence of binary SHA-256 digests of
+// the raw float32 rows, which lets the test release each batch without a 2.4 GB output file.
+// The CPU baseline and the separate formatter check are in the NemoChonk compatibility report.
+static int check_95b_logits(const char *backend, const char *path) {
+    enum { DENSE = 2048, SPARSE = 256, N = DENSE + SPARSE, BATCH = 64, VOCAB = 262144 };
+    const bool cpu = !strcmp(backend, "cpu");
+    if (!cpu && strcmp(backend, "metal")) return 1;
+    char digest[65];
+    if (!envelope_file_sha256(path, digest) ||
+        strcmp(digest, "665402a6e147818dce7bf86423c3665c0b0d7bc9fbec5b9444882eabe08d953b")) {
+        fprintf(stderr, "expected the published NemoChonk 95B Q8_0 MXFP4 file\n");
+        return 1;
+    }
+
+    model_params mp = { .n_ctx = N, .n_batch = BATCH, .n_threads = 6, .no_mtp = true,
+                        .gpu_mode = cpu ? GPU_OFF : GPU_AUTO, .hot_experts_given = true, .hot_experts = 512 };
+    model_t m = {0};
+    assert(model_load(&m, path, &mp));
+    assert(!strcmp(model_backend_name(&m), backend) && model_layer_count(&m) == 40 && m.n_vocab == VOCAB);
+    assert(model_gpu_layer_count(&m) == (cpu ? 0 : 40));
+    assert(model_nemochonk_moe_host_layers(&m) == (cpu ? 28 : 0));
+    assert(model_nemochonk_moe_hot_total(&m) == (cpu ? 0 : 28 * 512));
+
+    FILE *f = fopen("tests/fixtures/gold-corpus-2k.txt", "rb");
+    assert(f);
+    char text[65536];
+    size_t bytes = fread(text, 1, sizeof text, f);
+    assert(bytes && feof(f) && !ferror(f));
+    fclose(f);
+    tokenizer tok;
+    assert(tokenizer_init(&tok, &m.gf));
+    int32_t ids[N];
+    assert(tok_encode_n(&tok, text, bytes, ids, N, true, false) == N);
+    tokenizer_free(&tok);
+    envelope_data_sha256(ids, sizeof ids, digest);
+    assert(!strcmp(digest, "02720d44fcf432bfca5c53e15c44b9398cc3a402ba9acb854dc74e9b97ff6bd2"));
+
+    uint8_t rows[N][32];
+    for (int pos = 0; pos < N; pos += BATCH) {
+        assert(model_forward_batch_keep(&m, ids + pos, BATCH, pos));
+        assert(model_nemochonk_last_ok(&m));
+        for (int j = 0; j < BATCH; j++) {
+            const float *logits = model_spec_row_logits(&m, j);
+            assert(logits);
+            envelope_data_sha256_raw(logits, VOCAB * sizeof(float), rows[pos + j]);
+        }
+        if (pos + BATCH == DENSE || pos + BATCH == N) {
+            const bool sparse = pos + BATCH == N;
+            int n = sparse ? SPARSE : DENSE;
+            envelope_data_sha256(rows + (sparse ? DENSE : 0), (size_t)n * sizeof rows[0], digest);
+            printf("%s %s: %d rows x %d logits, digest %s\n", backend, sparse ? "sparse" : "dense", n, VOCAB, digest);
+            assert(!strcmp(digest, sparse ? "bf2a2de29b9542980230d0d30c51eaa11eb75853140e7809f5ad1b5315cf8f92"
+                                          : "71df5799711b74325ce3ac3e10f9c4b3fbb156e9053401365449dfc8a2ddb799"));
+        }
+    }
+    model_free(&m);
+    if (!cpu) assert(gpu_live_buffers() == 0);
+    return 0;
+}
+
+// Expose both factors of each adapter gradient for the independent PyTorch
+// comparison. The longer window crosses the fixture's 64-key boundary.
+static int dump_adapter_grads(const char *base, const char *adapter, const char *window, const char *dest) {
+    bool masked = !strcmp(window, "80-masked");
+    int n = !strcmp(window, "14") ? 14 : (masked || !strcmp(window, "80")) ? 80 : 0;
+    if (!n) return 1;
+    model_params mp = { .gpu_mode = GPU_OFF, .n_threads = 2, .n_ctx = 128, .n_batch = 32, .lora_requests = true };
+    model_t m = {0};
+    if (!model_load(&m, base, &mp)) return 1;
+    bool ok = m.n_vocab == 128 && model_lora_load(&m, adapter, 1.0f);
+    if (ok && getenv("RUNNER_TEST_TRAIN_DEV")) {
+        ok = gpu_train_init(&m);
+        m.train_dev = ok;
+    }
+    int32_t tokens[80];
+    for (int i = 0; i < n; i++) tokens[i] = 3 + (i * 7) % 124;
+    double loss = 0;
+    if (ok) {
+        model_lora_grad_zero(&m);
+        // A masked prompt still contributes to later predictions through
+        // recurrent state and cached keys. Only sparse rows incur loss here.
+        float weights[80] = {0};
+        for (int i = 64; i < n - 1; i++) weights[i] = i % 2 ? 0.25f : 1.5f;
+        ok = model_lora_backward_w(&m, tokens, n, masked ? weights : NULL, &loss);
+    }
+    // A device request must have exercised both directions. Otherwise
+    // this comparison could silently check the CPU gradients twice.
+    if (ok && m.train_dev) {
+        double fw, bw, kfw, kbw;
+        long nfw, nbw;
+        gpu_train_prof(&m, &fw, &nfw, &bw, &nbw, &kfw, &kbw);
+        fprintf(stderr, "gradient dump: %ld forward and %ld transposed device products\n", nfw, nbw);
+        ok = nfw > 0 && nbw > 0;
+    }
+    FILE *f = ok ? fopen(dest, "wb") : NULL;
+    ok = f && fwrite(&loss, sizeof loss, 1, f) == 1;
+    for (int l = 0; ok && l < model_layer_count(&m); l++)
+        for (int s = 0; ok && s < LW_SLOTS; s++)
+            for (int side = 0; ok && side < 2; side++) {
+                int count = 0;
+                float *grad = model_lora_gradbuf(&m, l, s, side, &count);
+                if (!grad) continue;
+                int32_t header[4] = { l, s, side, count };
+                ok = count > 0 && fwrite(header, sizeof header, 1, f) == 1 &&
+                     fwrite(grad, sizeof *grad, (size_t)count, f) == (size_t)count;
+            }
+    if (f && fclose(f)) ok = false;
+    model_free(&m);
+    return ok ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
     test_stdout_by_line();
     f16_init();
+    if (argc == 6 && !strcmp(argv[1], "--dump-lora-grad"))
+        return dump_adapter_grads(argv[2], argv[3], argv[4], argv[5]);
+    if (argc == 4 && !strcmp(argv[1], "--check-95b-logits")) return check_95b_logits(argv[2], argv[3]);
+    if (argc == 3 && !strcmp(argv[1], "--write-fixture")) {
+        char dir_tmpl[] = "test-nemochonk-fixture-XXXXXX";
+        char *dir = mkdtemp(dir_tmpl);
+        assert(dir);
+        nc_m3_synth(dir, argv[2]);
+        nc_m3_synth_clean(dir);
+        printf("wrote %s\n", argv[2]);
+        return 0;
+    }
 
+    if (argc != 1) return 1;
     test_mxfp4_canonical_zero_ulp();
     test_gdp_recurrence_and_wy();
     test_end_to_end_hot_warm_invariance();

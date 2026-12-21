@@ -36,8 +36,8 @@
 //      and the two values within the bound. Any other difference fails.
 //      More than 1 in 4,096 element straddles fails.
 //
-// f16 has no codes to straddle; its arm only measures the pre-quantisation
-// difference the bound is taken from.
+// For those quantized formats the f16 arm supplies the bound. A separate
+// opt-in check of f16 rounding itself appears at the end of this file.
 #ifndef RUNNER_KV_STRADDLE_H
 #define RUNNER_KV_STRADDLE_H
 
@@ -263,6 +263,7 @@ typedef struct {
     size_t       tap_bytes;        // page-rounded (Metal wraps it without a copy)
     int          n_layer, n_pos, kind_k, kind_v;
     int         *kv_dim;           // per layer
+    uint8_t     *owns;             // per layer: stores rows of its own (not a shared-KV reader)
     size_t       krb, vrb;         // the largest K and V row bytes
     uint8_t     *codes;            // [n_layer][n_pos][krb + vrb]
     bool         taken;
@@ -294,6 +295,7 @@ static inline void kvs_capture_free(kvs_capture *c) {
     free(c->tap.buf);
 #endif
     free(c->kv_dim);
+    free(c->owns);
     free(c->codes);
     memset(c, 0, sizeof *c);
 }
@@ -306,14 +308,17 @@ static inline bool kvs_capture_take(kvs_capture *c, model_t *m) {
     c->kind_k = model_kv_kind_k(m);
     c->kind_v = model_kv_kind_v(m);
     c->kv_dim = calloc((size_t)m->n_layer, sizeof(int));
+    c->owns = calloc((size_t)m->n_layer, 1);
+    if (!c->kv_dim || !c->owns) return false;
     for (int l = 0; l < m->n_layer; l++) {
         c->kv_dim[l] = model_kv_dim(m, l);
+        c->owns[l] = model_kv_owner(m, l) == l;
         if (model_k_row_bytes(m, l) > c->krb) c->krb = model_k_row_bytes(m, l);
         if (model_v_row_bytes(m, l) > c->vrb) c->vrb = model_v_row_bytes(m, l);
     }
     size_t rb = c->krb + c->vrb;
     c->codes = calloc((size_t)c->n_layer * (size_t)c->n_pos, rb);
-    if (!c->kv_dim || !c->codes) return false;
+    if (!c->codes) return false;
     const uint8_t *kc = (const uint8_t *)m->kcache, *vc = (const uint8_t *)m->vcache;
     for (int l = 0; l < m->n_layer; l++)
         for (int p = 0; p < c->n_pos; p++) {
@@ -520,6 +525,188 @@ static inline void kvs_replay_hook(void *ctx, int l, int pos, int v, uint8_t *ro
                    scale_differs ? "scale" : "element codes", straddle ? " straddle, adopted" : " NOT a straddle, kept");
         if (straddle) memcpy(bc, bd, bb);
     }
+}
+
+
+// ---- f16 rows (opt-in, GPU_ID_F16_REPLAY=1): the same question for the default cache ----
+// Two backends whose floats differ by a few ulps put a value that sits on an f16 rounding boundary on either
+// side of it, exactly as for a q8 code; on a backend with no f32 cache (Metal: gpu_kv_f32_ok false) the
+// GPU_ID_KV=f32 arm cannot take the rounding away, and a fixture whose later layers attend over every row (a
+// global layer) carries those straddles into the logits (gemma-4's heterogeneous MoE: 2.57e-5 of range, 25
+// straddles in 9,120 stored values; 8.0e-8 once replayed). The rules, set before any count:
+//
+//   F1. Every stored f16 code on each side is f32_to_f16 of that side's own tapped float, and finite.
+//   F2. Every element of every row (not only the differing ones) has its two pre-store floats within
+//       KVS_F16_BOUND ulps of the row's amax (the CPU's), the kvs_au measure of rule 2. Measured on the gemma-4
+//       fixtures: at most 35.5 (E-series Q4_0); 64 leaves 1.8x.
+//   F3. A differing code is adopted only if the two codes are ADJACENT (one f16 step, the same sign, or one of
+//       them a zero), both finite, EACH side's code is its own float's (F1) and the floats are within F2's
+//       bound. A non-adjacent difference (a value near zero, where f16 steps are finer than the floats'
+//       difference) is never adopted: it is kept, counted, and must still meet F2.
+//   F4. Counts: the adopted codes are at most the Poisson limit (P(X > k) <= 1e-5) of L, the sum over EVERY
+//       element of min(1, |dx| / the f16 spacing at the CPU's value), the chance a rounding boundary lies
+//       between the two floats; and at most 1 in KVS_F16_ADOPT_PER elements whatever L says. The kept
+//       non-adjacent differences are at most 1 in KVS_F16_KEPT_PER elements.
+//   F5. Coverage: the replay judges exactly the rows the cache stores, every position of every layer that owns
+//       its rows (a shared-KV reader stores none) twice (K and V), and as many values; both captures agree on
+//       which layers own rows and how wide they are; a row the device's capture does not hold fails. A partial
+//       tap cannot pass.
+// Any failure fails the arm. The logits limit is then taken against the replay, under the harness's usual
+// limit; the direct CPU-device figure is printed beside it.
+#define KVS_F16_BOUND     64.0
+#define KVS_F16_ADOPT_PER 256
+#define KVS_F16_KEPT_PER  1024
+
+typedef struct {
+    long   rows, elems, diff, adopted, kept, nonfinite, rule1_cpu, rule1_dev, over_bound;
+    long   want_rows, want_elems, unheld;   // F5: the rows the cache stores, and stores the capture lacks
+    double max_au, L;
+    int    bad_l, bad_p;
+    char   bad_what[200];
+} kvs_f16_stats;
+
+static inline void kvs_f16_init(kvs_f16_stats *s) {
+    memset(s, 0, sizeof *s);
+    s->bad_l = s->bad_p = -1;
+}
+
+// an f16 code's exponent field all ones is an infinity or a NaN (bit test: no fast-math dependence)
+static inline bool kvs_f16_finite(uint16_t h) { return (h & 0x7c00) != 0x7c00; }
+
+// F5's expected coverage from a capture: every position of every owning layer, K and V. False if the two
+// captures disagree on the geometry.
+static inline bool kvs_f16_coverage(const kvs_capture *a, const kvs_capture *b, long *rows, long *elems) {
+    *rows = *elems = 0;
+    if (!a->taken || !b->taken || a->n_layer != b->n_layer || a->n_pos != b->n_pos) return false;
+    for (int l = 0; l < a->n_layer; l++) {
+        if (a->owns[l] != b->owns[l] || a->kv_dim[l] != b->kv_dim[l]) return false;
+        if (!a->owns[l]) continue;
+        *rows += 2L * a->n_pos;
+        *elems += 2L * a->n_pos * a->kv_dim[l];
+    }
+    return true;
+}
+
+// one f16 step apart: the same sign and magnitudes one apart, or one of them a zero and the other at most the
+// smallest subnormal (the two zeros included)
+static inline bool kvs_f16_adjacent(uint16_t a, uint16_t b) {
+    int ma = a & 0x7fff, mb = b & 0x7fff;
+    if (ma == 0 || mb == 0) return ma <= 1 && mb <= 1;
+    return (a & 0x8000) == (b & 0x8000) && (ma - mb == 1 || mb - ma == 1);
+}
+
+static inline void kvs_f16_bad(kvs_f16_stats *s, int l, int p, const char *what) {
+    if (s->bad_l >= 0) return;
+    s->bad_l = l;
+    s->bad_p = p;
+    snprintf(s->bad_what, sizeof s->bad_what, "%s", what);
+}
+
+// one row of each side: judges F1-F3 and counts; adopt (the replay) rewrites the CPU's codes in cc where F3
+// holds. Returns nothing; the stats carry every failure.
+static inline void kvs_f16_row(kvs_f16_stats *s, uint16_t *cc, const float *xc, const uint16_t *cd,
+                               const float *xd, int kv_dim, bool adopt, int l, int p, int v) {
+    char why[200];
+    s->rows++;
+    float amax = 0;
+    for (int j = 0; j < kv_dim; j++) amax = fmaxf(amax, fabsf(xc[j]));
+    for (int j = 0; j < kv_dim; j++) {
+        s->elems++;
+        double au = kvs_au(xc[j], xd[j], amax);
+        if (au > s->max_au) s->max_au = au;
+        double ch = fabs((double)xc[j] - (double)xd[j]) / kvs_f16_spacing(xc[j]);
+        s->L += ch < 1 ? ch : 1;
+        bool fin = kvs_f16_finite(cc[j]) && kvs_f16_finite(cd[j]) && fp_finite_f32(xc[j]) && fp_finite_f32(xd[j]);
+        bool own_c = cc[j] == f32_to_f16(xc[j]), own_d = cd[j] == f32_to_f16(xd[j]);
+        if (!fin) {
+            s->nonfinite++;
+            snprintf(why, sizeof why, "%c[%d]: a nonfinite value or code (cpu 0x%04x, device 0x%04x)", v ? 'V' : 'K',
+                     j, cc[j], cd[j]);
+            kvs_f16_bad(s, l, p, why);
+        }
+        if (!own_c) { s->rule1_cpu++; kvs_f16_bad(s, l, p, "the CPU's code is not its own float's f16 (F1)"); }
+        if (!own_d) {
+            s->rule1_dev++;
+            snprintf(why, sizeof why, "%c[%d]: the device's code 0x%04x is not its own float's f16 0x%04x (F1)",
+                     v ? 'V' : 'K', j, cd[j], f32_to_f16(xd[j]));
+            kvs_f16_bad(s, l, p, why);
+        }
+        if (au > KVS_F16_BOUND) {
+            s->over_bound++;
+            snprintf(why, sizeof why, "%c[%d]: pre-store floats %.9g and %.9g are %.3g ulps of the row amax apart (F2)",
+                     v ? 'V' : 'K', j, xc[j], xd[j], au);
+            kvs_f16_bad(s, l, p, why);
+        }
+        if (cc[j] == cd[j]) continue;
+        s->diff++;
+        if (fin && own_c && own_d && au <= KVS_F16_BOUND && kvs_f16_adjacent(cc[j], cd[j])) {
+            s->adopted++;
+            if (adopt) cc[j] = cd[j];
+        } else s->kept++;
+    }
+}
+
+// gated: the replay (every rule); the direct comparison prints its counts and bound, which the rows after a
+// straddle carry (the CPU's later rows are computed from its own rounding), and gates only F1, F5 and finiteness
+static inline bool kvs_f16_report(const kvs_f16_stats *s, const char *arm, bool gated) {
+    long k = kvs_poisson_limit(s->L);
+    bool cover = s->rows > 0 && s->rows == s->want_rows && s->elems == s->want_elems && !s->unheld;
+    bool ok = cover && !s->nonfinite && !s->rule1_cpu && !s->rule1_dev && !s->over_bound &&
+              s->adopted <= k && s->adopted * KVS_F16_ADOPT_PER <= s->elems &&
+              s->kept * KVS_F16_KEPT_PER <= s->elems;
+    printf("  f16 %-7s: %ld rows, %ld values, %ld differ: %ld adjacent (limit %ld from expected %.3g, and 1 in %d), "
+           "%ld kept (limit 1 in %d); largest pre-store difference %.3g ulps of the row amax (bound %.0f); "
+           "nonfinite %ld, codes not their floats' cpu %ld device %ld%s\n",
+           arm, s->rows, s->elems, s->diff, s->adopted, k, s->L, KVS_F16_ADOPT_PER, s->kept, KVS_F16_KEPT_PER,
+           s->max_au, KVS_F16_BOUND, s->nonfinite, s->rule1_cpu, s->rule1_dev,
+           !gated ? " (counts and bound printed, not gated)" : ok ? "" : "  <-- FAIL");
+    if (!gated) return ok;
+    if (!cover)
+        printf("    coverage (F5): judged %ld rows and %ld values, the cache stores %ld and %ld; %ld stored rows "
+               "the device's capture does not hold\n", s->rows, s->elems, s->want_rows, s->want_elems, s->unheld);
+    if (!ok && s->bad_l >= 0) printf("    first failure: layer %d pos %d: %s\n", s->bad_l, s->bad_p, s->bad_what);
+    if (!ok && s->adopted > k) printf("    adjacent differences above the Poisson limit (F4)\n");
+    if (!ok && s->adopted * KVS_F16_ADOPT_PER > s->elems) printf("    adjacent differences above 1 in %d (F4)\n",
+                                                                 KVS_F16_ADOPT_PER);
+    if (!ok && s->kept * KVS_F16_KEPT_PER > s->elems) printf("    kept differences above 1 in %d (F4)\n",
+                                                             KVS_F16_KEPT_PER);
+    return ok;
+}
+
+// the direct comparison of two f16 captures (nothing adopted)
+static inline void kvs_f16_compare(kvs_f16_stats *s, const kvs_capture *cpu, const kvs_capture *dev) {
+    for (int l = 0; l < cpu->n_layer && l < dev->n_layer; l++) {
+        int kd = cpu->kv_dim[l];
+        // a shared-KV reader stores no rows of its own: its owner's rows are judged at the owner
+        if (!cpu->owns[l] || !dev->owns[l]) continue;
+        for (int p = 0; p < cpu->n_pos && p < dev->n_pos; p++)
+            for (int v = 0; v < 2; v++) {
+                const float *xc = kvs_cap_x(cpu, l, p, v), *xd = kvs_cap_x(dev, l, p, v);
+                kvs_f16_row(s, (uint16_t *)kvs_cap_codes(cpu, l, p, v), xc,
+                            (const uint16_t *)kvs_cap_codes(dev, l, p, v), xd, kd, false, l, p, v);
+            }
+    }
+}
+
+typedef struct {
+    const kvs_capture *dev;
+    kvs_f16_stats      st;
+    int                drop_pos;   // a negative control only (GPU_ID_F16_REPLAY_PERTURB=partial): rows at this
+                                   // position go unjudged, as a tap that missed them would; -1 otherwise
+} kvs_f16_replay;
+
+// the live replay's store hook: the CPU's row against the device's capture, adopting F3's codes
+static inline void kvs_f16_replay_hook(void *ctx, int l, int pos, int v, uint8_t *row, const float *x, int kv_dim) {
+    kvs_f16_replay *r = ctx;
+    if (pos == r->drop_pos) return;
+    if (l < 0 || l >= r->dev->n_layer || pos < 0 || pos >= r->dev->n_pos || !r->dev->owns[l] ||
+        kv_dim != r->dev->kv_dim[l]) {
+        r->st.unheld++;
+        kvs_f16_bad(&r->st, l, pos, "a stored row the device's capture does not hold (F5)");
+        return;
+    }
+    kvs_f16_row(&r->st, (uint16_t *)row, x, (const uint16_t *)kvs_cap_codes(r->dev, l, pos, v),
+                kvs_cap_x(r->dev, l, pos, v), kv_dim, true, l, pos, v);
 }
 
 #endif

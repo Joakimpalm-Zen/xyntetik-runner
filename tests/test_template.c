@@ -3994,6 +3994,312 @@ static void test_the_generation_prompt_is_a_suffix_or_the_family_is_listed(void)
     }
 }
 
+// ---- Muse-Glimmer-1.5 (TMPL_MUSE15). The expected texts are the publisher's chat_template.jinja
+// (meta-models/Muse-Glimmer-1.5-30B@4bc2b405) rendered by jinja with bos_token "" and a pinned or absent
+// current_date; scripts/template-conformance.py holds the whole matrix against it, these pin the parts a
+// renderer edit is likeliest to move.
+static size_t m15_render(const chat_msg *m, int n, bool gen, int thinking, const jv *tools, char *out, size_t cap) {
+    size_t r = render_messages_state_rf(TMPL_MUSE15, m, n, gen, thinking, tools, NULL, out, cap, NULL);
+    if (r != SIZE_MAX && r < cap) tok_strip_marks(out);
+    return r;
+}
+
+static const char M15_GUIDE[] =
+    "Use the appropriate recipient for each message:\n\n"
+    "- \"self\": private reasoning and tool planning.\n"
+    "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including "
+    "messages sent to the user before or between tool calls.\n"
+    "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that "
+    "waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+    "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>";
+
+static void test_muse15_detection(void) {
+    // the 1.5 rewrite is the template with a reasoning_effort map and a commentary recipient; the 30B's has neither
+    const char *v15 = "{%- set reasoning_effort_map = {'low': 8} -%}<|start|>assistant to=commentary<|message|>"
+                      "<atem:function_calls><|eot|>";
+    const char *v30 = "<|start|>assistant to=user<|message|><atem:function_calls><|eot|>";
+    const char *map_only = "{%- set reasoning_effort_map = {} -%}<atem:function_calls><|eot|>";
+    assert(template_detect(v15, NULL) == TMPL_MUSE15);
+    assert(template_detect(v30, NULL) == TMPL_MUSE);
+    assert(template_detect(map_only, NULL) == TMPL_MUSE);
+    assert(template_from_name("muse15") == TMPL_MUSE15 && !strcmp(template_name(TMPL_MUSE15), "muse15"));
+    assert(is_muse(TMPL_MUSE15) && is_muse(TMPL_MUSE) && !is_muse(TMPL_HARMONY));
+    assert(tmpl_renders_developer(TMPL_MUSE15) && !tmpl_renders_developer(TMPL_MUSE));
+}
+
+static int m15_effort(const char *body, const char **why) {
+    jv *req = json_parse(body, strlen(body));
+    assert(req);
+    *why = NULL;
+    int e = req_template_effort(TMPL_MUSE15, req, why);
+    jv_free(req);
+    return e;
+}
+
+static void test_muse15_reasoning_effort_admission(void) {
+    const char *why;
+    // the template's four, in every spelling a surface uses: the kwarg, the top-level field, Responses'
+    // reasoning.effort, Messages' output_config.effort
+    assert(m15_effort("{\"reasoning_effort\":\"low\"}", &why) == THINK_EFFORT_LOW);
+    assert(m15_effort("{\"reasoning_effort\":\"medium\"}", &why) == THINK_EFFORT_MEDIUM);
+    assert(m15_effort("{\"reasoning_effort\":\"high\"}", &why) == MUSE15_EFFORT_HIGH);
+    assert(m15_effort("{\"reasoning_effort\":\"xhigh\"}", &why) == THINK_EFFORT_XHIGH);
+    assert(m15_effort("{\"chat_template_kwargs\":{\"reasoning_effort\":\"medium\"}}", &why) == THINK_EFFORT_MEDIUM);
+    assert(m15_effort("{\"reasoning\":{\"effort\":\"high\"}}", &why) == MUSE15_EFFORT_HIGH);
+    assert(m15_effort("{\"output_config\":{\"effort\":\"medium\"}}", &why) == THINK_EFFORT_MEDIUM);
+    assert(m15_effort("{\"reasoning\":{\"effort\":\"low\"},\"reasoning_effort\":\"low\"}", &why) == THINK_EFFORT_LOW);
+    // two spellings that disagree are refused, not one of them picked
+    static const char *const conflicts[] = {
+        "{\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"reasoning_effort\":\"high\"}}",
+        "{\"reasoning\":{\"effort\":\"low\"},\"reasoning_effort\":\"high\"}",
+        "{\"output_config\":{\"effort\":\"low\"},\"reasoning_effort\":\"medium\"}",
+        "{\"reasoning\":{\"effort\":\"high\"},\"chat_template_kwargs\":{\"reasoning_effort\":\"\"}}" };
+    for (size_t i = 0; i < sizeof conflicts / sizeof *conflicts; i++) {
+        assert(m15_effort(conflicts[i], &why) < 0);
+        assert(why && strstr(why, "ask for different reasoning efforts"));
+    }
+    // the API fields name a level: no falsy default there, and nothing outside the template's four
+    static const char *const api_refused[] = {
+        "{\"reasoning\":{\"effort\":\"minimal\"}}", "{\"reasoning\":{\"effort\":\"\"}}",
+        "{\"output_config\":{\"effort\":\"max\"}}", "{\"output_config\":{\"effort\":7}}" };
+    for (size_t i = 0; i < sizeof api_refused / sizeof *api_refused; i++) {
+        assert(m15_effort(api_refused[i], &why) < 0);
+        assert(why && strstr(why, "Expected one of: low, medium, high, xhigh") &&
+               (strstr(why, "reasoning.effort") || strstr(why, "output_config.effort")));
+    }
+    // default('xhigh', true): absent and every falsy value
+    static const char *const falsy[] = { "{}", "{\"reasoning_effort\":null}", "{\"reasoning_effort\":\"\"}",
+                                         "{\"reasoning_effort\":false}", "{\"reasoning_effort\":0}",
+                                         "{\"reasoning_effort\":[]}" };
+    for (size_t i = 0; i < sizeof falsy / sizeof *falsy; i++)
+        assert(m15_effort(falsy[i], &why) == THINK_EFFORT_XHIGH);
+    // what the template raises on is refused with its own wording; 30B's reader took none of high and refused it
+    static const char *const refused[] = { "{\"reasoning_effort\":\"max\"}", "{\"reasoning_effort\":\"minimal\"}",
+                                           "{\"reasoning_effort\":\"High\"}", "{\"reasoning_effort\":1}" };
+    for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
+        assert(m15_effort(refused[i], &why) < 0);
+        assert(why && strstr(why, "Expected one of: low, medium, high, xhigh"));
+    }
+    jv *high = json_parse("{\"reasoning_effort\":\"high\"}", strlen("{\"reasoning_effort\":\"high\"}"));
+    assert(high && req_reasoning_effort(high) < 0);
+    jv_free(high);
+    // the kwargs the renderer prints are strings; the deferral mode is one of the template's two
+    assert(m15_effort("{\"chat_template_kwargs\":{\"current_date\":20260314}}", &why) < 0 &&
+           strstr(why, "current_date"));
+    assert(m15_effort("{\"chat_template_kwargs\":{\"cutoff_date\":true}}", &why) < 0 && strstr(why, "cutoff_date"));
+    assert(m15_effort("{\"chat_template_kwargs\":{\"deferred_render_mode\":\"all\"}}", &why) < 0 &&
+           strstr(why, "deferred_render_mode"));
+    assert(m15_effort("{\"chat_template_kwargs\":{\"current_date\":\"2026-03-14\",\"cutoff_date\":null,"
+                      "\"deferred_render_mode\":\"tool_name_only\"}}", &why) == THINK_EFFORT_XHIGH);
+}
+
+static void test_muse15_system_turn(void) {
+    static char out[16384];
+    const chat_msg one[] = { { .role = "user", .content = "HI" } };
+    // the default: cutoff 2026-02-28, no date line (the live date is the reference's alone), strength 512
+    m15_render(one, 1, true, THINK_DEFAULT, NULL, out, sizeof out);
+    char want[4096];
+    snprintf(want, sizeof want,
+             "<|start|>system<|message|>You are an open source large language model trained by Meta "
+             "Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 512.\n\n%s"
+             "<|start|>user<|message|>HI<|eot|><|start|>assistant", M15_GUIDE);
+    assert(!strcmp(out, want));
+    // the strength is the map's number, never the word (30B's renderer writes "high")
+    static const struct { int bits; const char *line; } eff[] = {
+        { THINK_EFFORT_LOW, "\n\nReasoning strength: 8.\n\n" },
+        { THINK_EFFORT_MEDIUM, "\n\nReasoning strength: 32.\n\n" },
+        { MUSE15_EFFORT_HIGH, "\n\nReasoning strength: 256.\n\n" },
+        { THINK_EFFORT_XHIGH, "\n\nReasoning strength: 512.\n\n" } };
+    for (size_t i = 0; i < sizeof eff / sizeof *eff; i++) {
+        m15_render(one, 1, true, THINK_DEFAULT | eff[i].bits, NULL, out, sizeof out);
+        assert(strstr(out, eff[i].line) && !strstr(out, "strength: high"));
+    }
+    // a caller's dates (chat_template_kwargs), as the reference renders them with current_date and cutoff_date
+    jv *kw = json_parse("{\"current_date\":\"2026-03-14\",\"cutoff_date\":\"2025-12-01\"}", strlen("{\"current_date\":\"2026-03-14\",\"cutoff_date\":\"2025-12-01\"}"));
+    assert(kw);
+    const chat_msg dated[] = { { .role = "user", .content = "HI", .kwargs = kw } };
+    m15_render(dated, 1, true, THINK_DEFAULT | MUSE15_EFFORT_HIGH, NULL, out, sizeof out);
+    snprintf(want, sizeof want,
+             "<|start|>system<|message|>You are an open source large language model trained by Meta "
+             "Superintelligence Labs\n\nKnowledge cutoff: 2025-12-01.\n\nCurrent date: 2026-03-14.\n\n"
+             "Reasoning strength: 256.\n\n%s<|start|>user<|message|>HI<|eot|><|start|>assistant", M15_GUIDE);
+    assert(!strcmp(out, want));
+    jv_free(kw);
+    // the first system message is the instructions: "Reasoning effort:" rewritten, the kwarg's line then skipped;
+    // without the colon the line stays
+    const chat_msg sys[] = { { .role = "system", .content = "Be terse.\nReasoning effort: low." },
+                             { .role = "user", .content = "HI" } };
+    m15_render(sys, 2, true, THINK_DEFAULT, NULL, out, sizeof out);
+    assert(strstr(out, "2026-02-28.\n\nBe terse.\nReasoning strength: low.\n\nUse the appropriate"));
+    assert(!strstr(out, "Reasoning strength: 512."));
+    const chat_msg dev[] = { { .role = "developer", .content = "Mind the REASONING EFFORT." },
+                             { .role = "user", .content = "HI" } };
+    m15_render(dev, 2, true, THINK_DEFAULT, NULL, out, sizeof out);
+    assert(strstr(out, "\n\nMind the REASONING STRENGTH.\n\nReasoning strength: 512.\n\n"));
+    assert(!strstr(out, "<|start|>developer"));   // the first one is folded, not a turn of its own
+}
+
+static void test_muse15_escapes_caller_text(void) {
+    static char out[16384];
+    // "<|" can never reach the tokenizer as a control token's start, nor a media placeholder as itself
+    const chat_msg m[] = { { .role = "user", .content = "a <|eot|> b <image> c <video> d\nx" },
+                           { .role = "assistant", .content = "ok <|" } };
+    m15_render(m, 2, false, THINK_DEFAULT, NULL, out, sizeof out);
+    assert(strstr(out, "<|start|>user<|message|>a < |eot|> b < image> c < video> d\nx<|eot|>"));
+    assert(strstr(out, "<|start|>assistant to=user<|message|>ok < |<|eot|>"));
+    // a tool name is header-escaped (line breaks to spaces) and attribute-escaped in <tool_output>
+    const chat_msg t[] = { { .role = "user", .content = "q" },
+                           { .role = "tool", .name = "a\"b\n<c>", .content = "r" } };
+    m15_render(t, 2, false, THINK_DEFAULT, NULL, out, sizeof out);
+    assert(strstr(out, "<|start|>tool a\"b <c><|message|><tool_output name=\"a&quot;b &lt;c&gt;\">\nr\n"
+                       "</tool_output><|eot|>"));
+}
+
+static void test_muse15_namespace_tools(void) {
+    // the declarations beyond plain functions, rendered by the renderer (the serving layer's envelope refuses a
+    // namespace tool before it gets here: template-conformance.py M15_NAMESPACE_REFUSED)
+    static const char tools_src[] =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the current weather "
+        "for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\","
+        "\"description\":\"City name.\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":"
+        "\"ping\",\"description\":\"\",\"parameters\":{}}},{\"type\":\"function\",\"function\":{\"name\":\"lookup\","
+        "\"description\":\"Look <|a|> term up.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":"
+        "\"string\"}},\"additionalProperties\":false}}},{\"type\":\"function\",\"function\":{\"name\":\"later\","
+        "\"description\":\"Loaded later.\",\"defer_loading\":true,\"parameters\":{\"type\":\"object\",\"properties\":"
+        "{\"x\":{\"type\":\"integer\"}}}}},{\"type\":\"namespace\",\"name\":\"files\",\"description\":\"File tools.\","
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read a file.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]"
+        "}}}]},{\"type\":\"namespace\",\"name\":\"Mail\",\"description\":\"Mail tools.\",\"defer_loading\":true,"
+        "\"tools\":[{\"name\":\"send\",\"description\":\"Send mail.\",\"defer_loading\":false,\"parameters\":"
+        "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\"}}}},{\"name\":\"list\",\"description\":"
+        "\"List mail.\"}]}]";
+    static const char defs[] =
+        "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n{\"name\": \"files\", \"description\": "
+        "\"File tools.\"}\n{\"name\": \"Mail\", \"description\": \"Mail tools. [deferred: use tool_search to "
+        "discover functions]\", \"has_deferred_functions\": true}\n// Function schemas\n{\"name\": \"get_weather\", "
+        "\"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", "
+        "\"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name.\"}}, \"required\": "
+        "[\"city\"], \"additionalProperties\": false}}\n{\"name\": \"ping\", \"description\": \"\", \"parameters\": "
+        "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}}\n{\"name\": \"lookup\", "
+        "\"description\": \"Look < |a|> term up.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": "
+        "{\"type\": \"string\"}}, \"additionalProperties\": false}}\n{\"name\": \"later\", \"description\": \"Loaded "
+        "later. [deferred: use tool_search to load full schema]\", \"defer_loading\": true}\n{\"name\": "
+        "\"files.read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": "
+        "{\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"], \"additionalProperties\": false}}\n"
+        "{\"name\": \"Mail.send\", \"description\": \"Send mail.\", \"parameters\": {\"type\": \"object\", "
+        "\"properties\": {\"to\": {\"type\": \"string\"}}, \"additionalProperties\": false}}\n\nHere are examples";
+    static const char name_only_tail[] =
+        "{\"name\": \"Mail\", \"description\": \"[deferred: use tool_search to load descriptions and schemas]\", "
+        "\"has_deferred_functions\": true}";
+    static const char name_only_list[] =
+        "\n{\"name\": \"Mail.list\", \"description\": \"[deferred: use tool_search to load full schema]\", "
+        "\"defer_loading\": true}\n\nHere are examples";
+    static const char recipients[] =
+        "# Valid recipients: \"self\", \"commentary\", \"Mail.*\", \"[func_name] (e.g., get_weather)\", "
+        "\"files.*\", \"user\".<|eot|>";
+    jv *tools = json_parse(tools_src, strlen(tools_src));
+    assert(tools);
+    static char out[32768];
+    const chat_msg one[] = { { .role = "user", .content = "HI" } };
+    m15_render(one, 1, true, THINK_DEFAULT, tools, out, sizeof out);
+    assert(strstr(out, defs) && strstr(out, recipients));
+    assert(strstr(out, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n"));
+    jv *kw = json_parse("{\"deferred_render_mode\":\"tool_name_only\"}", strlen("{\"deferred_render_mode\":\"tool_name_only\"}"));
+    assert(kw);
+    const chat_msg named[] = { { .role = "user", .content = "HI", .kwargs = kw } };
+    m15_render(named, 1, true, THINK_DEFAULT, tools, out, sizeof out);
+    assert(strstr(out, name_only_tail) && strstr(out, name_only_list) && !strstr(out, defs));
+    jv_free(kw);
+    jv_free(tools);
+}
+
+// The chat surface hands the renderer each message itself (chat_msg.source); the typed surfaces hand it flattened
+// turns, a call turn built by assistant_calls_render and its reasoning a separate analysis message. Both must reach
+// the same prompt for a conversation either can express.
+static void test_muse15_history_surfaces_agree(void) {
+    static const char conv[] =
+        "[{\"role\":\"system\",\"content\":\"Be brief.\"},"
+        "{\"role\":\"user\",\"content\":\"Weather in Oslo and Bergen?\"},"
+        "{\"role\":\"assistant\",\"content\":\"Checking <|both|>.\",\"reasoning_content\":\"two calls\","
+        "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+        "\"arguments\":\"{\\\"city\\\":\\\"Oslo\\\",\\\"days\\\":2,\\\"exact\\\":true,\\\"opts\\\":{\\\"u\\\":"
+        "\\\"C\\\"},\\\"tags\\\":[\\\"a\\\",null]}\"}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":"
+        "\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Bergen\\\",\\\"n\\\":null}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"-3\"},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"1\"},"
+        "{\"role\":\"assistant\",\"content\":\"Cold.\"}]";
+    jv *msgs = json_parse(conv, strlen(conv));
+    assert(msgs && msgs->type == J_ARR && msgs->n == 6);
+    static const char *const roles[] = { "system", "user", "assistant", "tool", "tool", "assistant" };
+    chat_msg src[6];
+    for (int i = 0; i < 6; i++)
+        src[i] = (chat_msg){ .role = roles[i], .content = "", .source = msgs->items[i] };
+    // flattened, as /v1/responses and /v1/messages build it
+    sbuf calls = {0};
+    const char *turn_name = NULL;
+    jv *a = msgs->items[2];
+    // unwrapped: the content keeps its ownership marks, as the server hands it to the renderer
+    (assistant_calls_render)(TMPL_MUSE15, jv_str(jv_get(a, "content"), ""), jv_get(a, "tool_calls"), &calls,
+                             &turn_name);
+    assert(turn_name && !strcmp(turn_name, "commentary") && !calls.failed);
+    chat_msg flat[] = {
+        { .role = "system", .content = "Be brief." },
+        { .role = "user", .content = "Weather in Oslo and Bergen?" },
+        { .role = "assistant", .content = "two calls", .channel = "analysis" },
+        { .role = "assistant", .content = calls.s, .name = turn_name },
+        { .role = "tool", .content = "-3", .name = "get_weather" },
+        { .role = "tool", .content = "1", .name = "get_weather" },
+        { .role = "assistant", .content = "Cold." } };
+    static char a1[16384], a2[16384];
+    size_t n1 = m15_render(src, 6, true, THINK_DEFAULT, NULL, a1, sizeof a1);
+    size_t n2 = m15_render(flat, 7, true, THINK_DEFAULT, NULL, a2, sizeof a2);
+    assert(n1 != SIZE_MAX && n2 != SIZE_MAX);
+    assert(!strcmp(a1, a2));
+    // the reference's call turns: reasoning to=self, the text to=commentary, each call its own message, the last
+    // ending <|eot|> because a tool message follows; values by type
+    assert(strstr(a1, "<|start|>assistant to=self<|message|>two calls<|eom|>"
+                      "<|start|>assistant to=commentary<|message|>Checking < |both|>.<|eom|>"
+                      "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n"
+                      "<atem:invoke name=\"get_weather\">\n"
+                      "<atem:parameter name=\"city\">Oslo</atem:parameter>\n"
+                      "<atem:parameter name=\"days\">2</atem:parameter>\n"
+                      "<atem:parameter name=\"exact\">true</atem:parameter>\n"
+                      "<atem:parameter name=\"opts\">{\"u\": \"C\"}</atem:parameter>\n"
+                      "<atem:parameter name=\"tags\">[\"a\", null]</atem:parameter>\n"
+                      "</atem:invoke>\n</atem:function_calls><|eom|>"
+                      "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n"
+                      "<atem:invoke name=\"get_weather\">\n"
+                      "<atem:parameter name=\"city\">Bergen</atem:parameter>\n"
+                      "<atem:parameter name=\"n\">null</atem:parameter>\n"
+                      "</atem:invoke>\n</atem:function_calls><|eot|>"
+                      "<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n-3\n</tool_output>"));
+    free(calls.s);
+    jv_free(msgs);
+}
+
+static void test_muse15_refuses_what_it_cannot_write(void) {
+    // a media part (a text-only file has no encoder), arguments that are not an object, and a reasoning value that
+    // is not a string: the render fails rather than write a placeholder or Python's repr
+    static const char *const bad[] = {
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}}]}]",
+        ("[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":"
+         "\"c\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"[1]\"}}]}]"),
+        "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"a\",\"reasoning\":[\"x\"]}]",
+        "[{\"role\":\"user\",\"content\":7}]",
+    };
+    static char out[8192];
+    for (size_t k = 0; k < sizeof bad / sizeof *bad; k++) {
+        jv *msgs = json_parse(bad[k], strlen(bad[k]));
+        assert(msgs && msgs->n <= 2);
+        chat_msg m[2];
+        for (int i = 0; i < msgs->n; i++)
+            m[i] = (chat_msg){ .role = jv_str(jv_get(msgs->items[i], "role"), ""), .content = "",
+                               .source = msgs->items[i] };
+        assert(m15_render(m, msgs->n, true, THINK_DEFAULT, NULL, out, sizeof out) == SIZE_MAX);
+        jv_free(msgs);
+    }
+}
+
 #include "test_stdout.h"
 int main(void) {
     test_stdout_by_line();
@@ -4075,6 +4381,13 @@ int main(void) {
     test_muse_replays_reasoning();
     test_muse_tool_result_id_resolves_prior_name();
     test_muse_bare_recipients();
+    test_muse15_detection();
+    test_muse15_reasoning_effort_admission();
+    test_muse15_system_turn();
+    test_muse15_escapes_caller_text();
+    test_muse15_namespace_tools();
+    test_muse15_history_surfaces_agree();
+    test_muse15_refuses_what_it_cannot_write();
     test_tool_result_id_survives_a_nameless_matching_call();
     test_ornith_first_call_is_framed_by_whether_the_turn_spoke();
     test_llama2_bos_per_turn_and_the_fallback_that_must_not_get_it();

@@ -372,6 +372,15 @@ enum { TMPL_CHATML, TMPL_LLAMA2, TMPL_LLAMA3, TMPL_ZEPHYR, TMPL_GEMMA,
        // [TOOL_RESULTS]...[/TOOL_RESULTS], defaulting reasoning_effort to "high".
        // Appended last.
        TMPL_MISTRAL_V15,
+       // Muse-Glimmer-1.5 (meta-models/Muse-Glimmer-1.5-30B@4bc2b405, chat_template.jinja): TMPL_MUSE's atem and
+       // <|start|>role<|message|> framing, rewritten. One system turn always opens the prompt: the identity line,
+       // the knowledge cutoff (2026-02-28), the current date when the caller names one, the first system or
+       // developer message as its instructions, the tool declarations, a json_schema line, "Reasoning strength: N."
+       // from reasoning_effort (low 8, medium 32, high 256, xhigh 512, the default) and the recipient guide with
+       // "commentary"; caller text is escaped ("<|" to "< |", the media placeholders split), tool results ride
+       // <tool_output name="...">, and an assistant turn's text before its calls goes to=commentary. Detected from
+       // the template's own text (render_muse15). Appended last.
+       TMPL_MUSE15,
        // Not a family: how many there are, so a test can walk every one (R2.4.8).
        TMPL_COUNT };
 
@@ -464,6 +473,12 @@ static inline bool is_gemma4(int tmpl) {
     return tmpl == TMPL_GEMMA4 || tmpl == TMPL_GEMMA4_MAINLINE || tmpl == TMPL_GEMMA4_BOLT;
 }
 
+// Muse-Glimmer's templates, 30B's and 1.5's: the same turn framing, atem calls and recipients, so the serving
+// paths (tool parsing, the recipient header, the reasoning split, stops) treat them alike; only the renderers differ.
+static inline bool is_muse(int tmpl) {
+    return tmpl == TMPL_MUSE || tmpl == TMPL_MUSE15;
+}
+
 // The ornith family: ornith itself and the Qwen 3.5 templates it was derived
 // from. They share the function-XML tool protocol, the <tool_response> user
 // turn, the system-turn merge and the think tags; the Qwen 3.5 pair differ
@@ -503,11 +518,11 @@ static inline bool tmpl_spark(int t) {
     return t == TMPL_SPARK || t == TMPL_SPARK25;
 }
 // The families whose own template writes a `developer` message as a turn of
-// its own (flint's <|developer|>). Every other family folds it into the
+// its own (flint's <|developer|>, Muse-Glimmer-1.5's <|start|>developer). Every other family folds it into the
 // system slot -- gemma-4 by name, the rest by having no such role -- which is
 // what the serving layers' developer-to-system mapping does for them.
 static inline bool tmpl_renders_developer(int t) {
-    return t == TMPL_FLINT;
+    return t == TMPL_FLINT || t == TMPL_MUSE15;
 }
 // The families whose calls are Spark's GLM-style <arg_key> blocks
 static inline bool tmpl_argkv(int t) {
@@ -525,10 +540,20 @@ static inline bool tmpl_lfm2(int t) {
 void py_strip(const char **s, size_t *n);
 char *py_strip_dup(const char *s);            // a trimmed heap copy, NULL on OOM
 size_t py_strip_inplace(char *s, size_t n);   // trims a heap buffer, new length
+// The templates that join a message's text parts with nothing between: LFM2's parse_content, Qwen 3.5's, 3.6's
+// and 3.8's render_content, Mellum's normalize_content. Every other family is handed them joined with '\n'
+// (MiniCPM-V 4.7's render_content joins with '\n' itself). One predicate for the render (message_text) and for
+// the last-query test (qwen_last_query), so the two read a message's parts alike.
+static inline bool template_joins_parts_bare(int t) {
+    return tmpl_lfm2(t) || t == TMPL_QWEN35 || t == TMPL_QWEN35_NOTHINK || t == TMPL_QWEN36 ||
+           t == TMPL_QWEN38 || t == TMPL_MELLUM;
+}
 // The templates whose references trim content and reasoning (the six |trim
 // sites of Qwen 3.5's, 3.6's, ornith's and MiniCPM-V 4.7's
-// chat_template.jinja): the ornith family, every member of which carries them
-static inline bool template_content_trims(int t) { return tmpl_ornith_like(t); }
+// chat_template.jinja): the ornith family, every member of which carries them,
+// and Qwen 3.8 (Qwen3.8-27B's and Qwen3.8-Flash-Next's: render_content(...)|trim
+// on every message, reasoning_content|trim)
+static inline bool template_content_trims(int t) { return tmpl_ornith_like(t) || t == TMPL_QWEN38; }
 static inline bool tmpl_qwen35(int t) {
     return t == TMPL_QWEN35 || t == TMPL_QWEN35_NOTHINK || t == TMPL_QWEN36 ||
            t == TMPL_MINICPMV || t == TMPL_MINICPMV_FIXED;
@@ -563,6 +588,10 @@ enum { THINK_EFFORT_XHIGH = 0, THINK_EFFORT_MEDIUM = 0x10,
 // the default and 0; the mode nibble is not read for this family.
 enum { QWEN4_EFFORT_HIGH = 0, QWEN4_EFFORT_OFF = 0x10, QWEN4_EFFORT_LOW = 0x20,
        QWEN4_EFFORT_XHIGH = 0x30 };
+// TMPL_MUSE15's reasoning_effort in the same bits: xhigh (the default, "Reasoning strength: 512.") is 0, medium
+// and low keep THINK_EFFORT_MEDIUM and THINK_EFFORT_LOW (32, 8), and high, which the shared bits have no name
+// for, is the fourth value (256).
+enum { MUSE15_EFFORT_HIGH = 0x30 };
 // TMPL_MISTRAL_V15 effective reasoning_effort in the THINK_EFFORT_MASK bits:
 // 0 uses the server/CLI default ("high" unless --reasoning-effort set low/max),
 // while explicit per-request "high"/"low"/"max" take 0x10/0x20/0x30.
@@ -596,6 +625,9 @@ typedef struct {
     bool no_thought;
     // Structured history for templates with one segment per content part.
     const struct jv *source, *effort;
+    // The request's chat_template_kwargs, for a renderer that reads a template variable no other field carries
+    // (TMPL_MUSE15: current_date, cutoff_date). NULL: none given.
+    const struct jv *kwargs;
 } chat_msg;
 int         template_detect(const char *meta_tmpl, tokenizer *tok);
 int         template_from_name(const char *name); // -1 if unknown
@@ -753,6 +785,16 @@ int req_reasoning_effort(struct jv *req);
 // the Muse reference's kwarg: THINK_EFFORT_XHIGH for high (also absent),
 // MEDIUM, LOW; -1 for any other value.
 int req_reasoning_strength(struct jv *req);
+// Muse-Glimmer-1.5's chat surface: false, with the reason in why, for a message its renderer cannot write (a media
+// part, a non-string reasoning or recipient, call arguments that are not a JSON object).
+bool muse15_messages_check(const struct jv *msgs, char *why, size_t cap);
+// Emit one atem call from a validated name and a borrowed arguments object.
+bool muse15_render_call(struct sbuf *out, const char *name, const struct jv *args);
+// Muse-Glimmer-1.5's namespace declarations as the callable functions they hold, each named "NS.MEMBER" (owned;
+// NULL when there is no namespace, or with *error set and why filled when one cannot be called by name)
+struct jv *muse15_flatten_tools(const struct jv *tools, char *why, size_t cap, int *error);
+bool muse15_ns_split(const struct jv *tools, const char *flat, const char **ns, size_t *ns_n,
+                     const char **member);
 // Spark's `reasoning_effort`: high (the default, xhigh read as high) or low;
 // -1 for anything its template refuses (medium included)
 int req_spark_effort(struct jv *req);
@@ -901,6 +943,7 @@ enum tool_proto {
     TP_LFM2_RAW,      // LFM2.5-8B: TP_LFM2 with its string values written raw
     TP_INKLING2,      // Inkling 2: <|message_model|>NAME<|content_invoke_tool_json|>{"name":...,"args":{...}}<|end_message|>
     TP_INKLING_PLAIN, // Inkling 2 plain chat: channel demux only, never tool_calls
+    TP_MUSE15_PLAIN,  // Muse-Glimmer-1.5 plain chat: its recipient turns demuxed, never tool_calls
 };
 static inline bool proto_lfm2(int p) {
     return p == TP_LFM2 || p == TP_LFM2_RAW;
@@ -941,6 +984,12 @@ typedef struct {
     // voiding the whole turn, a partial block at the end is dropped and never
     // completed, and max_calls is a parser bound rather than a grammar's.
     bool  parse_only;
+    // Muse-Glimmer-1.5 (TMPL_MUSE15) on TP_ATEM: its template teaches a `to=commentary` message -- a user-visible
+    // update before or between calls -- so the grammar admits one at each recipient and the demultiplexer
+    // forwards its text as content. Muse-Glimmer-30B's turn has no such recipient and keeps the grammar it had.
+    bool  commentary;
+    bool  decl_oom;       // tool_decl_native ran out of memory choosing the protocol: the caller refuses the
+                          // request with a 5xx rather than teach the one a failed check would have picked
 } tool_envelope;
 
 // True when the envelope carries a model-native protocol: the prompt teaches
@@ -1022,6 +1071,18 @@ int  tool_envelope_map_channels(const tool_envelope *e, const char *doc,
 // turn_cut): a native call left open by a cut is a truncated call, dropped
 // without a fault, exactly as the stream's finish reads it; left open by the
 // model it refuses the turn. tool_envelope_map_channels is this with false.
+// Muse-Glimmer-1.5's buffered tool turn in the order the model wrote it, from the one demultiplexer pass that maps
+// it: each entry a slice of the mapped content (one message's text, without the blank line a chat content string
+// sets between a call and the text after it) or a committed call's index in the mapped tool_calls. Only a call the
+// demultiplexer ended is entered, so a call a cut turn left open never is.
+typedef struct { bool call; int index; size_t off, len; } tool_turn_seg;
+typedef struct { tool_turn_seg *v; int n, cap; bool failed; } tool_turn_order;
+void tool_turn_order_free(tool_turn_order *o);
+// tool_envelope_map_turn for a strict native envelope, keeping `order` as well: -1 (and `order` empty) when the
+// turn does not map, when recording the order failed, or when the order's calls are not the mapped calls.
+int  tool_envelope_map_turn_ordered(const tool_envelope *e, const char *doc, size_t n, bool truncated,
+                                    struct sbuf *reasoning, struct sbuf *content,
+                                    struct sbuf *tc, tool_turn_order *order);
 int  tool_envelope_map_turn(const tool_envelope *e, const char *doc, size_t n,
                             bool truncated, struct sbuf *reasoning,
                             struct sbuf *content, struct sbuf *tc);
@@ -1052,6 +1113,10 @@ typedef struct {
     int (*call_args)(void *ud, const char *bytes, int n);
     int (*call_end)(void *ud); // a native turn or a parallel JSON document
                                // may carry another call after this one
+    // Muse-Glimmer-1.5: one message of the turn ended and the next one's text follows. A surface with one content
+    // string sets the two apart with a blank line; one with items joins it to a text item still open and starts a
+    // fresh one after a call. NULL: the content channel gets the blank line.
+    int (*boundary)(void *ud);
 } tool_stream_sink;
 
 typedef struct {
@@ -1080,6 +1145,9 @@ typedef struct {
     bool  in_str, esc;    // JSON string state within that value
     char  pend[16];       // partial escape sequence awaiting more bytes
     int   n_pend;
+    bool  m15_text;       // Muse-Glimmer-1.5: content already forwarded (the next message's text is set apart)
+    bool  m15_self;       // Muse-Glimmer-1.5 plain: the current message is addressed to=self (reasoning)
+    bool  m15_new;        // Muse-Glimmer-1.5 plain: the current message has forwarded nothing yet
 } tool_stream;
 
 void tool_stream_init(tool_stream *s, const tool_envelope *e,

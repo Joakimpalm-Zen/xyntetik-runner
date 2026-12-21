@@ -256,6 +256,111 @@ def test_a_lora_answer_names_the_build_and_day_it_came_from():
     assert any("lora" in e for e in errors(roster(tier1_row(lora=answer))))
 
 
+def test_the_train_cell_separates_eligibility_from_an_actual_run():
+    row = tier1_row(lora=lora())
+    link = '<a href="compat-reports/metal-training/toy-q8_0.json">'
+    assert link not in mt.render_overview(roster(row))
+    row["metal_training"] = {"status": "pass", "runner_version": "1.5.2", "date": "2026-10-24"}
+    assert errors(roster(row)) == []
+    text = mt.render_overview(roster(row))
+    assert "✅ 1.5.1<br>2026-10-23" in text
+    assert link + "Metal passed</a> 1.5.2<br>2026-10-24" in text
+    row["metal_training"]["status"] = "mixed"
+    assert link + "Metal + CPU passed</a>" in mt.render_overview(roster(row))
+    row["metal_training"]["status"] = "refused"
+    row["lora"] = lora(train=(False, "MoE shared experts"))
+    assert errors(roster(row)) == []
+    assert "no: MoE shared experts<br>" + link + "Metal refused</a>" in mt.render_overview(roster(row))
+
+
+def test_a_metal_training_run_needs_a_result_version_and_day():
+    for bad in (True, {}, {"status": "pass"}, {"status": "ok", "date": "2026-10-23", "runner_version": "1.5.1"}):
+        assert any("metal_training" in e for e in errors(roster(tier1_row(lora=lora(), metal_training=bad))))
+
+
+def test_metal_training_links_have_the_evidence_they_claim():
+    reports = ROOT / "docs" / "compat-reports" / "metal-training"
+    linked = {r["id"]: r for r in json.loads(ROSTER.read_bytes())["rows"] if r.get("metal_training")}
+    assert linked and set(linked) == {p.stem for p in reports.glob("*.json")}
+    for name, row in linked.items():
+        cell = row["metal_training"]
+        report = json.loads((reports / (name + ".json")).read_bytes())
+        assert report["row"] == name
+        base = row
+        if row.get("runs_with"):
+            assert row["runs_with"]["as"] == "lora"
+            base = linked[row["runs_with"]["row"]]
+            assert report["initial_adapter_sha256"] == row["files"][0]["sha256"]
+            assert report["adapter_sha256"] != report["initial_adapter_sha256"] != report["cpu_adapter_sha256"]
+            assert report["initial_rank"] > 0 and report["adapter_backend"] == "metal"
+            for key in ("initial_adapter_effect", "update_effect"):
+                assert 0 < report[key] < float("inf")
+        else:
+            assert "initial_adapter_sha256" not in report
+        assert report["model_sha256"] == base["files"][0]["sha256"]
+        if len(base["files"]) > 1:
+            assert report["part_sha256"] == [f["sha256"] for f in base["files"]]
+        assert report["runner"] == cell["runner_version"] and report["date"] == cell["date"]
+        if cell["status"] == "refused":
+            assert report["status"] == "refused" and report["reason"]
+            assert report["refused_requests"] == ["cpu", "metal"]
+            assert "adapter_sha256" not in report
+            continue
+        assert report["status"] == "pass" and report["device"] == "metal"
+        assert report["build"]["dirty"] is False
+        assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] >= 0
+        mixed = report["tensors_on_cpu"] > 0
+        assert cell["status"] == ("mixed" if mixed else "pass")
+        assert report["weight_placement"] == ("mixed" if mixed else "metal")
+        # The first verifier used fixed IDs before it gained --corpus-tokens.
+        if "token_ids" in report:
+            assert len(report["token_ids"]) == 8 and all(type(t) is int and t >= 0 for t in report["token_ids"])
+        else:
+            assert report["build"]["commit"] == "b773f5c2776846768dba506e83bceff76bdafaf3"
+        for key in ("cpu_adapter_sha256", "adapter_sha256"):
+            assert re.fullmatch(r"[a-f0-9]{64}", report[key])
+        assert report["adapter_backend"] in ("cpu", "metal")
+        if "reload_gpu_layers" in report:
+            assert report["reload_gpu_layers"] > 0 and report["adapter_backend"] == "metal"
+        assert 0 <= report["adapter_score_delta"] < float("inf")
+        if report["cpu_adapter_sha256"] == report["adapter_sha256"]:
+            assert report["adapter_score_delta"] == 0
+        assert report["min_mm_calls"] > 0 and report["min_mvt_calls"] > 0
+        cpu, gpu = report["loss_cpu"], report["loss_metal"]
+        assert len(cpu) == len(gpu) == 4 and 0 < report["adapter_effect"] < float("inf")
+        assert all(0 <= x < float("inf") for x in cpu + gpu)
+        delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, gpu))
+        assert delta == report["max_relative_loss_delta"] <= 1e-4
+        if row.get("architecture") == "qwen4exp":
+            assert report["adapter_backend"] == "metal" and report["adapter_host_calls"] == 0
+            assert report["adapter_device_calls"] >= report["adapter_device_pairs"] > 0
+            assert report["adapter_device_calls"] % report["adapter_device_pairs"] == 0
+            assert report["adapter_device_bytes"] > 0
+        if row.get("architecture") == "nemochonk":
+            assert not mixed and cpu == gpu
+            assert report["cpu_adapter_sha256"] == report["adapter_sha256"]
+            assert report["adapter_backend"] == "metal" and report["reload_hot_experts"] > 0
+            assert report["adapter_device_calls"] >= report["adapter_device_pairs"] > 0
+            assert report["adapter_host_calls"] == 0
+            nc = report["nemochonk"]
+            assert nc["adapter_deltas"] == "cpu"
+            for op in ("forward", "transposed", "expert_forward", "expert_transposed"):
+                assert nc[op + "_host_calls"] == 0 and nc[op + "_device_calls"] > 0
+        if row.get("architecture") == "inkling2_loop":
+            ink = report["inkling2"]
+            assert ink["route"] == "reference" and ink["experts"] == "device"
+            assert ink["failed_calls"] == ink["expert_failed_calls"] == ink["expert_host_calls"] == 0
+            assert ink["expert_device_calls"] > 0 and ink["experts_device_off"] is False
+            assert 0 <= ink["expert_evictions"] < ink["expert_uploads"]
+            assert 0 < ink["expert_device_bytes_peak"] <= ink["expert_device_bytes_cap"]
+            assert ink["matrices_on_device"] == report["tensors_on_device"]
+            assert ink["expert_stacks_on_cpu"] + ink["matrices"] - ink["matrices_on_device"] == report["tensors_on_cpu"]
+            assert 0 <= ink["guard_host_outputs"] < ink["device_outputs"]
+            assert cpu == gpu and report["cpu_adapter_sha256"] == report["adapter_sha256"]
+            assert report["adapter_backend"] == "metal"
+            assert report["adapter_device_calls"] > 0 and report["adapter_host_calls"] == 0
+
+
 def head_row(**over):
     row = tier1_row(id="toy-head", file_kind="mtp-head",
                     runs_with={"row": "toy-q8_0", "as": "mtp-file"})
@@ -277,6 +382,31 @@ def test_a_head_runs_with_a_trunk_row_the_roster_names():
     assert errors(roster(tier1_row(), head_row())) == []
     assert any("runs_with" in e for e in errors(roster(
         tier1_row(), head_row(runs_with={"row": "no-such-row", "as": "mtp-file"}))))
+
+
+def test_mtp_train_cell_identifies_the_trunk_that_tier_smoke_probes():
+    trunk = tier1_row(lora=lora())
+    for verdict in [lora(), lora(train=(False, "unsupported trunk"))]:
+        head = head_row(lora=verdict)
+        overview = mt.render_overview(roster(trunk, head))
+        line = next(line for line in overview.splitlines() if 'href="#toy-head"' in line)
+        assert '<a href="#toy-q8_0">Trunk only</a><br>' in line
+        assert ("✅ 1.5.1" if verdict["training"]["supported"] else "unsupported trunk") in line
+        detail = "\n".join(mt._row_doc(head, {trunk["id"]: trunk}))
+        assert "**Trunk LoRA training" in detail and "**Trunk LoRA adapter serving" in detail
+        assert "**LoRA training" not in detail
+    assert ">Trunk only<" not in mt.render_overview(roster(trunk))
+
+
+def test_tier2_head_without_a_named_trunk_renders_without_a_link():
+    head = head_row(tier="tier2", lora=lora())
+    head["transitions"][-1]["tier"] = "tier2"
+    del head["runs_with"]
+    doc = roster(tier1_row(), head)
+    assert errors(doc) == []
+    line = next(s for s in mt.render_overview(doc).splitlines() if 'href="#toy-head"' in s)
+    assert "Trunk only<br>" in line and "✅ 1.5.1" in line
+    assert line.count("<a ") == 1
 
 
 def test_a_head_is_loaded_as_a_head_and_an_adapter_as_an_adapter():
@@ -1040,10 +1170,8 @@ def test_the_legend_comes_first_and_names_every_mark():
     assert "\u2013" not in text and "\u2014" not in text
 
 
-def test_upcoming_models_are_one_line_under_one_list_of_families():
-    """The overview is the record of every file's last validation run: one
-    list of families, alphabetical, whatever a row's dormant tier field says
-    (tiers retired 2026-11-07), Upcoming models as one line last."""
+def test_overview_lists_families_without_upcoming_models():
+    """Only the detailed roster includes models awaiting admission."""
     up = {"id": "later", "model": "Later VL", "tier": "upcoming",
           "claim": "Text path only: not admitted.", "architecture": "later",
           "missing": "an admission", "vision_upstream": True,
@@ -1053,10 +1181,9 @@ def test_upcoming_models_are_one_line_under_one_list_of_families():
     t2 = tier1_row(id="old", model="Old", family="Elders", tier="tier2")
     t2["transitions"][-1]["tier"] = "tier2"
     text = mt.render_overview(roster(tier1_row(), t2, up, up2))
-    tail = text.rsplit("</details>", 1)[1]
-    assert ("**Upcoming** (planned, not supported yet): Later VL (text path only), "
-            "Sooner.") in tail.splitlines()
-    assert "Later" not in text.rsplit("</details>", 1)[0]
+    assert text == mt.render_overview(roster(tier1_row(), t2))
+    assert "Upcoming" not in text
+    assert text.endswith("</details>")
     assert "Tier" not in text
     assert text.index("<b>Elders</b>") < text.index("<b>Toy</b>")
     committed_text = mt.render_overview(committed())

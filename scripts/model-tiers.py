@@ -53,11 +53,10 @@ holds the shape of a path offline, and `--check-hub`, which needs the network
 and so is not part of `--check`, proves each URL: a HEAD at the pinned revision
 must end in 200 with the sha256 and size the record names.
 
-docs/model-support.md is the only render: it opens with the validation runs
-at a glance (one block per family, Tier 1 then Tier 2, then the Upcoming
-models) and continues with every row's envelope. The README, a published file's Hugging Face card and
-the site link there (a row's id is the anchor) instead of carrying a copy of
-its marks, so none can drift and nothing watches them (2026-10-27).
+docs/model-support.md opens with a validation overview by family and
+continues with every row's envelope. The README, a published file's
+Hugging Face card and the site link to each row by ID, keeping the
+validation marks in one place.
 
 """
 
@@ -311,6 +310,20 @@ def validate_manifest(manifest, build_from=PIN_BUILD_MANDATORY_FROM,
     return errs
 
 
+METAL_TRAINING = {"pass": "Metal passed", "mixed": "Metal + CPU passed", "refused": "Metal refused"}
+
+
+def _metal_training_errors(where, run):
+    if run is None:
+        return []
+    if (not isinstance(run, dict) or not isinstance(run.get("status"), str)
+            or run["status"] not in METAL_TRAINING
+            or not VERSION_RE.match(str(run.get("runner_version", "")))
+            or not _date(run.get("date"))):
+        return [f"{where}: metal_training needs a result, runner_version and date"]
+    return []
+
+
 def _lora_errors(where, lora):
     if lora is None:
         return []
@@ -523,6 +536,7 @@ def validate(doc, devices):
                     errs.append(f"{where}: runs_with {target['id']} has a declared limit "
                                 f"on {b}, the backend this row's smoke runs on")
         errs += _lora_errors(where, row.get("lora"))
+        errs += _metal_training_errors(where, row.get("metal_training"))
         backends = row.get("backends")
         if backends is not None:
             if not isinstance(backends, dict) or sorted(backends) != sorted(BACKENDS):
@@ -881,26 +895,21 @@ def tier1_groups(doc):
     return [g for _, models in tier1_families(doc) for g in models]
 
 
-def upcoming_names(doc):
-    """Upcoming models as names, in alphabetical order, a vision model marked
-    text path only."""
-    names = []
-    for r in doc["rows"]:
-        if r["tier"] == "upcoming":
-            n = r["model"] + (" (text path only)" if r.get("vision_upstream") else "")
-            if n not in names:
-                names.append(n)
-    return sorted(names, key=lambda n: (n.casefold(), n))
-
-
 OVERVIEW_LABELS = ("CPU", "CUDA", "Metal")
 NONE_RUN = "-"
 PARTIAL = "🟨"
 OVERVIEW_LEGEND = (
     "✅ *version date*: recorded gate · blank: nobody has run it yet · n/a: declared "
-    "limit, linked to the manual · failed *version date*: recorded failure · Train: the "
-    "file's own `--info adapter` answer, where ✅ means the LoRA backward admits the file, "
-    "not that training it gives good results. A family's line sums up every file of its "
+    "limit, linked to the manual · failed *version date*: recorded failure · Train shows "
+    "the model's `--info adapter` answer. For companion files the probe runs on the base "
+    "model alone. Trunk only means the verdict does not cover training the draft head. "
+    "A ✅ indicates LoRA eligibility. It makes no claim about training quality. "
+    "Links labelled Metal show separate checks. "
+    "A pass covers four LoRA updates against CPU and an adapter reload. "
+    "[Repeat the checks](compat-reports/metal-training/README.md). "
+    "Metal + CPU means some weight products stayed on CPU. Metal refused means both "
+    "requests returned the expected error before writing an adapter. "
+    "A family's line sums up every file of its "
     "models, per backend and for Train: ✅ all recorded · "
     f"{PARTIAL} *k of n*: k of its n files recorded, a declared limit beside them "
     "counted as not run · a hyphen: none run · n/a: a declared limit on every file · "
@@ -930,15 +939,25 @@ def overview_mark(cell, borrowed=frozenset()):
     return f"<td nowrap>{word} {cell['runner_version']}{lent}<br>{cell['date']}</td>"
 
 
-def overview_train(lora):
-    """The Train cell: the recorded --info adapter answer, blank when no gate
-    has recorded one; a refusal is the engine's sentence and may wrap."""
-    if lora is None:
-        return "<td></td>"
-    t = lora["training"]
-    if t["supported"]:
-        return f"<td nowrap>✅ {lora['runner_version']}<br>{lora['date']}</td>"
-    return f"<td>no: {_esc(t['reason'])}</td>"
+def overview_train(lora, run=None, row_id=None, trunk_id=None):
+    """Keep the dated eligibility answer independent of a device training run."""
+    lines = []
+    nowrap = ""
+    if lora is not None:
+        if trunk_id is not None:
+            lines.append(f'<a href="#{html.escape(trunk_id)}">Trunk only</a>'
+                         if trunk_id else "Trunk only")
+        t = lora["training"]
+        if t["supported"]:
+            nowrap = " nowrap"
+            lines.append(f"✅ {lora['runner_version']}<br>{lora['date']}")
+        else:
+            lines.append(f"no: {_esc(t['reason'])}")
+    if run is not None:
+        label = METAL_TRAINING[run["status"]]
+        href = f"compat-reports/metal-training/{row_id}.json"
+        lines.append(f'<a href="{href}">{label}</a> {run["runner_version"]}<br>{run["date"]}')
+    return f"<td{nowrap}>" + "<br>".join(lines) + "</td>"
 
 
 def _overview_file(row):
@@ -1036,7 +1055,6 @@ def render_overview(doc, borrowed=None):
     label in plain words) and under it one row per roster file of that
     model, run or not, the file name linked to its envelope. A file's marks are dated evidence. A quant the
     matrix admits outside the roster is the matrix's claim, not this list's.
-    Upcoming models follow as one line of names, in alphabetical order.
 
     A block is plain HTML, one line per file: GitHub's markdown passes an
     HTML block through until a blank line, so none may fall inside one, and
@@ -1055,12 +1073,14 @@ def render_overview(doc, borrowed=None):
             for r in rows:
                 cells = [_overview_file(r)] + [overview_mark((r.get("backends") or {}).get(b),
                                                              borrowed) for b in BACKENDS]
-                cells.append(overview_train(r.get("lora")))
+                trunk = None
+                if r.get("file_kind") == "mtp-head":
+                    # A Tier 2 head may lack a named trunk.
+                    trunk = (r.get("runs_with") or {}).get("row", "")
+                cells.append(overview_train(r.get("lora"), r.get("metal_training"), r["id"], trunk))
                 lines.append("<tr>" + "".join(cells) + "</tr>")
         lines += ["</tbody>", "</table>", "</details>", ""]
-    lines += ["**Upcoming** (planned, not supported yet): "
-              + ", ".join(upcoming_names(doc)) + "."]
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip()
 
 
 # --- docs/model-support.md ------------------------------------------------------
@@ -1084,14 +1104,15 @@ def _cell_detail(cell, borrowed=frozenset()):
             f"`{cell['output_sha256'][:16]}`, [pin]({_from_docs(pin)})")
 
 
-def _lora_detail(lora):
+def _lora_detail(lora, trunk=False):
+    prefix = "Trunk LoRA" if trunk else "LoRA"
     if lora is None:
-        return ["- **LoRA:** ☐ not run (no gate has recorded the file's `--info adapter` answer)."]
+        return [f"- **{prefix}:** ☐ not run (no gate has recorded the model's `--info adapter` answer)."]
     out = []
     for half, label in (("training", "training"), ("adapter_serving", "adapter serving")):
         h = lora[half]
         mark = "supported" if h["supported"] else "no: " + h["reason"]
-        out.append(f"- **LoRA {label}:** {mark} (runner {lora['runner_version']}, "
+        out.append(f"- **{prefix} {label}:** {mark} (runner {lora['runner_version']}, "
                    f"{lora['date']}).")
     return out
 
@@ -1171,7 +1192,7 @@ def _row_doc(row, by_id, level=4, borrowed=frozenset()):
     for m in row.get("measurements") or []:
         lines.append(f"- {m}")
     if row["tier"] == "tier1" or row.get("lora") is not None:
-        lines += _lora_detail(row.get("lora"))
+        lines += _lora_detail(row.get("lora"), row.get("file_kind") == "mtp-head")
     lines.append("")
     return lines
 

@@ -4117,7 +4117,7 @@ static void cuda_instance_dims(const model_t *m, cuda_dims *D) {
         if (model_kv_dim(m, l)   > kv_dim) kv_dim = model_kv_dim(m, l);
         if (model_head_dim(m, l) > max_hd) max_hd = model_head_dim(m, l);
     }
-    int xdim = q_dim > m->n_embd ? q_dim : m->n_embd;
+    int xdim = model_xdim(m, q_dim);
     int q35_convdim = m->qwen35
                     ? 2 * m->ssm.state * m->ssm.groups + m->ssm.inner : 0;
     int q35_mixdim = q35_convdim > 2 * q_dim ? q35_convdim : 2 * q_dim;
@@ -10128,7 +10128,7 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
                      int pos, bool want_logits, int l0, int l1) {
     (void)tokens; (void)pos;
     int n_embd = m->n_embd;
-    int xdim = n_embd;
+    int xdim = model_xdim(m, 0);
     for (int l = 0; l < m->n_layer; l++)
         if (model_q_dim(m, l) > xdim) xdim = model_q_dim(m, l);
 
@@ -12065,6 +12065,15 @@ bool gpu_train_mvt0(model_t *m, const gguf_tensor *w, const float *dy,
     return train_mvt_call(m, w, dy, dx, n_in, n_out, nb, true);
 }
 
+// NemoChonk trains on the CPU route on CUDA builds (--train-gpu is Metal's for it)
+long gpu_train_mvt_done(model_t *m) { (void)m; return 0; }
+
+bool gpu_train_nc_mxfp4(model_t *m, const gguf_tensor *w, const void *xq, int rows, float *y, int n_in, int n_out,
+                        bool act) {
+    (void)m; (void)w; (void)xq; (void)rows; (void)y; (void)n_in; (void)n_out; (void)act;
+    return false;
+}
+
 static bool train_mvt(train_gpu_t *t, const gguf_tensor *w, const float *dy,
                       float *dx, int n_in, int n_out, int nb, bool dev,
                       bool zero) {
@@ -13616,7 +13625,7 @@ static gpu_batch *batch_host_new(model_t **seqs, int n, gpu_t *lead) {
     model_t *m0 = seqs[0];
     b->n_vocab = m0->n_vocab;
     b->n_embd  = m0->n_embd;
-    b->xdim = m0->n_embd;
+    b->xdim = model_xdim(m0, 0);
     for (int l = 0; l < m0->n_layer; l++)
         if (model_q_dim(m0, l) > b->xdim) b->xdim = model_q_dim(m0, l);
     return b;
@@ -18079,4 +18088,58 @@ bool gpu_nc_sync_stream(gpu_nc *g, int stream_id) {
 
 bool gpu_nc_sync(gpu_nc *g) {
     return g && cu.CtxSetCurrent(g->ctx) == 0 && cu.CtxSynchronize() == 0;
+}
+
+// Inkling 2 Mini's --train-gpu is Metal's (no device product here)
+int gpu_train_ink2_place(model_t *m, const float *data, size_t floats, const char *name) {
+    (void)m; (void)data; (void)floats; (void)name;
+    return -1;
+}
+void gpu_train_count_cpu(model_t *m, int n, size_t bytes) { (void)m; (void)n; (void)bytes; }
+int gpu_train_ink2_rows(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *x, size_t xs,
+                        float *y, size_t ys, unsigned char *flags) {
+    (void)m; (void)slot; (void)row0; (void)n_out; (void)n_in; (void)T; (void)x; (void)xs; (void)y; (void)ys; (void)flags;
+    return -1;
+}
+int gpu_train_ink2_mvT(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *dy,
+                       const float *dx_in, float *dx_out, unsigned char *flags) {
+    (void)m; (void)slot; (void)row0; (void)n_out; (void)n_in; (void)T; (void)dy; (void)dx_in; (void)dx_out; (void)flags;
+    return -1;
+}
+void gpu_train_ink2_demote(model_t *m, int slot) { (void)m; (void)slot; }
+
+// Inkling's adapter delta runs on the host here (Metal's gpu_ink2_lora runs it on the device)
+bool gpu_ink2_lora_ok(const gpu_ink2 *h) { (void)h; return false; }
+gpu_ink2_lora_pair *gpu_ink2_lora_pair_new(gpu_ink2 *h, const float *a, size_t na, const float *b, size_t nb) {
+    (void)h; (void)a; (void)na; (void)b; (void)nb;
+    return NULL;
+}
+void gpu_ink2_lora_pair_free(gpu_ink2_lora_pair *p) { (void)p; }
+size_t gpu_ink2_lora_pair_bytes(const gpu_ink2_lora_pair *p) { (void)p; return 0; }
+long gpu_ink2_lora_pairs_live(void) { return 0; }
+bool gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale, int n_out, int n_in, int T,
+                   const float *x, float *y) {
+    (void)h; (void)p; (void)r; (void)scale; (void)n_out; (void)n_in; (void)T; (void)x; (void)y;
+    return false;
+}
+
+// Inkling's expert products under --train-gpu are Metal's (they decline here)
+int gpu_train_ink2_expert_rows(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                               const float *x, float *y, unsigned char *flags) {
+    (void)m; (void)layer; (void)stack; (void)e; (void)W; (void)n_out; (void)n_in; (void)T; (void)x; (void)y; (void)flags;
+    return 1;
+}
+int gpu_train_ink2_expert_mvT(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                              const float *dy, const float *dx_in, float *dx_out, unsigned char *flags) {
+    (void)m; (void)layer; (void)stack; (void)e; (void)W; (void)n_out; (void)n_in; (void)T; (void)dy; (void)dx_in;
+    (void)dx_out; (void)flags;
+    return 1;
+}
+void gpu_train_ink2_expert_cap(model_t *m, size_t bound) { (void)m; (void)bound; }
+void gpu_train_ink2_experts_off(model_t *m) { (void)m; }
+void gpu_train_ink2_expert_stats(model_t *m, long *uploads, long *evictions, size_t *peak, size_t *cap, bool *off) {
+    (void)m;
+    *uploads = *evictions = 0;
+    *peak = *cap = 0;
+    *off = false;
 }

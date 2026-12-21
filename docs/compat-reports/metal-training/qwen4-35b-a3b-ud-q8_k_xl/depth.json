@@ -1,0 +1,60 @@
+{
+  "commit": "d3d23a7a0fa76e25a9334f904cf55b579f6db621",
+  "runner_sha256": "ffe5f331c8f0f01d7aa2366a835173e4497c9bcdc970b7334cdfd99ed0fcf892",
+  "corpus": "src/model.c",
+  "source_sha256": "0f977b2b6e75409a1bae0b9d8e4158cb66d267d7f0de031ca210ad8fbf468dd2",
+  "tokenizer_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+  "row": "qwen4-35b-a3b-ud-q8_k_xl",
+  "ctx": 33215,
+  "batch": 64,
+  "threads": 4,
+  "env": {
+    "RUNNER_SCORE_CHUNKED": "1",
+    "RUNNER_QWEN4_METAL": "1",
+    "RUNNER_QWEN4_METAL_CPU_ORDER": "1"
+  },
+  "kernels": {
+    "metal_fast_mv": 0,
+    "metal_mv2": 0,
+    "metal_attn_coop": 0,
+    "metal_attn_tile": 0,
+    "metal_attn_gqa": 0,
+    "metal_projections": 16434512,
+    "metal_qwen4_attention": 20760,
+    "metal_qwen4_attention_exact": 20760,
+    "host_qwen4_attn_softmax": 5314240,
+    "host_qwen4_attn_softmax_qsa": 4986080,
+    "metal_qwen4_deltanet": 996420,
+    "host_qwen4_dn_gates": 31885440,
+    "host_projections": 0,
+    "host_qwen4_attention": 0
+  },
+  "paths": {
+    "keep": {
+      "forwards": 2076,
+      "rows_max": 16
+    }
+  },
+  "ids_sha256": "b76fef0ed29e9f4bc33d92194a253e09c4d50e2303ffe7194fa9b184305d4677",
+  "n_tokens": 33215,
+  "n_scored": 33214,
+  "last_argmax": 898,
+  "last_logprob": -0.000726699829,
+  "prefix_positions": 256,
+  "prefix_max_delta": 0.0,
+  "prefix_matching": 256,
+  "parts": [
+    {
+      "name": "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+      "sha256": "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8",
+      "bytes": 40530169952
+    },
+    {
+      "name": "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
+      "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+      "bytes": 21760487616
+    }
+  ],
+  "score_sha256": "788b78c376eb9cbcca85c29791bd62712073b02638a46c7aca3c2d5a03b90ca9",
+  "cpu_prefix_score_sha256": "fbf3b9a41495f9f4d3dc58cc7fb60e50dbfca7e6db85238066f7b05d1cb9deb4"
+}

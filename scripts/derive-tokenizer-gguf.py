@@ -16,7 +16,9 @@ reads the KV section by HTTP range requests on the Hub's immutable content at th
 --sha256. The output is the GGUF magic, the source's version, a tensor count of 0, the source's KV
 count and its KV bytes unchanged, padded to the alignment the metadata names (32 when it names
 none): the same input always gives the same bytes, and its sha256 is printed for the record
-(tests/compatibility/tokenizer-sources.json).
+(tests/compatibility/tokenizer-sources.json). For split GGUFs, omit split.no, split.count and
+split.tensors.count and adjust the KV count. Otherwise gguf_open_set expects a numbered set
+when opening the standalone tokenizer. All other metadata entries keep their original bytes.
 """
 import argparse
 import hashlib
@@ -103,7 +105,9 @@ def kv_section(reader):
             return p
         raise SystemExit(f"unknown GGUF value type {t}")
 
+    kept, begin, dropped = [], pos, 0
     for _ in range(n_kv):
+        entry = pos
         key, pos = string(pos)
         t, pos = u32(pos)
         start = pos
@@ -114,7 +118,16 @@ def kv_section(reader):
             align = struct.unpack_from("<I" if t == U32 else "<Q", reader.buf, start)[0]
             if align < 1 or align > 1 << 16 or align & (align - 1):
                 raise SystemExit(f"general.alignment {align} is not a power of two up to 65536")
-    return version, n_kv, reader.buf[24:pos], align, pos
+        if key in SPLIT_KEYS:
+            kept.append(reader.buf[begin:entry])
+            begin = pos
+            dropped += 1
+    kept.append(reader.buf[begin:pos])
+    return version, n_kv - dropped, b"".join(kept), align, pos
+
+
+# the entries that describe a multi-part set (src/quantize.c kv_is_reauthored drops them from a whole file too)
+SPLIT_KEYS = (b"split.no", b"split.count", b"split.tensors.count")
 
 
 def derive(reader):

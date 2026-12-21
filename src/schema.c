@@ -4746,8 +4746,7 @@ int schema_fill(struct jv *schema, char *out, int cap) {
 
 // Every allocation failure in the compiler and in the local $ref resolution
 // reports itself as "out of memory ..." (schema_compile_raw names one that
-// unwound as a bare NULL), and no refusal does; the tools form puts the
-// tool's name in front, so this reads the single-schema entries' err.
+// unwound as a bare NULL). Preserve that prefix when adding tool context.
 bool schema_err_oom(const char *err) {
     return err && !strncmp(err, "out of memory", 13);
 }
@@ -5246,8 +5245,11 @@ jv *schema_resolve_tool_refs(jv *tools, jv **owned, char *err, int errcap) {
         }
         if (!r || !jv_set(fn, "parameters", own)) {
             if (r) snprintf(why, sizeof why, "out of memory");
-            snprintf(err, errcap, "tool \"%.40s\": %s",
-                     jv_str(jv_get(fn, "name"), "?"), why);
+            const char *name = jv_str(jv_get(fn, "name"), "?");
+            if (schema_err_oom(why))
+                snprintf(err, errcap, "%s (tool \"%.40s\")", why, name);
+            else
+                snprintf(err, errcap, "tool \"%.40s\": %s", name, why);
             jv_free(own);
             jv_free(copy);
             return NULL;

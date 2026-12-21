@@ -23,38 +23,42 @@ adapter tensors refuse. The applied scale is trained alpha/r times
 `--lora-scale`. A zero adapter or zero scale bypasses the delta exactly.
 The adapter identity participates in prefix/cache identity.
 
-Supported adapter serving runs on CPU, CUDA, and Metal, with the backend's
-projection/layout refusals. An unavailable device adapter path refuses the
-load rather than silently dropping the adapter. Per-request `--adapter`
-sets use CPU hooks, borrow an adapter only for that request, and isolate
-cached rows across adapter changes. Multi-sequence device decode declines
+Use `--lora` to attach a fixed adapter on a supported CPU, CUDA or Metal
+route. For per-request `--adapter` sets, use `--gpu off` on standard
+transformer routes. Inkling 2, NemoChonk and Qwen4 text exports have
+separate Metal paths that can apply per-request adapters on the device.
+Each slot borrows an adapter for one request and isolates cached rows
+across adapter changes. Multi-sequence device decode declines
 an attached-adapter combination its batch path does not implement.
 Reload rechecks the adapter and retains its scale/signature policy; draft
 models do not inherit the target's adapter.
 
 ## Training admission
 
-`runner train` (with or without `--teacher`) and `runner train --dpo` keep the
-base CPU-resident, use f16 KV, and update only adapter parameters. Supported
-dense SiLU/GELU paths include attention gates/head transforms, sliding
-windows, partial-dimension RoPE, sandwich norms, and the covered Gemma
-tied/shared-KV and per-layer-embedding layouts. Admission is by implemented
-property, not by an old blanket dense-model list.
+`runner train` loads a frozen base on the CPU and updates the adapter.
+Check `--info adapter` on the actual model for the training verdict and
+the separate serving verdict. The [adapter guide](lora.md#15-what-the-trainer-covers-and-what-it-refuses)
+lists the supported layouts and objective restrictions.
 
-Attention-only adapters on supported sparse MoE also train: the backward
-propagates through frozen softmax routing and frozen experts, including
-selected-expert renormalization and supported non-renormalized weights.
-Frozen parameters still affect the gradient to the attention adapter.
-qwen35 and Clef train through their Gated DeltaNet layers (backpropagation
-through time over each head's state, checkpointed every square-root-of-window
-positions, with adapters on the five DeltaNet projections) and their
-full-attention layers' fused query-and-gate projection. Expert adapters,
-unsupported gating/group/bias/shared-expert shapes, Gemma dual-branch MoE, the
-Mamba-2 hybrids, qwen4exp's hyper-connections, MoE on a DeltaNet model,
-removed sublayers, attention sinks, LayerNorm (StableLM), and unimplemented
-backward properties refuse by name. Ring KV and non-f16 training caches
-retain their refusals. `--info adapter` reports serving and training support
-for the actual loaded model.
+The backward includes StableLM 2's LayerNorm, grouped RMSNorm, sliding
+attention, attention sinks and the covered Gemma shared-KV, per-layer
+embedding, removed-sublayer and dual-branch layouts. On supported MoE
+models, gradients flow through the frozen experts and router weights.
+The router can use softmax or sigmoid. Direct adapters on routed experts
+and group-limited routing remain unsupported.
+
+Recurrent paths include Gated DeltaNet in Qwen3.5, its MoE variant and
+Clef, Mamba-2 in Granite H and Nemotron-H, and short convolution in
+LFM2. Qwen4 text exports support cross-entropy training on the main model
+without the draft head. The default cache uses f16. CPU and Metal can
+use f32 KV for supported layouts. Ring and compressed caches are refused.
+
+On Metal, `--train-gpu` runs supported forward and transposed weight
+products within the device budget. The CPU handles the optimizer.
+Check the training record's `products` object for actual placement.
+[Per-file verification](compat-reports/metal-training/README.md)
+checks both directions at each step, the loss against CPU, and the
+effect of the saved adapter after reload.
 
 CUDA training is opt-in two ways. `RUNNER_TRAIN_GPU=1` puts the backward's
 transposed products on the device and must preserve CPU adapter bytes.

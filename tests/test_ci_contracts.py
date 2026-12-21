@@ -813,11 +813,11 @@ class NestedMakeEnvironment(unittest.TestCase):
 
 class HostedT3Skips(unittest.TestCase):
     """The t3 job runs its test files with --no-skips on hosted runners, which
-    have no CUDA device, so every case there that skips for want of one must
+    have neither CUDA nor Metal, so every case there that skips for want of one must
     be deselected by t3's -k: a CUDA-only case added to test_transcript.py
     (b72a553b) without that kept t3 red for a day."""
 
-    def test_cuda_only_cases_are_deselected(self):
+    def test_device_only_cases_are_deselected(self):
         import ast
         import re
         wf = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -829,14 +829,24 @@ class HostedT3Skips(unittest.TestCase):
             tree = ast.parse((ROOT / f).read_text(encoding="utf-8"))
             for fn in (n for n in tree.body if isinstance(n, ast.FunctionDef)
                        and n.name.startswith("test_")):
-                cuda_skip = any(
-                    isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "skip"
+                skips = [
+                    str(c.args[0].value) for c in ast.walk(fn)
+                    if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "skip"
                     and c.args and isinstance(c.args[0], ast.Constant)
-                    and "CUDA" in str(c.args[0].value)
-                    for c in ast.walk(fn))
-                if cuda_skip:
-                    self.assertTrue(any(t in fn.name for t in terms),
-                                    f"{f}::{fn.name} skips without CUDA but t3's -k keeps it")
+                ]
+                for device in ("CUDA", "Metal"):
+                    if any(device in reason for reason in skips):
+                        self.assertTrue(any(t in fn.name for t in terms),
+                                        f"{f}::{fn.name} skips without {device} but t3's -k keeps it")
+
+    def test_metal_training_runs_with_no_skips_on_macos(self):
+        wf = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = wf.split("  macos-suite:", 1)[1].split("\n  pr-gate:", 1)[0]
+        self.assertIn("test-nemochonk-m3-bin", job.split("- name: Metal pytest files", 1)[0])
+        self.assertIn("tests/test_train.py -k 'test_train_gpu_on_metal_ or test_metal_'", job)
+        self.assertIn("check-junit.py --no-skips .build/ci/metal-training.xml", job)
+        self.assertIn("metal-qwen4-lora.xml tests/test_qwen4_lora_metal.py", job)
+        self.assertIn("check-junit.py --no-skips .build/ci/metal-qwen4-lora.xml", job)
 
     def test_sanitizer_and_t3_only_files_are_wired_with_no_skips(self):
         """R6.152.3: every file holding sanitizer-only or T3-only tests is run

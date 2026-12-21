@@ -122,6 +122,12 @@ snode *schema_compile_atem_turn(struct jv *tools, bool allow_user,
                                 char *err, int errcap);
 snode *schema_compile_atem_parallel(struct jv *tools, const char *only_tool,
                                     char *err, int errcap);
+// Muse-Glimmer-1.5's turn: the same, with a `to=commentary` message (free text) admitted at each recipient, before
+// a call, between calls and before the answer, up to four in a row.
+snode *schema_compile_atem15_turn(struct jv *tools, bool allow_user, const char *only_tool,
+                                  struct jv *final_schema, enum atem_turn_start start,
+                                  char *err, int errcap);
+snode *schema_compile_atem15_parallel(struct jv *tools, const char *only_tool, char *err, int errcap);
 // Qwen3-Coder's function/parameter XML, with schema-checked parameter values.
 snode *schema_compile_qwen_xml_turn(struct jv *tools, bool allow_final,
                                     const char *only_tool, struct jv *final_schema,

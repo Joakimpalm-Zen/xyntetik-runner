@@ -544,6 +544,9 @@ typedef struct {
     bool   kv_fp4;           // KV rows stored as fp4 blocks (16 values in 9 bytes)
     bool   kv_split;         // K rows q8_0, V rows fp4 (--kv k8v4): the caches differ
     bool   kv_f32;           // --kv f32 / --train-kv-f32: K and V rows f32, CPU only (kind 3)
+    // deepseek2: why this load takes the naive MLA form (training, an adapter at load, per-request adapters),
+    // or NULL for the absorbed default (model_load from model_params; bind_meta_deepseek2 reads it)
+    const char *mla_naive_why;
     model_kv_tap *kv_tap;    // R6.161.1 test seam (model_params.kv_tap): the pre-quantisation K/V
     float *x, *xb, *xb2, *q, *hb, *hb2;   // [n_batch][dim] activations
     float *k_tmp, *v_tmp;                 // [n_batch][kv_dim]
@@ -620,7 +623,7 @@ typedef struct {
     float *all_logits;       // lazy [spec_batch][n_vocab] (speculative verify)
     int    spec_batch;       // rows all_logits can hold
     bool   spec_exact;       // this keep-forward is a verify round: rows in decode arithmetic
-    int    xdim;             // max(n_embd, per-layer q_dim); sizes xb/xb2/q
+    int    xdim;             // row stride for xb and xb2, including DeltaNet output
     int    reserve_vram_pct; // VRAM cap for the GPU backend (0 = free VRAM)
     int    gpu_layers_override; // forced leading GPU layer count (0 = auto)
     int    gpu_window_req;   // model_params.gpu_window: the CUDA prompt window asked for
@@ -647,7 +650,8 @@ typedef struct {
     // x on the host (model_hidden_states): a fully offloaded backend
     // copies its rows back as a partial split hands over its boundary
     bool   want_hidden;
-    bool   mtp_ready;        // head bound; drafts available (CPU, full CUDA)
+    bool   mtp_ready;        // head bound, including its extra layer of tables and KV
+    bool   mtp_alloc_failed; // lazy scratch allocation failed, keep the bound layout for teardown
     bool   mtp_external;     // the block came from --mtp-file, not the trunk
     gguf_tensor *mtp_eh_proj;   // [2*n_embd, n_embd]  concat(enorm e, hnorm h)
     float *mtp_enorm_w, *mtp_hnorm_w, *mtp_head_norm_w;
@@ -841,8 +845,16 @@ typedef struct {
     int         test_route_flip_at;   // RUNNER_TEST_ROUTE_FLIP_AT at load: a forced transition there, -1 none
     void  *gpu;              // active GPU backend context (NULL = CPU path).
     struct gpu_ink2 *metal_products; // Qwen4 host state with Metal weight projections.
-                             // Runtime fallback clears this without implying
-                             // that backend-owned resources may be released.
+    // Each Qwen4 instance owns its device copies. Keep counters even
+    // when the slot table itself could not be allocated.
+    struct q4_lora_dev {
+        uint64_t id;
+        struct q4_lora_pair *pair;
+        int n, n_pairs;
+        size_t bytes;
+        long n_dev, n_host, n_fail;
+        bool attempted;
+    } metal_lora;
     void  *train_gpu;        // D8 training context (cuda.c): device twin of
                              // the backward's transposed matvec, weights
                              // cached on first use. NULL = CPU backward.
@@ -910,6 +922,13 @@ static inline int model_kv_dim(const model_t *m, int l) {
 static inline int model_q_dim(const model_t *m, int l) {
     return m->n_head * model_head_dim(m, l);
 }
+// The shared xb2 rows hold the gated DeltaNet heads before ssm_out.
+// Their total width is independent of both query and embedding widths.
+// The full Metal backend has a dedicated dn_y buffer for these rows.
+static inline int model_xdim(const model_t *m, int max_q_dim) {
+    int width = max_q_dim > m->n_embd ? max_q_dim : m->n_embd;
+    return m->qwen35 && m->ssm.inner > width ? m->ssm.inner : width;
+}
 // The factor set a sequence of seq_len tokens rotates with (R4.40).
 static inline bool model_rope_wants_long(const model_t *m, int seq_len) {
     return m->rope_long_from > 0 && seq_len > m->rope_long_from;
@@ -930,22 +949,9 @@ void model_rope_div_factors(float *dst, const float *num, const float *den, int 
 static inline int model_rope_dim(const model_t *m, int l) {
     return (m->l_rope_dim && l < m->n_layer) ? m->l_rope_dim[l] : m->rope_dim;
 }
-// The YaRN magnitude factor for this layer. One definition, because the CPU
-// and CUDA rope paths both need it and a disagreement between them would be
-// invisible in output that still looks fluent.
-// Does this model's routing need anything the device k_moe_route cannot do?
-// That kernel is hardcoded to softmax + top-k + renormalize and takes no bias,
-// so any other gating function, a selection-only bias, group-limited top-k, or
-// a weight scale must route on the host. The router bias is exempt: it rides
-// the matvec tail and never reaches the kernel.
-static inline bool model_moe_router_is_plain(const model_t *m) {
-    return m->expert_gating == EXPERT_GATE_SOFTMAX &&
-           m->n_expert_groups <= 1 && m->expert_norm_w &&
-           (m->expert_w_scale == 0.0f || m->expert_w_scale == 1.0f);
-}
-// The same router with the renormalisation either way. CUDA's k_moe_route
-// takes expert_weights_norm as its renorm flag (R4.4.5, deepseek2); Metal's
-// router has no such flag and keeps the predicate above.
+// CUDA and Metal both support a softmax router with optional renormalisation
+// after top-k. A router bias rides the matvec tail. Selection-only biases,
+// group-limited top-k and weight scaling require separate handling.
 static inline bool model_moe_router_is_plain_any_norm(const model_t *m) {
     return m->expert_gating == EXPERT_GATE_SOFTMAX &&
            m->n_expert_groups <= 1 &&
@@ -1404,6 +1410,12 @@ typedef struct {
     // copies and lazy reloads. Path is borrowed for the params' lifetime;
     // scale is explicit (0 is a valid no-op), ignored when path is NULL.
     const char *lora_path;
+    // per-request adapters will be served (--adapter NAME=PATH with --serve): an adapter can arrive after the
+    // load, so a model whose cheapest form cannot carry one (deepseek2's absorbed MLA) loads the form that can
+    bool  lora_requests;
+    // Borrowed only for --info fit with one or more --adapter options.
+    const char *const *fit_adapter_paths;
+    int   fit_adapter_count;
     const char *lora_sig;   // R1.2.3: explicit OMS bundle for lora_path (NULL: PATH.sig)
     float lora_scale;
     model_kv_tap *kv_tap;   // R6.161.1 test seam: see model_kv_tap; NULL in every real load
@@ -1425,13 +1437,17 @@ void   model_lora_free(model_t *m);
 // Per-request adapters (R8.6): an adapter parsed once against a model's
 // geometry by the same refusals --lora applies, then BORROWED by any model of
 // that geometry for one request at a time (model_lora_use; NULL removes it).
-// The model never frees a borrowed table. Host hooks only: model_lora_use
-// refuses a model with a device path and one that owns a --lora adapter.
+// The model never frees a borrowed table. A model using the full device
+// graph or owning a --lora adapter refuses a swap. Qwen4's hybrid graph
+// can switch adapters and releases the previous device copies on a swap.
 typedef struct lora_set lora_set;
 lora_set *model_lora_set_load(model_t *m, const char *path, float scale);
 void      model_lora_set_free(lora_set *ls);
 uint64_t  model_lora_set_id(const lora_set *ls);
 bool      model_lora_use(model_t *m, const lora_set *ls);
+// --info adapter: whether a device load of this file adds an adapter's deltas on the device (Qwen4's Metal products
+// route requested, unless the TEST-ONLY host-delta control holds them on the host)
+bool      model_qwen4_lora_device(const model_t *m);
 // --- adaptation D3: backward through the LoRA path (CPU reference).
 // model_lora_backward teacher-forces toks[0..n) from position 0 (clobbering
 // KV rows [0,n)), computes the summed NLL over transitions, and ACCUMULATES
@@ -1446,6 +1462,8 @@ bool      model_lora_use(model_t *m, const lora_set *ls);
 // and the backward's d/dg of act(g), dispatched on the activation kind
 float  model_ffn_act(int act, float g, float u);
 float  model_ffn_act_deriv(int act, float g);
+// gpt-oss's clamped GLU adjoint (the backward's own): d gate and d up for the upstream gradient dh at (g, u)
+void   model_ffn_oai_bw(float g, float u, float dh, float *dg, float *du);
 // R8.24.1 B1: dh*u*act'(g) and dh*act(g), the gate and up sites' expressions
 float  model_ffn_dg(int act, float dh, float u, float g);
 float  model_ffn_du(int act, float dh, float g);
@@ -1498,7 +1516,7 @@ double model_head_fw_ref(float *logits, int V, float logit_scale, float softcap,
 bool   model_head_bw_ref(float *probs, int V, int rows, float logit_scale, float softcap,
                          const int32_t *suppress, int n_suppress, const int32_t *targets,
                          const float *pos_w);
-// R8.24.1 B7: adam_buf over n parameters, for the device twin's gate
+// R8.24.1 B7: adam_buf over n parameters. The four buffers must be disjoint.
 void   model_adam_ref(float *th, const float *g, float *mo, float *vo, size_t n, float lr,
                       float b1, float b2, float eps, float wd, float bc1, float bc2);
 // R8.24.1 B R4: model_lora_grad_scale's loop over n floats (k_tscale's gate)
@@ -1610,19 +1628,26 @@ void   model_rope_inv_freq_fill_pub(float *out, int half, float base, int dim);
 // computes it, in every build), for the gate
 double model_strict_log_d(double x);
 bool   model_lora_save(model_t *m, const char *path);
+// a separate engine's backward (nemochonk): a projection site's adjoint (the frozen base's transposed product into
+// dxin, and with an adapter there dA/dB and its share of dxin), and a frozen projection's transposed product; both add
+bool   model_lora_site_backward(model_t *m, int l, int slot, const gguf_tensor *w, const float *xin, const float *dy,
+                                float *dxin, int n_in, int n_out, int nb);
+bool   model_matvec_t_add(model_t *m, const gguf_tensor *w, const float *dy, float *dx, int n_in, int n_out, int nb);
+// a separate engine's adapter hook (nemochonk): y[nb][ys] += scale * B (A x) on projection (layer, slot)
+bool   model_lora_apply_slot(model_t *m, int layer, int slot, float *y, int ys, const float *x, int xs, int n_in,
+                             int n_out, int nb);   // true: an adapter sat on the slot and was applied
 // The largest rank among the adapter's projections; 0 without an adapter.
 int    model_lora_rank(const model_t *m);
 void   model_lora_grad_zero(model_t *m);
 // The adapted projection sites, in the order every consumer walks them. A
 // backend applying the adapter itself (cuda.c) needs to name them, so the
 // enum is public rather than private to model.c.
-// The projections an adapter can sit on. The first seven are the dense
-// transformer's; the last five are a qwen35 (Gated DeltaNet) layer's input
-// and output projections, named as llama.cpp's converter writes PEFT's
-// in_proj_qkv / in_proj_z / in_proj_b / in_proj_a / out_proj, and resolve
-// only on those layers (lora_slot_base).
+// The first seven are the dense transformer projections. LW_QKV through
+// LW_ALPHA belong to Gated DeltaNet. Both Gated DeltaNet and Mamba-2
+// have an ssm_out projection (LW_SSMO). Only Mamba-2 uses LW_SSMI.
+// LW_KVA and LW_KVB name DeepSeek2's attn_kv_a_mqa and attn_kv_b.
 enum { LW_Q, LW_K, LW_V, LW_O, LW_GATE, LW_UP, LW_DOWN,
-       LW_QKV, LW_ZGATE, LW_BETA, LW_ALPHA, LW_SSMO, LW_SLOTS };
+       LW_QKV, LW_ZGATE, LW_BETA, LW_ALPHA, LW_SSMO, LW_KVA, LW_KVB, LW_SSMI, LW_SLOTS };
 // Whether an adapter declaring adapter_arch may apply to a model of
 // model_arch: the same architecture, or a qwen35 adapter on clef, whose
 // backbone is qwen35 under its own key prefix (an adapter trained on the
@@ -1665,9 +1690,15 @@ bool   model_lora_train_supported(model_t *m, char *why, size_t cap);
 typedef struct {
     int window;
     uint64_t activation_tape, ple_tape, qsa_tape, scratch, adapter, total;
+    // deepseek2: the KV a training load's naive MLA form holds beyond the absorbed rows a plain load's fit counts
+    uint64_t kv_form;
 } model_train_workspace;
 bool model_qwen4_train_workspace(const model_t *m, int window, int batch, int rank,
                                  model_train_workspace *out);
+// deepseek2's CPU LoRA training workspace, planned in the naive MLA form a training load takes, at a context of
+// n_ctx rows (the KV the form adds over the absorbed rows included)
+bool model_fit_mla_train(gguf_file *g, int window, int batch, int rank, int n_ctx, bool kv_f32,
+                         model_train_workspace *out);
 bool model_fit_qwen4_train(gguf_file *g, int window, int batch, int rank,
                            model_train_workspace *out);
 
@@ -1927,6 +1958,7 @@ typedef struct {
     uint64_t hot;                // streamed per token, excluding gathered/unrouted rows
     uint64_t cpu_mv_bytes;       // one pool shared by all server slots
     uint64_t qwen4_metal_workspace; // private unified-memory buffers, per slot
+    uint64_t metal_mtp_workspace;   // the Metal device head's buffers (gpu_mtp_*), per slot
     uint64_t kv_f16_per_tok, kv_q8_per_tok, kv_fp4_per_tok, kv_k8v4_per_tok;
     uint64_t kv_f16, kv_q8, kv_fp4, kv_k8v4; // at n_ctx; 0 when that KV format is illegal
     uint64_t available;          // RAM available now, 0 = could not tell
@@ -1974,6 +2006,7 @@ typedef struct {
     // why a CUDA load runs the file on the CPU for an odd attention head
     // width, or "" (model_gpu_odd_head_why over the plan, R6.68.112)
     char     head_why[200];
+    bool     nh_metal_declined;  // the bound Nemotron-H MoE plan failed Metal admission
     // R3.82.6 PR-B: device capability input (0 = no card queried, assumes
     // compute capability >= 8.0 for TC2) and per-instance table charge + driver
     // overhead allowance + gate-batch charge (--parallel > 1).
@@ -2253,10 +2286,8 @@ static inline const char *model_moe_route_why(int n_expert, int n_used,
     return buf;
 }
 const char *model_gpu_cpu_only_why(const char *arch, int norm_groups);
-// R3.42: why a family's GPU path is not this file's default by its weight
-// types (lfm2 on the Apple GPU: layer weights mostly Q4_K), or NULL;
-// written into why[cap]
-const char *model_gpu_weights_why(const char *arch, const gguf_file *g, char *why, size_t cap);
+// R3.42: why LFM2 stays on CPU given the requested layer count and weight types, or NULL.
+const char *model_gpu_weights_why(const char *arch, const gguf_file *g, char *why, size_t cap, int requested, int layers);
 // R6.68.112: why a CUDA load keeps a model whose attention heads are an odd
 // width on the CPU, written to buf; NULL when none is, or the build has no
 // CUDA. The loader, cuda_admit and --info fit ask it alike.
@@ -2416,6 +2447,8 @@ const float *model_hidden_row(const model_t *m, int b);
 // the h for the following chained step. model_mtp_reset(pos) drops the queue
 // and restarts at `pos` (pos == 0 also zeroes the pending h).
 bool         model_mtp_ready(const model_t *m);
+void         model_mtp_route_report(const model_t *m);   // where the head's work ran (stderr, once per run)
+bool         model_test_mtp_head_fail(void);   // TEST-ONLY: RUNNER_TEST_MTP_HEAD_FAIL's seam
 int          model_mtp_position(const model_t *m); // pairs fed so far
 void         model_mtp_reset(model_t *m, int pos);
 bool         model_mtp_feed(model_t *m, int32_t tok);

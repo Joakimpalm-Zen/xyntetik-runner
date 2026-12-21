@@ -73,6 +73,12 @@ def _score(runner_bin, base_dir, lora=None):
     return json.loads(p.stdout)["nll_mean"]
 
 
+def _gpu_backend(runner_bin):
+    caps = json.loads(subprocess.run([str(runner_bin), "--caps"], cwd=ROOT,
+                                     stdout=subprocess.PIPE, check=True).stdout)
+    return (caps.get("gpu") or {}).get("backend")
+
+
 def test_training_is_byte_deterministic(runner_bin, base, tmp_path):
     a1, a2 = tmp_path / "a1.gguf", tmp_path / "a2.gguf"
     l1 = _train(runner_bin, base, a1)
@@ -229,6 +235,10 @@ def test_rank_r_partial_blocks_keep_the_chains(runner_bin, tmp_path, rank):
 # device is usable (the error it gives there is checked below).
 @pytest.mark.parametrize("family", ["base", "q8_0", "gemma4", "qwen35", "clef", "moe-renorm", "apertus"])
 def test_train_gpu_matches_cpu_within_rounding(runner_bin, base, tmp_path, family):
+    # the CUDA route's record (resident steps, the device attention backward
+    # and DeltaNet); Metal's is test_train_gpu_on_metal_matches_cpu_within_rounding
+    if _gpu_backend(runner_bin) not in (None, "cuda"):
+        pytest.skip("no usable CUDA device")
     d = base if family == "base" else _family_fixture(tmp_path, family)
     runs = {}
     for arm in ("cpu", "gpu"):
@@ -266,6 +276,126 @@ def test_train_gpu_matches_cpu_within_rounding(runner_bin, base, tmp_path, famil
     assert rec["products"]["resident_adam_steps"] == resident, (family, rec["products"])
 
 
+# --train-gpu on the Apple GPU: the weight products of a step (the forward's,
+# the head's, the recompute's and the transposed ones) on Metal, everything
+# else on the CPU. Not the CPU's bytes but the same training within rounding:
+# 4 steps a family against the CPU run, every step's loss within 1e-4
+# relative. The record names the device and says what did not move: no
+# DeltaNet, attention backward, resident step or optimizer on the device.
+# RUNNER_TRAIN_PROF counts the device's products, so a run whose products
+# all fell back to the CPU cannot pass.
+@pytest.mark.parametrize("family", ["base", "q8_0", "gemma4", "qwen35", "clef", "moe-renorm", "apertus"])
+def test_train_gpu_on_metal_matches_cpu_within_rounding(runner_bin, base, tmp_path, family):
+    import re
+    if _gpu_backend(runner_bin) != "metal":
+        pytest.skip("the Metal backend's training products")
+    d = base if family == "base" else _family_fixture(tmp_path, family)
+    runs = {}
+    for arm in ("cpu", "gpu"):
+        out = tmp_path / ("%s.gguf" % arm)
+        p = _run_train(runner_bin, d, out, "corpus.txt",
+                       extra=("--train-steps", "4") + (("--train-gpu",) if arm == "gpu" else ()),
+                       env=dict(os.environ, RUNNER_TRAIN_PROF="1"))
+        err = p.stderr.decode(errors="replace")
+        assert p.returncode == 0, err
+        runs[arm] = ([json.loads(l)["loss"] for l in p.stdout.splitlines() if l], out, err)
+    (lc, _, _), (lg, ag, eg) = runs["cpu"], runs["gpu"]
+    assert len(lc) == len(lg) == 4
+    for a, b in zip(lc, lg):
+        assert abs(a - b) <= 1e-4 * max(abs(a), 1e-6), (family, lc, lg)
+    # every step's products ran on the device: forward and transposed
+    steps = re.findall(r"device: mm [0-9.]+s/(\d+) \(kernel [0-9.]+\) mvt [0-9.]+s/(\d+)", eg)
+    assert len(steps) == 4, eg
+    assert all(int(mm) > 0 and int(mvt) > 0 for mm, mvt in steps), steps
+    assert "train-gpu: training products ran on Metal" in eg, eg
+    rec = json.loads(pathlib.Path(str(ag) + ".train.json").read_text())
+    assert rec["determinism"] == "gpu-within-tolerance", rec
+    prod = rec["products"]
+    assert prod["device"] == "metal", prod
+    assert prod["tensors_on_device"] > 0 and prod["tensors_on_cpu"] == 0, prod
+    for k in ("deltanet_device_calls", "deltanet_failed_calls", "attention_device_calls",
+              "attention_failed_calls", "resident_steps", "resident_adam_steps"):
+        assert prod[k] == 0, (k, prod)
+
+
+@pytest.mark.parametrize("objective,kv", [("ce", "f16"), ("dpo", "f16"), ("ce", "f32"), ("dpo", "f32")])
+def test_metal_training_objectives_and_resume(runner_bin, base, tmp_path, objective, kv):
+    """Check both objectives and restore CPU AdamW state on the CE path."""
+    if _gpu_backend(runner_bin) != "metal":
+        pytest.skip("the Metal backend's training products")
+    data = base / "data.jsonl"
+    if objective == "dpo":
+        data = tmp_path / "pairs.jsonl"
+        data.write_text(json.dumps({"prompt": "the runner trains", "chosen": " the adapter",
+                                    "rejected": " the corpus"}) + "\n" +
+                        json.dumps({"prompt": "the adapter learns", "chosen": " the corpus",
+                                    "rejected": " the runner"}) + "\n")
+    args = [runner_bin, "train", data, "-m", base / "base.gguf", "--steps", "4",
+            "--save-every", "2", "--lr", "3e-3", "-s", "19", "-t", "2"]
+    if objective == "dpo":
+        args += ["--dpo"]
+
+    if kv == "f32":
+        args += ["--kv-f32"]
+
+    def train(name, *extra):
+        out = tmp_path / (name + ".gguf")
+        p = subprocess.run([*args, "--out", out, *extra], capture_output=True, timeout=180)
+        assert p.returncode == 0, p.stderr
+        rec = json.loads(pathlib.Path(str(out) + ".train.json").read_bytes())
+        assert rec["kv_cache"] == kv
+        if "--train-gpu" in extra:
+            prod = rec["products"]
+            assert prod["device"] == "metal" and prod["tensors_on_device"] > 0
+            assert prod["tensors_on_cpu"] == prod["resident_adam_steps"] == 0
+        if objective == "dpo":
+            assert rec["objective"] == "dpo"
+        return out.read_bytes(), [json.loads(line)["loss"] for line in p.stdout.splitlines()]
+
+    cpu, ref = train("cpu")
+    gpu, got = train("metal", "--train-gpu")
+    assert len(got) == 4 and got == ref and gpu == cpu
+    if objective == "ce":
+        resumed, tail = train("resumed", "--train-gpu", "--resume", tmp_path / "metal.gguf.step-00002")
+        assert tail == got[2:] and resumed == gpu
+
+
+def test_metal_failure_returns_each_tensor_to_the_cpu(runner_bin, base, tmp_path):
+    if _gpu_backend(runner_bin) != "metal":
+        pytest.skip("the Metal backend's training products")
+    out = tmp_path / "fallback.gguf"
+    ref = tmp_path / "cpu.gguf"
+    _train(runner_bin, base, ref, steps=3)
+    p = _run_train(runner_bin, base, out, "corpus.txt",
+                   extra=("--train-steps", "3", "--train-gpu"),
+                   env=dict(os.environ, RUNNER_METAL_INJECT_FAILURE="always"))
+    assert p.returncode == 0, p.stderr
+    assert b"a Metal product of" in p.stderr and b"no product was recorded" in p.stderr
+    assert ref.read_bytes() == out.read_bytes()
+    rec = json.loads(pathlib.Path(str(out) + ".train.json").read_text())
+    assert rec["determinism"] == "gpu-within-tolerance"
+    prod = rec["products"]
+    assert prod["tensors_on_device"] == prod["device_bytes"] == 0
+    assert prod["tensors_on_cpu"] > 0 and prod["cpu_bytes"] > 0
+
+
+# RUNNER_TRAIN_GPU=1 promises the CPU's adapter bytes (the CUDA assist's
+# transposed product is the CPU chain's). Metal has no kernel held to that
+# chain, so a Metal build says so and trains on the CPU, byte for byte.
+def test_metal_keeps_the_byte_exact_assist_on_the_cpu(runner_bin, base, tmp_path):
+    if _gpu_backend(runner_bin) != "metal":
+        pytest.skip("the Metal backend's training products")
+    a_cpu, a_env = tmp_path / "cpu.gguf", tmp_path / "env.gguf"
+    _train(runner_bin, base, a_cpu, steps=3)
+    p = _run_train(runner_bin, base, a_env, "corpus.txt", extra=("--train-steps", "3"),
+                   env=dict(os.environ, RUNNER_TRAIN_GPU="1", RUNNER_TRAIN_PROF="1"))
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err
+    assert "no usable CUDA device for RUNNER_TRAIN_GPU" in err, err
+    assert " device: mm " not in err, err
+    assert a_cpu.read_bytes() == a_env.read_bytes()
+
+
 # R4: the device keeps the AdamW moments across steps, so a checkpoint pulls
 # them back first, before it installs anything: a pull that fails leaves the
 # previous checkpoint's adapter and .optim as they were, byte for byte, and the
@@ -274,6 +404,8 @@ def test_train_gpu_matches_cpu_within_rounding(runner_bin, base, tmp_path, famil
 # device's. The anchor is the pair the same run installed after step 1, and a
 # resume from the canonical files that equals the run that never failed.
 def test_train_gpu_failed_moment_pull_keeps_the_previous_checkpoint(runner_bin, base, tmp_path):
+    if _gpu_backend(runner_bin) not in (None, "cuda"):
+        pytest.skip("no usable CUDA device")   # the resident optimizer is CUDA's
     out = tmp_path / "a.gguf"
     ckpt = ("--save-every", "1", "--train-gpu")
     p = _run_train(runner_bin, base, out, "corpus.txt", extra=("--train-steps", "3") + ckpt,
@@ -318,8 +450,11 @@ def test_train_gpu_budget_decides_and_reproduces_the_split(runner_bin, base, tmp
         rec = json.loads(pathlib.Path(str(out) + ".train.json").read_text())
         runs[tag] = (rec["products"], out.read_bytes(), err)
     free, small, small2 = runs["free"][0], runs["small"][0], runs["small2"][0]
-    assert free["budget_from"] == "free memory" and free["tensors_on_cpu"] == 0, free
-    assert "VRAM budget reached" not in runs["free"][2]
+    # the budget without the flag: CUDA's free memory, the Metal device's working set
+    unset = "device working set" if _gpu_backend(runner_bin) == "metal" else "free memory"
+    assert free["budget_from"] == unset and free["tensors_on_cpu"] == 0, free
+    assert "VRAM budget reached" not in runs["free"][2]            # CUDA's words
+    assert "device budget is reached" not in runs["free"][2]       # Metal's
     assert small["budget_from"] == "--train-gpu-budget", small
     assert small["budget_bytes"] == 20000 and small["device_bytes"] <= 20000, small
     assert small["tensors_on_cpu"] > 0 and small["cpu_bytes"] > 0, small
@@ -350,11 +485,17 @@ def test_train_gpu_is_refused_without_training_or_a_device(runner_bin, base, tmp
     # (the 1.5.2 gate on a CUDA host trained to completion with it). The value
     # lives in tests/_no_device.py since R6.152.8.1.
     out = tmp_path / "ad.gguf"
-    no_device = no_device_env()
+    metal = _gpu_backend(runner_bin) == "metal"
+    # a Metal build's device is hidden by failing its creation, as the
+    # inference backend's tests do
+    no_device = no_device_env(**({"RUNNER_METAL_INIT_INJECT_FAILURE": "device"} if metal else {}))
     p = _run_train(runner_bin, base, out, "corpus.txt", extra=("--train-gpu",),
                    env=no_device)
     assert p.returncode != 0, p.stdout[-400:]
-    assert b"--train-gpu needs a CUDA build and an NVIDIA GPU" in p.stderr
+    if metal:
+        assert b"--train-gpu needs a usable Metal GPU (macOS 15 or later)" in p.stderr, p.stderr
+    else:
+        assert b"--train-gpu needs a CUDA build and an NVIDIA GPU" in p.stderr
     assert not out.exists(), "a refused run wrote an adapter"
 
 

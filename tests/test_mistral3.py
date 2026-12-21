@@ -26,6 +26,8 @@ import sys
 
 import pytest
 
+from _metal_score import check_prefill
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
@@ -102,3 +104,122 @@ def test_metal_matches_cpu_with_the_temperature_live(runner_bin, fx):
         outs[gpu] = (p.stdout, p.stderr.decode(errors="replace"))
     assert "Metal backend" in outs["auto"][1], outs["auto"][1][-400:]
     assert outs["off"][0] == outs["auto"][0], "Metal output differs from CPU"
+
+
+# ---- Devstral Small 2 on the Apple GPU (Metal parity): the real files are Q4_K_M (Q4_K and Q6_K) and Q8_0 at a
+# 5120 width; these fixtures give mistral3's temperature a live range in a short text (beta 0.1, Devstral's
+# llama_4_scaling_beta, over an 8-position original context, so it grows from position 8 on) and rows long
+# enough for the K-quants (width 256, FFN 512, heads of 64), in F32 and quantized by the runner itself.
+LONG = ("the quick brown fox jumps over the lazy dog and then the dog sleeps under the old oak tree by the river "
+        "while the fox runs far away into the hills where the wind blows cold and the night falls slowly over the "
+        "quiet valley")
+DEV_TYPES = ("f32", "q8_0", "q4_k", "q6_k")
+
+
+def _backend(runner_bin):
+    caps = json.loads(subprocess.run([str(runner_bin), "--caps"], cwd=ROOT,
+                                     stdout=subprocess.PIPE, timeout=120).stdout.decode())
+    return (caps.get("gpu") or {}).get("backend")
+
+
+@pytest.fixture(scope="module")
+def dev(runner_bin, tmp_path_factory):
+    if _backend(runner_bin) != "metal":
+        pytest.skip("no Metal backend on this machine")
+    tmp = tmp_path_factory.mktemp("devstral")
+    shape = ("--n-embd", "256", "--n-ff", "512", "--head-dim", "64")
+    out = {"f32": make(tmp, "m3", "--arch", "mistral3", "--mistral3-rope", "0.1,8,16,1", *shape),
+           "notemp": make(tmp, "m3-notemp", "--arch", "mistral3", "--mistral3-rope", "0,8,16,1", *shape)}
+    for q in DEV_TYPES[1:]:
+        out[q] = tmp / f"m3-{q}.gguf"
+        p = subprocess.run([str(runner_bin), "--gpu", "off", "-m", str(out["f32"]), "--quantize", str(out[q]),
+                            "--quant", q], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+        assert p.returncode == 0, p.stderr.decode(errors="replace")[-600:]
+    return out
+
+
+def _score(runner_bin, model, out, gpu, *extra):
+    p = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", gpu, "-t", "2", "-c", "512", *extra,
+                        "--score", "-p", LONG, "--score-out", str(out)], cwd=ROOT,
+                       env={**os.environ, "RUNNER_SCORE_CHUNKED": "0"},
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err[-800:]
+    route = None
+    for line in err.splitlines():
+        if line.startswith("score: route "):
+            route = json.loads(line[len("score: route "):])
+    assert route and route["paths"]["solo"]["rows_max"] == 1, route
+    result = json.loads(out.read_text())
+    expected = "cpu" if gpu == "off" else "metal"
+    assert result["n_scored"] == len(result["logprobs"]) == 312
+    assert len(result["tokens"]) == 313
+    assert all(math.isfinite(x) and x <= 0 for x in result["logprobs"])
+    assert route and route["backend"] == result["score_route"]["backend"] == expected, err[-800:]
+    assert route["layers"] == 2 and route["gpu_layers"] == (0 if gpu == "off" else 2)
+    assert not route.get("fallback"), route
+    return result, err
+
+
+def _gap(a, b):
+    assert a["tokens"] == b["tokens"]
+    return max(abs(x - y) for x, y in zip(a["logprobs"], b["logprobs"]))
+
+
+@pytest.mark.parametrize("qtype", DEV_TYPES)
+def test_metal_scores_match_cpu_with_the_temperature_live(runner_bin, dev, tmp_path, qtype):
+    """312 positions in solo and batched scoring, the temperature changing from position 8 on, every layer on the
+    Apple GPU. Solo and matvec scores stay within 1e-4 of CPU. The optimized prefill uses the distribution
+    comparison in check_prefill. The CPU's
+    temperature is anchored by the gates above; the control shows this one can see it: dropping the temperature
+    (beta 0) moves the CPU's scores by more than 100 times the bound."""
+    cpu, _ = _score(runner_bin, dev[qtype], tmp_path / "cpu.json", "off")
+    gpu, err = _score(runner_bin, dev[qtype], tmp_path / "gpu.json", "99")
+    assert _gap(cpu, gpu) < 1e-4, (qtype, _gap(cpu, gpu))
+    check_prefill(runner_bin, dev[qtype], LONG)
+    if qtype == "f32":
+        notemp, _ = _score(runner_bin, dev["notemp"], tmp_path / "notemp.json", "off")
+        assert _gap(cpu, notemp) > 100 * 1e-4, _gap(cpu, notemp)
+
+
+def test_metal_serves_a_lora_with_the_temperature_live(runner_bin, dev, tmp_path):
+    """An adapter on every projection, applied on the device (the load says so) with the temperature live:
+    within 1e-4 of the CPU serving the same adapter (measured 9.5e-6), while the adapter itself moves the scores
+    by far more."""
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(dev["f32"]), str(tmp_path / "ad")],
+                   check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+    lora = ("--lora", str(tmp_path / "ad.full.gguf"))
+    base, _ = _score(runner_bin, dev["f32"], tmp_path / "base.json", "off")
+    cpu, _ = _score(runner_bin, dev["f32"], tmp_path / "cpu.json", "off", *lora)
+    gpu, err = _score(runner_bin, dev["f32"], tmp_path / "gpu.json", "99", *lora)
+    assert "gpu: adapter on device for 2 blocks" in err, err[-800:]
+    assert _gap(cpu, gpu) < 1e-4, _gap(cpu, gpu)
+    assert _gap(base, cpu) > 1e-2, _gap(base, cpu)
+    check_prefill(runner_bin, dev["f32"], LONG, *lora)
+
+
+@pytest.mark.parametrize("qtype", DEV_TYPES)
+def test_metal_training_gives_the_cpus_adapter(runner_bin, dev, tmp_path, qtype):
+    """--train-gpu on the Apple GPU: the weight products of every step on the device (the profile's counts, the
+    record's placement) and, for these four weight types, each product in the CPU's own order (test-train-gpu
+    holds it byte for byte), so four steps give the CPU run's losses and its adapter's bytes."""
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("the runner trains the adapter and the adapter learns the corpus. " * 3)
+    runs = {}
+    for arm in ("cpu", "gpu"):
+        out = tmp_path / f"{arm}.gguf"
+        cmd = [str(runner_bin), "-m", str(dev[qtype]), "--train", str(corpus), "--train-steps", "4",
+               "--lr", "3e-3", "--train-out", str(out), "-t", "2"] + (["--train-gpu"] if arm == "gpu" else [])
+        p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600,
+                           env={**os.environ, "RUNNER_TRAIN_PROF": "1"})
+        err = p.stderr.decode(errors="replace")
+        assert p.returncode == 0, err[-800:]
+        runs[arm] = ([json.loads(l)["loss"] for l in p.stdout.splitlines() if l], out, err)
+    (lc, ac, _), (lg, ag, eg) = runs["cpu"], runs["gpu"]
+    assert len(lc) == 4 and lc == lg, (lc, lg)
+    assert all(math.isfinite(loss) and loss > 0 for loss in lg)
+    assert ac.stat().st_size > 0 and ac.read_bytes() == ag.read_bytes()
+    counts = re.findall(r"device: mm [0-9.]+s/(\d+) \(kernel [0-9.]+\) mvt [0-9.]+s/(\d+)", eg)
+    assert len(counts) == 4 and all(int(a) > 0 and int(b) > 0 for a, b in counts), counts
+    prod = json.loads(pathlib.Path(str(ag) + ".train.json").read_text())["products"]
+    assert prod["device"] == "metal" and prod["tensors_on_device"] == 15 and prod["tensors_on_cpu"] == 0, prod

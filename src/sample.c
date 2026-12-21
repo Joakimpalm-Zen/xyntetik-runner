@@ -738,6 +738,12 @@ static const sampler_preset PRESETS[] = {
     { "generic", "runner defaults (no vendor recommendation for this model)",
       0.80f, 0.95f, 0.05f, 1.00f, 40 },
 
+    // Muse-Glimmer-1.5's generation_config.json (meta-models/Muse-Glimmer-1.5-30B@4bc2b405): do_sample, temperature
+    // 1.0, top_p 0.95, top_k 64, nothing else -- no min_p and no repetition penalty, so neither is added. Meta's and
+    // Unsloth's GGUFs copy the same three into general.sampling.*. Muse-Glimmer-30B keeps the generic preset.
+    { "muse15", "Muse-Glimmer-1.5 generation_config.json (temperature 1.0, top_p 0.95, top_k 64)",
+      1.00f, 0.95f, 0.00f, 1.00f, 64 },
+
     // Qwen3 model card, "Best Practices" — thinking-mode settings, since
     // runner surfaces qwen3's thinking channel. (Non-thinking is 0.7/0.8/20.)
     // The card also states repetition_penalty 1.0 and warns against greedy.
@@ -995,6 +1001,7 @@ const sampler_preset *sampler_preset_for(const char *arch, const char *name,
     if (is_gemma4(tmpl) || id == ARCH_GEMMA4) return by_name("gemma4");
     if (tmpl == TMPL_QWEN38)      return by_name("qwen38");
     if (tmpl == TMPL_QWEN4)       return by_name("qwen4");
+    if (tmpl == TMPL_MUSE15)      return by_name("muse15");
     if (tmpl == TMPL_QWEN3_CODER) return by_name("qwen3-coder");
     if (tmpl == TMPL_GRANITE42)   return by_name("granite42");
     if (tmpl == TMPL_NEMOTRON35)  return by_name("nemotron35");

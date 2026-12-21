@@ -261,6 +261,14 @@ bool gpu_train_mvt0(model_t *m, const gguf_tensor *w, const float *dy,
     return false;
 }
 
+long gpu_train_mvt_done(model_t *m) { (void)m; return 0; }
+
+bool gpu_train_nc_mxfp4(model_t *m, const gguf_tensor *w, const void *xq, int rows, float *y, int n_in, int n_out,
+                        bool act) {
+    (void)m; (void)w; (void)xq; (void)rows; (void)y; (void)n_in; (void)n_out; (void)act;
+    return false;
+}
+
 bool gpu_train_mm(model_t *m, const gguf_tensor *w, const float *x,
                   int x_stride, float *y, int y_stride, int n_in, int n_out,
                   const float *bias, int nb) {
@@ -714,6 +722,16 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
 gpu_nc *gpu_nc_open(void) { return NULL; }
 void    gpu_nc_close(gpu_nc *g) { (void)g; }
 bool    gpu_nc_activate(gpu_nc *g) { (void)g; return false; }
+#ifdef RUNNER_GPU_METAL
+long long gpu_nc_live_bytes(void) { return -1; }
+#endif
+#ifndef RUNNER_GPU_CUDA
+bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt, int r,
+                       int n_in, int n_out, int T, float s) {
+    (void)g; (void)dx; (void)dy; (void)dA; (void)dB; (void)dt; (void)r; (void)n_in; (void)n_out; (void)T; (void)s;
+    return false;
+}
+#endif
 bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) { (void)g; if (dptr) *dptr = 0; (void)nbytes; return false; }
 void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr) { (void)g; (void)dptr; }
 void   *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out) { (void)g; if (pinned_out) *pinned_out = false; return nbytes ? malloc(nbytes) : NULL; }
@@ -732,3 +750,57 @@ bool    gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
 }
 bool    gpu_nc_sync_stream(gpu_nc *g, int stream_id) { (void)g; (void)stream_id; return false; }
 bool    gpu_nc_sync(gpu_nc *g) { (void)g; return false; }
+
+// Inkling 2 Mini's --train-gpu is Metal's (no device product here)
+int gpu_train_ink2_place(model_t *m, const float *data, size_t floats, const char *name) {
+    (void)m; (void)data; (void)floats; (void)name;
+    return -1;
+}
+void gpu_train_count_cpu(model_t *m, int n, size_t bytes) { (void)m; (void)n; (void)bytes; }
+int gpu_train_ink2_rows(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *x, size_t xs,
+                        float *y, size_t ys, unsigned char *flags) {
+    (void)m; (void)slot; (void)row0; (void)n_out; (void)n_in; (void)T; (void)x; (void)xs; (void)y; (void)ys; (void)flags;
+    return -1;
+}
+int gpu_train_ink2_mvT(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *dy,
+                       const float *dx_in, float *dx_out, unsigned char *flags) {
+    (void)m; (void)slot; (void)row0; (void)n_out; (void)n_in; (void)T; (void)dy; (void)dx_in; (void)dx_out; (void)flags;
+    return -1;
+}
+void gpu_train_ink2_demote(model_t *m, int slot) { (void)m; (void)slot; }
+
+// Inkling's adapter delta runs on the host here (Metal's gpu_ink2_lora runs it on the device)
+bool gpu_ink2_lora_ok(const gpu_ink2 *h) { (void)h; return false; }
+gpu_ink2_lora_pair *gpu_ink2_lora_pair_new(gpu_ink2 *h, const float *a, size_t na, const float *b, size_t nb) {
+    (void)h; (void)a; (void)na; (void)b; (void)nb;
+    return NULL;
+}
+void gpu_ink2_lora_pair_free(gpu_ink2_lora_pair *p) { (void)p; }
+size_t gpu_ink2_lora_pair_bytes(const gpu_ink2_lora_pair *p) { (void)p; return 0; }
+long gpu_ink2_lora_pairs_live(void) { return 0; }
+bool gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale, int n_out, int n_in, int T,
+                   const float *x, float *y) {
+    (void)h; (void)p; (void)r; (void)scale; (void)n_out; (void)n_in; (void)T; (void)x; (void)y;
+    return false;
+}
+
+// Inkling's expert products under --train-gpu are Metal's (they decline here)
+int gpu_train_ink2_expert_rows(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                               const float *x, float *y, unsigned char *flags) {
+    (void)m; (void)layer; (void)stack; (void)e; (void)W; (void)n_out; (void)n_in; (void)T; (void)x; (void)y; (void)flags;
+    return 1;
+}
+int gpu_train_ink2_expert_mvT(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                              const float *dy, const float *dx_in, float *dx_out, unsigned char *flags) {
+    (void)m; (void)layer; (void)stack; (void)e; (void)W; (void)n_out; (void)n_in; (void)T; (void)dy; (void)dx_in;
+    (void)dx_out; (void)flags;
+    return 1;
+}
+void gpu_train_ink2_expert_cap(model_t *m, size_t bound) { (void)m; (void)bound; }
+void gpu_train_ink2_experts_off(model_t *m) { (void)m; }
+void gpu_train_ink2_expert_stats(model_t *m, long *uploads, long *evictions, size_t *peak, size_t *cap, bool *off) {
+    (void)m;
+    *uploads = *evictions = 0;
+    *peak = *cap = 0;
+    *off = false;
+}

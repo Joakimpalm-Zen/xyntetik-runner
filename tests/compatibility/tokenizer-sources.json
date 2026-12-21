@@ -458,6 +458,27 @@
    },
    "template": "tokenizer"
   },
+  "kvist": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 13073088,
+   "derived_sha256": "f1eed7c8bdf1a15a643e522c088298cbec9450e9ad599dddf30eebcfa5268f11",
+   "file": "Xyntetik-Kvist-14B-BF16.tokenizer.gguf",
+   "read_range": [
+    0,
+    13073067
+   ],
+   "read_sha256": "d6bae6c25c9edc860b0586eb39a7d935505d8d6d10ae5cfe862e8a6b0c7eb587",
+   "replaces": [
+    "Xyntetik-Kvist-14B-BF16.gguf"
+   ],
+   "source": {
+    "bytes": 28903141184,
+    "file": "Xyntetik-Kvist-14B-BF16.gguf",
+    "repo": "Joakimpalm-Zen/Xyntetik-Kvist-14B-GGUF",
+    "revision": "e6f66cdda4c5e947097bcb289e063cb2262a9b4c",
+    "sha256": "daf422db9d0853d53ec8abb8fe9cd3f1e33ea53dffe7cca476225fbe1bc5d5c6"
+   }
+  },
   "lfm2": {
    "basis": "docs/model-tiers.json",
    "derived_bytes": 2376768,
@@ -824,6 +845,27 @@
     "repo": "bartowski/Muse-Glimmer-30B-GGUF",
     "revision": "01e1b7c30e19e1823ee9a73dec51d12f59ec4857",
     "sha256": "0d3fc85f61d10fdc84072f0bba6005d61c1ac5605a2627b0fd5ea4ff8194c384"
+   }
+  },
+  "muse15": {
+   "basis": "chosen by R6.166's order (publisher): Meta's own GGUF of the checkpoint; Unsloth's UD-Q5_K_XL and Q8_0 derive the same tokens, merges, types and template (they omit add_eos_token, false either way)",
+   "derived_bytes": 13080352,
+   "derived_sha256": "f495da297f9723d3112a05eab0a8fe125f71487ef59bb647dcdb26d8a7b5cd3b",
+   "file": "Muse-Glimmer-1.5-30B-INT4-Q4_K.tokenizer.gguf",
+   "read_range": [
+    0,
+    13080329
+   ],
+   "read_sha256": "00120569295c3109bb5e5ee3c54942a66c47d2c9de85f42e8260e9943523b587",
+   "replaces": [
+    "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+   ],
+   "source": {
+    "bytes": 15686273440,
+    "file": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+    "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+    "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
    }
   },
   "nemotron-lightning": {
@@ -1231,6 +1273,92 @@
     "revision": "4ca720788d1e01f1bff70c033e0d0028fd02e502",
     "sha256": "322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482"
    }
+  },
+  "qwen38-flash-next": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10951712,
+   "derived_sha256": "bb7a5e4b8fcbd14b2ab636aa91f4451752aaf706693b1c3321ee19cf81eb7445",
+   "file": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head.tokenizer.gguf",
+   "read_range": [
+    0,
+    10951773
+   ],
+   "read_sha256": "a52f26e826290e3b231db9f5a6dbb059ab30c2618047d0c1ad45e046ec170a8e",
+   "replaces": [
+    "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf"
+   ],
+   "source": {
+    "bytes": 26481462400,
+    "file": "trunk-with-head/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
+    "repo": "Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF",
+    "revision": "edf4496e9248848c529c98ff387aca0bf81493d6",
+    "sha256": "522632bbb6f2c353621762be5bd48b270b1ff9fe60a9630bd47d5ef097aa0fa2"
+   }
+  },
+  "qwen38-flash-next-gguf": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10951712,
+   "derived_sha256": "bb7a5e4b8fcbd14b2ab636aa91f4451752aaf706693b1c3321ee19cf81eb7445",
+   "file": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head.tokenizer.gguf",
+   "read_range": [
+    0,
+    10951773
+   ],
+   "read_sha256": "a52f26e826290e3b231db9f5a6dbb059ab30c2618047d0c1ad45e046ec170a8e",
+   "replaces": [
+    "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf"
+   ],
+   "source": {
+    "bytes": 26481462400,
+    "file": "trunk-with-head/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
+    "repo": "Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF",
+    "revision": "edf4496e9248848c529c98ff387aca0bf81493d6",
+    "sha256": "522632bbb6f2c353621762be5bd48b270b1ff9fe60a9630bd47d5ef097aa0fa2"
+   },
+   "template": "tokenizer"
+  },
+  "qwen4": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10948256,
+   "derived_sha256": "abd63adfd4195afb71f75de8823811046a5a9705a948be70084a42f5d2c90974",
+   "file": "Qwen4-35B-A3B-Q2_K.tokenizer.gguf",
+   "read_range": [
+    0,
+    10948244
+   ],
+   "read_sha256": "5b96390627edec96e1ee9a422f799f237d3df882bcfcdce468b1f9a2f8fc4e28",
+   "replaces": [
+    "Qwen4-35B-A3B-Q2_K.gguf"
+   ],
+   "source": {
+    "bytes": 26324848928,
+    "file": "Qwen4-35B-A3B-Q2_K.gguf",
+    "repo": "bartowski/Qwen4-35B-A3B-GGUF",
+    "revision": "beca70cfdea28322e3ed11e224848936fb0ccfc6",
+    "sha256": "0a98f11243e76e070c462fd51d9abec300c39e03c13f0cb3010ae990b6d35bb9"
+   }
+  },
+  "qwen4-unsloth-gguf": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10948032,
+   "derived_sha256": "b98d57d825728a5af26b59aa5c59de183231cd26317f527c89a799deb4d64c8e",
+   "file": "Qwen4-35B-A3B-UD-IQ2_S.tokenizer.gguf",
+   "read_range": [
+    0,
+    10948108
+   ],
+   "read_sha256": "2c662e473491e604bb5c31aa9c955159e141e0f03162d6b4069a299a4056edcc",
+   "replaces": [
+    "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf"
+   ],
+   "source": {
+    "bytes": 14020075616,
+    "file": "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+    "sha256": "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4"
+   },
+   "template": "tokenizer"
   },
   "sage-a1.5-qwen35moe": {
    "basis": "docs/model-tiers.json",

@@ -56,7 +56,7 @@ the design, numerical contracts and gates are in
 | Checkpoints | Writes the adapter every N steps | `--save-every N` |
 | Continue an adapter | Trains an existing adapter further, and records which one | `runner train` with `--lora` |
 | CUDA training assist | Runs the backward's largest products on an NVIDIA GPU, same bytes | `RUNNER_TRAIN_GPU=1` |
-| GPU training | Runs every weight product of a step on an NVIDIA GPU, within rounding of a CPU run | `--train-gpu` |
+| GPU training | Runs supported weight products on CUDA or Metal and records the device split | `--train-gpu` |
 | Trainer logprobs | Reports the logprob of every target token each step trains on | `--logprobs FILE` |
 | Preference training | DPO from chosen and rejected answers, with no second model copy | `runner train --dpo`, `--dpo-beta` |
 | Distillation | Fits the adapter to a teacher's distributions instead of a text, to bring a quantized file back toward its parent | `--teacher`, `scripts/kd-teacher.py` |
@@ -78,8 +78,8 @@ Adapters suit small, targeted datasets: a tool habit, a format, a house style,
 on the order of hundreds of examples and hundreds of steps. This is not an
 instrument for pretraining or for large corpora.
 
-Training runs one example per step, on the CPU, or with every weight product
-on an NVIDIA GPU under `--train-gpu`. A step takes about 15 s for a 4B model
+Training runs one example per step. The default is CPU. Use `--train-gpu`
+to offload weight products to CUDA or Metal. A step takes about 15 s for a 4B model
 on 12 threads of a many-core CPU host, and about ten seconds for a 7B on a
 consumer GPU with `--train-gpu` (Qwen2.5-7B Q4_K_M on an RTX 3070: 9.4 s per
 step against 90 s for the CPU trainer on the same 4 threads). The published Qwen3-4B
@@ -247,7 +247,83 @@ weight once per 16 positions (`RUNNER_TRAIN_ROWS`).
 
 ### Training on the GPU (`--train-gpu`)
 
-`--train-gpu` runs every weight product of a step on an NVIDIA GPU: the
+#### Metal
+
+On Apple silicon with macOS 15 or later, use `runner train DATA -m MODEL
+--train-gpu --out adapter.gguf`. Runner uses Metal for the forward pass,
+recomputation and transposed weight products of supported tensors. The
+attention backward pass, Gated DeltaNet recurrence and AdamW optimizer
+stay on CPU. The model's training restrictions still apply.
+
+OLMo 2 and 3 support Metal training. The default cache stores keys
+and values in f16 on the host. For f32 rows use `runner train` with
+`--train-gpu --kv-f32`. Both cross-entropy and DPO training can
+use this cache on CPU and Metal. The Metal verification script requests f32
+on both CPU and Metal to match the gradient checks. CUDA training
+for these architectures remains unavailable.
+
+Inkling 2 Mini uses a mix of Metal and CPU. Metal runs dense float32
+projections, gates and the output head in the reference implementation's
+order, with separate multiply and add in the forward pass and an ascending
+`fmaf` chain for transposed products. The CPU recomputes outputs at risk of
+differing from the reference, including subnormal results and NaNs. A failed
+call moves the whole matrix to the CPU for the rest of the run. The budget
+places matrices in file order and skips those that do not fit.
+
+The expert stacks stay resident on the CPU, decoded to float32 on use.
+Metal runs their products: each expert's rows are copied into a device slot
+the first time they are used, and slots are evicted least recently used.
+The slots are bounded by the smaller of what the budget leaves after the
+matrices and `RUNNER_INKLING2_EXPERT_CACHE`. Each expert runs once over the
+positions that chose it. Every position still adds its experts in ascending
+order, so the result matches the CPU route. A failed expert call, upload or
+host staging is recomputed on the CPU, and expert products then stay on the
+CPU for the rest of the run.
+
+Under `products.inkling2`, `device_outputs` counts all outputs computed
+on Metal and `guard_host_outputs` counts the subset recomputed on CPU.
+`experts` is `device`, `mixed` or `cpu`, from `expert_device_calls` and
+`expert_host_calls`. `expert_failed_calls`, `expert_uploads`,
+`expert_evictions` and the slots' peak and bound complete the account.
+The verification script requires matching losses and byte-identical
+adapters. It rejects a run with any `failed_calls` or with all device
+outputs recomputed on CPU.
+
+Metal reads the mapped weights directly when possible. The weight budget
+defaults to the device's recommended working set. Use `--gpu-budget BYTES`
+to lower it. Unsupported and over-budget tensors stay on CPU. The generic
+MXFP4 training kernels use float32 inputs. A subnormal block scale with
+a nonzero code value or an infinite scale keeps that tensor on CPU.
+NemoChonk uses separate kernels for its quantized activations.
+If a product fails, the CPU computes it and takes over that tensor.
+Check `products.device`, `tensors_on_device` and `tensors_on_cpu` in
+`adapter.gguf.train.json` for the split. Zero device tensors means no
+weight products remained on Metal. A GPU run has the
+`gpu-within-tolerance` determinism class and cannot use byte-exact replay.
+The separate `RUNNER_TRAIN_GPU=1` assist leaves training on CPU here.
+
+To compare a standalone GGUF with its CPU baseline, run
+`python3 scripts/metal-train-smoke.py --model FILE --row ROW_ID`.
+For split weights, give the first part and keep its numbered siblings
+beside it. The script checks each part against the roster, runs four
+rank-8 updates on a fixed token sequence and reloads both adapters.
+It checks for forward and transposed Metal products on every step
+and a relative loss difference of at most 0.0001 per step.
+The JSON report lists the token IDs, tensor split and adapter backend.
+Use `--corpus-tokens` for tokenizers such as Devstral's that reserve
+the fixed IDs. It takes the first eight text tokens after the special
+prefix from `tests/fixtures/gold-corpus-2k.txt`. Both temporary adapters are removed.
+This check measures agreement on the sample. It cannot establish training
+quality on other data.
+
+If `--info adapter` reports that training is unsupported, add
+`--expect-refusal` to check that both requests fail with the advertised
+reason and leave no adapter or training record behind. A successful
+check of that restriction reports `"status": "refused"`.
+
+#### CUDA
+
+On NVIDIA GPUs, `--train-gpu` runs every weight product of a step on the device. It runs the
 forward, the heads, the backward's recompute and its transposed products, for
 every weight type, with the weights uploaded once and cached for the run. On
 Qwen3.5 and Clef the Gated DeltaNet recurrence runs there too: the forward's,
@@ -405,10 +481,9 @@ ran as a resident step; a run whose planes stop fitting partway takes the
 per-piece path for the rest, and the count says how many steps did not.
 `resident_adam_steps` counts the steps whose optimizer ran on the device.
 
-Inkling 2 Mini trains on its serial float32 CPU reference route. If you ask for
-`--train-gpu`, Runner says once that the flag has no effect, continues on the
-CPU, and writes `products.device: "cpu"` with a `products.reason` in the receipt.
-The receipt uses the CPU's determinism classification. A run that entered
+On CUDA and CPU builds, Inkling 2 Mini ignores `--train-gpu`, reports
+why in `products.reason` and uses the CPU determinism classification.
+A run that entered
 CUDA training mode retains its CUDA receipt and replay restriction even when
 all device counts are zero. The receipt gives the actual counts and reason.
 
@@ -422,9 +497,9 @@ the budget is the device's free memory at the start, less 512 MB;
 recorded `budget_bytes` as `--gpu-budget`: the same budget gives the
 same split, and the same split gives the same bits.
 
-The budget is reserved on the device at the start, so a run either gets it
-or stops with an error before training. Without a CUDA build and an NVIDIA
-GPU, `--train-gpu` is an error, not a CPU run. There is no Metal equivalent.
+CUDA reserves the budget at the start. If the reservation fails, training
+stops with an error. Both CUDA and Metal require a usable device to enter
+GPU training mode.
 
 ### The CUDA training assist
 
@@ -707,21 +782,93 @@ server.
   without the fused front kernel. Measured: 117 to 44 tok/s on that 135M model
   (the CPU decodes it at 37), and 9.8 to 8.3 tok/s on Llama-3.2-3B Q4_K_M with
   a rank-16 adapter on Q and V. Prompt processing barely moves.
+- **LFM2 and LFM2.5.** CPU and Metal can train and serve adapters on
+  attention projections, dense feed-forward layers and both projections
+  of each short convolution. Use `blk.N.shortconv.in_proj` and
+  `blk.N.shortconv.out_proj` for the convolution. Runner saves those names
+  and rejects the Mamba-2 names `ssm_in` and `ssm_out` on these blocks.
+  During inference Metal adds each adapter delta on the device. During
+  training `--train-gpu` runs the base matrix products on Metal in CPU
+  order. The CPU computes the convolution and its gradients.
 - **Qwen3.5/3.6/3.8 hybrids and Clef.** On a qwen35 model an adapter can also
   sit on each Gated DeltaNet layer's five projections, `attn_qkv`, `attn_gate`,
   `ssm_beta`, `ssm_alpha` and `ssm_out` (PEFT's `in_proj_qkv`, `in_proj_z`,
   `in_proj_b`, `in_proj_a`, `out_proj`), as well as on the full-attention
   layers (whose `attn_q` spans the query and its output gate) and every FFN, on
-  the CPU and on CUDA (Metal runs qwen35 on the CPU). On a Clef file the same
-  adapter reaches the decision head through the backbone; a `qwen35` adapter,
-  which llama.cpp's converter writes from Clef's backbone, is accepted there.
-  These models train adapters too, on the CPU
+  the CPU, on CUDA and on Metal. On Metal the adapter runs with the backbone,
+  including on `qwen35moe`. Clef accepts a `qwen35` adapter from llama.cpp's
+  converter. Its decision head reads the adapted hidden rows on the CPU.
+  Dense Qwen3.5 and Clef can also train adapters on CPU and use Metal
+  weight products with `--train-gpu`
   ([section 15](#15-what-the-trainer-covers-and-what-it-refuses)).
-- **Fails closed.** A shape or rank mismatch, an unknown target, an
-  architecture the adapter path does not cover (the Mamba-2 hybrids, Gemma's
-  dual-branch MoE), or an adapter on a routed-expert FFN that the device path
-  cannot reach refuses the load by name, rather than serving a model that
-  ignored the adapter on some blocks.
+- **Gemma 4 MoE.** CPU and Metal can serve adapters on attention and the
+  dense branch of the feed-forward network. On CUDA builds, use `--gpu off`
+  for these adapters. The routed experts stay frozen.
+- **Removed sublayers.** An adapter may target any supported projection that
+  remains in the model. The loader names the missing projection if an
+  adapter targets a removed one.
+- **Mamba-2 hybrids.** Granite 4.0 H and Nemotron-H can serve adapters
+  on CPU and Metal. Use `ssm_in` and `ssm_out` for the recurrent
+  projections. Attention and dense feed-forward projections keep their
+  usual names. Nemotron-H MoE supports adapters on the recurrent and
+  attention blocks, including on LatentMoE models with different expert
+  widths per block. On CUDA builds, use `--gpu off` for these adapters.
+- **NemoChonk Nano.** The CPU route serves adapters on each Gated Delta
+  Product block's seven projections (`attn_q`, `attn_k`, `attn_v`,
+  `attn_gate`, `attn_output`, `ssm_alpha`, `ssm_beta`), the Sparse-MQA
+  blocks' `attn_q`, `attn_k`, `attn_v` and `attn_output`, the dense
+  feed-forward `ffn_up` and `ffn_down`, and each MoE block's shared expert
+  under its own names, `ffn_up_shexp` and `ffn_down_shexp`. The routed
+  experts, the router, the latent projections, the DSA indexer and the MTP
+  block do not accept adapters. Metal applies the deltas on the
+  device for both `--lora` and per-request `--adapter`. In `--score`,
+  `backend_detail` reports device and host projection calls, resident
+  pairs and device bytes in `lora=dev:N,host:N,pairs:P,bytes:B`.
+  With `--lora` or one or more `--adapter NAME=PATH` options, `--info fit`
+  counts all the host pairs and slots. Metal needs room for the largest
+  active adapter including temporary storage. The estimate uses the
+  adapter headers and assumes the weights pass load-time validation.
+  CUDA falls back to CPU for `--lora`. For per-request adapters on a
+  CUDA build, start the server with `--gpu off`.
+  `--merge-lora` folds the same projections into the weights.
+
+  `--train` updates the adapter on CPU using cross-entropy. Base weights
+  stay frozen. The backward pass keeps the selected keys and experts
+  fixed and passes gradients straight through FP8 cache rounding and
+  Q8 expert input rounding. On Metal, `--train-gpu` runs the Q8_0 and
+  BF16 products and the selected MXFP4 expert products in both directions.
+  Each selected expert matrix counts once against `--train-gpu-budget`
+  and stays on CPU if it does not fit. The host computes the adapter
+  deltas, applies the expert activation, requantizes expert inputs and
+  runs the optimizer. The training record under `products.nemochonk`
+  separates device and host calls for the trunk and head from calls for
+  the routed experts. Other builds refuse `--train-gpu` for NemoChonk.
+  Full training, teacher distillation and DPO are unavailable.
+
+  The trainer saves the three input streams of each block, recomputes
+  one block at a time and checks its output against the next checkpoint.
+  `RUNNER_TRAIN_PROF=1` reports the requested bytes for the window
+  buffers plus the largest block, including temporary buffers freed
+  early. This count excludes weights, optimizer state, kernel scratch
+  space and allocator overhead.
+- **Qwen4 text exports.** The CPU serves adapters on the DeltaNet and
+  full-attention projections that training adapts. On Metal's hybrid
+  route (`RUNNER_QWEN4_METAL`, the default for text exports on macOS 15
+  or later), each adapted projection's delta runs on the device beside
+  its base product. On the test model, scores matched host updates
+  byte for byte for both single tokens and batches. This route serves
+  fixed `--lora` and per-request `--adapter` updates. Each instance
+  drops its device copies when the adapter changes or is released.
+  Budget an extra `4 × rank × (input width + output width)` bytes
+  per projection per instance, plus staging space. The base model's
+  fit estimate excludes these buffers. If Runner cannot allocate a
+  pair, it computes that update on the CPU. In `--score`, the
+  `backend_detail` field reports device and host calls, resident
+  pairs, their bytes and allocation failures as
+  `lora=dev:N,host:M,pairs:P,bytes:B,fail:F`. The `--info adapter`
+  command names `metal` under `device_kernels` for this route.
+- **Load errors.** Runner rejects mismatched shapes or ranks, unknown
+  targets and adapters on routed experts.
 - The adapter is part of the engine's model identity, so a cached prompt prefix
   never crosses from one adapter to another.
 - The adapter and scale apply to every serving slot and to every reload after
@@ -752,9 +899,10 @@ server.
 - A routed request answers exactly as a server started with `--lora` on the
   same adapter, and the zero adapter exactly as the bare base
   (`tests/test_adapter_routing.py`).
-- Limits today: CPU only (`--gpu off`), one model served by path (not a swap
-  registry), and exclusive with `--lora`. `--lora-scale` applies to every
-  adapter.
+- Serve one model by path and choose either `--adapter` or `--lora`.
+  `--lora-scale` applies to every adapter. Use `--gpu off` for standard
+  transformer models. The separate Metal routes for Inkling 2, NemoChonk
+  and Qwen4 text exports can apply per-request updates on the device.
 
 ## 11. Merge an adapter into a standalone file
 
@@ -965,9 +1113,13 @@ when the answer is reproduced. The scope of replay is in
 ## 15. What the trainer covers, and what it refuses
 
 The backward covers the dense gated transformer in its common shapes: Llama,
-Mistral, Qwen2.5 and Granite 4.x dense (muP scalars, tied output), the head
+Mistral, Qwen2.5 and Granite 4.x dense (muP scalars, tied output), StableLM 2
+(LayerNorm with its biases at the attention, FFN and output norms, the Q, K
+and V biases, rope over a quarter of each head), the head
 transforms (logit scale, softcap, suppressed tokens), the attention output
-gate (afmoe, Muse-Glimmer), sandwich norms, per-layer output scale,
+gate (afmoe, Muse-Glimmer and the per-head gate on Spark 2.5 and 2.6),
+sandwich norms (including afmoe's post-FFN norm on the sum of routed
+and shared expert outputs), per-layer output scale,
 sliding-window attention, partial-dimension RoPE (a rotation over part of each
 head), the GELU gated FFN (Gemma 3) beside the SiLU one, Apertus's ungated
 FFN (up, the xIELU activation with its per-layer parameters, down; the adapter
@@ -975,7 +1127,19 @@ goes on up and down, the activation's parameters stay frozen), and
 Gemma 4 in full (the weightless V norm, the V-less full-attention layers, the
 E-series shared KV and per-layer embeddings).
 
-On qwen35 (Qwen3.5/3.6) and Clef the backward runs through the Gated DeltaNet
+On Gemma 4 MoE, LoRA adapts attention and the dense feed-forward
+branch. Gradients pass through the selected experts and their routing
+weights. The router and routed experts stay frozen. With `--train-gpu`,
+Metal counts each selected expert's slice against the weight budget.
+The [gradient tests](../tests/test_gemma4_autograd.py) compare the
+adapter gradients to PyTorch on models with uniform and varying head
+widths, tied key and value projections, and a top-two router.
+
+On files made with `--remove-sublayer`, both training passes skip the
+removed branches. The adapter contains only surviving projections.
+An adapter targeting a removed projection fails to load by name.
+
+On `qwen35`, `qwen35moe` and Clef the backward runs through the Gated DeltaNet
 layers: backpropagation through time over each head's state, the causal
 convolution, the L2-normed queries and keys, the decay and update gates and
 the gated output norm, with an adapter on all five DeltaNet projections. A
@@ -985,27 +1149,92 @@ grows with the square root of the window rather than with the window. The
 full-attention layers in between train through their fused query-and-gate
 projection and their partial RoPE.
 
+On `qwen35moe`, both kinds of layers pass gradients through the frozen
+router, routed experts and sigmoid-gated shared expert. Training updates
+the adapters on the DeltaNet and attention projections. The same adapter
+can resume from a CPU checkpoint with `--train-gpu` on Metal.
+
 On sparse-MoE models with Qwen3-MoE or Mixtral routing (softmax router, top-k,
 with or without renormalization), the adapter goes on the attention
 projections, and the backward runs through the frozen experts and the
 router's softmax weights. Under `--train-gpu` the experts' products run on
 the GPU too (see "Training on the GPU" above).
 
-On supported Qwen4 text exports (`qwen4exp`), CPU cross-entropy LoRA adapts
+Flint supports CPU LoRA training and Metal weight products with
+`--train-gpu`, including Q4_1. It adapts the attention projections and
+the leading dense blocks' feed-forward projections. During training the
+CPU includes each head's sink logit in the attention denominator. Gradients
+flow through the selected sigmoid weights, routed experts and shared
+expert. The selection bias only determines which experts run. The
+[gradient tests](../tests/test_flint_autograd.py) cover scaled and
+renormalized weights, including very small sums of router probabilities.
+
+DeepSeek-V2-Lite supports CPU LoRA training and Metal weight products
+with `--train-gpu`. The adapter covers `attn_q`, `attn_kv_a_mqa`,
+`attn_kv_b`, `attn_output` and the leading dense block's feed-forward
+projections. Gradients flow through the frozen router, selected experts
+and shared expert. Training and fixed-adapter serving automatically use
+the expanded MLA cache. This takes more memory than plain inference.
+The [gradient tests](../tests/test_deepseek2_autograd.py) compare each
+adapter matrix to PyTorch autograd. Models with a split query projection
+(`attn_q_a` and `attn_q_b`) cannot train.
+
+On supported Qwen4 text exports (`qwen4exp`), cross-entropy LoRA adapts
 the DeltaNet and full-attention mixer projections. The adjoints also pass
 through the four residual streams, Layer-1 PLE, the frozen experts and
 their router weights, and the gated shared expert. Each sparse attention
 row uses its forward selection, including its incomplete tail. Use f16
 or f32 KV. Check the estimated workspace in `--info fit` before increasing
-`--train-ctx`. Training uses the trunk and refuses MTP, full-weight updates,
-distillation, DPO and device training.
+`--train-ctx`. Load the model with `--gpu off`. Add `--train-gpu` on Metal
+to run weight products on the device. The CPU handles the recurrent and
+attention operations and the optimizer. Training uses the main model.
+Omit `--mtp` and `--mtp-file`. Runner refuses full-weight updates,
+distillation, DPO and CUDA device training for these exports.
 
-The trainer refuses adapters on the experts themselves and architectures
-with unsupported MoE routers, shared experts or attention sinks. It also
-refuses Mamba-2 hybrids (Granite 4.0 H, Nemotron-H), Qwen3.5-family DeltaNet
-MoE, Gemma's dual-branch MoE, gpt-oss's clamped SwiGLU FFN, removed
-sublayers, LayerNorm (StableLM), and the derived-K and ring KV caches.
-`--info adapter` gives the reason for the model you have.
+To check the gradients against the publisher's implementation, build
+`make STRICT=1 runner test-qwen4-train-grad` and run
+`python3 -m pytest -q tests/test_qwen4_autograd.py` with PyTorch
+and Transformers 5.27.0 installed. The test uses float32, eager
+attention and eager experts. It compares all 38 adapter gradient
+buffers on a small four-layer model with live top-eight routing.
+One case crosses the sparse attention budget. On Metal it also
+requires the device and CPU gradient bytes to agree.
+
+On Granite 4.0 H, LoRA trains the Mamba-2 input and output projections
+(`ssm_in` and `ssm_out`), attention and dense feed-forward projections.
+The backward pass recomputes recurrent states in segments from saved
+checkpoints. On Metal, `--train-gpu` runs the supported weight products.
+The CPU handles the convolution, scan, normalization and optimizer.
+On sparse Granite H blocks, gradients pass through the frozen router,
+selected experts and shared expert.
+
+Dense Nemotron-H (Nemotron Nano 9B v2) trains the same way. Each of its
+blocks holds one sublayer. A Mamba-2 block trains `ssm_in` and
+`ssm_out`. An attention block trains all four projections. An MLP
+block trains `ffn_up` and `ffn_down` through the squared ReLU.
+
+Nemotron-H MoE (`nemotron_h_moe`, including Nano, Lightning, Super and
+Bolt) trains the same recurrent and attention projections. Gradients
+pass through the sigmoid router, the routed and shared squared-ReLU
+experts and the latent projections. These weights stay frozen. Each
+block uses its own expert width. On Metal, `--train-gpu` covers the
+Q5_0, Q4_0 and IQ2_XXS expert products and Bolt’s scaled NVFP4 SSM
+projections. Both directions follow the CPU trainer’s operation order.
+The forward pass applies the scale on the host before adding any bias.
+The transposed product scales the decoded weights on the device.
+
+The trainer refuses adapters on the experts themselves. Unsupported
+layouts include group-limited routing, router or expert biases on the
+dual-branch (Gemma 4), latent and hyper-connected expert layouts,
+gate-less shared experts other than Nemotron-H’s squared-ReLU experts, a
+dense FFN with gpt-oss’s clamped GLU and the derived-K and ring KV
+caches. `--info adapter` gives the reason for the model you have.
+
+On GPT-OSS, CPU and Metal LoRA training adapt the attention projections. The
+backward pass differentiates through the frozen experts, including the
+clamped GLU and the router and expert biases. It accounts for attention
+sinks and YaRN. Both published files remain outside the fidelity bar.
+
 Every covered shape is pinned by a finite-difference gate in `make test` on a
 fixture that carries it.
 

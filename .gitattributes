@@ -48,3 +48,7 @@ src/kernels_ptx*.h -text
 # holds it to the template's sha256 (ae53464b), and a CRLF checkout made it 8375280d on the
 # Windows suite (R6.147.1.1, 2026-12-10).
 docs/golden-pass-evidence/embedded-templates/gemma-4-12B-it-Q4_K_M.jinja -text
+
+# Pinned templates are hashed as stored, including line endings.
+tests/fixtures/xyntetik-kvist-14b-chat_template.jinja -text
+tests/fixtures/qwen38-flash-next-gguf.jinja -text

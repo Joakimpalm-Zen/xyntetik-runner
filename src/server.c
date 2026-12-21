@@ -246,17 +246,52 @@ static const char *lfm2_reasoning(jv *msg, int tmpl) {
     return NULL;
 }
 
-static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
+// Use the same text for the last-query check and the message the model sees.
+// MiniCPM-V and Qwen3 retain the API's newline between text parts.
+static void append_chat_text_parts(sbuf *out, int tmpl, jv *content, bool responses) {
+    const bool bare = template_joins_parts_bare(tmpl);
+    int parts = 0;
+    for (int i = 0; i < content->n; i++) {
+        const char *type = jv_str(jv_get(content->items[i], "type"), "");
+        const char *text = jv_str(jv_get(content->items[i], "text"), NULL);
+        if (!text || (strcmp(type, "text") &&
+                      !(responses && (!strcmp(type, "input_text") || !strcmp(type, "output_text"))))) continue;
+        if (parts++ && !bare) sb_lit(out, "\n");
+        sb_put(out, text, strlen(text));
+    }
+}
+
+// Qwen3 and Mellum take a string reasoning_content in preference to
+// inline reasoning. Otherwise they use the text before the first closing
+// tag (after the last opening tag there) and the answer after the last
+// closing tag. Both slices borrow the already joined message buffer.
+static void qwen3_split(const char **visible, const char **reason, size_t *rn) {
+    const char *s = *visible;
+    if (*reason || !s) return;
+    const char *first = strstr(s, "</think>");
+    if (!first) return;
+    const char *end = first, *start = s;
+    while (end > s && end[-1] == '\n') end--;
+    for (const char *p = s; end - p >= 7; p++)
+        if (!memcmp(p, "<think>", 7)) start = p + 7;
+    while (start < end && *start == '\n') start++;
+    *reason = start;
+    *rn = (size_t)(end - start);
+    const char *after = first + 8, *next;
+    while ((next = strstr(after, "</think>"))) after = next + 8;
+    while (*after == '\n') after++;
+    *visible = after;
+}
+
+static char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool last, bool *oom) {
     jv *content = jv_get(msg, "content");
     const char *role = jv_str(jv_get(msg, "role"), "user");
     const char *reason = tmpl_lfm2(tmpl) ? lfm2_reasoning(msg, tmpl)
                                          : jv_str(jv_get(msg, "reasoning_content"), NULL);
     jv *calls = jv_get(msg, "tool_calls");
 
-    // Flatten the visible content into one string first: the shared assembler
-    // and the result wrapper both take flat text, and this is the single place
-    // the AI-SDK part-array's text parts are joined (with '\n' between two text
-    // parts, never in front of the first). An assistant turn with no other
+    // The shared assembler and result wrapper both take flat text.
+    // An assistant turn with no other
     // payload whose content is absent, null or [] reads as "" (R10.35); turns
     // that DO carry tool_calls or reasoning_content keep their existing NULL
     // text path so no previously-accepted conversation changes bytes.
@@ -271,15 +306,7 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
         sb_put(&txt, content->str, strlen(content->str));
     } else if (content && content->type == J_ARR) {
         if (assistant_empty) sb_put(&txt, "", 0);
-        int parts = 0;
-        for (int i = 0; i < content->n; i++) {
-            const char *type = jv_str(jv_get(content->items[i], "type"), "");
-            const char *text = jv_str(jv_get(content->items[i], "text"), NULL);
-            if (strcmp(type, "text") != 0 || !text) continue; // images etc.
-            // LFM2's parse_content joins the parts with nothing between
-            if (parts++ && !tmpl_lfm2(tmpl)) sb_lit(&txt, "\n");
-            sb_put(&txt, text, strlen(text));
-        }
+        append_chat_text_parts(&txt, tmpl, content, false);
     } else if (assistant_empty) {
         sb_put(&txt, "", 0);
     }
@@ -289,6 +316,20 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
     if (template_content_trims(tmpl)) {
         if (txt.s) txt.n = py_strip_inplace(txt.s, txt.n);
         if (reason) py_strip(&reason, &reason_n);
+    }
+
+    const char *visible = txt.s;
+    if ((tmpl == TMPL_CHATML_THINK || tmpl == TMPL_MELLUM) && !strcmp(role, "assistant")) {
+        if (txt.failed) { free(txt.s); *oom = true; return NULL; }
+        qwen3_split(&visible, &reason, &reason_n);
+        // The template tests truthiness before stripping newlines. Qwen3
+        // also writes an empty block on a trailing assistant turn.
+        replay_reason = replay_reason && (reason_n || (tmpl == TMPL_CHATML_THINK && last));
+        if (replay_reason) {
+            while (reason_n && *reason == '\n') { reason++; reason_n--; }
+            while (reason_n && reason[reason_n - 1] == '\n') reason_n--;
+            while (visible && *visible == '\n') visible++;
+        }
     }
 
     sbuf b = {0};
@@ -302,15 +343,15 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
                             jv_str(jv_get(msg, "tool_call_id"), NULL), &b);
     } else {
         // Ornith opens every assistant turn with its (possibly empty) thought
-        // block; Qwen3 keeps reasoning only on the last assistant after the last
-        // user, Qwen 3.5 writes the block (empty or not) on the turns after it,
+        // block. After the last query, Qwen3 keeps nonempty reasoning and
+        // the trailing assistant block. Qwen 3.5 writes every such block,
         // Mellum only a non-empty one, MiniCPM-V 4.7 every turn, with reasoning
         // where selected; the caller selects the turns. Marked (prompt_lit), so
         // `<think>` reaches the model as its control token; the reasoning is not.
         if ((tmpl == TMPL_ORNITH || tmpl_minicpmv(tmpl) ||
              ((tmpl == TMPL_CHATML_THINK || tmpl == TMPL_QWEN38 || tmpl_qwen35(tmpl)) &&
               replay_reason) ||
-             (tmpl == TMPL_MELLUM && replay_reason && reason && *reason) ||
+             (tmpl == TMPL_MELLUM && replay_reason) ||
              (tmpl == TMPL_MINICPM5 && replay_reason)) &&
             !strcmp(role, "assistant")) {
             prompt_lit(&b, "<think>\n");
@@ -363,7 +404,7 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
         if (tmpl_lfm2(tmpl) && !strcmp(role, "assistant"))
             lfm2_assistant_text(tmpl, &b, &txt, reason, calls, replay_reason);
         else
-            assistant_calls_render(tmpl, txt.s, calls, &b, NULL);
+            assistant_calls_render(tmpl, visible, calls, &b, NULL);
     }
     bool failed = b.failed || txt.failed;
     free(txt.s);
@@ -507,7 +548,29 @@ static bool validate_chat_messages(const jv *msgs, int tmpl, char *err, size_t e
             }
         }
         jv *reasoning = jv_get(msg, "reasoning_content");
-        if (reasoning && reasoning->type != J_NULL && reasoning->type != J_STR) {
+        if (tmpl == TMPL_QWEN4) {
+            // Qwen4's encoder (_reasoning_to_text) and template read a string or a list of parts, under
+            // reasoning_content or, when that key is absent, reasoning: a string part as itself, a text part
+            // (or one with no type) by its text, any other part as its JSON. Anything else is refused here.
+            const char *key = reasoning ? "reasoning_content" : "reasoning";
+            jv *r = reasoning ? reasoning : jv_get(msg, "reasoning");
+            bool ok = !r || r->type == J_NULL || r->type == J_STR || r->type == J_ARR;
+            for (int k = 0; ok && r && r->type == J_ARR && k < r->n; k++) {
+                jv *part = r->items[k];
+                if (part->type == J_STR) continue;
+                jv *ty = part->type == J_OBJ ? jv_get(part, "type") : NULL;
+                jv *text = part->type == J_OBJ ? jv_get(part, "text") : NULL;
+                // a type the encoder compares to None and "text": absent, null or a string, nothing else
+                bool text_part = !ty || ty->type == J_NULL || (ty->type == J_STR && !strcmp(ty->str, "text"));
+                ok = part->type == J_OBJ && (!ty || ty->type == J_NULL || ty->type == J_STR) &&
+                     (!text_part || !text || text->type == J_STR);
+            }
+            if (!ok) {
+                snprintf(err, err_cap, "messages[%d].%s must be a string, or a list of strings and content parts "
+                         "(a text part's text a string), for this model", i, key);
+                return false;
+            }
+        } else if (reasoning && reasoning->type != J_NULL && reasoning->type != J_STR) {
             snprintf(err, err_cap,
                      "messages[%d].reasoning_content must be a string", i);
             return false;
@@ -579,6 +642,174 @@ static const char *chat_role_for(int tmpl, jv *msg) {
 static const char *chat_role(jv *msg) {
     const char *role = jv_str(jv_get(msg, "role"), "user");
     return !strcmp(role, "developer") ? "system" : role;
+}
+
+bool chat_replay_reads_positions(int tmpl) {
+    return tmpl_chatml_think(tmpl) || tmpl_qwen35(tmpl) || tmpl == TMPL_QWEN38 || tmpl_lfm2(tmpl) || tmpl == TMPL_QWEN4;
+}
+
+// In Messages, a user turn containing only tool results continues the
+// preceding query. A text block after the results starts a new user turn.
+static bool replay_user(jv *msg, int api) {
+    if (api == API_RESPONSES && strcmp(jv_str(jv_get(msg, "type"), "message"), "message")) return false;
+    if (strcmp(chat_role(msg), "user")) return false;
+    jv *c = jv_get(msg, "content");
+    if (api != API_MESSAGES || !c || c->type != J_ARR) return true;
+    for (int i = 0; i < c->n; i++)
+        if (!strcmp(jv_str(jv_get(c->items[i], "type"), ""), "text")) return true;
+    return false;
+}
+
+// A user turn carrying a wrapped tool result continues the previous
+// query. Qwen3 and Mellum check the exact text. Later Qwen templates
+// strip surrounding whitespace first. Return -2 on allocation failure.
+static int qwen_last_query(int tmpl, jv *msgs, int api) {
+    static const char open_tag[] = "<tool_response>", close_tag[] = "</tool_response>";
+    for (int i = msgs->n - 1; i >= 0; i--) {
+        if (!replay_user(msgs->items[i], api)) continue;
+        jv *c = jv_get(msgs->items[i], "content");
+        sbuf b = {0};
+        if (c && c->type == J_ARR) {
+            append_chat_text_parts(&b, tmpl, c, api == API_RESPONSES);
+            if (b.failed) { free(b.s); return -2; }
+        }
+        const char *t = b.s ? b.s : jv_str(c, "");
+        size_t n = b.s ? b.n : strlen(t);
+        if (!tmpl_chatml_think(tmpl)) py_strip(&t, &n);
+        bool wrapped = n >= sizeof open_tag - 1 && !memcmp(t, open_tag, sizeof open_tag - 1) &&
+                       n >= sizeof close_tag - 1 &&
+                       !memcmp(t + n - (sizeof close_tag - 1), close_tag, sizeof close_tag - 1);
+        free(b.s);
+        if (!wrapped) return i;
+    }
+    return msgs->n - 1;
+}
+
+bool chat_replay_positions(int tmpl, jv *msgs, int api, int preserve, chat_positions *p) {
+    p->last_user = p->last_assistant = -1;
+    if (tmpl == TMPL_LFM2_8B || tmpl == TMPL_LFM2_24B || tmpl == TMPL_QWEN4)
+        for (int i = 0; i < msgs->n; i++)
+            if (replay_user(msgs->items[i], api)) p->last_user = i;
+    if (tmpl == TMPL_LFM2)
+        for (int i = 0; i < msgs->n; i++)
+            if (!strcmp(chat_role(msgs->items[i]), "assistant") ||
+                (api == API_RESPONSES && !strcmp(jv_str(jv_get(msgs->items[i], "type"), ""), "function_call")))
+                p->last_assistant = i;
+    bool need_query = tmpl_chatml_think(tmpl) || tmpl_qwen35(tmpl) ||
+                      (tmpl == TMPL_QWEN38 && preserve == 2);
+    p->last_query = need_query ? qwen_last_query(tmpl, msgs, api) : -1;
+    return p->last_query != -2;
+}
+
+bool chat_replays_thought(int tmpl, int i, const chat_positions *p, int preserve_thinking) {
+    // Qwen 3.8 keeps every thought unless told not to, then only those
+    // after the last query: an explicit false is not an absent key there
+    if (tmpl == TMPL_QWEN4) return !(preserve_thinking == 2 && i < p->last_user);
+    if (tmpl == TMPL_QWEN38) return preserve_thinking != 2 || i > p->last_query;
+    // Qwen3 checks the effective thought after joining the text parts.
+    return (tmpl == TMPL_CHATML_THINK && i > p->last_query) ||
+           ((tmpl_qwen35(tmpl) || tmpl == TMPL_MELLUM) && i > p->last_query) ||
+           // Qwen 3.6 with preserve_thinking: every turn
+           (tmpl == TMPL_QWEN36 && preserve_thinking == 1) ||
+           // MiniCPM5, MiMo, Spark and flint write the block on every assistant turn; LFM2 on the last one only,
+           // the 8B's and 24B's revisions on those after the last user
+           tmpl == TMPL_MINICPM5 || tmpl == TMPL_MIMO || tmpl_argkv(tmpl) ||
+           (tmpl == TMPL_LFM2 && i == p->last_assistant) ||
+           ((tmpl == TMPL_LFM2_8B || tmpl == TMPL_LFM2_24B) && i > p->last_user) ||
+           // LFM2's `preserve_thinking or ...`
+           ((tmpl == TMPL_LFM2 || tmpl == TMPL_LFM2_24B) && preserve_thinking == 1);
+}
+
+// Kvist publishes the older Muse template, which omits the schema from the
+// prompt. The parent ships the same text in its GGUFs but its current
+// publisher template includes the schema. Match only the published student
+// geometry and revision. An explicit template override keeps its own rules.
+// Both handlers have already handed the full schema to the sampler.
+const jv *slot_prompt_schema(const slot_t *s, const jv *schema) {
+    if (!schema || s->tmpl != TMPL_MUSE || SV.tmpl_override >= 0 || !s->m)
+        return schema;
+    gguf_file *g = &s->m->gf;
+    if (strcmp(gguf_get_str(g, "general.architecture", ""), "muse-glimmer"))
+        return schema;
+    static const char student_template_sha256[] =
+        "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678";
+    static const struct { const char *key; uint32_t value; } student[] = {
+        { "muse-glimmer.block_count", 52 }, { "muse-glimmer.embedding_length", 5760 },
+        { "muse-glimmer.feed_forward_length", 10240 }, { "muse-glimmer.attention.head_count", 24 },
+        { "muse-glimmer.attention.head_count_kv", 2 }, { "muse-glimmer.attention.key_length", 128 },
+        { "muse-glimmer.attention.value_length", 128 } };
+    for (size_t k = 0; k < sizeof student / sizeof *student; k++)
+        if (gguf_get_u32(g, student[k].key, 0) != student[k].value) return schema;
+    const char *t = gguf_get_str(g, "tokenizer.chat_template", NULL);
+    if (!t) return schema;
+    char hex[65];
+    envelope_data_sha256(t, strlen(t), hex);
+    return strcmp(hex, student_template_sha256) ? schema : NULL;
+}
+
+char *chat_replay_assistant(int tmpl, jv *content, jv *calls, char *reason, int i, int n,
+                            const chat_positions *pos, int preserve, bool *no_thought, bool *oom) {
+    jv role = { .type = J_STR, .str = "assistant" };
+    jv thought = { .type = J_STR, .str = reason };
+    jv absent = { .type = J_NULL };
+    char *keys[] = { "role", "content", "tool_calls", tmpl == TMPL_LFM2_8B ? "thinking" : "reasoning_content" };
+    jv *values[] = { &role, content, calls ? calls : &absent, &thought };
+    jv turn = { .type = J_OBJ, .keys = keys, .items = values, .n = reason ? 4 : 3 };
+    bool replay = chat_replays_thought(tmpl, i, pos, preserve);
+    *no_thought = tmpl == TMPL_QWEN38 && !replay;
+    return chat_message_text(&turn, tmpl, replay, i == n - 1, oom);
+}
+
+// Qwen4 tokenizes each text part and the fields of each call separately.
+// Keep those boundaries without serializing and parsing another conversation.
+struct q4_turn {
+    q4_turn *next;
+    jv source, body, thought, absent;
+    jv *calls, *fields[4];
+    jv *parts[];
+};
+
+void q4_turns_free(q4_turn *list) {
+    while (list) {
+        q4_turn *next = list->next;
+        free(list->thought.str);
+        jv_free(list->calls);
+        free(list);
+        list = next;
+    }
+}
+
+jv *q4_turn_source(q4_turn **list, jv *content, char *flat, jv *calls, jv *call_id, const char *reason) {
+    static char *keys[] = { "content", "tool_calls", "tool_call_id", "reasoning_content" };
+    int n = content && content->type == J_ARR ? content->n : 0;
+    q4_turn *q = calloc(1, sizeof(*q) + (size_t)n * sizeof(jv *));
+    if (!q) { jv_free(calls); return NULL; }
+    q->next = *list;
+    *list = q;
+    q->calls = calls;
+    q->absent.type = J_NULL;
+    q->source = (jv){ .type = J_OBJ, .keys = keys, .items = q->fields, .n = 4 };
+    q->fields[0] = &q->body;
+    q->fields[1] = calls ? calls : &q->absent;
+    q->fields[2] = call_id ? call_id : &q->absent;
+    q->fields[3] = reason ? &q->thought : &q->absent;
+    if (reason) {
+        q->thought.type = J_STR;
+        q->thought.str = strdup(reason);
+        if (!q->thought.str) return NULL;
+    }
+    if (content && content->type == J_ARR) {
+        q->body = (jv){ .type = J_ARR, .items = q->parts };
+        for (int i = 0; i < n; i++) {
+            jv *part = content->items[i];
+            const char *type = jv_str(jv_get(part, "type"), "");
+            if (strcmp(type, "text") && strcmp(type, "input_text") && strcmp(type, "output_text")) continue;
+            jv *text = jv_get(part, "text");
+            if (text && text->type == J_STR) q->parts[q->body.n++] = text;
+        }
+    } else if (content && content->type == J_STR) q->fields[0] = content;
+    else q->body = (jv){ .type = J_STR, .str = flat ? flat : "" };
+    return &q->source;
 }
 
 // The function a tool turn reports for, resolved without inventing one: unlike
@@ -758,6 +989,16 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     char **owned = NULL;
     int n_own = 0;
     char *prompt = NULL;
+    // Muse-Glimmer-1.5's namespace declarations: render_muse15 writes them as its template does, and the envelope,
+    // grammar and parser read the functions they make callable, each named NS.MEMBER
+    jv *m15_flat = NULL;
+    if (s->tmpl == TMPL_MUSE15) {
+        char why[200];
+        int error = 0;
+        m15_flat = muse15_flatten_tools(tools, why, sizeof why, &error);
+        if (error) { send_error(fd, error, why); goto out; }
+    }
+    jv *env_tools = m15_flat ? m15_flat : tools;
     // parallel_tool_calls is read BEFORE the envelope is built, because it
     // changes the envelope's shape. Silently ignoring a request for several
     // calls would leave the caller expecting calls it never gets.
@@ -785,7 +1026,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     // calls in one turn and the refusal is gone.
     char terr[224];
     jv *rf_schema = request_schema(req);
-    int rc = tool_envelope_build_ex(tools, jv_get(req, "tool_choice"),
+    int rc = tool_envelope_build_ex(env_tools, jv_get(req, "tool_choice"),
                                     rf_schema, parallel, &env,
                                     terr, sizeof(terr));
     if (rc < 0) {
@@ -804,7 +1045,14 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     // validate_tools) is answered with its reason, not rendered around
     {
         char why[480];
-        if (!template_tools_check(s->tmpl, tools, why, sizeof why)) {
+        if (!template_tools_check(s->tmpl, env_tools, why, sizeof why)) {
+            send_error(fd, 400, why);
+            goto out;
+        }
+    }
+    if (s->tmpl == TMPL_MUSE15) {
+        char why[256];
+        if (!muse15_messages_check(msgs, why, sizeof why)) {
             send_error(fd, 400, why);
             goto out;
         }
@@ -816,8 +1064,13 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     // /v1/messages share, so a declared tool is taught alike on all three.
     bool native_decl = false;
     const jv *native_tools = tool_decl_native(s->tmpl, strict,
-                                              atem_tool_calling, tools, &env,
+                                              atem_tool_calling, env_tools, &env,
                                               &native_decl);
+    if (m15_flat && native_tools) native_tools = tools;   // the declarations, namespaces and all, are rendered
+    if (env.decl_oom) {
+        send_error(fd, 500, "out of memory choosing the tool call syntax");
+        goto out;
+    }
     bool oom = false;
     // The generic teaching turn belongs to the generic envelope only. A
     // family whose envelope carries a native protocol but renders its
@@ -826,7 +1079,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     // envelope: prompt and parser must agree on the protocol.
     if (strict && !native_decl && !tool_envelope_native(&env))
         sb_put(&ts, env.system_turn, strlen(env.system_turn));
-    else if (!native_decl && s->tmpl != TMPL_MUSE)
+    else if (!native_decl && !is_muse(s->tmpl))
         tools_render_for(s->tmpl, tools, &ts);
     // ornith / granite 4.2 fold the caller's system text into the
     // declaration turn the way their references do (tools_system_fold, the
@@ -834,7 +1087,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     bool ornith_merged_system = false;
     if ((tmpl_ornith_like(s->tmpl) || tmpl_granite42_like(s->tmpl)) && ts.n &&
         msgs->n > 0 && !strcmp(chat_role(msgs->items[0]), "system")) {
-        char *system = message_text(msgs->items[0], s->tmpl, false, &oom);
+        char *system = chat_message_text(msgs->items[0], s->tmpl, false, false, &oom);
         tools_system_fold(s->tmpl, &ts, system);
         free(system);
         ornith_merged_system = true;   // an empty system turn folds to nothing
@@ -886,17 +1139,11 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             total += strlen(ds) + 64;
         }
     }
-    int last_user = -1;
-    if (tmpl_chatml_think(s->tmpl) || tmpl_qwen35(s->tmpl) || s->tmpl == TMPL_LFM2_8B ||
-        s->tmpl == TMPL_LFM2_24B || s->tmpl == TMPL_QWEN38 || s->tmpl == TMPL_QWEN4)
-        for (int i = 0; i < msgs->n; i++)
-            if (!strcmp(chat_role(msgs->items[i]), "user")) last_user = i;
-    // LFM2 keeps the thought of the last assistant turn only (the 8B's and
-    // the 24B's revisions: of every turn after the last user turn)
-    int last_assistant = -1;
-    if (s->tmpl == TMPL_LFM2)
-        for (int i = 0; i < msgs->n; i++)
-            if (!strcmp(chat_role(msgs->items[i]), "assistant")) last_assistant = i;
+    chat_positions pos;
+    if (!chat_replay_positions(s->tmpl, msgs, API_CHAT, preserve_thinking, &pos)) {
+        send_error(fd, 500, "out of memory building chat prompt");
+        goto out;
+    }
     for (int i = 0; i < msgs->n; i++) {
         if (i == 0 && ornith_merged_system) continue;
         if (s->tmpl == TMPL_INKLING2) {
@@ -912,7 +1159,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         if (!strcmp(role, "tool")) {
             turn_name = chat_result_name(msgs, i, owned, &n_own);
             if (!turn_name && s->tmpl != TMPL_INKLING2 && s->tmpl != TMPL_QWEN4)
-                turn_name = sole_tool_name(tools);
+                turn_name = sole_tool_name(env_tools);
             // A result that matches no prior call cannot be assigned safely
             // when several functions exist. Gemma4 and Muse put the resolved
             // name on the turn header; Harmony authors the turn by it; other
@@ -946,6 +1193,16 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
                                     .source = msgs->items[i] };
             continue;
         }
+        if (s->tmpl == TMPL_MUSE15) {
+            // render_muse15 reads the message itself, as the template does: content parts, reasoning, tool_calls,
+            // tool_call_id, recipient, end_turn, timestamps; and the request's current_date, cutoff_date and
+            // deferred_render_mode. turn_name is Runner's own resolution of a result no call names.
+            jv *kw = jv_get(req, "chat_template_kwargs");
+            cm[n_cm++] = (chat_msg){ .role = role, .content = "", .name = turn_name,
+                                    .source = msgs->items[i],
+                                    .kwargs = kw && kw->type == J_OBJ ? kw : NULL };
+            continue;
+        }
         if (s->tmpl == TMPL_QWEN4) {
             // the renderer reads the message itself (render_qwen4): content
             // parts, reasoning, tool calls and tool_call_id, as the encoder
@@ -953,7 +1210,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             // assistant turn before the last user turn (none when there is none)
             cm[n_cm++] = (chat_msg){ .role = role, .content = "", .source = msgs->items[i],
                                     .no_thought = !strcmp(role, "assistant") &&
-                                                  preserve_thinking == 2 && i < last_user };
+                                                  !chat_replays_thought(s->tmpl, i, &pos, preserve_thinking) };
             continue;
         }
         // OLMo 3's renderer reads the turn's own functions / function_calls off it (render_olmo3)
@@ -982,7 +1239,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         // channels; every other family's, Muse's included, is one turn built
         // by message_text below (Muse's call is the atem block, to=NAME)
         if (s->tmpl == TMPL_HARMONY && !strcmp(role, "assistant")) {
-            char *visible = message_text(msgs->items[i], s->tmpl, false, &oom);
+            char *visible = chat_message_text(msgs->items[i], s->tmpl, false, false, &oom);
             if (oom) break;
             jv *calls = jv_get(msgs->items[i], "tool_calls");
             bool have_calls = calls && calls->type == J_ARR && calls->n;
@@ -1007,30 +1264,9 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             }
             continue;
         }
-        bool replay_reason = (s->tmpl == TMPL_CHATML_THINK &&
-                              i == msgs->n - 1 && i > last_user) ||
-                             ((tmpl_qwen35(s->tmpl) || s->tmpl == TMPL_MELLUM) &&
-                              i > last_user) ||
-                             // Qwen 3.6 with preserve_thinking: every turn
-                             (s->tmpl == TMPL_QWEN36 && preserve_thinking == 1) ||
-                              // MiniCPM5, MiMo, Spark and flint write the block
-                              // on every assistant turn; LFM2 on the last one
-                              // only, the 8B's and 24B's revisions on those
-                              // after the last user
-                              s->tmpl == TMPL_MINICPM5 || s->tmpl == TMPL_MIMO ||
-                              tmpl_argkv(s->tmpl) ||
-                              (s->tmpl == TMPL_LFM2 && i == last_assistant) ||
-                              ((s->tmpl == TMPL_LFM2_8B || s->tmpl == TMPL_LFM2_24B) &&
-                               i > last_user) ||
-                              // LFM2's `preserve_thinking or ...`
-                              ((s->tmpl == TMPL_LFM2 || s->tmpl == TMPL_LFM2_24B) &&
-                               preserve_thinking == 1);
-        // Qwen 3.8 keeps every thought unless told not to, then only those
-        // after the last query: an explicit false is not an absent key there
-        if (s->tmpl == TMPL_QWEN38)
-            replay_reason = preserve_thinking != 2 || i > last_user;
-        char *content = message_text(msgs->items[i], s->tmpl, replay_reason,
-                                     &oom);
+        bool replay_reason = chat_replays_thought(s->tmpl, i, &pos, preserve_thinking);
+        char *content = chat_message_text(msgs->items[i], s->tmpl, replay_reason,
+                                          i == msgs->n - 1, &oom);
         if (oom) break;
         // OLMo 3 writes every turn, an empty one included (and an assistant turn that is only function_calls)
         if (!content && olmo3_source && !(content = strdup(""))) { oom = true; break; }
@@ -1079,7 +1315,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     }
     render_state rs;
     prompt = render_prompt_state_rf_alloc(s->tmpl, cm, n_cm, add_assistant,
-                                          thinking, native_tools, rf_schema,
+                                          thinking, native_tools, slot_prompt_schema(s, rf_schema),
                                           total + 256, &rs);
     if (!prompt) {
         send_error(fd, 500, "out of memory building chat prompt");
@@ -1093,6 +1329,7 @@ out:
     free(cm);
     free(ts.s);
     tool_envelope_free(&env);
+    jv_free(m15_flat);
 }
 
 // The device turn for everything that is not a completion: a context being

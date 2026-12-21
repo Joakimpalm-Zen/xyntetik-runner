@@ -21,6 +21,7 @@
 // vocabulary the templates speak files a tool result as its own turn. So turns
 // are appended as they are produced rather than indexed by message.
 typedef struct {
+    q4_turn *q4;
     chat_msg *cm;
     char    **owned;     // heap turns to free; borrowed ones are not listed
     int       n, n_own, cap;
@@ -53,6 +54,7 @@ static void turn_add(turnbuf *t, const char *role, char *text) {
 }
 
 static void turnbuf_free(turnbuf *t) {
+    q4_turns_free(t->q4);
     for (int i = 0; i < t->n_own; i++) free(t->owned[i]);
     free(t->owned);
     free(t->cm);
@@ -61,7 +63,9 @@ static void turnbuf_free(turnbuf *t) {
 // The text of one tool_result block. Its `content` is a string or a block
 // list, and `is_error` is the one bit of the result the model needs to see
 // that plain text would otherwise lose.
-static char *anth_tool_result_text(jv *b, char *err, int errcap) {
+// A block list's text parts are joined as the chat surface joins a message's parts for the same template
+// (template_joins_parts_bare), so one conversation is one prompt on either surface.
+static char *anth_tool_result_text(jv *b, int tmpl, char *err, int errcap) {
     sbuf r = {0};
     jv *is_error = jv_get(b, "is_error");
     if (is_error && is_error->type != J_NULL && is_error->type != J_BOOL) {
@@ -103,7 +107,7 @@ static char *anth_tool_result_text(jv *b, char *err, int errcap) {
                 free(r.s);
                 return NULL;
             }
-            if (r.n) sb_lit(&r, "\n");
+            if (r.n && !template_joins_parts_bare(tmpl)) sb_lit(&r, "\n");
             sb_put(&r, txt, strlen(txt));
         }
     } else if (c && c->type != J_NULL) {
@@ -141,9 +145,44 @@ static const char *anth_call_name(jv *messages, int before, const char *id) {
     return NULL;
 }
 
+// Borrow the validated text and consume the synthesized calls on every path.
+// Keep absent and empty thinking distinct, and never replay opaque redactions.
+static void anth_chat_turn(turnbuf *t, int tmpl, jv *msg, jv *calls, int i, int n,
+                           const chat_positions *pos, int preserve) {
+    jv *content = jv_get(msg, "content");
+    sbuf reasoning = {0};
+    if (content && content->type == J_ARR)
+        for (int k = 0; k < content->n; k++) {
+            jv *b = content->items[k];
+            if (strcmp(jv_str(jv_get(b, "type"), ""), "thinking")) continue;
+            const char *text = jv_str(jv_get(b, "thinking"), "");
+            sb_put(&reasoning, text, strlen(text));
+        }
+    if (reasoning.failed) { free(reasoning.s); jv_free(calls); t->failed = true; return; }
+    if (tmpl == TMPL_QWEN4) {
+        jv *source = q4_turn_source(&t->q4, content, NULL, calls, NULL, reasoning.s);
+        free(reasoning.s);
+        if (!source) { t->failed = true; return; }
+        turn_add_borrowed(t, "assistant", "");
+        if (!t->failed) {
+            t->cm[t->n - 1].source = source;
+            t->cm[t->n - 1].no_thought = !chat_replays_thought(tmpl, i, pos, preserve);
+        }
+        return;
+    }
+    bool oom = false, no_thought = false;
+    char *text = chat_replay_assistant(tmpl, content, calls, reasoning.s, i, n, pos, preserve, &no_thought, &oom);
+    free(reasoning.s);
+    jv_free(calls);
+    if (oom) { t->failed = true; return; }
+    if (!text) return;
+    turn_add(t, "assistant", text);
+    if (!t->failed) t->cm[t->n - 1].no_thought = no_thought;
+}
+
 static bool anth_blocks(jv *messages, int message_index, jv *msg,
                         const char *role, int tmpl, bool harmony,
-                        const char *sole_tool, turnbuf *t,
+                        const char *sole_tool, const chat_positions *pos, int preserve, turnbuf *t,
                         char *err, int errcap) {
     jv *content = jv_get(msg, "content");
     if (!strcmp(role, "assistant") &&
@@ -155,6 +194,10 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
         return true;
     }
     if (content && content->type == J_STR) {
+        if (pos) {
+            anth_chat_turn(t, tmpl, msg, NULL, message_index, messages->n, pos, preserve);
+            return true;
+        }
         char *c = strdup(content->str);           // NULL sets t->failed
         // the qwen35-family references trim every message's content (`|trim`)
         if (c && template_content_trims(tmpl)) py_strip_inplace(c, strlen(c));
@@ -194,7 +237,8 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                 free(body.s); free(calls_json.s);
                 return false;
             }
-            if (body.n) sb_lit(&body, "\n");
+            if (pos) continue;  // chat_message_text joins the validated parts
+            if (body.n && !template_joins_parts_bare(tmpl)) sb_lit(&body, "\n");
             sb_put(&body, txt, strlen(txt));
         } else if (!strcmp(bt, "tool_use")) {
             // the assistant's own earlier call, replayed
@@ -244,6 +288,22 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                     return true;
                 }
                 turn_add_native(t, "assistant", args.s, name, NULL);
+                continue;
+            }
+            if (tmpl == TMPL_MUSE15) {
+                // Muse-Glimmer-1.5's turn in its blocks' order, as Harmony's: the text ahead of a call is that
+                // call's `to=commentary` message, and each call its own `to=NAME` message, so a replayed turn is
+                // the messages the model wrote (commentary, a call, more commentary, the next call)
+                if (body.failed) { free(body.s); free(calls_json.s); t->failed = true; return true; }
+                if (body.n) {
+                    turn_add_native(t, role, body.s, "commentary", NULL);
+                    body = (sbuf){0};
+                }
+                sbuf rendered = {0};
+                if (!muse15_render_call(&rendered, name, input)) {
+                    free(rendered.s); free(calls_json.s); t->failed = true; return true;
+                }
+                turn_add_native(t, "assistant", rendered.s, name, NULL);
                 continue;
             }
             // `input` (a parsed object) is dumped back to a JSON string so it
@@ -303,7 +363,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                 free(body.s); free(calls_json.s);
                 return false;
             }
-            char *result = anth_tool_result_text(b, err, errcap);
+            char *result = anth_tool_result_text(b, tmpl, err, errcap);
             if (!result) {
                 free(body.s); free(calls_json.s);
                 if (err[0]) return false;
@@ -354,8 +414,13 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                 // NULL for families that do not use it, which is what the
                 // renderer expects.
                 turn_add_native(t, "tool", result,
-                                (is_gemma4(tmpl) || tmpl == TMPL_MUSE)
+                                (is_gemma4(tmpl) || is_muse(tmpl))
                                     ? name : NULL, NULL);
+                if (tmpl == TMPL_QWEN4 && !t->failed) {
+                    jv *source = q4_turn_source(&t->q4, NULL, result, NULL, jv_get(b, "tool_use_id"), NULL);
+                    if (!source) t->failed = true;
+                    else t->cm[t->n - 1].source = source;
+                }
             }
         } else if (!strcmp(bt, "thinking") || !strcmp(bt, "redacted_thinking")) {
             // Replayed reasoning. Anthropic wants it back so *it* can verify a
@@ -368,10 +433,8 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
             // thing a translation layer must not do. Harmony authors prior
             // reasoning on its own `analysis` channel and the chat surface
             // replays it there out of `reasoning_content`, so a Messages
-            // client replaying a thinking block gets the same turn. Every
-            // other family's reference strips prior thinking from history
-            // (qwen3's template keeps it only for the live turn), so for
-            // those it stays dropped, which is what it always did.
+            // client replaying a thinking block gets the same turn.
+            // Position-dependent templates use anth_chat_turn after validation.
             //
             // redacted_thinking is an opaque blob with no readable text, so
             // there is nothing to replay in either case.
@@ -404,7 +467,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                     return false;
                 }
             }
-            const char *think_txt = (tmpl == TMPL_HARMONY || tmpl == TMPL_MUSE) &&
+            const char *think_txt = (tmpl == TMPL_HARMONY || is_muse(tmpl)) &&
                                     !strcmp(bt, "thinking")
                 ? jv_str(jv_get(b, "thinking"), NULL) : NULL;
             if (think_txt && think_txt[0])
@@ -423,6 +486,15 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
     if (body.failed || calls_json.failed) {
         free(body.s); free(calls_json.s); t->failed = true; return true;
     }
+    if (tmpl == TMPL_QWEN4 && !pos && body.s) {
+        jv *source = q4_turn_source(&t->q4, content, NULL, NULL, NULL, NULL);
+        free(body.s);
+        free(calls_json.s);
+        if (!source) { t->failed = true; return true; }
+        turn_add_borrowed(t, role, "");
+        if (!t->failed) t->cm[t->n - 1].source = source;
+        return true;
+    }
     // the qwen35-family references trim the message's content (`|trim`)
     if (template_content_trims(tmpl) && body.s) body.n = py_strip_inplace(body.s, body.n);
     if (n_calls) {
@@ -431,6 +503,11 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
         jv *calls = calls_json.failed ? NULL : json_parse(calls_json.s, calls_json.n);
         free(calls_json.s);
         if (!calls) { free(body.s); t->failed = true; return true; }
+        if (pos) {
+            anth_chat_turn(t, tmpl, msg, calls, message_index, messages->n, pos, preserve);
+            free(body.s);
+            return true;
+        }
         sbuf rendered = {0};
         assistant_calls_render(tmpl, body.s, calls, &rendered, NULL);
         jv_free(calls);
@@ -441,7 +518,10 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
         // muse addresses its recipient turn ` to=NAME`; the name comes off the
         // message so it outlives the (freed) synthesized array.
         turn_add_native(t, role, rendered.s,
-                        tmpl == TMPL_MUSE ? first_call_name : NULL, NULL);
+                        is_muse(tmpl) ? first_call_name : NULL, NULL);
+    } else if (pos) {
+        anth_chat_turn(t, tmpl, msg, NULL, message_index, messages->n, pos, preserve);
+        free(body.s);
     } else if (body.n) {
         turn_add(t, role, body.s);
     } else {
@@ -457,7 +537,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
 // indistinguishable from "no system content", so the turn was dropped and the
 // request answered 200 -- the model then reads a conversation whose system
 // prompt the caller believes it was given.
-static char *anth_system_text(jv *system, char *err, int errcap, bool *oom) {
+static char *anth_system_text(jv *system, int tmpl, char *err, int errcap, bool *oom) {
     if (!system || system->type == J_NULL) return NULL;
     if (system->type == J_STR) {
         if (!system->str[0]) return NULL;
@@ -488,7 +568,7 @@ static char *anth_system_text(jv *system, char *err, int errcap, bool *oom) {
             free(b.s);
             return NULL;
         }
-        if (b.n) sb_lit(&b, "\n");
+        if (b.n && !template_joins_parts_bare(tmpl)) sb_lit(&b, "\n");
         sb_put(&b, txt, strlen(txt));
     }
     if (b.failed) {
@@ -774,6 +854,17 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
         return NULL;
     }
     if (template_kwarg_refused(s, fd, req, KWARG_MESSAGES)) return NULL;
+    // Muse-Glimmer-1.5 renders an effort level (its "Reasoning strength: N."): output_config.effort, Messages' own
+    // spelling, reaches it here; every other family's Messages turn reads none, as before
+    int m15_effort = 0;
+    if (s->tmpl == TMPL_MUSE15) {
+        const char *why = NULL;
+        m15_effort = req_template_effort(s->tmpl, req, &why);
+        if (m15_effort < 0) {
+            send_error(fd, 400, why);
+            return NULL;
+        }
+    }
 
     jv *msgs = jv_get(req, "messages");
     if (!msgs || msgs->type != J_ARR || msgs->n == 0) {
@@ -890,8 +981,10 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
     if (!t.cm || !t.owned) { t.failed = true; oom = true; }
 
     bool ok = !t.failed;
+    // Neither failed protocol selection nor a partial teaching turn can be served.
+    if (env->decl_oom || ts.failed) { oom = true; ok = false; }
     if (ok) {
-        char *sys = anth_system_text(jv_get(req, "system"), terr, sizeof(terr),
+        char *sys = anth_system_text(jv_get(req, "system"), s->tmpl, terr, sizeof(terr),
                                      &oom);
         if (terr[0] || oom) { free(sys); ok = false; }
         else {
@@ -908,9 +1001,27 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
             // the chat surface
             const char *ds = slot_default_system(s, native_tools != NULL);
             if (ok && !ts.n && !sys && ds) turn_add_borrowed(&t, "system", ds);
-            if (ok && sys) turn_add(&t, "system", sys);
-            else free(sys);
+            if (ok && sys) {
+                turn_add(&t, "system", sys);
+                jv *parts = jv_get(req, "system");
+                if (!t.failed && s->tmpl == TMPL_QWEN4 && parts && parts->type == J_ARR) {
+                    jv *source = q4_turn_source(&t.q4, parts, NULL, NULL, NULL, NULL);
+                    if (!source) t.failed = true;
+                    else t.cm[t.n - 1].source = source;
+                }
+            } else free(sys);
         }
+    }
+    chat_positions pos;
+    bool replay = chat_replay_reads_positions(s->tmpl);
+    int preserve = replay ? req_preserve_thinking(req) : 0;
+    if (ok && preserve < 0) {
+        snprintf(terr, sizeof(terr), "preserve_thinking must be a boolean or null");
+        ok = false;
+    }
+    if (ok && replay && !chat_replay_positions(s->tmpl, msgs, API_MESSAGES, preserve, &pos)) {
+        oom = true;
+        ok = false;
     }
     for (int i = 0; ok && i < msgs->n; i++) {
         jv *msg = msgs->items[i];
@@ -924,7 +1035,8 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
             break;
         }
         ok = anth_blocks(msgs, i, msg, role, s->tmpl, env->proto == TP_HARMONY,
-                         sole_tool_name(tools), &t, terr, sizeof(terr));
+                         sole_tool_name(tools), replay && !strcmp(role, "assistant") ? &pos : NULL,
+                         preserve, &t, terr, sizeof(terr));
     }
     // t.failed is the turn buffer refusing an append: an allocation that did
     // not happen, or the cap the turn count is bounded by. Either way it is the
@@ -939,7 +1051,7 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
         // t.total is the opening guess only -- under Harmony the tool
         // namespace it never counted is rendered into the prompt too.
         prompt = render_prompt_state_alloc(s->tmpl, t.cm, t.n, true,
-                                           messages_thinking_mode(req),
+                                           messages_thinking_mode(req) | m15_effort,
                                            native_tools, t.total + 256, rs);
         if (!prompt) { oom = true; ok = false; }
     }

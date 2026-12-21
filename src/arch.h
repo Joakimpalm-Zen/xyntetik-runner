@@ -82,8 +82,8 @@ static inline const arch_desc *arch_rows(size_t *n) {
           .rec = ARCH_REC_DELTANET, .kv_rows_typed = true },
         { .name = "qwen3moe", .id = ARCH_QWEN3MOE, .family = ARCH_QWEN3, .rope_neox = true },
         { .name = "stablelm", .id = ARCH_STABLELM, .rope_neox = true,
-          .cpu_only = "this model normalises with LayerNorm and the GPU "
-                      "backends implement RMSNorm only" },
+          .cpu_only_nonmetal = "this model normalises with LayerNorm and this GPU "
+                               "backend implements RMSNorm only" },
         { .name = "gemma3", .id = ARCH_GEMMA3, .rope_neox = true },
         { .name = "gemma4", .id = ARCH_GEMMA4, .rope_neox = true },
         { .name = "phi3", .id = ARCH_PHI3, .rope_neox = true },
@@ -108,26 +108,22 @@ static inline const arch_desc *arch_rows(size_t *n) {
                                "layers and their state) is not checked yet" },
         { .name = "lfm2moe", .id = ARCH_LFM2MOE, .family = ARCH_LFM2, .rope_neox = true,
           .rec = ARCH_REC_SHORTCONV, .hybrid_typed = true,
-          .cpu_only = "lfm2 is validated on the CPU only; its GPU path (the "
-                      "short-convolution layers and their state) is not "
-                      "checked yet" },
+          .cpu_only_nonmetal = "lfm2moe is validated on the CPU and, when --gpu asks for it, the Apple GPU only; "
+                               "its CUDA path (the short-convolution layers and their state) is not checked yet" },
         { .name = "spark2_5", .id = ARCH_SPARK2_5, .rope_neox = true },
         { .name = "k2-horizon", .id = ARCH_K2_HORIZON, .rope_neox = true },
         { .name = "flint", .id = ARCH_FLINT, .rope_neox = true,
-          .cpu_only = "flint is validated on the CPU only; its GPU path "
-                      "(sinks with a sliding window, NoPE full layers, "
-                      "sigmoid routing with shared experts) is not checked yet" },
+          .cpu_only_nonmetal = "flint is validated on the CPU and the Apple GPU; its CUDA "
+                               "path (sinks with a sliding window, NoPE full layers, "
+                               "sigmoid routing with shared experts) is not checked yet" },
         { .name = "mistral3", .id = ARCH_MISTRAL3 },
         // OLMo 2 / OLMo 3 (R4.50): CPU (R4.50.1), Metal (R4.50.4) and CUDA (R4.50.5)
         { .name = "olmo2", .id = ARCH_OLMO2, .rope_neox = true },
-        // CUDA runs both forms (R4.4.5 c1 naive, c2 absorbed)
         { .name = "inkling2_loop", .id = ARCH_INKLING2_LOOP,
           .cpu_only = "Inkling 2 Mini runs on its own serial float32 engine "
                       "(src/inkling2.c), which has no GPU path" },
         { .name = "nemochonk", .id = ARCH_NEMOCHONK, .hybrid_typed = true },
-        { .name = "deepseek2", .id = ARCH_DEEPSEEK2, .rope_neox = true,
-          .cpu_only_noncuda = "deepseek2 (multi-head latent attention) is validated on "
-                              "the CPU only; its GPU path is not checked yet" },
+        { .name = "deepseek2", .id = ARCH_DEEPSEEK2, .rope_neox = true },   // CUDA and Metal both forms (metal.m)
         // scalar multipliers and logit softcapping the generic math lacks
         { .name = "gemma", .id = ARCH_GEMMA, .rope_neox = true,
           .refused = "it would load but produce incorrect output without its "

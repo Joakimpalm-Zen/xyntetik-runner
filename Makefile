@@ -389,6 +389,8 @@ TEST_METAL_OWNERSHIP = $(TEST_BATCH:test-batch%=test-metal-ownership%)
 TEST_METAL_SHADERS = $(TEST_BATCH:test-batch%=test-metal-shaders%)
 TEST_METAL_ACT = $(TEST_BATCH:test-batch%=test-metal-act%)
 TEST_METAL_KQUANTS = $(TEST_BATCH:test-batch%=test-metal-kquants%)
+TEST_METAL_SOFTF64 = $(TEST_BATCH:test-batch%=test-metal-softf64%)
+TEST_METAL_DN_SUBNORMAL = $(TEST_BATCH:test-batch%=test-metal-dn-subnormal%)
 TEST_MODEL_LOAD_FAILURE = $(TEST_BATCH:test-batch%=test-model-load-failure%)
 TEST_MODEL_LOAD_OOM = $(TEST_BATCH:test-batch%=test-model-load-oom%)
 TEST_MV_SCRATCH = $(TEST_BATCH:test-batch%=test-mv-scratch%)
@@ -576,6 +578,10 @@ $(PMATH_FUZZ_REPLAY_OBJ): src/pmath.c src/pmath.h Makefile
 ENGINE_OBJ_NAMES = gguf compat tokenizer model sample vramreg template \
                    jsonmode schema schema_tools jsre engine json envelope ed25519 ecdsa oms http \
                    registry provenance respstore receipts watermark kvsnap session scheduler completion api_responses api_anthropic server hfhub
+# ML-DSA-44 receipt signatures. Define the object list before the
+# NemoChonk targets, since make expands prerequisites as it reads them.
+MLDSA_SRC = src/mldsa.c $(wildcard src/mldsa/*.c)
+MLDSA_OBJ = $(OBJDIR)/mldsa.o $(patsubst src/mldsa/%.c,$(OBJDIR)/mldsa_%.o,$(wildcard src/mldsa/*.c))
 ENGINE_OBJ = $(ENGINE_OBJ_NAMES:%=$(OBJDIR)/%.o) $(MLDSA_OBJ)
 # the schema compiler and validator, and the native tool grammars built on them
 SCHEMA_SRC = src/schema.c src/schema_tools.c src/jsre.c
@@ -636,6 +642,46 @@ $(TEST_NEMOCHONK_M5): $(TEST_NEMOCHONK_M5_SRC) $(HDR)
 test-nemochonk-m5: $(TEST_NEMOCHONK_M5)
 	./$(TEST_NEMOCHONK_M5)
 
+# Require the Metal device route, its expert placement and zero live buffers on teardown.
+# Compare the CPU and Metal trunk, ring restores and all three draft depths under dense
+# and sparse attention.
+TEST_NC_METAL_SPANS = $(TEST_BATCH:test-batch%=test-nc-metal-spans-bin%)
+TEST_NC_METAL_SPANS_SRC = tests/test_nc_metal_spans.c $(filter-out tests/test_nemochonk_m3.c,$(TEST_NEMOCHONK_M3_SRC))
+$(TEST_NC_METAL_SPANS): $(TEST_NC_METAL_SPANS_SRC) tests/test_stdout.h $(HDR)
+	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_NC_METAL_SPANS_SRC) -o $@ $(LDFLAGS)
+
+# The launch contract first (tests/test_nc_metal_spans.c: every argument must hold the whole span its kernel reads or
+# writes, the grid and threadgroup must be the kernel's, within the device's limits, or the launch is refused)
+test-nemochonk-metal: $(TEST_NC_METAL_SPANS) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5)
+ifeq ($(BUILD_OS),Darwin)
+	./$(TEST_NC_METAL_SPANS) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
+	grep -q "nc metal spans: every launch that does not fit" test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: the launch-contract checks did not run"; exit 1; }
+	./$(TEST_NEMOCHONK_M3) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
+	grep -q "ok: Metal device trunk (experts on the CPU) == CPU 0-ULP, solo and batched; hot experts on the device" \
+	  test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: m3's device arms did not run"; exit 1; }
+	grep -q "backend=metal, hot=16/16 experts, .*routed experts: 32 on the device, 0 on the CPU" test-nemochonk-metal.out && \
+	  grep -q "backend=metal+cpu(warm), hot=6/16 experts, .*routed experts: 12 on the device, 20 on the CPU" \
+	  test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: the load line does not name the expert placement"; exit 1; }
+	grep -q "ref == SIMD == Metal" test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: missing MXFP4 expert comparison"; exit 1; }
+	grep -q "Metal == C-ref 0-ULP" test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: missing GDP comparison"; exit 1; }
+	./$(TEST_NEMOCHONK_M4) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
+	grep -q "262,144-key CPU == Metal 0-ULP" test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: missing radix selection comparison"; exit 1; }
+	./$(TEST_NEMOCHONK_M5) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
+	grep -q "ok: Metal device trunk with DSA sparse attention" test-nemochonk-metal.out && \
+	  grep -q "ok: Metal device Depth-3 MTP drafts .* == CPU 0-ULP at every depth" test-nemochonk-metal.out && \
+	  grep -q "ok: 5-slot GDP ring on the Metal device path" test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: m5's device checks did not run"; exit 1; }
+	@echo "test-nemochonk-metal: ok (launch contract; device trunk, hot experts and MTP drafts == CPU 0-ULP; placement named; dense and sparse attention; GDP ring)"
+else
+	@echo "test-nemochonk-metal: skipped (not a Metal build)"
+endif
+
 # R6.115: SSM_PRECISE in src/model.c uses float_control(precise, on) plus clang fp contract(off). Under -ffast-math
 # (which implies -ffp-contract=fast) clang ignores contraction pragmas unless -ffp-contract=fast-honor-pragmas is
 # given. Apply it ONLY to model.o on clang when -ffast-math is active (never global CFLAGS, where it leaks into
@@ -690,11 +736,6 @@ $(OBJDIR)/provenance.o: src/provenance.c $(HDR) $(OBJDIR)/build-commit.stamp
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src $(BUILD_STAMP) -c $< -o $@
 
-# ML-DSA-44 (FIPS 204) receipt signatures: the wrapper plus the vendored
-# pq-crystals reference under src/mldsa/ (integer-only code, so the float
-# flags of the engine objects do not touch its results)
-MLDSA_SRC = src/mldsa.c $(wildcard src/mldsa/*.c)
-MLDSA_OBJ = $(OBJDIR)/mldsa.o $(patsubst src/mldsa/%.c,$(OBJDIR)/mldsa_%.o,$(wildcard src/mldsa/*.c))
 $(OBJDIR)/mldsa_%.o: src/mldsa/%.c $(wildcard src/mldsa/*.h) src/mldsa.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
@@ -704,7 +745,7 @@ $(OBJDIR)/mldsa_%.o: src/mldsa/%.c $(wildcard src/mldsa/*.h) src/mldsa.h
 $(OBJDIR)/cuda.o: src/cuda.c $(HDR) src/kernels_ptx.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
-$(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h src/kernels_metal_ink2.h
+$(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h src/kernels_metal_ink2.h src/kernels_metal_nc.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
 
@@ -988,7 +1029,7 @@ fixture-scale-note:
 # loudly here. Kept out of `make test` because a sanitized model load is slow.
 test-shared-asan: $(PMATH_ASAN_OBJ) $(TEST_SHARED_SRC) $(HDR) test.gguf fixture-scale-note
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-	    -std=gnu11 -Wall -I src $(filter-out $(QUANTS_OBJ) $(PMATH_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ),$(TEST_SHARED_SRC)) src/quants.c $(PMATH_ASAN_OBJ) $(INKLING2_SRC) src/qsa_score.c -o test-shared-asan-bin $(LDFLAGS)
+	    -std=gnu11 -Wall $(GPU_BACKEND_DEF) -I src $(filter-out $(QUANTS_OBJ) $(PMATH_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ),$(TEST_SHARED_SRC)) src/quants.c $(PMATH_ASAN_OBJ) $(INKLING2_SRC) src/qsa_score.c -o test-shared-asan-bin $(LDFLAGS)
 	RUNNER_TEST_GPU_OFF=1 LSAN_OPTIONS=suppressions=tests/lsan.supp \
 	    ./test-shared-asan-bin $(ASAN_MODEL)
 
@@ -1585,7 +1626,7 @@ $(TEST_QSA_SCORE): tests/test_qsa_score.c $(QSA_SCORE_OBJ) src/qsa_score.h
 TEST_LORA_GRAD_SRC = tests/test_lora_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
                   $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o \
                   $(GPU_OBJ)
-$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf
+$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-stablelm.gguf test-lora-stablelm.full.gguf test-spark.gguf test-lora-spark.full.gguf test-spark-swa.gguf test-lora-spark-swa.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-lora-gptoss.full.gguf test-lora-gptoss-mxfp4.full.gguf test-lora-gptoss-top1.full.gguf test-lora-gptoss-yarn.full.gguf test-deepseek2.gguf test-lora-ds2.full.gguf test-ds2moe.gguf test-lora-ds2moe.full.gguf test-lora-ds2moe-a4.full.gguf test-lora-shexp.full.gguf test-lora-shexpg.full.gguf test-flint-train.gguf test-lora-flint.full.gguf test-lora-flint-a4.full.gguf test-flint-train-sb.gguf test-lora-flint-sb.full.gguf test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf test-lora-g4moe.full.gguf test-lora-g4moeh.full.gguf test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf test-m2t-s8g1.gguf test-lora-m2t-s8g1.full.gguf test-m2t-s40g2.gguf test-lora-m2t-s40g2.full.gguf test-m2t-s72g4.gguf test-lora-m2t-s72g4.full.gguf test-m2t-s128g1.gguf test-lora-m2t-s128g1.full.gguf test-m2t-sparse.gguf test-lora-m2t-sparse.full.gguf test-nht-s8g2.gguf test-lora-nht-s8g2.full.gguf test-nht-s40g1.gguf test-lora-nht-s40g1.full.gguf test-nht-s72g4.gguf test-lora-nht-s72g4.full.gguf test-nht-s128g2.gguf test-lora-nht-s128g2.full.gguf test-nhm-moe.gguf test-lora-nhm-moe.full.gguf test-nhm-lat.gguf test-lora-nhm-lat.full.gguf test-nhm-het.gguf test-lora-nhm-het.full.gguf test-nhm-r128.gguf test-lora-nhm-r128.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf test-k2h-g1.gguf test-lora-k2h-g1.full.gguf test-k2h-g2.gguf test-lora-k2h-g2.full.gguf test-k2h-g4.gguf test-lora-k2h-g4.full.gguf test-lfm2t-d2.gguf test-lora-lfm2t-d2.full.gguf test-lfm2t-d3.gguf test-lora-lfm2t-d3.full.gguf test-lfm2t-d8.gguf test-lora-lfm2t-d8.full.gguf test-lfm2t-m2.gguf test-lora-lfm2t-m2.full.gguf test-lfm2t-m3.gguf test-lora-lfm2t-m3.full.gguf test-lfm2t-m8.gguf test-lora-lfm2t-m8.full.gguf test-mellum-train.gguf test-lora-mellum-train.full.gguf test-mellum-train-mixed.gguf test-lora-mellum-train-mixed.full.gguf test-mellum-train-q5_0.gguf test-lora-mellum-train-q5_0.full.gguf test-ornith-mimo-train.gguf test-lora-ornith-mimo.full.gguf test-ornith-moe-train.gguf test-lora-ornith-moe.full.gguf test-ornith-moe-wide-train.gguf test-lora-ornith-moe-wide.full.gguf test-ministral3-train.gguf test-lora-ministral3.full.gguf test-afmoe-train.gguf test-lora-afmoe.full.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_LORA_GRAD_SRC) -o $@ $(LDFLAGS)
 
 # R4.48.10: finite-difference gradient, recompute bit-identity and control gate for inkling2_loop
@@ -1677,7 +1718,8 @@ $(TEST_MVT): $(TEST_MVT_SRC) $(HDR) test.gguf test-q8.gguf test-bf16.gguf
 
 # R8.19: the training context's products for every weight type on random
 # blocks: the transposed product the CPU chain's bytes, the forward product
-# batch-invariant (skips without a CUDA device)
+# batch-invariant; on a Metal build its Metal arm (the supported types against
+# double references and the CPU kernels); skips without a device
 TEST_TRAIN_GPU_SRC = tests/test_train_gpu.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ) $(TRAIN_LR_OBJ)
 $(TEST_TRAIN_GPU): $(TEST_TRAIN_GPU_SRC) $(HDR) tests/dn_ref.h tests/attn_ref.h
@@ -1774,16 +1816,36 @@ test-lora-olmo2-plain.full.gguf: test-olmo2-plain.gguf scripts/make-test-lora.py
 
 test-lora-muse.full.gguf: test-muse.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-lora.py test-muse.gguf test-lora-muse
+# spark2_5: the per-head output gate in the backward, the adapters on the fused attn_qkv's Q, K and V slices
+test-lora-spark.full.gguf: test-spark.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-spark.gguf test-lora-spark
+test-lora-spark-swa.full.gguf: test-spark-swa.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-spark-swa.gguf test-lora-spark-swa
+# stablelm: LayerNorm (and its biases) in the backward, the Q, K and V biases, rope over a quarter of each head
+test-stablelm.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --stablelm test-stablelm.gguf > /dev/null
+test-lora-stablelm.full.gguf: test-stablelm.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-stablelm.gguf test-lora-stablelm
 
 # R17.3: router-sensitive MoE fixtures (written together by one run) and
 # their attention-only adapters, for the LoRA backward's strict FD gate
 test-moe-train.moe4-train.gguf: scripts/make-test-moe.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-moe.py test-moe-train > /dev/null
 test-moe-train.moe4-train-nonorm.gguf: test-moe-train.moe4-train.gguf
+# make-test-moe.py writes test-moe-train.shexp.gguf and .shexpg.gguf beside moe4-train
+test-lora-shexp.full.gguf: test-moe-train.moe4-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-moe-train.shexp.gguf test-lora-shexp > /dev/null
+test-lora-shexpg.full.gguf: test-moe-train.moe4-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-moe-train.shexpg.gguf test-lora-shexpg > /dev/null
 test-lora-moe4.full.gguf: test-moe-train.moe4-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-lora.py test-moe-train.moe4-train.gguf test-lora-moe4 > /dev/null
 test-lora-moe4n.full.gguf: test-moe-train.moe4-train-nonorm.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-lora.py test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n > /dev/null
+# gpt-oss: make-test-moe.py writes test-moe-train.gptoss-{train,mxfp4,top1,yarn}.gguf beside moe4-train
+test-lora-gptoss.full.gguf: test-moe-train.moe4-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-moe-train.gptoss-train.gguf test-lora-gptoss > /dev/null
+test-lora-gptoss-%.full.gguf: test-moe-train.moe4-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-moe-train.gptoss-$*.gguf test-lora-gptoss-$* > /dev/null
 
 # R8.9.5: gemma3's GELU (not SiLU) gated FFN, the first refusal gemma3 and
 # gemma4 hit under --train. No SWA keys are written -- that adjoint is
@@ -2156,7 +2218,7 @@ test-tokenizer-race: $(TEST_TOKENIZER_RACE_SRC) $(HDR) test.gguf
 
 test-swap-race: $(PMATH_ASAN_OBJ) $(TEST_SWAP_RACE_SRC) tests/test_cancel_race.c $(HDR) test.gguf
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-	    -fno-fast-math -std=gnu11 -Wall -I src $(TEST_SWAP_RACE_SRC) $(PMATH_ASAN_OBJ) \
+	    -fno-fast-math -std=gnu11 -Wall $(GPU_BACKEND_DEF) -I src $(TEST_SWAP_RACE_SRC) $(PMATH_ASAN_OBJ) \
 	    -o test-swap-race-bin $(LDFLAGS)
 	ASAN_OPTIONS=detect_leaks=0 ./test-swap-race-bin test.gguf
 	$(MAKE) test-cancel-race
@@ -2167,7 +2229,7 @@ test-swap-race: $(PMATH_ASAN_OBJ) $(TEST_SWAP_RACE_SRC) tests/test_cancel_race.c
 # its slot after the stop freed it is a heap-use-after-free here.
 test-cancel-race: $(PMATH_ASAN_OBJ) tests/test_cancel_race.c $(TEST_SWAP_RACE_SRC) $(HDR) test.gguf
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-	    -fno-fast-math -std=gnu11 -Wall -I src -DRUNNER_TEST_CANCEL_WAIT \
+	    -fno-fast-math -std=gnu11 -Wall $(GPU_BACKEND_DEF) -I src -DRUNNER_TEST_CANCEL_WAIT \
 	    tests/test_cancel_race.c $(filter-out tests/test_swap_race.c,$(TEST_SWAP_RACE_SRC)) $(PMATH_ASAN_OBJ) \
 	    -o test-cancel-race-bin $(LDFLAGS)
 	ASAN_OPTIONS=detect_leaks=0 ./test-cancel-race-bin test.gguf 18107
@@ -2527,9 +2589,14 @@ endif
 # The shared harness tests the Metal handle, float32 contraction, and
 # prefill/decode parity for the formats exercised by the tiny Inkling files.
 .PHONY: test-inkling2-metal
-test-inkling2-metal: $(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
+test-inkling2-metal: $(TEST_GPU_ID) $(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
 ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
 	./$(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
+	@set -e; for f in test-inkling2-tiny-q8_0.gguf test-inkling2-wide-q6k.gguf; do \
+	  result=$$($(GPU_ID_TIGHT) ./$(TEST_GPU_ID) $$f 99 32 2>&1) || { printf '%s\n' "$$result"; exit 1; }; \
+	  printf '%s\n' "$$result" | grep -q 'gpu-identity: ok (mean' || { printf '%s\n' "$$result"; exit 1; }; \
+	  echo "$$f: $$(printf '%s\n' "$$result" | tail -1)"; \
+	done
 else
 	@echo "inkling2 metal: SKIP (Metal-only backend)"
 endif
@@ -2650,6 +2717,195 @@ test-g4h.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 # line.
 test-deepseek2.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --arch deepseek2 test-deepseek2.gguf > /dev/null
+# gemma-4's dual-branch FFN (make-test-moe.py writes test-moe-train.gemma4-moe{,-hetero}.gguf beside moe4-train), the
+# adapters at alpha 2 (at 8 the doubled expert weights curve a coordinate's finite difference past 0.5% at eps 1e-2)
+test-lora-g4moe.full.gguf: test-moe-train.moe4-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_ALPHA=2 $(PYTHON) scripts/make-test-lora.py test-moe-train.gemma4-moe.gguf test-lora-g4moe > /dev/null
+test-lora-g4moeh.full.gguf: test-moe-train.moe4-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_ALPHA=2 $(PYTHON) scripts/make-test-lora.py test-moe-train.gemma4-moe-hetero.gguf test-lora-g4moeh > /dev/null
+# gemma-4 with removed sublayers (--remove-sublayer): the last block's attention, its FFN, one of each across the
+# blocks, the first block's attention, and both of one block
+test-g4rm-attn1.gguf: runner test-gemma4.gguf
+	./$(RUNNER_EXE) --gpu off -m test-gemma4.gguf --quantize $@ --remove-sublayer attn:1 > /dev/null 2>&1
+test-lora-g4rm-attn1.full.gguf: test-g4rm-attn1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-g4rm-attn1.gguf test-lora-g4rm-attn1 > /dev/null
+test-g4rm-mlp1.gguf: runner test-gemma4.gguf
+	./$(RUNNER_EXE) --gpu off -m test-gemma4.gguf --quantize $@ --remove-sublayer mlp:1 > /dev/null 2>&1
+test-lora-g4rm-mlp1.full.gguf: test-g4rm-mlp1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-g4rm-mlp1.gguf test-lora-g4rm-mlp1 > /dev/null
+test-g4rm-attn1mlp0.gguf: runner test-gemma4.gguf
+	./$(RUNNER_EXE) --gpu off -m test-gemma4.gguf --quantize $@ --remove-sublayer attn:1,mlp:0 > /dev/null 2>&1
+test-lora-g4rm-attn1mlp0.full.gguf: test-g4rm-attn1mlp0.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0 > /dev/null
+test-g4rm-attn0.gguf: runner test-gemma4.gguf
+	./$(RUNNER_EXE) --gpu off -m test-gemma4.gguf --quantize $@ --remove-sublayer attn:0 > /dev/null 2>&1
+test-lora-g4rm-attn0.full.gguf: test-g4rm-attn0.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-g4rm-attn0.gguf test-lora-g4rm-attn0 > /dev/null
+test-g4rm-both1.gguf: runner test-gemma4.gguf
+	./$(RUNNER_EXE) --gpu off -m test-gemma4.gguf --quantize $@ --remove-sublayer attn:1,mlp:1 > /dev/null 2>&1
+test-lora-g4rm-both1.full.gguf: test-g4rm-both1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-g4rm-both1.gguf test-lora-g4rm-both1 > /dev/null
+test-flint-train.gguf: scripts/make-test-flint.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-flint.py test-flint-train.gguf > /dev/null
+# afmoe (Arcee Trinity) with a 16-expert top-4 router (the finite differences' cost; tests/test_afmoe.py runs 128 top 8)
+test-afmoe-train.gguf: scripts/make-test-afmoe.py $(GGUF_FIXTURE_LIB)
+	AFMOE_TEST_EXPERTS=16 AFMOE_TEST_USED=4 $(PYTHON) scripts/make-test-afmoe.py test-afmoe-train.gguf > /dev/null
+test-lora-afmoe.full.gguf: test-afmoe-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-afmoe-train.gguf test-lora-afmoe > /dev/null
+test-flint-train-sb.gguf: scripts/make-test-flint.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-flint.py test-flint-train-sb.gguf --sel-bias > /dev/null
+test-flint-train-w82sb.gguf: scripts/make-test-flint.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-flint.py test-flint-train-w82sb.gguf --wide --experts 8:2 --sel-bias > /dev/null
+test-lora-flint.full.gguf: test-flint-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-flint-train.gguf test-lora-flint > /dev/null
+test-lora-flint-a4.full.gguf: test-flint-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_ALPHA=4 $(PYTHON) scripts/make-test-lora.py test-flint-train.gguf test-lora-flint-a4 > /dev/null
+test-lora-flint-sb.full.gguf: test-flint-train-sb.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-flint-train-sb.gguf test-lora-flint-sb > /dev/null
+test-lora-flint-w82sb.full.gguf: test-flint-train-w82sb.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-flint-train-w82sb.gguf test-lora-flint-w82sb > /dev/null
+# granitehybrid's Mamba-2 blocks (make-test-hybrid.py, HYBRID_TEST_AMP 0.9 so an adapter moves the loss past the
+# finite difference's float noise): states 8, 40, 72 and 128 with 1, 2, 4 and 1 groups (rope at 72), the dense
+# FFN, and the sparse experts with the shared one
+test-m2t-s8g1.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_STATE=8 HYBRID_TEST_GROUPS=1 $(PYTHON) scripts/make-test-hybrid.py test-m2t-s8g1 --dense > /dev/null
+test-lora-m2t-s8g1.full.gguf: test-m2t-s8g1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 $(PYTHON) scripts/make-test-lora.py test-m2t-s8g1.gguf test-lora-m2t-s8g1 > /dev/null
+test-m2t-s40g2.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_STATE=40 HYBRID_TEST_GROUPS=2 $(PYTHON) scripts/make-test-hybrid.py test-m2t-s40g2 --dense > /dev/null
+test-lora-m2t-s40g2.full.gguf: test-m2t-s40g2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 $(PYTHON) scripts/make-test-lora.py test-m2t-s40g2.gguf test-lora-m2t-s40g2 > /dev/null
+test-m2t-s72g4.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_STATE=72 HYBRID_TEST_GROUPS=4 $(PYTHON) scripts/make-test-hybrid.py test-m2t-s72g4 --dense --rope > /dev/null
+test-lora-m2t-s72g4.full.gguf: test-m2t-s72g4.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 $(PYTHON) scripts/make-test-lora.py test-m2t-s72g4.gguf test-lora-m2t-s72g4 > /dev/null
+test-m2t-s128g1.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_STATE=128 HYBRID_TEST_GROUPS=1 $(PYTHON) scripts/make-test-hybrid.py test-m2t-s128g1 --dense > /dev/null
+test-lora-m2t-s128g1.full.gguf: test-m2t-s128g1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 $(PYTHON) scripts/make-test-lora.py test-m2t-s128g1.gguf test-lora-m2t-s128g1 > /dev/null
+test-m2t-sparse.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_EXTRA_SSM=1 $(PYTHON) scripts/make-test-hybrid.py test-m2t-sparse > /dev/null
+test-lora-m2t-sparse.full.gguf: test-m2t-sparse.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 $(PYTHON) scripts/make-test-lora.py test-m2t-sparse.gguf test-lora-m2t-sparse > /dev/null
+# dense Nemotron-H (make-test-nemotron.py: SSM, MLP, attention, SSM blocks, each one sublayer; NEMOTRON_TEST_AMP
+# 0.9): states 8, 40, 72 and 128 with 2, 1, 4 and 2 groups. Alpha 4: at alpha 8 the 72-state file's curvature puts
+# one ssm_in coordinate's central difference 3.6% off at the gate's step (0.9% at half the step, as a second-order
+# error falls), past the strict bound
+# k2-horizon (make-test-model.py --k2-horizon G: the embedding's slices scaled 1x, 8x, 64x, 512x, so a full-width norm
+# adjoint misses): 1, 2 and 4 hidden-norm groups, the default adapter on both layers' projections
+test-k2h-g1.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --k2-horizon 1 test-k2h-g1.gguf > /dev/null
+test-lora-k2h-g1.full.gguf: test-k2h-g1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-k2h-g1.gguf test-lora-k2h-g1 > /dev/null
+test-k2h-g2.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --k2-horizon 2 test-k2h-g2.gguf > /dev/null
+test-lora-k2h-g2.full.gguf: test-k2h-g2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-k2h-g2.gguf test-lora-k2h-g2 > /dev/null
+test-k2h-g4.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --k2-horizon 4 test-k2h-g4.gguf > /dev/null
+test-lora-k2h-g4.full.gguf: test-k2h-g4.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-k2h-g4.gguf test-lora-k2h-g4 > /dev/null
+# qwen35moe under training (MiniCPM-V 4.7, Qwen3.5-35B-A3B): the toy, and 256 wide with 256-wide routed and shared
+# experts
+test-ornith-moe-train.gguf: scripts/make-test-ornith.py $(GGUF_FIXTURE_LIB)
+	ORNITH_TEST_MOE=1 $(PYTHON) scripts/make-test-ornith.py test-ornith-moe-train.gguf > /dev/null
+test-lora-ornith-moe.full.gguf: test-ornith-moe-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-ornith-moe-train.gguf test-lora-ornith-moe > /dev/null
+test-ornith-moe-wide-train.gguf: scripts/make-test-ornith.py $(GGUF_FIXTURE_LIB)
+	ORNITH_TEST_MOE=1 ORNITH_TEST_STATE=64 ORNITH_TEST_FF=256 ORNITH_TEST_FFE=256 $(PYTHON) scripts/make-test-ornith.py test-ornith-moe-wide-train.gguf > /dev/null
+test-lora-ornith-moe-wide.full.gguf: test-ornith-moe-wide-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-ornith-moe-wide-train.gguf test-lora-ornith-moe-wide > /dev/null
+# Ministral 3 3B's shape under training: 16 query heads on 4 KV heads of 64 (the query wider than the model), YaRN and
+# the attention temperature live from position 8
+test-ministral3-train.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py test-ministral3-train.gguf --arch mistral3 --mistral3-rope 0.1,8,16,1 --n-embd 768 --heads 16:4 --head-dim 64 --n-ff 2304 --layers 4 > /dev/null
+test-lora-ministral3.full.gguf: test-ministral3-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-ministral3-train.gguf test-lora-ministral3 > /dev/null
+# the MiMo-V2.6-Distill / Qwen3.5-9B shape at fixture scale under training: 256 wide, 16 of each 64-wide attention
+# head rotated with MRoPE sections [3, 3, 2, 0] (ORNITH_TEST_ROPE)
+test-ornith-mimo-train.gguf: scripts/make-test-ornith.py $(GGUF_FIXTURE_LIB)
+	ORNITH_TEST_STATE=64 ORNITH_TEST_FF=256 ORNITH_TEST_ROPE=16 $(PYTHON) scripts/make-test-ornith.py test-ornith-mimo-train.gguf > /dev/null
+test-lora-ornith-mimo.full.gguf: test-ornith-mimo-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-ornith-mimo-train.gguf test-lora-ornith-mimo > /dev/null
+# Mellum under training: F32, the Q5_0 / Q8_0 down banks on alternate layers, and every expert bank Q5_0 (one
+# script run writes all three)
+test-mellum-train.gguf: scripts/make-test-mellum.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-mellum.py test-mellum-train > /dev/null
+test-mellum-train-mixed.gguf test-mellum-train-q5_0.gguf: test-mellum-train.gguf
+test-lora-mellum-train.full.gguf: test-mellum-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-mellum-train.gguf test-lora-mellum-train > /dev/null
+test-lora-mellum-train-mixed.full.gguf: test-mellum-train-mixed.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-mellum-train-mixed.gguf test-lora-mellum-train-mixed > /dev/null
+test-lora-mellum-train-q5_0.full.gguf: test-mellum-train-q5_0.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-mellum-train-q5_0.gguf test-lora-mellum-train-q5_0 > /dev/null
+# lfm2's short-convolution blocks under training, dense and lfm2moe, at kernel lengths 2, 3 and 8
+test-lfm2t-d2.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-d2.gguf --l-cache 2 > /dev/null
+test-lora-lfm2t-d2.full.gguf: test-lfm2t-d2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-d2.gguf test-lora-lfm2t-d2 > /dev/null
+test-lfm2t-d3.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-d3.gguf --l-cache 3 > /dev/null
+test-lora-lfm2t-d3.full.gguf: test-lfm2t-d3.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-d3.gguf test-lora-lfm2t-d3 > /dev/null
+test-lfm2t-d8.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-d8.gguf --l-cache 8 > /dev/null
+test-lora-lfm2t-d8.full.gguf: test-lfm2t-d8.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-d8.gguf test-lora-lfm2t-d8 > /dev/null
+test-lfm2t-m2.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-m2.gguf --moe --l-cache 2 > /dev/null
+test-lora-lfm2t-m2.full.gguf: test-lfm2t-m2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-m2.gguf test-lora-lfm2t-m2 > /dev/null
+test-lfm2t-m3.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-m3.gguf --moe --l-cache 3 > /dev/null
+test-lora-lfm2t-m3.full.gguf: test-lfm2t-m3.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-m3.gguf test-lora-lfm2t-m3 > /dev/null
+test-lfm2t-m8.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-m8.gguf --moe --l-cache 8 > /dev/null
+test-lora-lfm2t-m8.full.gguf: test-lfm2t-m8.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-m8.gguf test-lora-lfm2t-m8 > /dev/null
+test-nht-s8g2.gguf: scripts/make-test-nemotron.py $(GGUF_FIXTURE_LIB)
+	NEMOTRON_TEST_AMP=0.9 NEMOTRON_TEST_STATE=8 NEMOTRON_TEST_GROUPS=2 $(PYTHON) scripts/make-test-nemotron.py test-nht-s8g2 > /dev/null
+test-lora-nht-s8g2.full.gguf: test-nht-s8g2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 LORA_ALPHA=4 $(PYTHON) scripts/make-test-lora.py test-nht-s8g2.gguf test-lora-nht-s8g2 > /dev/null
+test-nht-s40g1.gguf: scripts/make-test-nemotron.py $(GGUF_FIXTURE_LIB)
+	NEMOTRON_TEST_AMP=0.9 NEMOTRON_TEST_STATE=40 NEMOTRON_TEST_GROUPS=1 $(PYTHON) scripts/make-test-nemotron.py test-nht-s40g1 > /dev/null
+test-lora-nht-s40g1.full.gguf: test-nht-s40g1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 LORA_ALPHA=4 $(PYTHON) scripts/make-test-lora.py test-nht-s40g1.gguf test-lora-nht-s40g1 > /dev/null
+test-nht-s72g4.gguf: scripts/make-test-nemotron.py $(GGUF_FIXTURE_LIB)
+	NEMOTRON_TEST_AMP=0.9 NEMOTRON_TEST_STATE=72 NEMOTRON_TEST_GROUPS=4 $(PYTHON) scripts/make-test-nemotron.py test-nht-s72g4 > /dev/null
+test-lora-nht-s72g4.full.gguf: test-nht-s72g4.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 LORA_ALPHA=4 $(PYTHON) scripts/make-test-lora.py test-nht-s72g4.gguf test-lora-nht-s72g4 > /dev/null
+test-nht-s128g2.gguf: scripts/make-test-nemotron.py $(GGUF_FIXTURE_LIB)
+	NEMOTRON_TEST_AMP=0.9 NEMOTRON_TEST_STATE=128 NEMOTRON_TEST_GROUPS=2 $(PYTHON) scripts/make-test-nemotron.py test-nht-s128g2 > /dev/null
+test-lora-nht-s128g2.full.gguf: test-nht-s128g2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 LORA_ALPHA=4 $(PYTHON) scripts/make-test-lora.py test-nht-s128g2.gguf test-lora-nht-s128g2 > /dev/null
+# nemotron_h_moe (make-test-hybrid.py, HYBRID_TEST_AMP 0.9): SSM, attention, MoE (gate-less squared-ReLU routed and
+# shared experts), SSM at 2 groups; the same with LatentMoE; Bolt's per-layer widths with the latent pair; and 6 of 128
+# experts under the sigmoid router with its weight scale and a selection bias on the last expert
+test-nhm-moe.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_EXTRA_SSM=1 HYBRID_TEST_GROUPS=2 $(PYTHON) scripts/make-test-hybrid.py test-nhm-moe --arch nemotron_h_moe > /dev/null
+test-lora-nhm-moe.full.gguf: test-nhm-moe.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 LORA_ALPHA=4 $(PYTHON) scripts/make-test-lora.py test-nhm-moe.gguf test-lora-nhm-moe > /dev/null
+test-nhm-lat.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_EXTRA_SSM=1 HYBRID_TEST_GROUPS=2 $(PYTHON) scripts/make-test-hybrid.py test-nhm-lat --arch nemotron_h_moe --latent 16 > /dev/null
+test-lora-nhm-lat.full.gguf: test-nhm-lat.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 LORA_ALPHA=4 $(PYTHON) scripts/make-test-lora.py test-nhm-lat.gguf test-lora-nhm-lat > /dev/null
+test-nhm-het.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 $(PYTHON) scripts/make-test-hybrid.py test-nhm-het --arch nemotron_h_moe --hetero --latent 16 > /dev/null
+test-lora-nhm-het.full.gguf: test-nhm-het.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 LORA_ALPHA=4 $(PYTHON) scripts/make-test-lora.py test-nhm-het.gguf test-lora-nhm-het > /dev/null
+test-nhm-r128.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_EXTRA_SSM=1 HYBRID_TEST_GROUPS=2 HYBRID_TEST_EXPERTS=128,6 HYBRID_TEST_GATING=2 HYBRID_TEST_WSCALE=5 HYBRID_TEST_SELB=last $(PYTHON) scripts/make-test-hybrid.py test-nhm-r128 --arch nemotron_h_moe > /dev/null
+test-lora-nhm-r128.full.gguf: test-nhm-r128.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 LORA_ALPHA=4 $(PYTHON) scripts/make-test-lora.py test-nhm-r128.gguf test-lora-nhm-r128 > /dev/null
+test-ds2moe.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --arch deepseek2 --ds2-moe test-ds2moe.gguf > /dev/null
+test-lora-ds2.full.gguf: test-deepseek2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-deepseek2.gguf test-lora-ds2 > /dev/null
+test-lora-ds2moe.full.gguf: test-ds2moe.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-ds2moe.gguf test-lora-ds2moe > /dev/null
+test-lora-ds2moe-a4.full.gguf: test-ds2moe.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_ALPHA=4 $(PYTHON) scripts/make-test-lora.py test-ds2moe.gguf test-lora-ds2moe-a4 > /dev/null
 attn-split-hd32.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --head-dim 32 attn-split-hd32.gguf > /dev/null
 test-spec-cpu-granite.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
@@ -2897,7 +3153,7 @@ test-weight-io-bench:
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/weight-io-bench.xml tests/test_weight_io_bench.py
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/weight-io-bench.xml
 
-$(TEST_METAL_SHADERS): tests/test_metal_shaders.m src/metal_library.h src/kernels_metal.h src/kernels_metal_ink2.h
+$(TEST_METAL_SHADERS): tests/test_metal_shaders.m src/metal_library.h src/kernels_metal.h src/kernels_metal_ink2.h src/kernels_metal_nc.h
 	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I src \
 	    tests/test_metal_shaders.m -o $@ -framework Metal -framework Foundation
 
@@ -2917,6 +3173,20 @@ $(TEST_METAL_KQUANTS): tests/test_metal_kquants.m src/kernels_metal.h $(QUANTS_O
 	    tests/test_metal_kquants.m $(QUANTS_OBJ) -o $@ -lm -lpthread \
 	    -framework Metal -framework Foundation
 
+# NemoChonk's software binary64 (kernels_nc.metal) against the host's: the host's reference is compiled without fast
+# math and without contraction, so it is the plain IEEE result
+$(TEST_METAL_SOFTF64): tests/test_metal_softf64.m src/metal_library.h src/kernels_metal.h src/kernels_metal_ink2.h \
+                       src/kernels_metal_nc.h tests/test_stdout.h
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter $(filter -Werror,$(CFLAGS)) $(PMATH_STRICT_FLAGS) -I src \
+	    tests/test_metal_softf64.m -o $@ -lm -framework Metal -framework Foundation
+
+# The Qwen4 route's CPU-order DeltaNet heads where a float32 subnormal decides a bit (tests/test_metal_dn_subnormal.m):
+# the host's reference is compiled without fast math and without contraction, so it is the plain IEEE result
+$(TEST_METAL_DN_SUBNORMAL): tests/test_metal_dn_subnormal.m src/metal_library.h src/kernels_metal.h \
+                            src/kernels_metal_ink2.h src/kernels_metal_nc.h tests/test_stdout.h
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter $(filter -Werror,$(CFLAGS)) $(PMATH_STRICT_FLAGS) -I src \
+	    tests/test_metal_dn_subnormal.m -o $@ -lm -framework Metal -framework Foundation
+
 # compat.c joins the link because the partial-offload residency guard in
 # metal.m calls plat_ram_available_bytes(): deciding whether a split pays
 # needs to know how much RAM the CPU tail would have to stream through.
@@ -2928,11 +3198,14 @@ $(TEST_METAL_OWNERSHIP): tests/test_metal_ownership.m src/metal.m src/compat.c $
 # run fall back to the CPU silently, which no correctness gate can see.
 test-metal-shader-gate:
 ifeq ($(BUILD_OS),Darwin)
-	@$(MAKE) --no-print-directory $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_METAL_KVFP4) $(TEST_METAL_ACT) >/dev/null
+	@$(MAKE) --no-print-directory $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_METAL_KVFP4) $(TEST_METAL_ACT) \
+	    $(TEST_METAL_SOFTF64) $(TEST_METAL_DN_SUBNORMAL) >/dev/null
 	@./$(TEST_METAL_SHADERS)
 	@./$(TEST_METAL_ACT)
 	@./$(TEST_METAL_KQUANTS)
 	@./$(TEST_METAL_KVFP4)
+	@./$(TEST_METAL_SOFTF64)
+	@./$(TEST_METAL_DN_SUBNORMAL)
 else
 	@echo "metal shader gate skipped: macOS-only backend"
 endif
@@ -3600,6 +3873,44 @@ test-tc-overflow: runner $(TEST_TC_TOL) test-fp16ovf.gguf
 	grep -q "ok (skipped)" tc-overflow.out && echo "tc overflow gate: skipped (no CUDA device)" || \
 	  { grep -q "TC dispatches: Q8_0=" tc-overflow.out || { cat tc-overflow.out; exit 1; }; echo "tc overflow gate ok"; }
 
+# MiniCPM5 at fixture scale keeps 8 query heads per KV head, a 128-wide head and a 3x FFN.
+# Ministral 3 uses a 1,024-wide query over a 768-wide model and scales attention from position 8.
+# The Q4_K_M mix uses Q6_K for half the layers' attn_v and ffn_down projections.
+# test-tc-tol compares tiled and scalar Metal prefill. Require actual dispatches for each type.
+# test-gpu-identity separately compares the scalar route with CPU at the tight bound.
+.PHONY: test-metal-mm-tol
+MM_Q4KM_PLAN = {"default":"keep","rules":[{"match":"blk.0.attn_v","type":"q6_k"},{"match":"blk.2.attn_v","type":"q6_k"},{"match":"blk.0.ffn_down","type":"q6_k"},{"match":"blk.2.ffn_down","type":"q6_k"},{"match":"blk.","type":"q4_k"},{"match":"token_embd","type":"$(1)"}]}
+test-metal-mm-tol: runner $(TEST_TC_TOL) $(TEST_GPU_ID)
+ifeq ($(BUILD_OS),Darwin)
+	@set -e; \
+	$(PYTHON) scripts/make-test-model.py test-metal-mm-minicpm5.gguf --n-embd 1024 --heads 8:1 --head-dim 128 --n-ff 3072 --layers 4 > /dev/null; \
+	$(PYTHON) scripts/make-test-model.py test-metal-mm-ministral3.gguf --arch mistral3 --mistral3-rope 0.1,8,16,1 --n-embd 768 --heads 16:4 --head-dim 64 --n-ff 2304 --layers 4 > /dev/null; \
+	echo '$(call MM_Q4KM_PLAN,q4_k)' > test-metal-mm-minicpm5-q4km.json; \
+	echo '$(call MM_Q4KM_PLAN,q6_k)' > test-metal-mm-ministral3-q4km.json; \
+	for m in minicpm5 ministral3; do \
+	  base=test-metal-mm-$$m; \
+	  ./$(RUNNER_EXE) -m $$base.gguf --quantize $$base-q4km.gguf --type-plan $$base-q4km.json > /dev/null 2>&1; \
+	  ./$(RUNNER_EXE) -m $$base.gguf --quantize $$base-q8.gguf --quant q8_0 > /dev/null 2>&1; \
+	  for q in q4km q8; do \
+	    f=$$base-$$q.gguf; \
+	    if test "$$q" = q4km; then types="Q4_K Q6_K"; else types="Q8_0"; fi; \
+	    ./$(TEST_TC_TOL) $$f > test-metal-mm-tol.out 2>&1 || { cat test-metal-mm-tol.out; exit 1; }; \
+	    grep -q "tc-tol: ok" test-metal-mm-tol.out && ! grep -q "ok (skipped)" test-metal-mm-tol.out || \
+	      { cat test-metal-mm-tol.out; echo "test-metal-mm-tol: $$f did not run on the device"; exit 1; }; \
+	    for t in $$types; do \
+	      grep -Eq "tc-b64 +TC dispatches:.* $$t=[1-9]" test-metal-mm-tol.out || \
+	        { cat test-metal-mm-tol.out; echo "test-metal-mm-tol: no $$t dispatch on $$f"; exit 1; }; \
+	    done; \
+	    echo "$$f ($$types)"; grep -E 'tc-b64 +vs scalar-b64' test-metal-mm-tol.out; \
+	    $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) $$f > test-metal-mm-tol.out 2>&1 || { cat test-metal-mm-tol.out; exit 1; }; \
+	    ! grep -q 'skipped' test-metal-mm-tol.out || { cat test-metal-mm-tol.out; exit 1; }; \
+	    echo "$$f identity: $$(tail -1 test-metal-mm-tol.out)"; \
+	  done; \
+	done
+else
+	@echo "test-metal-mm-tol: skipped (not a Metal build)"
+endif
+
 # CUDA qwen4exp (Qwen3.8-Flash-Next): the device path against the CPU path at
 # logit precision on the family fixture, in the three placements the slice
 # runs it in. Each arm pins a defect the greedy-64 identity check of
@@ -4207,6 +4518,59 @@ else
 	@echo "metal E-series smoke skipped: macOS-only backend"
 endif
 
+# Gemma 4 identity at the f16 codes (Metal parity). The heterogeneous MoE (the 26B-A4B's global and sliding
+# layers) and the E-series (per-layer embeddings, shared KV) read 1.2e-5 to 2.6e-5 of the logit range against
+# the CPU (limit 1e-5): f16 rounding straddles of the K and V rows (two backends' floats a few ulps apart either
+# side of an f16 rounding boundary), 25 to 35 of 9,120 to 18,240 stored values, which every later position of a
+# global layer reads. Metal holds no f32 rows (gpu_kv_f32_ok), so GPU_ID_KV=f32 cannot take the rounding away;
+# GPU_ID_F16_REPLAY=1 (an opt-in for these lines only) replays the CPU adopting the device's code at each
+# adjacent straddle under tests/kv_straddle.h's rules F1-F5 (pre-store floats within 64 ulps of the row amax on
+# every value, Poisson and 1-in-256 count caps, nothing nonfinite or non-adjacent adopted, every stored row
+# judged) and holds the 1e-5 limit against that replay, the direct arm at 1e-3. GPU_ID_LORA serves the
+# E-series adapter on both arms. Negative controls: each GPU_ID_F16_REPLAY_PERTURB kind must fail.
+# The MoE fixture stores only half as many KV elements per position as the E-series. On the 96-token
+# trace the Q4_0 count varied from 31 to 37 adjacent roundings across GPUs (35 allowed). Use its full
+# 256 context including the harness's eight spare slots. Keep the 72-token prefill and first 24 logit
+# checks, then test each additional window independently. The same F1-F5 limits apply to all 23,712 values.
+test-metal-gemma4-identity: runner $(TEST_GPU_ID)
+ifeq ($(BUILD_OS),Darwin)
+	@set -e; \
+	if ./$(RUNNER_EXE) --caps | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get('gpu') or {}).get('backend') == 'metal' else 1)"; then \
+		$(PYTHON) scripts/make-test-moe.py test-g4id-moe > /dev/null; \
+		cp test-g4id-moe.gemma4-moe-hetero.gguf test-g4id-moeh.gguf; \
+		$(PYTHON) scripts/make-test-model.py --eseries 3,8 --drop-kv shared test-g4id-eser.gguf > /dev/null; \
+		for x in moeh eser; do \
+		  ./$(RUNNER_EXE) --gpu off -m test-g4id-$$x.gguf --quantize test-g4id-$$x-q40.gguf --quant q4_0 > /dev/null 2>&1; \
+		done; \
+		$(PYTHON) scripts/make-test-lora.py test-g4id-eser.gguf test-g4id-ad > /dev/null; \
+		for arm in moeh moeh-q40 eser eser-q40 eser+lora eser-q40+lora; do \
+		  f=test-g4id-$${arm%+lora}.gguf; lora=; case $$arm in *+lora) lora=test-g4id-ad.full.gguf;; esac; \
+		  case $$arm in moeh*) set -- 0 32 248 176;; *) set --;; esac; \
+		  GPU_ID_LORA=$$lora GPU_ID_F16_REPLAY=1 GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) $$f "$$@" > test-metal-g4id.out 2>&1 || \
+		    { cat test-metal-g4id.out; echo "test-metal-gemma4-identity: $$arm failed"; exit 1; }; \
+		  if [ "$$#" -gt 0 ] && ! grep -q '248 tokens, 176 teacher-forced positions, prefill batch 32' test-metal-g4id.out; then \
+		    cat test-metal-g4id.out; echo "test-metal-gemma4-identity: $$arm missed the extended trace"; exit 1; fi; \
+		  if grep -q 'skipped' test-metal-g4id.out || ! grep -q '^  f16 replay ' test-metal-g4id.out; then \
+		    cat test-metal-g4id.out; echo "test-metal-gemma4-identity: $$arm did not run the device and the f16 replay"; exit 1; fi; \
+		  if [ -n "$$lora" ] && ! grep -q 'adapter on device' test-metal-g4id.out; then \
+		    cat test-metal-g4id.out; echo "test-metal-gemma4-identity: $$arm did not serve the adapter on the device"; exit 1; fi; \
+		  echo "$$arm: direct $$(grep -m1 'mean|dlogit|' test-metal-g4id.out | sed 's/.* = //; s/ of mean range.*//'), $$(tail -1 test-metal-g4id.out)"; \
+		done; \
+		for pt in float code step nan nanfloat partial; do \
+		  if GPU_ID_F16_REPLAY=1 GPU_ID_F16_REPLAY_PERTURB=$$pt GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) test-g4id-moeh.gguf > test-metal-g4id.out 2>&1 || \
+		     ! grep -q "perturbation $$pt:" test-metal-g4id.out || ! grep -q '^gpu-identity: FAILED' test-metal-g4id.out || \
+		     ! grep -qE 'first failure|coverage \(F5\)' test-metal-g4id.out; then \
+		    cat test-metal-g4id.out; echo "test-metal-gemma4-identity: the $$pt perturbation was not caught"; exit 1; fi; \
+		  echo "perturbation $$pt: caught ($$(grep -m1 -E 'first failure|coverage \(F5\)' test-metal-g4id.out | sed 's/^ *//' | cut -c1-90))"; \
+		done; \
+		echo "metal gemma4 identity ok"; \
+	else \
+		echo "metal gemma4 identity skipped: no Metal device reported by --caps"; \
+	fi
+else
+	@echo "metal gemma4 identity skipped: macOS-only backend"
+endif
+
 # Multi-buffer weight wrap, forced. Every model this is developed on fits a
 # single MTLBuffer, so the split path would otherwise ship untested:
 # RUNNER_METAL_MAX_BUF shrinks the per-buffer ceiling until a fixture has to
@@ -4296,6 +4660,7 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-gemma4-moe
 	$(MAKE) --no-print-directory test-metal-gemma4-hetero
 	$(MAKE) --no-print-directory test-metal-eseries
+	$(MAKE) --no-print-directory test-metal-gemma4-identity
 	$(MAKE) --no-print-directory test-metal-swa
 	$(MAKE) --no-print-directory test-metal-gelu-overflow
 	$(MAKE) --no-print-directory test-metal-kv-fp4
@@ -4306,6 +4671,10 @@ test-metal:
 	$(MAKE) --no-print-directory test-inkling2-metal PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-mamba2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-lfm2 PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-metal-mellum PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-metal-mm-tol PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-metal-muse PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-nemochonk-metal PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-iquants PYTHON="$(PYTHON)"
 	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-metal
@@ -4316,7 +4685,14 @@ test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-meta
 test-metal-qwen4: runner
 ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
 test-metal-qwen4: $(TEST_QWEN4_TRAIN_GRAD)
-	env -u RUNNER_QWEN4_METAL RUNNER_ALLOW_UNVERIFIED_QWEN4=1 ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf metal-admission
+	env -u RUNNER_QWEN4_METAL RUNNER_ALLOW_UNVERIFIED_QWEN4=1 ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf metal-admission $(QWEN4_TRAIN_TOY)-adapter.full.gguf
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_MOE_REPLAY=$(QWEN4_TRAIN_TOY)-routes.jsonl \
+	    ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-split.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_MOE_REPLAY=$(QWEN4_TRAIN_TOY)-routes.jsonl RUNNER_TRAIN_ROWS=5 \
+	    ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-fused.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_MOE_REPLAY=$(QWEN4_TRAIN_TOY)-routes.jsonl RUNNER_TRAIN_ROWS=5 \
+	    RUNNER_QSA_REPLAY=$(QWEN4_TRAIN_TOY)-qsa \
+	    ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf sparse
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-qwen4.xml tests/test_metal_qwen4.py
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-qwen4.xml
 else
@@ -4426,8 +4802,102 @@ ifeq ($(BUILD_OS),Darwin)
 	  echo "$$f: $$(tail -1 test-metal-lfm2.out)"; \
 	  ./$(TEST_SPEC_ID) $$f | tail -1 | grep -q 'ok (gpu' || { ./$(TEST_SPEC_ID) $$f; exit 1; }; \
 	done
+	@# Explicit placement also serves dense Q8_0 and the sigmoid-routed MoE.
+	@set -e; for arch in dense moe; do \
+	  opt=""; if test "$$arch" = moe; then opt=--moe; fi; \
+	  for k in 2 3 8; do \
+	    base=test-lfm2-$$arch-k$$k; \
+	    $(PYTHON) scripts/make-test-lfm2.py $$base-f32.gguf --wide --l-cache $$k $$opt > /dev/null; \
+	    types=f32; if test $$k = 3; then types="f32 q8_0 q4_k"; fi; \
+	    for type in $$types; do \
+	      f=$$base-$$type.gguf; \
+	      if test $$type != f32; then ./$(RUNNER_EXE) -m $$base-f32.gguf --quantize $$f --quant $$type > /dev/null 2>&1; fi; \
+	      for batch in 32 1; do \
+	        GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) $$f 99 $$batch > test-metal-lfm2.out 2>&1 && \
+	          grep -q '^gpu-identity: ok' test-metal-lfm2.out || { cat test-metal-lfm2.out; exit 1; }; \
+	        echo "$$f batch $$batch: $$(tail -1 test-metal-lfm2.out)"; \
+	      done; \
+	    done; \
+	  done; \
+	done
 else
 	@echo "test-metal-lfm2: skipped (not a Metal build)"
+endif
+
+# Mellum on Metal: 3:1 sliding/global attention, full-layer YaRN and Q/K norm beside a routed separate-bank MoE,
+# with the expert types the published files carry. --type-plan writes the Q4_K_M file's mix (gate and up Q4_K,
+# down Q5_0 on alternate layers and Q8_0 on the rest, attention Q4_K with attn_v Q6_K), the Q5_K_S file's (gate
+# and up Q5_K, down Q5_1, attention Q5_K) and the selective file's (attention Q8_0, the same experts); the q5_0
+# sibling and an all-Q5_1 rewrite put every expert bank in one legacy type, so the fused gate-up (k_moe_gua_q5_0 /
+# _q5_1) and the grouped GEMM twins (k_moe_mm_q5_0 / _q5_1) are reached as well as the matvec. Each file runs on the
+# device (no fallback), to the CPU's logits within the tight bound, whole and at 2 of 4 layers; the grouped GEMM
+# answers to the house fidelity bar against the matvec path (test-moe-mm-ab; the identity tool pins it off).
+# Anchor: the CPU's logits; the CPU path's own absolute anchor is the publisher's BF16 parent in float32
+# (transformers' mellum code, gold-logits.py: docs/model-support.md, Mellum 2.1's numerical anchors).
+MELLUM_PLAN_Q4KM = {"default":"keep","rules":[{"match":"ffn_down_exps","type":"keep"},{"match":"_exps.weight","type":"q4_k"},{"match":"attn_v.weight","type":"q6_k"},{"match":"blk.","type":"q4_k"}]}
+MELLUM_PLAN_Q5KS = {"default":"keep","rules":[{"match":"ffn_down_exps","type":"q5_1"},{"match":"_exps.weight","type":"q5_k"},{"match":"ffn_gate_inp","type":"keep"},{"match":"_norm","type":"keep"},{"match":"blk.","type":"q5_k"}]}
+MELLUM_PLAN_SEL = {"default":"keep","rules":[{"match":"ffn_down_exps","type":"q5_1"},{"match":"_exps.weight","type":"q5_k"},{"match":"ffn_gate_inp","type":"keep"},{"match":"_norm","type":"keep"},{"match":"blk.","type":"q8_0"}]}
+MELLUM_PLAN_Q51 = {"default":"keep","rules":[{"match":"_exps.weight","type":"q5_1"}]}
+.PHONY: test-metal-mellum
+test-metal-mellum: runner $(TEST_GPU_ID) $(TEST_MOE_MM_AB)
+ifeq ($(BUILD_OS),Darwin)
+	@set -e; \
+	$(PYTHON) scripts/make-test-mellum.py test-metal-mellum > /dev/null; \
+	echo '$(MELLUM_PLAN_Q4KM)' > test-metal-mellum-q4km.json; \
+	echo '$(MELLUM_PLAN_Q5KS)' > test-metal-mellum-q5ks.json; \
+	echo '$(MELLUM_PLAN_SEL)' > test-metal-mellum-sel.json; \
+	echo '$(MELLUM_PLAN_Q51)' > test-metal-mellum-q51.json; \
+	./$(RUNNER_EXE) -m test-metal-mellum-mixed.gguf --quantize test-metal-mellum-q4km.gguf --type-plan test-metal-mellum-q4km.json > /dev/null 2>&1; \
+	for v in q5ks sel q51; do \
+	  ./$(RUNNER_EXE) -m test-metal-mellum.gguf --quantize test-metal-mellum-$$v.gguf --type-plan test-metal-mellum-$$v.json > /dev/null 2>&1; \
+	done; \
+	for v in "" -mixed -q4km -q5ks -sel -q5_0 -q51; do \
+	  f=test-metal-mellum$$v.gguf; \
+	  for layers in "" 2; do \
+	    GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) $$f $$layers > test-metal-mellum.out 2>&1 || { cat test-metal-mellum.out; exit 1; }; \
+	    if grep -q 'skipped' test-metal-mellum.out || ! grep -q '^gpu-identity: ok' test-metal-mellum.out; then cat test-metal-mellum.out; \
+	      echo "test-metal-mellum: $$f did not run on the device"; exit 1; fi; \
+	    echo "$$f $${layers:+(2 of 4 layers) }$$(tail -1 test-metal-mellum.out)"; \
+	  done; \
+	done; \
+	for v in -q5_0 -q51 -q4km -q5ks -sel; do \
+	  ./$(TEST_MOE_MM_AB) test-metal-mellum$$v.gguf > test-metal-mellum.out 2>&1 || { cat test-metal-mellum.out; exit 1; }; \
+	  grep -q 'grouped-MMA prefill kernels on' test-metal-mellum.out || { cat test-metal-mellum.out; \
+	    echo "test-metal-mellum: the grouped GEMM never engaged on test-metal-mellum$$v.gguf"; exit 1; }; \
+	  echo "test-metal-mellum$$v.gguf grouped GEMM: $$(tail -1 test-metal-mellum.out)"; \
+	done
+else
+	@echo "test-metal-mellum: skipped (not a Metal build)"
+endif
+
+# Muse Glimmer uses attention gates, sandwich norms, a scaled softcapped head and
+# three local layers per global layer. The wide fixture keeps the query narrower
+# than the embedding. Its 96-wide attention output uses Q5_0 in the Q4_K file.
+# Compare scalar logits with CPU, speculative verification with solo steps and
+# tiled prefill with scalar Metal. Each matrix type must actually run.
+.PHONY: test-metal-muse
+test-metal-muse: runner $(TEST_GPU_ID) $(TEST_SPEC_ID) $(TEST_TC_TOL)
+ifeq ($(BUILD_OS),Darwin)
+	@set -e; \
+	$(PYTHON) scripts/make-test-model.py --muse-glimmer --wide test-metal-muse.gguf > /dev/null; \
+	for q in q8_0 q4_k; do \
+	  ./$(RUNNER_EXE) -m test-metal-muse.gguf --quantize test-metal-muse-$$q.gguf --quant $$q > /dev/null 2>&1; done; \
+	for pair in "test-metal-muse.gguf:F32" "test-metal-muse-q8_0.gguf:Q8_0" "test-metal-muse-q4_k.gguf:Q4_K Q5_0"; do \
+	  f=$${pair%%:*}; want=$${pair#*:}; \
+	  $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) $$f > test-metal-muse.out 2>&1 || { cat test-metal-muse.out; exit 1; }; \
+	  ! grep -q 'skipped' test-metal-muse.out || { cat test-metal-muse.out; echo "test-metal-muse: $$f did not run on the device"; exit 1; }; \
+	  echo "$$f: $$(tail -1 test-metal-muse.out)"; \
+	  ./$(TEST_SPEC_ID) $$f | tail -1 | grep -q 'ok (gpu' || { ./$(TEST_SPEC_ID) $$f; exit 1; }; \
+	  ./$(TEST_TC_TOL) $$f > test-metal-muse.out 2>&1 || { cat test-metal-muse.out; exit 1; }; \
+	  grep -q "tc-tol: ok" test-metal-muse.out && ! grep -q "skipped" test-metal-muse.out || \
+	    { cat test-metal-muse.out; exit 1; }; \
+	  for t in $$want; do \
+	    grep -Eq "tc-b64 +TC dispatches:.* $$t=[1-9]" test-metal-muse.out || \
+	      { cat test-metal-muse.out; echo "test-metal-muse: no $$t dispatch on $$f"; exit 1; }; \
+	  done; \
+	done; echo "test-metal-muse: ok"
+else
+	@echo "test-metal-muse: skipped (not a Metal build)"
 endif
 
 # The Mamba-2 hybrids on Metal (R4.10, dense granitehybrid): the scan, the
@@ -4467,16 +4937,21 @@ endif
 # routed experts and a sigmoid-gated shared expert on every block) at head
 # widths 8, 40, 72 and 128, to the CPU's logits at 1e-5 of range. A dropped
 # sigmoid or a dropped shared-expert add fails every gated fixture by 2.7e-3
-# or more (measured 2026-11-02); healthy residue is 5.9e-7 at most. Toy
-# identity only: no qwen35moe file fits the 8 GB Mac this was built on.
+# or more (measured 2026-11-02). The wide fixture also rotates one quarter of each attention head.
+# Its 256-wide routed and shared experts, ssm_alpha and ssm_beta can all be quantized to Q8_0
+# as in MiniCPM-V 4.7, or to Q4_K.
 test-metal-qwen35moe: runner $(TEST_GPU_ID) $(TEST_SPEC_ID)
 ifeq ($(BUILD_OS),Darwin)
 	@set -e; $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null; \
 	ORNITH_TEST_MOE=1 $(PYTHON) scripts/make-test-ornith.py test-ornith-moe.gguf > /dev/null; \
 	for w in 40 72 128; do \
 	  ORNITH_TEST_MOE=1 ORNITH_TEST_STATE=$$w $(PYTHON) scripts/make-test-ornith.py test-ornith-moe-s$$w.gguf > /dev/null; done; \
+	ORNITH_TEST_MOE=1 ORNITH_TEST_STATE=64 ORNITH_TEST_FF=256 ORNITH_TEST_FFE=256 ORNITH_TEST_ROPE=16 $(PYTHON) scripts/make-test-ornith.py test-ornith-moe-wide.gguf > /dev/null; \
+	for q in q8_0 q4_k; do \
+	  ./$(RUNNER_EXE) -m test-ornith-moe-wide.gguf --quantize test-ornith-moe-wide-$$q.gguf --quant $$q > /dev/null 2>&1; done; \
 	for f in test-moe-fixture.shexp.gguf test-moe-fixture.shexpg.gguf test-ornith-moe.gguf \
-	         test-ornith-moe-s40.gguf test-ornith-moe-s72.gguf test-ornith-moe-s128.gguf; do \
+	         test-ornith-moe-s40.gguf test-ornith-moe-s72.gguf test-ornith-moe-s128.gguf \
+	         test-ornith-moe-wide.gguf test-ornith-moe-wide-q8_0.gguf test-ornith-moe-wide-q4_k.gguf; do \
 	  GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) $$f > test-metal-qwen35moe.out 2>&1 || { cat test-metal-qwen35moe.out; exit 1; }; \
 	  if grep -q 'skipped' test-metal-qwen35moe.out; then cat test-metal-qwen35moe.out; \
 	    echo "test-metal-qwen35moe: $$f did not run on the device"; exit 1; fi; \
@@ -4487,12 +4962,23 @@ else
 	@echo "test-metal-qwen35moe skipped: macOS-only backend"
 endif
 
+# The dense qwen35 hybrid on Metal, every file held to the tight bound (its residue is 1.2e-8 to 6e-7 of the
+# range): the toy and state widths 40, 72 and 128; then the MiMo-V2.6-Distill / Qwen3.5-9B shape at fixture scale,
+# 256 wide with a 256 FFN, whole-head RoPE and ORNITH_TEST_ROPE=16 (16 of each 64-wide head rotated, MRoPE sections
+# [3, 3, 2, 0], the published 64-of-256 with [11, 11, 10, 0] scaled), and that file rewritten in the Q4_K_M file's
+# per-tensor mix (--type-plan: the DeltaNet's attn_qkv Q4_K and Q8_0, attn_gate Q4_K, Q6_K and Q8_0, ssm_out Q8_0
+# and Q6_K, alpha and beta F32 as published; the attention's q Q4_K, k, v and output Q8_0; the FFN Q4_K, Q6_K and
+# Q8_0). A partial split of qwen35 is not served (the whole model takes the CPU), so no partial run here.
 test-metal-qwen35: runner $(TEST_GPU_ID) $(TEST_SPEC_ID) test-ornith.gguf
 ifeq ($(BUILD_OS),Darwin)
 	@set -e; for w in 40 72 128; do \
 	  ORNITH_TEST_STATE=$$w $(PYTHON) scripts/make-test-ornith.py test-ornith-s$$w.gguf > /dev/null; done; \
-	for f in test-ornith.gguf test-ornith-s40.gguf test-ornith-s72.gguf test-ornith-s128.gguf; do \
-	  ./$(TEST_GPU_ID) $$f > test-metal-qwen35.out 2>&1 || { cat test-metal-qwen35.out; exit 1; }; \
+	ORNITH_TEST_STATE=64 ORNITH_TEST_FF=256 $(PYTHON) scripts/make-test-ornith.py test-ornith-mimo-full.gguf > /dev/null; \
+	ORNITH_TEST_STATE=64 ORNITH_TEST_FF=256 ORNITH_TEST_ROPE=16 $(PYTHON) scripts/make-test-ornith.py test-ornith-mimo.gguf > /dev/null; \
+	./$(RUNNER_EXE) -m test-ornith-mimo.gguf --quantize test-ornith-mimo-q4km.gguf --type-plan tests/fixtures/mimo-q4km.json > /dev/null 2>&1; \
+	for f in test-ornith.gguf test-ornith-s40.gguf test-ornith-s72.gguf test-ornith-s128.gguf \
+	         test-ornith-mimo-full.gguf test-ornith-mimo.gguf test-ornith-mimo-q4km.gguf; do \
+	  $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) $$f > test-metal-qwen35.out 2>&1 || { cat test-metal-qwen35.out; exit 1; }; \
 	  if grep -q 'skipped' test-metal-qwen35.out; then cat test-metal-qwen35.out; \
 	    echo "test-metal-qwen35: $$f did not run on the device"; exit 1; fi; \
 	  echo "$$f: $$(tail -1 test-metal-qwen35.out)"; \
@@ -4716,6 +5202,9 @@ test-gates-core-run:
 	@# norms, sliding window and softcapped head, all through the adjoint
 	./$(TEST_LORA_GRAD) test-granite.gguf test-lora-granite.full.gguf
 	./$(TEST_LORA_GRAD) test-muse.gguf test-lora-muse.full.gguf
+	./$(TEST_LORA_GRAD) test-spark.gguf test-lora-spark.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-spark-swa.gguf test-lora-spark-swa.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-stablelm.gguf test-lora-stablelm.full.gguf strict,kvf32,slots
 	@# R4.50.3: olmo2's post-norm-only blocks (identity input adjoints, the post-norms' adjoints) and its
 	@# full-width QK norm (one group over q_dim / kv_dim), per slot; on a full-width QK norm the gate also runs its
 	@# live control, a per-head QK-norm adjoint it must fail
@@ -4749,6 +5238,109 @@ test-gates-core-run:
 	$(PYTHON) -c "import json; print('\n'.join(json.dumps({'pos': p, 'layer': l, 'experts': [3, 0]}) for p in range(14) for l in range(2)))" > test-moe4-replay.jsonl
 	RUNNER_MOE_REPLAY=test-moe4-replay.jsonl ./$(TEST_LORA_GRAD) test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf strict
 	RUNNER_MOE_REPLAY=test-moe4-replay.jsonl ./$(TEST_LORA_GRAD) test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf strict
+	@# GPT-OSS, live routing. The F32 fixture exercises the clamps and biases.
+	@# With MXFP4 experts the default 1e-2 step has 4% truncation error at
+	@# attention output B[0]. At 1.25e-3 all 48 samples per file resolve.
+	./$(TEST_LORA_GRAD) test-moe-train.gptoss-train.gguf test-lora-gptoss.full.gguf strict,kvf32,slots
+	RUNNER_FD_EPS=0.00125 ./$(TEST_LORA_GRAD) test-moe-train.gptoss-mxfp4.gguf test-lora-gptoss-mxfp4.full.gguf strict,kvf32,slots
+	RUNNER_FD_EPS=0.00125 ./$(TEST_LORA_GRAD) test-moe-train.gptoss-top1.gguf test-lora-gptoss-top1.full.gguf strict,kvf32,slots
+	RUNNER_FD_EPS=0.00125 ./$(TEST_LORA_GRAD) test-moe-train.gptoss-yarn.gguf test-lora-gptoss-yarn.full.gguf strict,kvf32,slots
+	@# deepseek2's naive multi-head latent attention (attn_q, attn_kv_a_mqa, attn_kv_b, attn_output: the rope key
+	@# read by every head, the latent norm), dense and with V2-Lite's FFN (a dense lead, routed experts with the
+	@# router widened, a shared expert), and the shared expert on a llama MoE ungated and sigmoid-gated: f32 KV rows
+	@# (kvf32: the f16 rows staircase a layer-0 coordinate by 0.04 on the MoE file) and the MoE file's routing
+	@# pinned (unpinned at alpha 8, one coordinate's difference crosses a routing flip), held to 0.5% per coordinate
+	@# and per slot
+	./$(TEST_LORA_GRAD) test-deepseek2.gguf test-lora-ds2.full.gguf strict,kvf32,slots
+	$(PYTHON) -c "import json; print('\n'.join(json.dumps({'pos': p, 'layer': l, 'experts': [3, 0]}) for p in range(14) for l in (1, 2)))" > test-ds2moe-replay.jsonl
+	RUNNER_MOE_REPLAY=test-ds2moe-replay.jsonl ./$(TEST_LORA_GRAD) test-ds2moe.gguf test-lora-ds2moe.full.gguf strict,kvf32,slots
+	@# unpinned too, at alpha 4, where no coordinate's difference crosses a routing flip
+	./$(TEST_LORA_GRAD) test-ds2moe.gguf test-lora-ds2moe-a4.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-moe-train.shexp.gguf test-lora-shexp.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-moe-train.shexpg.gguf test-lora-shexpg.full.gguf strict,kvf32,slots
+	@# granitehybrid's Mamba-2 blocks: in_proj and out_proj's adapters through the conv, dt's softplus, the scan (its
+	@# states checkpointed every sqrt(T) positions and recomputed a segment at a time) and the gated grouped norm
+	./$(TEST_LORA_GRAD) test-m2t-s8g1.gguf test-lora-m2t-s8g1.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-m2t-s40g2.gguf test-lora-m2t-s40g2.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-m2t-s72g4.gguf test-lora-m2t-s72g4.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-m2t-s128g1.gguf test-lora-m2t-s128g1.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-m2t-sparse.gguf test-lora-m2t-sparse.full.gguf strict,kvf32,slots
+	@# k2-horizon's grouped RMSNorm: each slice's adjoint against its slice of the weight (xnorm_bw) at the attention,
+	@# FFN and final norms
+	./$(TEST_LORA_GRAD) test-k2h-g1.gguf test-lora-k2h-g1.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-k2h-g2.gguf test-lora-k2h-g2.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-k2h-g4.gguf test-lora-k2h-g4.full.gguf strict,kvf32,slots
+	@# qwen35moe: every Gated DeltaNet and attention site's adapter, the backward through the softmax router, the
+	@# routed experts and the sigmoid-gated shared expert on the DeltaNet blocks as on the attention block. Routing
+	@# pinned (experts 3, 0 and 5 at each of the window's 14 positions and 4 layers): unpinned, a coordinate's
+	@# difference crosses a routing flip (the toy's attn_output 4% off), as on the deepseek2 MoE file
+	$(PYTHON) -c "import json; print('\n'.join(json.dumps({'pos': p, 'layer': l, 'experts': [3, 0, 5]}) for p in range(14) for l in range(4)))" > test-qwen35moe-replay.jsonl
+	RUNNER_MOE_REPLAY=test-qwen35moe-replay.jsonl ./$(TEST_LORA_GRAD) test-ornith-moe-train.gguf test-lora-ornith-moe.full.gguf strict,kvf32,slots
+	RUNNER_MOE_REPLAY=test-qwen35moe-replay.jsonl ./$(TEST_LORA_GRAD) test-ornith-moe-wide-train.gguf test-lora-ornith-moe-wide.full.gguf strict,kvf32,slots
+	@# Ministral 3's shape: the query wider than the model (16 heads of 64 over 768) on 4 KV heads, the YaRN rope and
+	@# the attention temperature scaling Q from position 8 on
+	./$(TEST_LORA_GRAD) test-ministral3-train.gguf test-lora-ministral3.full.gguf strict,kvf32,slots
+	@# the MiMo-V2.6-Distill / Qwen3.5-9B shape: a partial RoPE (16 of 64 dims, MRoPE sections [3, 3, 2, 0]) on the
+	@# full-attention block beside the DeltaNet blocks' attn_qkv, attn_gate, ssm_beta, ssm_alpha and ssm_out adapters
+	./$(TEST_LORA_GRAD) test-ornith-mimo-train.gguf test-lora-ornith-mimo.full.gguf strict,kvf32,slots
+	@# Mellum: 3:1 sliding/global attention, YaRN on the full layers only, Q/K norm and a renormalized softmax top-2
+	@# router, the gradient through the frozen experts in F32, in the Q5_0 / Q8_0 down banks and in Q5_0 throughout.
+	@# Routing pinned (experts 3 and 0 at each of the window's 14 positions and 4 layers): unpinned, a slot's
+	@# directional step crosses a routing flip on the F32 file (attn_v off by 6%), as on the deepseek2 MoE file
+	$(PYTHON) -c "import json; print('\n'.join(json.dumps({'pos': p, 'layer': l, 'experts': [3, 0]}) for p in range(14) for l in range(4)))" > test-mellum-replay.jsonl
+	RUNNER_MOE_REPLAY=test-mellum-replay.jsonl ./$(TEST_LORA_GRAD) test-mellum-train.gguf test-lora-mellum-train.full.gguf strict,kvf32,slots
+	RUNNER_MOE_REPLAY=test-mellum-replay.jsonl ./$(TEST_LORA_GRAD) test-mellum-train-mixed.gguf test-lora-mellum-train-mixed.full.gguf strict,kvf32,slots
+	RUNNER_MOE_REPLAY=test-mellum-replay.jsonl ./$(TEST_LORA_GRAD) test-mellum-train-q5_0.gguf test-lora-mellum-train-q5_0.full.gguf strict,kvf32,slots
+	@# lfm2's short-convolution blocks: shortconv.in_proj and shortconv.out_proj's adapters through B x, the causal
+	@# depthwise convolution (kernel lengths 2, 3 and 8, a window from a zero ring) and the C gate, beside the
+	@# attention blocks (QK norms), the final token_embd_norm, dense FFNs and lfm2moe's sigmoid router (its selection
+	@# bias picks, the forward's own selection)
+	./$(TEST_LORA_GRAD) test-lfm2t-d2.gguf test-lora-lfm2t-d2.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-lfm2t-d3.gguf test-lora-lfm2t-d3.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-lfm2t-d8.gguf test-lora-lfm2t-d8.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-lfm2t-m2.gguf test-lora-lfm2t-m2.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-lfm2t-m3.gguf test-lora-lfm2t-m3.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-lfm2t-m8.gguf test-lora-lfm2t-m8.full.gguf strict,kvf32,slots
+	@# dense Nemotron-H: its Mamba-2 blocks without an FFN, its MLP blocks without a mixer (the squared ReLU's
+	@# adjoint) and its NoPE attention blocks without an FFN
+	./$(TEST_LORA_GRAD) test-nht-s8g2.gguf test-lora-nht-s8g2.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-nht-s40g1.gguf test-lora-nht-s40g1.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-nht-s72g4.gguf test-lora-nht-s72g4.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-nht-s128g2.gguf test-lora-nht-s128g2.full.gguf strict,kvf32,slots
+	@# nemotron_h_moe: the first SSM block's adapters upstream of the MoE block, so their gradient crosses the frozen
+	@# sigmoid router and the gate-less experts (routed and shared), plain, latent, with per-layer widths, and at 6 of 128
+	./$(TEST_LORA_GRAD) test-nhm-moe.gguf test-lora-nhm-moe.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-nhm-lat.gguf test-lora-nhm-lat.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-nhm-het.gguf test-lora-nhm-het.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-nhm-r128.gguf test-lora-nhm-r128.full.gguf strict,kvf32,slots
+	@# flint: attention sinks (one more logit in each softmax's denominator) on sliding and NoPE full layers with
+	@# per-head QK norms, the sigmoid router renormalised over the top 2, the selection-only bias, the shared
+	@# expert: the narrow file at alpha 8 with routing pinned (unpinned, a difference crosses a routing flip) and
+	@# at alpha 4 unpinned, the selection bias, and 8 experts top 2 with the bias, wide
+	$(PYTHON) -c "import json; print('\n'.join(json.dumps({'pos': p, 'layer': l, 'experts': [3, 0]}) for p in range(14) for l in (2, 3)))" > test-flint-replay.jsonl
+	RUNNER_MOE_REPLAY=test-flint-replay.jsonl ./$(TEST_LORA_GRAD) test-flint-train.gguf test-lora-flint.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-flint-train.gguf test-lora-flint-a4.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-flint-train-sb.gguf test-lora-flint-sb.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf strict,kvf32,slots
+	@# afmoe (Arcee Trinity): the dense lead, the elementwise attention gate, per-head QK norms, NoPE global layers,
+	@# the four sandwich norms, and the routed FFN behind its post-FFN norm (the experts' weighted sum and the
+	@# ungated shared expert, then the norm's adjoint) under the sigmoid router's selection bias, renormalised and
+	@# scaled weights; routing pinned (unpinned, a difference crosses a routing flip), f32 KV rows (the post-norms
+	@# amplify the f16 rows' rounding into the loss, as on olmo2)
+	@set -e; trap 'rm -f test-afmoe-replay.jsonl' EXIT; \
+	$(PYTHON) -c "import json; print('\n'.join(json.dumps({'pos': p, 'layer': l, 'experts': [0, 5, 10, 15]}) for p in range(14) for l in range(2, 6)))" > test-afmoe-replay.jsonl; \
+	RUNNER_MOE_REPLAY=test-afmoe-replay.jsonl ./$(TEST_LORA_GRAD) test-afmoe-train.gguf test-lora-afmoe.full.gguf strict,kvf32,slots
+	@# gemma-4's dual-branch FFN: the dense branch's adapters through post_norm1, the routed branch through the frozen
+	@# experts (pre_norm2, fused gate_up, the down scale, post_norm2) and the router (a softmax over the selected
+	@# logits, its input the residual's weightless norm), plain and with the 31B's heterogeneous attention; and
+	@# removed sublayers, whose branches the backward omits as the forward does
+	./$(TEST_LORA_GRAD) test-moe-train.gemma4-moe.gguf test-lora-g4moe.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-moe-train.gemma4-moe-hetero.gguf test-lora-g4moeh.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf strict,kvf32,slots
 	./$(TEST_LORA_GRAD) test-g4v.gguf test-lora-g4v.full.gguf
 	./$(TEST_LORA_GRAD) test-es8.gguf test-lora-es8.full.gguf stiff
 	@# and with qwen3-style per-head QK norms in the layer: the norm adjoint
@@ -4768,8 +5360,8 @@ test-gates-core-run:
 	@# central differences hold its gradient only if the taped forward and
 	@# the recompute see the same values. Forward rounds (and the head's rows
 	@# with them) of 5 against the recompute's 14-position window, so a
-	@# product whose columns depend on the batch shows. Skips without a CUDA
-	@# device.
+	@# product whose columns depend on the batch shows. Runs on a CUDA device,
+	@# or on Metal (the weight products alone there); skips without either.
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD)
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-q8.gguf test-lora-q8.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-qk.gguf test-lora-qk.full.gguf
@@ -4779,12 +5371,25 @@ test-gates-core-run:
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-clef.gguf test-lora-clef.full.gguf slots
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-granite.gguf test-lora-granite.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-muse.gguf test-lora-muse.full.gguf
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-spark.gguf test-lora-spark.full.gguf strict,kvf32,slots
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-spark-swa.gguf test-lora-spark-swa.full.gguf strict,kvf32,slots
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-stablelm.gguf test-lora-stablelm.full.gguf strict,kvf32,slots
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-gemma3.gguf test-lora-gemma3.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-gemma4.gguf test-lora-gemma4.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf strict
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf strict
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-g4v.gguf test-lora-g4v.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-es8.gguf test-lora-es8.full.gguf stiff
+ifeq ($(GPU_SRC),src/metal.m)
+	@# Metal training, its first families: Apertus's gate-less xIELU FFN in
+	@# device mode (the CPU lines above have both fixtures)
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-apertus-train.gguf test-lora-apertus.full.gguf
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-apertus-wide.gguf test-lora-apertus-wide.full.gguf stiff
+	@# olmo2 (OLMo 2 and OLMo 3): Metal's trainer runs the weight products alone and attention on the host's
+	@# KV rows, f32 under kvf32 (--train-kv-f32 beside --train-gpu), so its CPU gate holds a device step's gradient
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-olmo2.gguf test-lora-olmo2.full.gguf strict,kvf32,slots
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf strict,kvf32,slots
+endif
 	./$(TEST_MVT)
 	./$(TEST_MVT) test-q8.gguf
 	./$(TEST_MVT) test-bf16.gguf
@@ -4894,6 +5499,7 @@ test-gates-core-run:
 	./$(TEST_CUDA_KVFP4)
 	./$(TEST_CUDA_QKNORM_FULL)
 	./$(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf
+	./$(TEST_TC_TOL) --self-test
 	./$(TEST_TC_TOL)
 	./$(TEST_TC_TOL) test-q4k.gguf
 	$(MAKE) --no-print-directory test-tc-overflow
@@ -4956,16 +5562,57 @@ test-gates-core-run:
 	@# device, exact on the host against the dense oracle by construction
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.shexp.gguf
 	@# deepseek2's multi-head latent attention on the device (R4.4.5 c1, c2),
-	@# CPU against CUDA on the toy fixture in both forms: the absorbed one
-	@# (the default) and the naive one (RUNNER_MLA_NAIVE=1)
+	@# CPU against the device (CUDA, or Metal) on the toy fixture in both
+	@# forms: the absorbed one (the default) and the naive one (RUNNER_MLA_NAIVE=1)
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2.gguf
 	RUNNER_MLA_NAIVE=1 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2.gguf
+ifeq ($(GPU_SRC),src/metal.m)
+	@# flint on the Apple GPU: sinks with a sliding window, NoPE full layers, sigmoid routing (with the
+	@# selection-only bias) and the shared expert, F32 and the published Q4_1, CPU against the device with the
+	@# routing free and pinned (the prefill and the teacher-forced decode)
+	$(PYTHON) scripts/make-test-flint.py test-flint.gguf > /dev/null
+	$(PYTHON) scripts/make-test-flint.py test-flint-wide-bias.gguf --wide --experts 8:2 --sel-bias > /dev/null
+	$(PYTHON) scripts/make-test-flint.py test-flint-q4_1-bias.gguf --wide --experts 8:2 --sel-bias --q4_1 > /dev/null
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint-wide-bias.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint-q4_1-bias.gguf
+	@# The last 24 positions all lie past Flint's 513-token window.
+	$(PYTHON) scripts/make-test-flint.py test-flint-window.gguf --wide --experts 256:6 --window 513 --q4_1 > /dev/null
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint-window.gguf 99 32 544
+	@# k2-horizon's grouped RMSNorm on the device (1, 2 and 4 groups; make-test-model scales the embedding's slices so
+	@# a full-width norm cannot pass): the prefill, the teacher-forced decode (its fused add and norm), and one layer
+	@# on each side with the final norm on the host
+	$(PYTHON) scripts/make-test-model.py --k2-horizon 1 test-k2h-g1-metal.gguf > /dev/null
+	$(PYTHON) scripts/make-test-model.py --k2-horizon 2 test-k2h-g2-metal.gguf > /dev/null
+	$(PYTHON) scripts/make-test-model.py --k2-horizon 4 test-k2h-g4-metal.gguf > /dev/null
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-k2h-g1-metal.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-k2h-g2-metal.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-k2h-g4-metal.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-k2h-g4-metal.gguf 0 1
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-k2h-g4-metal.gguf 1 32
+	@# Granite 4.2's dense granite (the muP scalars: embedding, attention, residual, divided logit) on the device,
+	@# the prefill and the teacher-forced decode
+	$(PYTHON) scripts/make-test-model.py --granite --wide test-granite-metal.gguf > /dev/null
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-granite-metal.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-granite-metal.gguf 0 1
+	@# the router's other options on the device, on make-test-moe's routers: sigmoid scores (rsigmoid,
+	@# gsigmoid), the selection-only bias (gprobsb) and the weight scale (gscale)
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.rsigmoid.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.gsigmoid.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.gprobsb.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.gscale.gguf
+endif
 	@# the absorbed MLA decode (R3.31): DeepSeek-V2-Lite's geometry, 16 heads
 	@# on one 576-wide row, the shape k_attn_dec_mla's fast tile takes, at the
 	@# fp16 cache and at q8 (the toy's 24-wide row keeps f16), 512 tokens
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
 	GPU_ID_KV=q8 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
 	RUNNER_MLA_NAIVE=1 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
+ifeq ($(GPU_SRC),src/metal.m)
+	@# The expanded cache repeats a rope key across heads. Compare both
+	@# sides of the split cache with the CPU, including the scale checks.
+	RUNNER_MLA_NAIVE=1 GPU_ID_KV=k8v4 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
+endif
 	@# the same fixture at the default bounds: free routing answers to 2e-3,
 	@# the pinned run to 1e-3 (a min() against 1e-3 once held both to 1e-3,
 	@# and every fixture run sets GPU_ID_LIMIT, so only a real file showed it)
@@ -5174,6 +5821,8 @@ ROOT_PYTEST_TESTS = \
     tests/test_adapt_info.py \
     tests/test_adapter_routing.py \
     tests/test_adapter_signature.py \
+    tests/test_afmoe.py \
+    tests/test_afmoe_autograd.py \
     tests/test_agent_torture.py \
     tests/test_agent_transcripts.py \
     tests/test_agents_worktrees.py \
@@ -5198,6 +5847,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_cert_greedy_identity.py \
     tests/test_certify_envelope.py \
     tests/test_chat_template_flag.py \
+    tests/test_check_mtp_companion.py \
     tests/test_check_portability.py \
     tests/test_ci_contracts.py \
     tests/test_ci_rerun_cancelled.py \
@@ -5232,6 +5882,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_cuda_upload_report.py \
     tests/test_decide.py \
     tests/test_decide_calibrate.py \
+    tests/test_deepseek2_autograd.py \
     tests/test_deltanet_autograd.py \
     tests/test_depth_slice.py \
     tests/test_derive.py \
@@ -5264,9 +5915,14 @@ ROOT_PYTEST_TESTS = \
     tests/test_fit_json.py \
     tests/test_fit_matches_load.py \
     tests/test_flint.py \
+    tests/test_flint_autograd.py \
+    tests/test_flint_train.py \
     tests/test_full_train.py \
     tests/test_gate_scripts.py \
     tests/test_gemma4_auto_toolchoice.py \
+    tests/test_gemma4_autograd.py \
+    tests/test_gemma4_lora.py \
+    tests/test_gemma4_metal.py \
     tests/test_gemma4_quant_error.py \
     tests/test_gemma4_template_fixtures.py \
     tests/test_gemma4_untyped_fallback.py \
@@ -5276,9 +5932,12 @@ ROOT_PYTEST_TESTS = \
     tests/test_gguf_truncated.py \
     tests/test_glibc_release.py \
     tests/test_gold_logits.py \
+    tests/test_gpt_oss_train.py \
+    tests/test_gptoss_autograd.py \
     tests/test_gpu_declines.py \
     tests/test_gpu_split_order.py \
     tests/test_granite.py \
+    tests/test_granite_metal.py \
     tests/test_health_requests.py \
     tests/test_hermes_json_families.py \
     tests/test_hf_fetch.py \
@@ -5296,12 +5955,14 @@ ROOT_PYTEST_TESTS = \
     tests/test_inkling2_kept.py \
     tests/test_inkling2_kv.py \
     tests/test_inkling2_ladder.py \
+    tests/test_inkling2_lora_metal.py \
     tests/test_inkling2_prompt_dev.py \
     tests/test_inkling2_protocol.py \
     tests/test_inkling2_rewrite.py \
     tests/test_inkling2_train.py \
     tests/test_iquants.py \
     tests/test_k2_horizon.py \
+    tests/test_k2_horizon_autograd.py \
     tests/test_kld_compare.py \
     tests/test_kld_margin.py \
     tests/test_known_kwargs.py \
@@ -5311,13 +5972,20 @@ ROOT_PYTEST_TESTS = \
     tests/test_kv_reachable.py \
     tests/test_kv_ring.py \
     tests/test_kv_snapshots.py \
+    tests/test_kvist_metal.py \
     tests/test_lfm2.py \
+    tests/test_lfm2_autograd.py \
     tests/test_lineage.py \
     tests/test_lineage_unlearn.py \
     tests/test_loop_guard.py \
     tests/test_lora.py \
+    tests/test_lora_deepseek2.py \
     tests/test_lora_identity_alpha.py \
     tests/test_lora_qwen35.py \
+    tests/test_mamba2_autograd.py \
+    tests/test_mamba2_lora.py \
+    tests/test_mellum.py \
+    tests/test_mellum_autograd.py \
     tests/test_merge.py \
     tests/test_metal_attn_gqa.py \
     tests/test_metal_attn_tile.py \
@@ -5331,8 +5999,11 @@ ROOT_PYTEST_TESTS = \
     tests/test_metal_moe_batch.py \
     tests/test_metal_mv_default.py \
     tests/test_metal_qwen4.py \
+    tests/test_metal_qwen_mtp.py \
     tests/test_metal_split_budget.py \
     tests/test_metal_split_layout.py \
+    tests/test_metal_train_smoke.py \
+    tests/test_mimo.py \
     tests/test_mistral3.py \
     tests/test_model_id_long_name.py \
     tests/test_model_tiers.py \
@@ -5344,17 +6015,27 @@ ROOT_PYTEST_TESTS = \
     tests/test_moe_replay.py \
     tests/test_mtp_admission.py \
     tests/test_mtp_consume.py \
+    tests/test_muse15_model.py \
+    tests/test_muse15_serving.py \
+    tests/test_muse15_template.py \
     tests/test_muse_auto_toolchoice.py \
+    tests/test_muse_autograd.py \
     tests/test_muse_glimmer.py \
+    tests/test_muse_glimmer_reference.py \
+    tests/test_muse_student_schema.py \
     tests/test_mv_fuse.py \
     tests/test_named_contexts.py \
     tests/test_native_xml_routing.py \
+    tests/test_nemochonk_lora.py \
+    tests/test_nemochonk_reference.py \
     tests/test_nemotron_hetero_moe.py \
     tests/test_nemotron_latent_moe.py \
+    tests/test_nemotron_metal.py \
     tests/test_no_device.py \
     tests/test_nonfinite_records.py \
     tests/test_nonfinite_responses.py \
     tests/test_nvfp4_scale.py \
+    tests/test_olmo2_autograd.py \
     tests/test_olmo2_cpu.py \
     tests/test_olmo2_template.py \
     tests/test_olmo3_template.py \
@@ -5367,7 +6048,9 @@ ROOT_PYTEST_TESTS = \
     tests/test_partial_outputs.py \
     tests/test_pattern_automaton.py \
     tests/test_pe_buildid_link.py \
+    tests/test_phi3_autograd.py \
     tests/test_phi3_rope.py \
+    tests/test_phi3_train_metal.py \
     tests/test_phys_footprint.py \
     tests/test_ple_fork_history.py \
     tests/test_port_in_use.py \
@@ -5382,12 +6065,26 @@ ROOT_PYTEST_TESTS = \
     tests/test_queued_load_disconnect.py \
     tests/test_qwen35_kv_rows.py \
     tests/test_qwen35moe.py \
+    tests/test_qwen35moe_train.py \
     tests/test_qwen36_preserve_thinking.py \
+    tests/test_qwen38_text_parts.py \
+    tests/test_qwen3_autograd.py \
     tests/test_qwen3_coder_tools.py \
+    tests/test_qwen3_inline_thought.py \
+    tests/test_qwen3_metal.py \
+    tests/test_qwen4_autograd.py \
     tests/test_qwen4_control_tags.py \
+    tests/test_qwen4_lora_metal.py \
+    tests/test_qwen4_metal_attention.py \
+    tests/test_qwen4_metal_check.py \
+    tests/test_qwen4_metal_cpu_order.py \
+    tests/test_qwen4_metal_deltanet.py \
     tests/test_qwen4_qsa.py \
     tests/test_qwen4_reference.py \
     tests/test_qwen4_reference_compare.py \
+    tests/test_qwen4_switches.py \
+    tests/test_qwen4_train_metal.py \
+    tests/test_qwen_last_query.py \
     tests/test_reasoning_budget.py \
     tests/test_reasoning_reserve.py \
     tests/test_reasoning_sampling.py \
@@ -5430,16 +6127,21 @@ ROOT_PYTEST_TESTS = \
     tests/test_slot_device_state.py \
     tests/test_soak_serve.py \
     tests/test_spark2_5.py \
+    tests/test_spark_autograd.py \
     tests/test_spec_gpu.py \
     tests/test_spec_telemetry.py \
     tests/test_split_gguf.py \
     tests/test_ssm_precise.py \
+    tests/test_stablelm.py \
+    tests/test_stablelm_autograd.py \
     tests/test_stop_latency.py \
     tests/test_stop_replay.py \
     tests/test_stop_specials.py \
     tests/test_stream_utf8.py \
     tests/test_stress_context.py \
     tests/test_stress_models.py \
+    tests/test_surface_text_parts.py \
+    tests/test_surface_thoughts.py \
     tests/test_switches_documented.py \
     tests/test_tc_clef_promotion.py \
     tests/test_tc_gate_eligibility.py \
@@ -5462,6 +6164,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_top_logprobs_keys.py \
     tests/test_torture_compare.py \
     tests/test_train.py \
+    tests/test_train_gpu_types.py \
     tests/test_train_kv_refusal.py \
     tests/test_train_recipe.py \
     tests/test_train_replay.py \
@@ -5544,6 +6247,7 @@ FIT_FIXTURE_TARGETS = attn-split-g4h.gguf attn-split-hd32.gguf attn-split-hd48.g
                       test-spark-swa.gguf test-spark.gguf test-spec-cpu-granite-dense.gguf test-spec-cpu-granite.gguf \
                       test-spec-cpu-nemotron.gguf test-yarn.gguf
 test-python: test-python-deps runner runner-turn-guard $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
+             $(TEST_NEMOCHONK_M3) \
              $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS) $(ATTN_SPLIT_MOE_SIBLINGS) $(TEST_LOAD_OOM_MOE_SIBLINGS)
 	@[ -f test-moe-fixture.moe4.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null
 	RUNNER_RELEASE_GATE_SUITE=python PYTHONPATH=python/src $(PYTHON) -m pytest -rs --junitxml=.build/ci/client-python.xml python/tests/
@@ -5813,7 +6517,7 @@ clean:
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
 	      $(TEST_SPLIT_GUARD) split-guard.out test-swap-race-bin test-tokenizer-race-bin test-inkling2-threads-tsan-bin test-decide-race-bin test-decide-race-gpu-bin \
-	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5)
+	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_NC_METAL_SPANS)
 	rm -rf test-attn
 	rm -rf .build
 	rm -f shared-noid.out
@@ -5836,6 +6540,7 @@ clean:
 	      test-spec-cpu-granite-dense.gguf test-spec-cpu-granite-dense.missing-ssm_d.gguf \
 	      test-spec-cpu-nemotron.gguf test-spec-cpu-nemotron.missing-ssm_d.gguf \
 	      test-hybrid-batch.gguf test-hybrid-batch.missing-ssm_d.gguf
+	rm -f test-g4id-*.gguf test-metal-g4id.out
 	rm -f metal-es-cpu.out metal-es-gpu.out metal-es-gpu.err test-es.gguf test-es-cfg.gguf
 	rm -f $(addprefix fuzz-,$(FUZZ_TARGETS))
 	rm -rf fuzz-corpus
@@ -6071,8 +6776,8 @@ test-cuda-ink2-dense-group: runner
 # Each of them skips where its package or the file is missing, so `make test`
 # passes without ever running them; this target provides the file, requires
 # the packages and allows no skip but the one macOS-only refusal.
-ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deltanet_autograd.py \
-               tests/test_kld_compare.py tests/test_draft_lookup.py \
+ANCHOR_TESTS = tests/test_afmoe_autograd.py tests/test_gptoss_autograd.py tests/test_gold_logits.py tests/test_act_trace.py tests/test_deepseek2_autograd.py tests/test_deltanet_autograd.py tests/test_flint_autograd.py tests/test_gemma4_autograd.py tests/test_k2_horizon_autograd.py tests/test_lfm2_autograd.py tests/test_mamba2_autograd.py tests/test_mellum_autograd.py \
+               tests/test_muse_autograd.py tests/test_muse_glimmer_reference.py tests/test_olmo2_autograd.py tests/test_phi3_autograd.py tests/test_qwen3_autograd.py tests/test_spark_autograd.py tests/test_stablelm_autograd.py tests/test_kld_compare.py tests/test_draft_lookup.py \
                tests/test_difftok.py tests/test_receipts.py tests/test_sign_model.py \
                tests/test_oms.py
 test-anchors: runner test.gguf $(TEST_LORA_GRAD) $(DIFFTOK)
@@ -6087,7 +6792,7 @@ test-anchors: runner test.gguf $(TEST_LORA_GRAD) $(DIFFTOK)
 .PHONY: test-anchors
 .PHONY: test-gpu-stub test-cuda-nvfp4 test-cuda-hybrids test-cuda-olmo2 test-cuda-qknorm-full test-cuda-qwen4 test-cuda-kv-lazy test-cuda-kv-lazy-asan test-cuda-qwen4exp test-cuda-qwen35moe test-ts-client test-cuda-gated test-cuda-batch-identity test-cuda-spec-identity test-cuda-longrope test-cuda-batch-columns test-cuda-batch-q35
 .PHONY: test-gates test-gates-core test-gates-batch test-python
-.PHONY: test-deepseek2 test-metal-kv-fp4 test-metal-olmo2 FORCE makefile-noop test-python-deps test-makefile-sane test-cuda-iquants test-tc-overflow fixture-scale-note clean debug ptx test test-bare-invocation test-help-interface test-shader-embed test-metal-shader-gate test-apertus test-moe test-prune-experts test-metal-fallback test-metal-prefill test-metal-kquant test-metal-decode-only test-metal-split test-metal-bind-failure test-metal-kv-q8 test-metal-moe test-metal-gptoss-moe test-metal-gemma4-moe test-metal-gemma4-hetero test-metal-bigmodel test-metal-bigmodel-multibuf test-metal-moe-mm test-metal-fuse test-metal-gelu-overflow test-metal-eseries test-metal-swa smoke release-check test-truncation fuzz fuzz-build fuzz-run test-shared-asan test-shared-noid test-split-guard test-swap-race
+.PHONY: test-deepseek2 test-metal-kv-fp4 test-metal-olmo2 FORCE makefile-noop test-python-deps test-makefile-sane test-cuda-iquants test-tc-overflow fixture-scale-note clean debug ptx test test-bare-invocation test-help-interface test-shader-embed test-metal-shader-gate test-apertus test-moe test-prune-experts test-metal-fallback test-metal-prefill test-metal-kquant test-metal-decode-only test-metal-split test-metal-bind-failure test-metal-kv-q8 test-metal-moe test-metal-gptoss-moe test-metal-gemma4-moe test-metal-gemma4-hetero test-metal-bigmodel test-metal-bigmodel-multibuf test-metal-moe-mm test-metal-fuse test-metal-gelu-overflow test-metal-eseries test-metal-gemma4-identity test-metal-swa smoke release-check test-truncation fuzz fuzz-build fuzz-run test-shared-asan test-shared-noid test-split-guard test-swap-race
 
 # The TypeScript client (R10.7): type-checked with the pinned compiler and run
 # against a live runner on the CI fixture. Needs Node 18+ and npm (the pinned
@@ -6243,8 +6948,8 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_INKLING2_REQUANT) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VERIFY) $(TEST_INKLING2_VMATH) $(TEST_NVFP4_DOT) \
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
-    $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) \
-    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5)
+    $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) $(TEST_METAL_SOFTF64) $(TEST_METAL_DN_SUBNORMAL) \
+    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_NC_METAL_SPANS)
 # The wait: make compares whole seconds, so a root binary of the old
 # configuration linked in the second the stamp is written (and not rebuilt by
 # the run that switched) would be as new as the stamp and called up to date in

@@ -76,6 +76,10 @@ float model_attn_scale(const model_t *m, int l) {
     abort();   // the fixture has no layers, so attention is never reached
 }
 
+bool model_test_mtp_head_fail(void) {
+    abort();   // the ownership fixture has no draft head
+}
+
 bool model_moe_replay_on(void) {
     return false;   // no RUNNER_MOE_REPLAY in this fixture
 }
@@ -118,7 +122,7 @@ static void check_layer_tables_freed(void) {
         &lg->attn_norm, &lg->ffn_norm, &lg->bq, &lg->bk, &lg->bv, &lg->bo,
         &lg->qn, &lg->kn, &lg->sinks, &lg->gib, &lg->geb, &lg->ueb, &lg->deb,
         &lg->ppn, &lg->pan, &lg->pfn, &lg->gpn1, &lg->gprn2, &lg->gpn2,
-        &lg->ggis, &lg->gdsc,
+        &lg->ggis, &lg->gdsc, &lg->mla_kvn, &lg->mla_kvb,
     };
     const unsigned n_tables = (unsigned)(sizeof(tables) / sizeof(*tables));
     for (unsigned i = 0; i < n_tables; i++)

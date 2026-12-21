@@ -827,6 +827,50 @@ static ink2_status ink2_experts_one(const ink2_shape *s, const ink2_moe_w *M, co
     }
     return INK2_OK;
 }
+// --train-gpu's reference experts (ink2_get_train_experts set): every position's routing first, then each expert in
+// ascending order over the positions that chose it, its gate_up and down as one product each (the device's, or the
+// same ink2_matvec per position), each position's output adding its experts' terms in ascending expert order from 0,
+// exactly as ink2_experts_one adds them one position at a time.
+static ink2_status ink2_expert_layer_train(const ink2_shape *s, const ink2_moe_w *M, int block, int T, const float *x,
+                                           float *out) {
+    const ink2_train_experts *tx = ink2_get_train_experts();
+    const int H = s->hidden, E = s->n_expert, F = s->ff;
+    float *sc = malloc(sizeof(float) * (size_t)2 * E);
+    unsigned char *ch = malloc((size_t)T * E);
+    float *wts = malloc(sizeof(float) * (size_t)T * E);
+    int *idx = malloc(sizeof(int) * (size_t)T);
+    float *xe = malloc(sizeof(float) * (size_t)T * H), *ae = malloc(sizeof(float) * (size_t)T * 2 * F);
+    float *af = malloc(sizeof(float) * (size_t)T * F), *de = malloc(sizeof(float) * (size_t)T * H);
+    ink2_status st = sc && ch && wts && idx && xe && ae && af && de ? INK2_OK : INK2_BAD_INPUT;
+    for (int t = 0; t < T && st == INK2_OK; t++) {
+        ink2_route_one(s, M, x + (size_t)t * H, NULL, sc, ch + (size_t)t * E, sc + E);
+        memcpy(wts + (size_t)t * E, sc + E, sizeof(float) * (size_t)E);
+    }
+    for (size_t i = 0; st == INK2_OK && i < (size_t)T * H; i++) out[i] = 0.0f;
+    for (int e = 0; e < E && st == INK2_OK; e++) {
+        int n = 0;
+        for (int t = 0; t < T; t++) if (ch[(size_t)t * E + e]) idx[n++] = t;
+        if (!n) continue;
+        const float *g13, *g2;
+        st = ink2_moe_expert(s, M, e, &g13, &g2);
+        if (st != INK2_OK) break;
+        for (int k = 0; k < n; k++) memcpy(xe + (size_t)k * H, x + (size_t)idx[k] * H, sizeof(float) * (size_t)H);
+        if (!tx->rows(tx->ctx, block, 0, e, g13, 2 * F, H, n, xe, ae))
+            for (int k = 0; k < n; k++) ink2_matvec(g13, 2 * F, H, xe + (size_t)k * H, ae + (size_t)k * 2 * F);
+        for (int k = 0; k < n; k++)
+            for (int j = 0; j < F; j++)
+                af[(size_t)k * F + j] = ink2_swiglu(s, ae[(size_t)k * 2 * F + j], ae[(size_t)k * 2 * F + F + j]);
+        if (!tx->rows(tx->ctx, block, 1, e, g2, H, F, n, af, de))
+            for (int k = 0; k < n; k++) ink2_matvec(g2, H, F, af + (size_t)k * F, de + (size_t)k * H);
+        for (int k = 0; k < n; k++) {
+            float *ot = out + (size_t)idx[k] * H;
+            const float wgt = wts[(size_t)idx[k] * E + e];
+            for (int h = 0; h < H; h++) ot[h] += de[(size_t)k * H + h] * wgt;
+        }
+    }
+    free(sc); free(ch); free(wts); free(idx); free(xe); free(ae); free(af); free(de);
+    return st;
+}
 static ink2_status ink2_expert_layer_c(const ink2_shape *s, const ink2_weights *w, int block, int T,
                                        const float *x, float *out, ink2_cache *c) {
     ink2_moe_w M;
@@ -901,6 +945,7 @@ static ink2_status ink2_expert_layer_c(const ink2_shape *s, const ink2_weights *
         if (!small) { free(sc); free(chosen); }
         return st;
     }
+    if (ink2_get_train_experts()) return ink2_expert_layer_train(s, &M, block, T, x, out);
     float *sc = malloc(sizeof(float) * (2 * (size_t)E + 2 * (size_t)F + (size_t)H));
     unsigned char *chosen = malloc((size_t)E);
     if (!sc || !chosen) { free(sc); free(chosen); return INK2_BAD_INPUT; }
@@ -1120,8 +1165,9 @@ static int ink2_alloc_fail(const char *tag) {
     const char *e = getenv("RUNNER_TEST_INK2_ALLOC_FAIL");
     return e && *e && (!strcmp(e, "all") || !strcmp(e, tag));
 }
-static ink2_status ink2_lora_apply(const ink2_lora *lora, int block, int slot, int n_out, int n_in, int T,
-                                   const float *x, float *y) {
+// W: the projection's view; when a device instance holds it and offers the delta (ops->lora), the delta runs there
+static ink2_status ink2_lora_apply(const ink2_lora *lora, const ink2_tensor *W, int block, int slot, int n_out,
+                                   int n_in, int T, const float *x, float *y) {
     if (!lora || !lora->slot) return INK2_OK;
     const float *a = NULL, *b = NULL;
     int r = 0, ln_in = 0, ln_out = 0;
@@ -1132,6 +1178,15 @@ static ink2_status ink2_lora_apply(const ink2_lora *lora, int block, int slot, i
         fprintf(stderr, "error: inkling2_loop ink2_lora_apply: invalid adapter shape (rank %d, [%d,%d] vs [%d,%d])\n",
                 r, ln_in, ln_out, n_in, n_out);
         return INK2_BAD_INPUT;
+    }
+    const ink2_dev_ops *lo = W ? ink2_ops_of(W->dev) : NULL;
+    if (lo && lo->lora) {
+        const int rc = lo->lora(W->dev, W, a, b, r, scale, n_out, n_in, T, x, y);
+        if (rc == 0) return INK2_OK;
+        if (rc < 0) {
+            for (size_t i = 0; i < (size_t)T * n_out; i++) y[i] = NAN;
+            return INK2_OK;
+        }
     }
     float tmp_stack[256];
     float *tmp = ink2_alloc_fail("lora_apply") ? NULL : (r <= 256 ? tmp_stack : malloc(sizeof(float) * (size_t)r));
@@ -1156,13 +1211,15 @@ static ink2_status ink2_lora_apply(const ink2_lora *lora, int block, int slot, i
         }
     }
     if (tmp != tmp_stack) free(tmp);
+    // A projection held on the host never enters the device callback.
+    if (lora->host_calls) (*lora->host_calls)++;
     return INK2_OK;
 }
 // q_proj (Inkling2LoopQueryProjection): linear, then per head the scale, the L2 clip at qk_clip, (full) tau(pos)
 static ink2_status ink2_attn_q_lora(const ink2_shape *s, const ink2_attn_layer *L, const ink2_lora *lora, int block, int T,
                                     const int *pos, const float *x, float *q) {
     ink2_lin_rows(L->tt[WQ], L->Q, s->hidden, T, x, q);
-    ink2_status st = ink2_lora_apply(lora, block, 0, L->Q, s->hidden, T, x, q);
+    ink2_status st = ink2_lora_apply(lora, L->tt[WQ], block, 0, L->Q, s->hidden, T, x, q);
     if (st != INK2_OK) return st;
     for (int t = 0; t < T; t++) ink2_scaled_clip(s, L->g, q + (size_t)t * L->Q, L->wt[WQS], L->nh, L->hd, s->qk_clip, pos[t]);
     return INK2_OK;
@@ -1230,7 +1287,7 @@ static void ink2_kv_norm(const ink2_shape *s, const ink2_attn_layer *L, int kv, 
 static ink2_status ink2_attn_kv_lora(const ink2_shape *s, const ink2_attn_layer *L, const ink2_lora *lora, int block, int kv,
                                      int T, const float *x, float *lin, float *dyn, float *out, int p0, float *hist) {
     ink2_lin_rows(L->tt[kv ? WV : WK], L->C, s->hidden, T, x, lin);
-    ink2_status st = ink2_lora_apply(lora, block, kv ? 2 : 1, L->C, s->hidden, T, x, lin);
+    ink2_status st = ink2_lora_apply(lora, L->tt[kv ? WV : WK], block, kv ? 2 : 1, L->C, s->hidden, T, x, lin);
     if (st != INK2_OK) return st;
     ink2_kv_conv(s, L, kv, T, lin, x, dyn, out, p0, hist);
     ink2_kv_norm(s, L, kv, T, out);
@@ -1570,7 +1627,7 @@ static ink2_status ink2_attn_out_finish(const ink2_shape *s, const ink2_attn_lay
                                         int T, float *att, const float *ga, float *out) {
     for (size_t i = 0; i < (size_t)T * L->Q; i++) att[i] = att[i] * ink2_sigmoid(ga[i]);
     ink2_lin_rows(L->tt[WO], s->hidden, L->Q, T, att, out);
-    return ink2_lora_apply(lora, block, 3, s->hidden, L->Q, T, att, out);
+    return ink2_lora_apply(lora, L->tt[WO], block, 3, s->hidden, L->Q, T, att, out);
 }
 static ink2_status ink2_attn_out_lora(const ink2_shape *s, const ink2_attn_layer *L, const ink2_lora *lora, int block, int T,
                                       const float *x, float *att, float *ga, float *out) {
@@ -2080,6 +2137,25 @@ static ink2_status ink2_message_steps_c(const ink2_shape *s, const ink2_weights 
         return INK2_OK;
     }
     int owned = 0;
+    if (wd[0]->dev && T > 1) {
+        // a training device holds the down projection (--train-gpu): every position's input first, then one product
+        // over the window (each row the same serial dot the loop below computes one position at a time)
+        float *ghs = ink2_op_alloc(c, (size_t)T * ((size_t)2 * H + (size_t)r), &owned);
+        if (!ghs) return INK2_BAD_INPUT;
+        float *ds = ghs + (size_t)T * 2 * H;
+        for (int t = 0; t < T; t++) {
+            ink2_unweighted_norm(xs[0] + (size_t)t * H, H, s->eps, ghs + (size_t)t * 2 * H);
+            ink2_unweighted_norm(msgs[0] + (size_t)t * msg_stride, H, s->eps, ghs + (size_t)t * 2 * H + H);
+        }
+        ink2_lin_rows(wd[0], r, 2 * H, T, ghs, ds);
+        for (int t = 0; t < T; t++) {
+            const float *xt = xs[0] + (size_t)t * H, *mt = msgs[0] + (size_t)t * msg_stride;
+            ink2_gate_ctx gc = { wf[0]->data, wg[0]->data, ds + (size_t)t * r, xt, mt, outs[0] + (size_t)t * H, r };
+            ink2_par(H, 2 * r, ink2_gate_range, &gc);
+        }
+        ink2_op_free(ghs, owned);
+        return INK2_OK;
+    }
     float *gh = ink2_op_alloc(c, (size_t)2 * H + (size_t)r, &owned);
     if (!gh) return INK2_BAD_INPUT;
     float *d = gh + 2 * H;
@@ -2701,3 +2777,27 @@ ink2_status ink2_test_attn_core(int fast, int hd, int nk, const float *q, const 
     free(lg);
     return st;
 }
+
+// ---- the host references Inkling's --train-gpu recomputes with (inkling2.h)
+float ink2_ref_dot(const float *row, const float *x, int n_in) {
+    float a = 0.0f;
+    for (int i = 0; i < n_in; i++) a += row[i] * x[i];
+    return a;
+}
+void ink2_ref_rows(const float *W, int n_out, int n_in, int T, const float *x, size_t xs, float *y, size_t ys) {
+    for (int t = 0; t < T; t++) ink2_matvec(W, n_out, n_in, x + (size_t)t * xs, y + (size_t)t * ys);
+}
+float ink2_ref_mvT_one(const float *W, int n_out, int n_in, int i, const float *dyt, float acc) {
+    for (int o = 0; o < n_out; o++) {
+        const float d = dyt[o];
+        if (d != 0.0f) acc = fmaf(W[(size_t)o * n_in + i], d, acc);
+    }
+    return acc;
+}
+float ink2_ref_mvT_one_all(const float *W, int n_out, int n_in, int i, const float *dyt, float acc) {
+    for (int o = 0; o < n_out; o++) acc = fmaf(W[(size_t)o * n_in + i], dyt[o], acc);
+    return acc;
+}
+static _Thread_local const ink2_train_experts *ink2_texp;
+void ink2_set_train_experts(const ink2_train_experts *h) { ink2_texp = h; }
+const ink2_train_experts *ink2_get_train_experts(void) { return ink2_texp; }

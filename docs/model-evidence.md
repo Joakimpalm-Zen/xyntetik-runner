@@ -66,6 +66,45 @@ truncation closure, and buffered/streamed mapping are covered by template,
 tool/attribution, and API conformance gates. The publisher-reference rows
 and explicit backend restrictions remain separate from tool-task quality.
 
+### Metal checks on the 30B text files
+
+On the first 144 tokens of `tests/fixtures/gold-corpus-2k.txt`, Metal
+and CPU picked the same next token at all 143 positions on every file,
+both one row at a time and with batched prefill. The table counts exact
+matches. The long run compares 2,176 batched predictions with CPU,
+including 128 after the 2,048-token local window. The llama.cpp column
+uses the same 144 token IDs on CPU at revision `b344b48`. These checks
+measure agreement between engines. The file links give the separate
+BF16 evidence and the limits of the publisher comparison.
+
+| File | CPU, long (2,176) | CPU, past window (128) | llama.cpp (143) | Tool checks |
+|---|---:|---:|---:|---:|
+| [KQuant](model-support.md#muse-glimmer-30b-kquant) | 2,172 | 128 | 142 | 4/6 |
+| [Surgical 4p75 Q4_K](model-support.md#muse-glimmer-30b-surgical-4p75-q4_k) | 2,176 | 128 | 141 | 4/6 |
+| [Surgical 6p34 Q4_K recovered](model-support.md#muse-glimmer-30b-surgical-6p34-q4_k-recovered) | 2,175 | 127 | 141 | 4/6 |
+| [Surgical 6p34 Q8_0](model-support.md#muse-glimmer-30b-surgical-6p34-q8_0) | 2,175 | 128 | 141 | 4/6 |
+
+The long run used `RUNNER_SCORE_CHUNKED=1`, `--score 20`, `--score-tokens 2177`,
+`-c 2177 -b 64` and both `--gpu off` and `--gpu auto`. All 52 layers ran
+on Metal in the device run. The CPU assigned each Metal choice a log
+probability within 0.5 nats of its top choice. The KLD in each file's
+record uses the renormalized union of the two top-20 distributions.
+
+The live server ran `scripts/tool-protocol-check.py` at default sampling
+with `-c 4096 -b 64`. Each of three prompts ran buffered and streamed.
+Case C requires introductory prose and a parsed call in the same turn.
+All four files failed case C in both modes. Each reply omitted either
+the prose or the call. At temperature zero, CPU and Metal returned
+the same incomplete replies for each file. The test inspects responses
+without executing the proposed tool.
+
+`scripts/metal-train-smoke.py --corpus-tokens` checked four rank-8
+LoRA updates on eight tokens. In each run the losses and adapter bytes
+matched CPU, including a separate Metal resume from CPU step two.
+These short runs check the training path. For a numerical check of the
+backward pass, `tests/test_muse_autograd.py` compares 112 gradient
+buffers against float64 PyTorch using a five-token local window.
+
 ## Quantization and backends
 
 NVFP4 is decoded on CPU and supported on CUDA with its scale companions.

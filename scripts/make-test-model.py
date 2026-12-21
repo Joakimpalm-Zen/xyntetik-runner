@@ -11,7 +11,7 @@ import sys
 
 from gguf_fixture import (
     s, ku, ki, kf, ks, kb, kas, kaf, kai, kau, kab, ones, write_atomic,
-    T_Q4_1, T_Q5_0, T_Q2_K, T_IQ1_S, T_IQ4_XS, T_IQ1_M,
+    T_Q4_1, T_Q5_0, T_Q2_0, T_Q2_K, T_IQ1_S, T_IQ4_XS, T_IQ1_M,
     q4_1_row, q5_0_row, q2_k_row, iq4_xs_row, iq1_s_row, iq1_m_row,
 )
 
@@ -71,10 +71,14 @@ MUSE = False       # muse-glimmer: gated attention + QK/sandwich norms + NoPE
 MUSE_GATE_FLAT = False  # zero the attn_gate weights (sigmoid -> flat 0.5)
 DECLARE_REMOVED = []    # --declare-removed: (part, block) pairs, see below
 MUSE_ALL_SWA = False    # pattern array all-sliding (every layer ropes)
+MUSE_SWA_BASE = None    # --muse-swa-base F: declared rope.freq_base_swa ("main": the main base, as Meta's 1.5 file)
+MUSE_VOCAB_SIZE = None  # --muse-vocab-size N: declared {arch}.vocab_size ("actual": the vocabulary's own size)
+KVIST_SHAPE = False     # --kvist-shape: with --muse-glimmer, Xyntetik-Kvist-14B's proportions (see the option)
 K2H_GROUPS = 0          # k2-horizon: the hidden-state norm groups (0: not k2h)
 K2H_DECLARE = None      # the group count the file declares (default K2H_GROUPS)
 SPARK = False           # spark2_5: fused attn_qkv, per-head gate, SWA pattern,
                         # per-type rope widths, exact-GELU FFN
+SPARK_TIED = False      # reuse token embeddings for the output, as in the publisher files
 SPARK_GATE_FLAT = False # zero the per-head gate weights (sigmoid -> 0.5)
 SPARK_ALL_SWA = False   # pattern array all-sliding
 GRANITE = False    # granite: four muP scalars, tied embeddings
@@ -91,13 +95,15 @@ QK_NORM = False    # --qk-norm: per-head attn_q_norm/attn_k_norm (qwen3-style)
 # (1 +- 0.5) instead of all ones. With ones, a kernel that ignores the norm
 # weight gives the same logits (R3.25's Metal audit, 2026-10-31).
 NOISY_NORMS = False
+PHI3_MINI = False  # --phi3-mini: equal Q and KV head counts, 96-wide heads, untied output
 WIDE = False       # 256-wide rows, large enough for an i-quant test block
 MLA_WIDE = False   # --mla-wide: deepseek2 at DeepSeek-V2-Lite's attention geometry (R3.31)
+DS2_MOE = False    # --ds2-moe: deepseek2 with DeepSeek-V2-Lite's FFN layout (a dense lead, routed + shared experts)
 # --quant for the codebook i-quants: GGML type id and bytes per 256-value block
 CODEBOOK = {"iq2_xxs": (16, 66), "iq2_xs": (17, 74), "iq2_s": (22, 82),
             "iq3_xxs": (18, 98), "iq3_s": (21, 110)}
 WIDE_QUANTS = (*CODEBOOK, "q2_k", "iq1_s", "iq1_m", "iq4_xs")
-LEGACY_QUANTS = ("q4_1", "q5_0")
+LEGACY_QUANTS = ("q4_1", "q5_0", "q2_0")   # q2_0: Qwen3.8-Flash-Next's routed type (64-value blocks)
 N_FF_SET = None    # --n-ff N: FFN width (an odd N gives odd ffn_gate/ffn_up row counts)
 N_EMBD_SET = None  # --n-embd N: model width
 GPU_UNSUPPORTED = None  # one named tensor stored as CPU-only IQ2_XXS
@@ -113,6 +119,7 @@ CTX_LEN = 256      # --ctx N: declared {arch}.context_length (default 256)
 HEAD_DIM = None    # --head-dim N: decouple head_dim from N_EMBD / N_HEAD
 OMIT_HEAD_KEYS = False  # --omit-head-keys: no attention.key_length / value_length / key_length_swa
 ROPE_DIM = None    # --rope-dim N: rotate only the first N dims of each head
+STABLELM = False   # --stablelm: StableLM 2's LayerNorm block (see the option)
 HEADS = None       # --heads Q:KV: query and KV head counts (with --head-dim)
 SAMPLING = None
 PRISM_HADAMARD = False
@@ -188,6 +195,9 @@ while i < len(args):
         # pattern, decides which layers it covers
         i += 1
         SWA_WINDOW_ONLY = int(args[i])
+    elif a == "--phi3-mini":
+        ARCH = "phi3"
+        PHI3_MINI = True
     elif a == "--longrope-orig":
         i += 1
         LONGROPE_ORIG = int(args[i])
@@ -264,14 +274,32 @@ while i < len(args):
         # layout is gated on the real model)
         SPARK = True
         ARCH = "spark2_5"
+    elif a == "--spark-tied":
+        SPARK_TIED = True
     elif a == "--spark-gate-flat":
         SPARK_GATE_FLAT = True
     elif a == "--spark-all-swa":
         SPARK_ALL_SWA = True
+    elif a == "--kvist-shape":
+        # with --muse-glimmer: Xyntetik-Kvist-14B's proportions scaled down (its 5760 is a multiple of 128 and not of
+        # 256, GQA 24:2, the query narrower than the residual): 384 wide, 12 query heads over one KV head of 16
+        KVIST_SHAPE = True
     elif a == "--muse-gate-flat":
         MUSE_GATE_FLAT = True
     elif a == "--muse-all-swa":
         MUSE_ALL_SWA = True
+    elif a == "--muse15-keys":
+        # with --muse-glimmer: the keys Meta's Muse-Glimmer-1.5 INT4-Q4_K file declares beyond Unsloth's, at the values
+        # it declares them: rope.freq_base_swa equal to the main base and vocab_size equal to the vocabulary
+        # (rope.dimension_count, its third, every muse fixture writes)
+        MUSE_SWA_BASE = "main"
+        MUSE_VOCAB_SIZE = "actual"
+    elif a == "--muse-swa-base":
+        i += 1
+        MUSE_SWA_BASE = float(args[i])
+    elif a == "--muse-vocab-size":
+        i += 1
+        MUSE_VOCAB_SIZE = int(args[i])
     elif a == "--granite":
         # IBM Granite dense: embedding_scale, a FIXED attention scale,
         # residual_scale on both branch outputs, divided logit scale, tied
@@ -369,6 +397,8 @@ while i < len(args):
         WIDE = True
     elif a == "--mla-wide":
         MLA_WIDE = True
+    elif a == "--ds2-moe":
+        DS2_MOE = True
     elif a == "--gpu-unsupported":
         # Admission-diagnostic fixture: IQ2_XXS is a supported CPU type with
         # no Metal kernel (CUDA has one since 2026-09-14; there the test
@@ -486,6 +516,15 @@ while i < len(args):
             HEADS = ()
         if len(HEADS) != 2 or HEADS[0] < 1 or HEADS[1] < 1 or HEADS[0] % HEADS[1]:
             sys.exit(f"make-test-model: --heads wants Q:KV with KV dividing Q, got {args[i]!r}")
+    elif a == "--stablelm":
+        # Stability AI StableLM 2 (stablelm) scaled down, shape-preserving: LayerNorm with a bias beside every norm
+        # weight (noisy weights, so the adjoint's w terms show), Q, K and V biases, MHA, NeoX rope over a quarter of
+        # each head, its own attention.layer_norm_epsilon key and the use_parallel_residual flag the published export
+        # declares (true, with both norms present), and an untied head
+        STABLELM = True
+        ARCH = "stablelm"
+        ROPE_DIM = 4
+        NOISY_NORMS = True
     elif a == "--rope-dim":
         # partial-dimension rope (Qwen3.5's full-attention layers rotate a
         # quarter of each head): rope.dimension_count below the head width
@@ -508,6 +547,8 @@ while i < len(args):
     i += 1
 
 N_EMBD, N_HEAD, N_KV, N_FF, N_LAYER = 64, 4, 2, 128, 2
+if STABLELM:
+    N_KV = N_HEAD
 # --arch deepseek2: multi-head latent attention (R4.4.5). Per head 8 nope + 8 rope
 # dims of Q and K (key_length 16) and 8 of V, one 16-wide latent and one 8-wide
 # rope key per token, every head its own KV (the legacy unsplit attn_kv_b), YaRN
@@ -524,12 +565,32 @@ if MLA_WIDE:
     MLA_NOPE, MLA_ROPE, MLA_V, MLA_R = 128, 64, 128, 512
 if ARCH == "deepseek2":
     N_KV = N_HEAD
+# --ds2-moe: block 0 dense (leading_dense_block_count 1), then MoE blocks: 4 routed experts, top 2 by softmax
+# without renormalisation (V2-Lite's norm_topk_prob false), drawn independently and with the router's logits
+# widened (x6), so the routing weights and the router's share of a gradient are not small; and one shared expert
+# beside them (expert_shared_count 1). For the LoRA backward's finite-difference gate.
+DS2_EXP, DS2_USED, DS2_FF_EXP = 4, 2, 32
+if DS2_MOE:
+    if ARCH != "deepseek2":
+        sys.exit("make-test-model: --ds2-moe is a deepseek2 shape")
+    N_LAYER = 3
 if HEADS:
-    if not HEAD_DIM or QK_NORM or ARCH != "llama" or ESERIES_SHARED_KV or ESERIES_PLE or G4HETERO:
-        sys.exit("make-test-model: --heads needs --head-dim on the plain llama shape")
+    # the plain llama shape, and mistral3's (Ministral 3: 32 query heads on 8 KV heads of 128, a query 4,096 wide
+    # over a 3,072-wide model)
+    if not HEAD_DIM or QK_NORM or ARCH not in ("llama", "mistral3") or ESERIES_SHARED_KV or ESERIES_PLE or G4HETERO:
+        sys.exit("make-test-model: --heads needs --head-dim on the plain llama or mistral3 shape")
     N_HEAD, N_KV = HEADS
 if WIDE:
     N_EMBD, N_FF = 256, 512
+if (MUSE_SWA_BASE is not None or MUSE_VOCAB_SIZE is not None) and not MUSE:
+    sys.exit("--muse15-keys, --muse-swa-base and --muse-vocab-size require --muse-glimmer")
+if KVIST_SHAPE:
+    if not MUSE:
+        sys.exit("--kvist-shape requires --muse-glimmer")
+    N_EMBD, N_HEAD, N_KV, N_FF = 384, 12, 1, 768
+if PHI3_MINI:
+    # Quarter widths preserve Phi-3.5-mini's head size and FFN ratio and keep whole K-quant blocks.
+    N_EMBD, N_HEAD, N_KV, N_FF = 768, 8, 8, 2048
 if N_FF_SET is not None:
     N_FF = N_FF_SET
 if N_EMBD_SET is not None:
@@ -538,7 +599,7 @@ if ESERIES_SHARED_KV or ESERIES_PLE or G4HETERO:
     # enough layers for a sliding/full pattern (with a shared-KV tail for
     # the E-series variants)
     N_LAYER = 6
-MUSE_HD = 24         # decoupled head_dim: N_HEAD*24 = 96, not N_EMBD (64)
+MUSE_HD = 16 if KVIST_SHAPE else 24   # The query width differs from the residual width.
 if MUSE:
     N_LAYER = 8      # two full periods of the 3-sliding:1-full pattern
 def muse_swa(i):  return True if MUSE_ALL_SWA else (i % 4) != 3
@@ -680,6 +741,20 @@ for i in range(N_LAYER + MTP_LAYERS):
              tensor_data(MLA_R * N_HEAD * (MLA_NOPE + MLA_V))),
             (f"blk.{i}.attn_output.weight", [N_HEAD * MLA_V, N_EMBD], tensor_data(N_HEAD * MLA_V * N_EMBD)),
             (f"blk.{i}.ffn_norm.weight", [N_EMBD], norm_w(N_EMBD)),
+        ]
+        if DS2_MOE and i >= 1:
+            F, X = DS2_FF_EXP, DS2_EXP
+            tensors += [
+                (f"blk.{i}.ffn_gate_inp.weight", [N_EMBD, X], tensor_data(N_EMBD * X, 6.0)),
+                (f"blk.{i}.ffn_gate_exps.weight", [N_EMBD, F, X], tensor_data(N_EMBD * F * X)),
+                (f"blk.{i}.ffn_up_exps.weight", [N_EMBD, F, X], tensor_data(N_EMBD * F * X)),
+                (f"blk.{i}.ffn_down_exps.weight", [F, N_EMBD, X], tensor_data(F * N_EMBD * X)),
+                (f"blk.{i}.ffn_gate_shexp.weight", [N_EMBD, F], tensor_data(N_EMBD * F)),
+                (f"blk.{i}.ffn_up_shexp.weight", [N_EMBD, F], tensor_data(N_EMBD * F)),
+                (f"blk.{i}.ffn_down_shexp.weight", [F, N_EMBD], tensor_data(F * N_EMBD)),
+            ]
+            continue
+        tensors += [
             (f"blk.{i}.ffn_gate.weight", [N_EMBD, N_FF_I], tensor_data(N_EMBD * N_FF_I)),
             (f"blk.{i}.ffn_up.weight", [N_EMBD, N_FF_I], tensor_data(N_EMBD * N_FF_I)),
             (f"blk.{i}.ffn_down.weight", [N_FF_I, N_EMBD], tensor_data(N_FF_I * N_EMBD)),
@@ -771,7 +846,7 @@ for i in range(N_LAYER + MTP_LAYERS):
             (f"blk.{i}.post_norm.weight", [N_EMBD], ones(N_EMBD)),
         ]
 
-if MUSE or GRANITE or SPARK or K2H_GROUPS:
+if STABLELM or MUSE or GRANITE or (SPARK and not SPARK_TIED) or K2H_GROUPS or PHI3_MINI:
     # muse: the real model's lm head is untied from the embeddings.
     # granite: the real models ARE tied, but a tied byte-vocab fixture locks
     # greedy argmax onto the input's last token (embedding self-similarity
@@ -838,7 +913,7 @@ meta_kvs = [
        if any(p == "attn" for p, _ in DECLARE_REMOVED) else
        ku(f"{ARCH}.attention.head_count_kv", N_KV)]),
     kf(f"{ARCH}.attention.layer_norm_rms_epsilon", 1e-5),
-    kf(f"{ARCH}.rope.freq_base", 10000.0),
+    kf(f"{ARCH}.rope.freq_base", 500000.0 if KVIST_SHAPE else 10000.0),
     ks("tokenizer.ggml.model", "gpt2" if BPE_PRE is not None else "llama"),
     kas("tokenizer.ggml.tokens", VOCAB),
     kaf("tokenizer.ggml.scores", [0.0] * N_VOCAB),
@@ -858,6 +933,14 @@ if ARCH == "deepseek2":
         ku(f"{ARCH}.rope.scaling.original_context_length", 64),
         kf(f"{ARCH}.rope.scaling.yarn_log_multiplier", 0.0707),
     ]
+    if DS2_MOE:
+        meta_kvs += [
+            ku(f"{ARCH}.expert_count", DS2_EXP), ku(f"{ARCH}.expert_used_count", DS2_USED),
+            ku(f"{ARCH}.expert_feed_forward_length", DS2_FF_EXP),
+            ku(f"{ARCH}.expert_shared_count", 1), ku(f"{ARCH}.leading_dense_block_count", 1),
+            kf(f"{ARCH}.expert_weights_scale", 1.0), kb(f"{ARCH}.expert_weights_norm", False),
+            ku(f"{ARCH}.expert_gating_func", 1),
+        ]
 elif HEAD_DIM and not (ESERIES_SHARED_KV or ESERIES_PLE):   # the E-series branch publishes its own
     meta_kvs += [
         ku(f"{ARCH}.attention.key_length", HEAD_DIM),
@@ -987,9 +1070,14 @@ if MUSE:
         ku(f"{ARCH}.attention.sliding_window", 32),
         kab(f"{ARCH}.attention.sliding_window_pattern",
                     [muse_swa(i) for i in range(N_LAYER)]),
-        kf(f"{ARCH}.logit_scale", 0.5),
-        kf(f"{ARCH}.final_logit_softcapping", 30.0),
+        kf(f"{ARCH}.logit_scale", 0.19611613513818404 if KVIST_SHAPE else 0.5),
+        kf(f"{ARCH}.final_logit_softcapping", 20.0 if KVIST_SHAPE else 30.0),
     ]
+    if MUSE_SWA_BASE is not None:
+        meta_kvs.append(kf(f"{ARCH}.rope.freq_base_swa",
+                           (500000.0 if KVIST_SHAPE else 10000.0) if MUSE_SWA_BASE == "main" else MUSE_SWA_BASE))
+    if MUSE_VOCAB_SIZE is not None:
+        meta_kvs.append(ku(f"{ARCH}.vocab_size", N_VOCAB if MUSE_VOCAB_SIZE == "actual" else MUSE_VOCAB_SIZE))
 if ESERIES_SHARED_KV:
     meta_kvs.append(
         ku(f"{ARCH}.attention.shared_kv_layers", ESERIES_SHARED_KV))
@@ -1074,6 +1162,21 @@ if OMIT_HEAD_KEYS:
     def _key(kv): return kv[8:8 + struct.unpack("<Q", kv[:8])[0]].decode()
     _omit = (".attention.key_length", ".attention.value_length", ".attention.key_length_swa")
     meta_kvs = [kv for kv in meta_kvs if not _key(kv).endswith(_omit)]
+if STABLELM:
+    def _kname(kv): return kv[8:8 + struct.unpack("<Q", kv[:8])[0]].decode()
+    meta_kvs = [kv for kv in meta_kvs if not _kname(kv).endswith(".attention.layer_norm_rms_epsilon")]
+    meta_kvs += [kf(f"{ARCH}.attention.layer_norm_epsilon", 1e-5), kb(f"{ARCH}.use_parallel_residual", True)]
+    # each bias right after its weight, as the published file orders them (a layer's tensors together, the output
+    # norm's before the first layer: a partial device split needs that)
+    _sl = []
+    for _t in tensors:
+        _n, _d = _t[0], _t[1]
+        _sl.append(_t)
+        if _n.endswith(("attn_norm.weight", "ffn_norm.weight")) or _n == "output_norm.weight":
+            _sl.append((_n[:-len("weight")] + "bias", [_d[0]], tensor_data(_d[0], 0.5)))
+        elif _n.endswith(("attn_q.weight", "attn_k.weight", "attn_v.weight")):
+            _sl.append((_n[:-len("weight")] + "bias", [_d[1]], tensor_data(_d[1], 0.5)))
+    tensors = _sl
 meta = b"".join(meta_kvs)
 
 # ---------------------------------------------------------------- quantization
@@ -1234,6 +1337,15 @@ def quantize(name, ne, data):
         if QUANT == "iq1_s":
             return T_IQ1_S, b"".join(iq1_s_row(r, rng) for r in rows)
         return T_IQ1_M, b"".join(iq1_m_row(r, rng) for r in rows)
+    if QUANT == "q2_0":
+        # 64-value blocks of an fp16 d and 16 bytes of 2-bit codes, value (code - 1) * d: random codes under the
+        # block's absmax / 2 keep the decoded magnitudes within the original range.
+        if ne[0] % 64:
+            return GGML_F32, data
+        vals = struct.unpack(f"<{len(data) // 4}f", data)
+        rng = random.Random(name)
+        return T_Q2_0, b"".join(struct.pack("<e", max(abs(v) for v in vals[b:b + 64]) / 2) + rng.randbytes(16)
+                            for b in range(0, len(vals), 64))
     if QUANT in ("q4_1", "q5_0"):
         if ne[0] % 32:
             return GGML_F32, data

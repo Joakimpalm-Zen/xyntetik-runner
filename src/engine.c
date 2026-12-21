@@ -3097,6 +3097,7 @@ static void spec_report(const engine *e, const spec_prof *pf) {
                 e->spec_st.rounds ? (double)e->gen_count / e->spec_st.rounds : 0,
                 e->spec_st.gr_accepted, e->spec_st.gr_drafted,
                 e->spec_st.lk_accepted, e->spec_st.lk_drafted, e->spec_st.draft_fed);
+    if (e->mtp_on) model_mtp_route_report(e->m);
     if (pf->on)
         fprintf(stderr, "spec-prof: draft %.0f ms, verify %.0f ms, logits %.0f ms, "
                         "fold-sync %.0f ms, tail %.0f ms, total %.0f ms\n",

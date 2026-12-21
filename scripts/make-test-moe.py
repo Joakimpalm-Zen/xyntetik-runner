@@ -22,6 +22,7 @@ the greedy output must be byte-identical.
 """
 import math
 import os
+import random
 import struct
 import sys
 
@@ -747,10 +748,52 @@ write_gguf(f"{OUT}.gptoss-yarn.gguf", gptoss,
                             kf("gpt-oss.rope.scaling.factor", 32.0),
                             ku("gpt-oss.rope.scaling.original_context_length", 4096)]))
 
+# The gpt-oss training fixture (the LoRA gradient gate): 4 experts routed top 2, so the softmax over the selected
+# logits weighs two of four and the router's adjoint carries each expert's whole output, down bias included -- the
+# down biases are large and differ by expert so that term is measurable (at 2 of 2 with the file above's 0.015 biases
+# it sits under the gate's floor). F32 experts (the MXFP4 file above holds the quantized product). The gate and up
+# biases put every fourth channel deep inside the clamps (gate +10 above 7, up +-10 beyond 7: zero gradient, no
+# finite difference straddling a kink), the rest near zero; the clamps' boundaries themselves are test-lora-grad's
+# direct check. Selection uses the biased router.
+_gx = 4
+_grng = random.Random(4402)   # its own draws: the shared rnd() sequence feeds every fixture written after this one
+
+
+def _gl(n): return [_grng.uniform(-0.04, 0.04) for _ in range(n)]
+
+
+gptoss_train = [t for t in gptoss if "ffn_" not in t[0]]
+for _i in range(LAYERS):
+    _gb = [(10.0 if j % 4 == 0 else 0.05 * (((j + _i) % 5) - 2)) for j in range(FF * _gx)]
+    _ub = [((10.0 if (j // 4) % 2 == 0 else -10.0) if j % 4 == 1 else 0.04 * (((j + 2 * _i) % 7) - 3))
+           for j in range(FF * _gx)]
+    gptoss_train += [
+        (f"blk.{_i}.ffn_gate_inp.weight", [E, _gx], pack(_gl(E * _gx))),
+        (f"blk.{_i}.ffn_gate_inp.bias", [_gx], pack([0.30, -0.20, 0.10, -0.05])),
+        (f"blk.{_i}.ffn_gate_exps.weight", [E, FF, _gx], pack(_gl(E * FF * _gx))),
+        (f"blk.{_i}.ffn_up_exps.weight", [E, FF, _gx], pack(_gl(E * FF * _gx))),
+        (f"blk.{_i}.ffn_down_exps.weight", [FF, E, _gx], pack(_gl(FF * E * _gx))),
+        (f"blk.{_i}.ffn_gate_exps.bias", [FF, _gx], pack(_gb)),
+        (f"blk.{_i}.ffn_up_exps.bias", [FF, _gx], pack(_ub)),
+        (f"blk.{_i}.ffn_down_exps.bias", [E, _gx],
+         pack([0.5 * (((j // E) + 1) % 3 - 1) + 0.1 * (((j + _i) % 5) - 2) for j in range(E * _gx)])),
+    ]
+for _i in range(LAYERS):
+    for _slot, _width in (("q", E), ("k", kv_dim), ("v", kv_dim), ("output", E)):
+        gptoss_train.append((f"blk.{_i}.attn_{_slot}.bias", [_width], pack(_gl(_width))))
+write_gguf(f"{OUT}.gptoss-train.gguf", gptoss_train,
+      base_meta("gpt-oss", [ku("gpt-oss.expert_count", _gx),
+                            ku("gpt-oss.expert_used_count", 2),
+                            ku("gpt-oss.expert_feed_forward_length", FF),
+                            ku("gpt-oss.attention.sliding_window", 8),
+                            ku("gpt-oss.attention.sliding_window_pattern", 2)]))
+
 # --- gemma-4 dual-branch MoE fixture. CPU is the oracle here too. The fixture
 # exercises the gemma-only FFN shape: dense GELU branch plus routed GELU experts
 # with fused gate_up_exps, router-input scale, down-expert scale, pre/post
 # branch norms, post-attention/post-FFN norms, embedding scale and logit softcap.
+# Exercise top-2 selection over a strict subset for the gradient tests.
+_ge = 4 if os.environ.get("MOE_TEST_GEMMA4_FOUR") else 2
 gemma4 = [
     ("token_embd.weight", [E, len(VOCAB)], pack(flist(E * len(VOCAB)))),
     ("output_norm.weight", [E], ones(E)),
@@ -770,21 +813,24 @@ for _i in range(LAYERS):
         (f"blk.{_i}.ffn_gate.weight", [E, FF], pack([v * 2 for v in flist(E * FF)])),
         (f"blk.{_i}.ffn_up.weight", [E, FF], pack([v * 2 for v in flist(E * FF)])),
         (f"blk.{_i}.ffn_down.weight", [FF, E], pack([v * 2 for v in flist(FF * E)])),
-        (f"blk.{_i}.ffn_gate_inp.weight", [E, 2], pack(flist(E * 2))),
+        (f"blk.{_i}.ffn_gate_inp.weight", [E, _ge], pack(flist(E * _ge))),
         (f"blk.{_i}.ffn_gate_inp.scale", [E],
          pack([0.9 + 0.01 * ((j + _i) % 5) for j in range(E)])),
-        (f"blk.{_i}.ffn_gate_up_exps.weight", [E, 2 * FF, 2],
-         pack([v * 2 for v in flist(E * 2 * FF * 2)])),
-        (f"blk.{_i}.ffn_down_exps.weight", [FF, E, 2],
-         pack([v * 2 for v in flist(FF * E * 2)])),
-        (f"blk.{_i}.ffn_down_exps.scale", [2], pack([0.85, 1.15])),
+        (f"blk.{_i}.ffn_gate_up_exps.weight", [E, 2 * FF, _ge],
+         pack([v * 2 for v in flist(E * 2 * FF * _ge)])),
+        (f"blk.{_i}.ffn_down_exps.weight", [FF, E, _ge],
+         pack([v * 2 for v in flist(FF * E * _ge)])),
+        (f"blk.{_i}.ffn_down_exps.scale", [_ge], pack([0.85, 1.15, 1.3, 0.6][:_ge])),
         (f"blk.{_i}.post_ffw_norm_1.weight", [E], ones(E)),
         (f"blk.{_i}.pre_ffw_norm_2.weight", [E], ones(E)),
         (f"blk.{_i}.post_ffw_norm_2.weight", [E], ones(E)),
         (f"blk.{_i}.layer_output_scale.weight", [1], pack([0.92 + 0.03 * _i])),
     ]
+if _ge == 4:
+    # The outer FFN norm is optional. Exercise both cases in one model.
+    gemma4 = [t for t in gemma4 if t[0] != "blk.1.post_ffw_norm.weight"]
 write_gguf(f"{OUT}.gemma4-moe.gguf", gemma4,
-      base_meta("gemma4", [ku("gemma4.expert_count", 2),
+      base_meta("gemma4", [ku("gemma4.expert_count", _ge),
                            ku("gemma4.expert_used_count", 2),
                            ku("gemma4.expert_feed_forward_length", FF),
                            ku("gemma4.attention.key_length", E // HEADS),

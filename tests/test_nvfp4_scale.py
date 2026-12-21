@@ -59,11 +59,13 @@ def test_gpu_auto_matches_the_cpu_and_says_which_path_ran(runner_bin, fixtures, 
     """CUDA applies the companion in its matvec tails, so under --gpu auto a
     CUDA box must actually run the NVFP4 fixture on the device (gpu_layers in
     the receipt profile) and agree with the CPU run to reduction-order
-    residue. Metal has no NVFP4 kernel and keeps the whole model on the CPU,
-    so there --gpu auto IS the CPU run, bit for bit; the same on a box with
-    no GPU at all. A silently unscaled device run would be off by 256x."""
+    residue. Metal applies a companion only on selected recurrent and shared expert
+    projections (tests/test_nemotron_metal.py), so this fixture's scaled
+    attention and FFN keep the whole model on the CPU there, by name: --gpu auto
+    IS the CPU run, bit for bit; the same on a box with no GPU at all. A
+    silently unscaled device run would be off by 256x."""
     off, _ = score(runner_bin, fixtures["nvfp4"], gpu="off")
-    auto, _ = score(runner_bin, fixtures["nvfp4"], gpu="auto")
+    auto, err = score(runner_bin, fixtures["nvfp4"], gpu="auto")
     backend = _gpu_backend(runner_bin)
     if backend == "cuda":
         rec = tmp_path / "auto.json"
@@ -77,6 +79,9 @@ def test_gpu_auto_matches_the_cpu_and_says_which_path_ran(runner_bin, fixtures, 
         assert max(diffs) < 1e-3, max(diffs)
     else:
         assert off["logprobs"] == auto["logprobs"]
+        if backend == "metal":
+            assert auto["score_route"]["backend"] == "cpu"
+            assert "carries a per-tensor scale companion" in err
 
 
 def test_probe_reads_the_companion(fixtures):

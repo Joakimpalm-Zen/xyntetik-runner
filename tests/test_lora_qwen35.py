@@ -18,12 +18,20 @@ which share one projection), and on every FFN. The gates are the dense ones
     a clef file as the clef-declared one does;
   * the merge folds the same projections, and refuses them where serving
     does (afmoe's own attn_gate is not a DeltaNet projection);
-  * the Mamba-2 hybrids still refuse an adapter.
+  * a Mamba-2 hybrid rejects a qwen35 adapter despite the shared ssm_out name.
 
-Metal runs qwen35 on the CPU, so the device arm is CUDA's; it self-skips
-elsewhere and is in CUDA_GATED_TESTS so a CUDA host cannot skip it.
+The device arms: CUDA's self-skips elsewhere and is in CUDA_GATED_TESTS so a
+CUDA host cannot skip it. Metal's serves the adapter on the device with the
+model (metal_enc_dn's five sites, the attention's fused q/gate before its
+split, k, v, output and the FFN's) on the solo and chunked scoring routes:
+a zero adapter byte-identical, the adapter at every site at once and at each
+site alone within 2e-5 of the merged reference (measured under 4e-6; the
+smallest single site, ssm_alpha, moves the scores 9e-4), and a Q8_0 base,
+whose ssm_alpha and ssm_beta are quantized as Hemmingway-1's are, within
+2e-5 of the CPU serving the same adapter.
 """
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -181,12 +189,13 @@ def test_attn_gate_is_hooked_only_on_qwen35(runner_bin, tmp_path):
         assert "blk.0.attn_gate.weight.lora_a" in p.stderr.decode(errors="replace")
 
 
-def test_mamba2_hybrids_still_refuse_an_adapter(runner_bin, tmp_path):
+def test_mamba2_rejects_a_qwen35_adapter(runner_bin, tmp_path, qwen35_fx):
     _gen("make-test-hybrid.py", tmp_path / "hy")
-    p = subprocess.run([runner_bin, "-m", str(tmp_path / "hy.gguf"), "--adapt-info"],
-                       cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
-    info = json.loads(p.stdout)["adapter_serving"]
-    assert info["supported"] is False and "Mamba-2" in info["reason"]
+    p = subprocess.run([runner_bin, "-m", tmp_path / "hy.gguf", "--gpu", "off",
+                        "--lora", qwen35_fx["adapter"], "-p", "hi", "-n", "1"],
+                       cwd=ROOT, capture_output=True, timeout=120)
+    assert p.returncode != 0
+    assert b"adapter architecture 'qwen35'" in p.stderr and b"'granitehybrid'" in p.stderr, p.stderr
 
 
 # ------------------------------------------------------------- the device arm
@@ -195,8 +204,7 @@ def cuda(runner_bin):
     caps = json.loads(subprocess.run([runner_bin, "--caps"], cwd=ROOT,
                                      stdout=subprocess.PIPE, timeout=60).stdout)
     if (caps.get("gpu") or {}).get("backend") != "cuda":
-        pytest.skip("no CUDA device: Metal runs qwen35 on the CPU, where the "
-                    "gates above already hold")
+        pytest.skip("no CUDA device: the CUDA arm's gates; Metal's are its own, below")
     return True
 
 
@@ -209,3 +217,116 @@ def test_cuda_adapter_matches_the_merged_reference(runner_bin, cuda, fx):
     adapted = _score(runner_bin, fx["base"], fx["adapter"], gpu=True)
     assert _gap(adapted, _score(runner_bin, fx["merged"], gpu=True)) <= 5e-4
     assert _gap(adapted, _score(runner_bin, fx["base"], gpu=True)) > 1e-3
+
+
+# ---- Metal: the adapter on the device with the model
+
+ROUTES = {"solo": {"RUNNER_SCORE_CHUNKED": "0"},
+          "chunked": {"RUNNER_SCORE_CHUNKED": "1", "RUNNER_METAL_MM": "0"}}
+LONG = "the quick brown fox jumps over the lazy dog and then the dog sleeps under the old oak tree"
+# every site metal_enc_dn and the attention carry: block 0 is a Gated DeltaNet layer of either fixture, block 3
+# its full-attention layer
+Q35_SITES = ("attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha", "ssm_out", "ffn_gate", "ffn_up", "ffn_down",
+             "blk.3.attn_q", "blk.3.attn_k", "blk.3.attn_v", "blk.3.attn_output")
+
+
+@pytest.fixture(scope="module")
+def metal(runner_bin):
+    caps = json.loads(subprocess.run([runner_bin, "--caps"], cwd=ROOT,
+                                     stdout=subprocess.PIPE, timeout=60).stdout)
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("no Metal backend on this machine")
+    return True
+
+
+def _mscore(runner_bin, model, route, out, lora=None, gpu="99"):
+    """--score on a route: the logprobs, and on the device its route record (every layer on the Metal device, the
+    route's own path) and the adapter's load line."""
+    cmd = [runner_bin, "-m", str(model), "--gpu", gpu, "-t", "2", "-c", "256", "--score", "-p", LONG,
+           "--score-out", str(out)] + (["--lora", str(lora)] if lora else [])
+    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=120, env={**os.environ, **ROUTES[route]})
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err[-800:]
+    if gpu != "off":
+        rec = next(json.loads(l[len("score: route "):]) for l in err.splitlines() if l.startswith("score: route "))
+        assert rec["backend"] == "metal" and rec["gpu_layers"] == rec["layers"], err[-800:]
+        if route == "chunked":
+            assert rec["paths"]["keep"]["rows_max"] > 1, rec
+        else:
+            assert set(rec["paths"]) == {"solo"}, rec
+        assert ("gpu: adapter on device" in err) == bool(lora), err[-800:]
+        assert "not on the metal backend" not in err, err[-800:]
+    return json.loads(pathlib.Path(out).read_text())["logprobs"]
+
+
+@pytest.mark.parametrize("route", ["solo", "chunked"])
+def test_zero_adapter_is_byte_identical_on_metal(runner_bin, metal, fx, route, tmp_path):
+    assert (_mscore(runner_bin, fx["base"], route, tmp_path / "z.json", fx["zero"])
+            == _mscore(runner_bin, fx["base"], route, tmp_path / "b.json"))
+
+
+@pytest.mark.parametrize("route", ["solo", "chunked"])
+def test_metal_adapter_matches_the_merged_reference(runner_bin, metal, fx, route, tmp_path):
+    dev = _mscore(runner_bin, fx["base"], route, tmp_path / "d.json", fx["adapter"])
+    merged = _mscore(runner_bin, fx["merged"], route, tmp_path / "m.json", gpu="off")
+    cpu = _mscore(runner_bin, fx["base"], route, tmp_path / "c.json", fx["adapter"], gpu="off")
+    assert _gap(dev, merged) <= 2e-5 and _gap(dev, cpu) <= 2e-5, (_gap(dev, merged), _gap(dev, cpu))
+    assert _gap(dev, _mscore(runner_bin, fx["base"], route, tmp_path / "b.json")) > 1e-3
+
+
+@pytest.mark.parametrize("site", Q35_SITES)
+def test_metal_serves_each_site_alone(runner_bin, metal, qwen35_fx, site, tmp_path):
+    """One projection adapted: a device missing that site's delta scores the base, 2e-4 or more from the merged
+    reference (ssm_alpha's 9e-4 is the least of the twelve)."""
+    base = qwen35_fx["base"]
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(base), str(tmp_path / "one")],
+                   check=True, cwd=ROOT, stdout=subprocess.DEVNULL,
+                   env=dict(os.environ, LORA_ONLY=site, LORA_ALPHA="32"))
+    bare = _mscore(runner_bin, base, "solo", tmp_path / "b.json", gpu="off")
+    for route in ROUTES:
+        dev = _mscore(runner_bin, base, route, tmp_path / "d.json", tmp_path / "one.adapter.gguf")
+        merged = _mscore(runner_bin, tmp_path / "one.merged.gguf", route, tmp_path / "m.json", gpu="off")
+        assert _gap(dev, merged) <= 2e-5, (site, route, _gap(dev, merged))
+        assert _gap(bare, merged) > 2e-4, (site, _gap(bare, merged))
+
+
+def test_metal_serves_on_quantized_gates(runner_bin, metal, qwen35_fx, tmp_path):
+    """A Q8_0 base: ssm_alpha and ssm_beta quantized (as Hemmingway-1's conversion has them; Hemmingway-1.5 keeps
+    them F32, the F32 fixture above). With no merged F32 reference, the anchor is the CPU serving the same adapter,
+    whose quantized products the device's must match."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from gguf_fixture import read_header
+    q8 = tmp_path / "q8.gguf"
+    p = subprocess.run([runner_bin, "--gpu", "off", "-m", str(qwen35_fx["base"]), "--quantize", str(q8),
+                        "--quant", "q8_0"], cwd=ROOT, capture_output=True, timeout=120)
+    assert p.returncode == 0, p.stderr.decode(errors="replace")[-600:]
+    with open(q8, "rb") as f:
+        types = {n: ty for n, _, ty, _ in read_header(f)[1]}
+    assert types["blk.0.ssm_alpha.weight"] == types["blk.0.ssm_beta.weight"] == 8, types   # Q8_0
+    adapters = {"all": qwen35_fx["adapter"]}
+    for site in ("ssm_alpha", "ssm_beta"):
+        subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(qwen35_fx["base"]),
+                        str(tmp_path / site)], check=True, cwd=ROOT, stdout=subprocess.DEVNULL,
+                       env=dict(os.environ, LORA_ONLY=site, LORA_ALPHA="32"))
+        adapters[site] = tmp_path / f"{site}.adapter.gguf"
+    bare = _mscore(runner_bin, q8, "solo", tmp_path / "b.json", gpu="off")
+    for name, ad in adapters.items():
+        for route in ROUTES:
+            dev = _mscore(runner_bin, q8, route, tmp_path / "d.json", ad)
+            cpu = _mscore(runner_bin, q8, route, tmp_path / "c.json", ad, gpu="off")
+            assert _gap(dev, cpu) <= 2e-5, (name, route, _gap(dev, cpu))
+            assert _gap(bare, cpu) > 2e-4, (name, _gap(bare, cpu))
+
+
+@pytest.mark.parametrize("route", ["solo", "chunked"])
+def test_metal_serves_a_qwen35moe_adapter(runner_bin, metal, route, tmp_path):
+    """qwen35moe (its FFN routed experts, which carry no adapter): the Gated DeltaNet and attention sites on the
+    device, within 2e-5 of the merged reference."""
+    base = tmp_path / "moe.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-ornith.py", str(base)], check=True, cwd=ROOT,
+                   stdout=subprocess.DEVNULL, env=dict(os.environ, ORNITH_TEST_MOE="1"))
+    _lora(base, tmp_path / "ad")
+    dev = _mscore(runner_bin, base, route, tmp_path / "d.json", tmp_path / "ad.adapter.gguf")
+    merged = _mscore(runner_bin, tmp_path / "ad.merged.gguf", route, tmp_path / "m.json", gpu="off")
+    assert _gap(dev, merged) <= 2e-5, _gap(dev, merged)
+    assert _gap(merged, _mscore(runner_bin, base, route, tmp_path / "b.json", gpu="off")) > 1e-3

@@ -216,9 +216,15 @@ typedef int (*ink2_dev_step_fn)(void *dev, int p0, const float *emb_row, float *
 // [vocab_used] (last_only) or every row's [T][vocab_used], softcapped. 0 done (every application's slot then holds
 // p0 + T), 1 not taken (the forward runs as before), -1 a device failure.
 typedef int (*ink2_dev_prompt_fn)(void *dev, int p0, int T, const float *emb_rows, float *logits, int last_only);
+// A LoRA adapter's delta on a projection whose view (W) a device instance holds: y [T][n_out] += scale * B (A x),
+// x [T][n_in], A [r][n_in], B [n_out][r], in the host's chains (ink2_lora_apply: each A row's sum by fmaf over the
+// inputs, each output's sum by fmaf over the rank, then fmaf(scale, sum, y)). 0: done on the device; 1: declined
+// (the host adds it); below 0: a device failure (the output is then NaN, as a failed product's).
+typedef int (*ink2_dev_lora_fn)(void *dev, const ink2_tensor *W, const float *a, const float *b, int r, float scale,
+                                int n_out, int n_in, int T, const float *x, float *y);
 typedef struct ink2_dev_ops { ink2_dev_lin_fn lin; ink2_dev_experts_fn experts; ink2_dev_attn_fn attn;
                               ink2_dev_block_fn block; ink2_dev_msg_fn msg; ink2_dev_moe_fn moe;
-                              ink2_dev_step_fn step; ink2_dev_prompt_fn prompt; } ink2_dev_ops;
+                              ink2_dev_step_fn step; ink2_dev_prompt_fn prompt; ink2_dev_lora_fn lora; } ink2_dev_ops;
 typedef struct { const ink2_dev_ops *ops; } ink2_dev_hdr;   // the first member of every binder's instance
 // TEST-ONLY: how many times the host attention core ran in this process (G2b step 2a's check that it did not)
 long ink2_attn_host_core_calls(void);
@@ -419,6 +425,7 @@ typedef struct {
     void *ctx;
     int (*slot)(void *ctx, int block, int slot, const float **a, const float **b,
                 int *r, float *scale, int *n_in, int *n_out);
+    long *host_calls;   // optional count of applied deltas, including projections with no device view
 } ink2_lora;
 
 ink2_status ink2_forward_chunk(const ink2_shape *s, const ink2_weights *w, ink2_cache *c, int p0, int T,
@@ -485,5 +492,38 @@ void ink2_test_swiglu(float gate_cap, float up_cap, float *act, int F, int n);
 float ink2_test_swiglu_ref(float gate_cap, float up_cap, float g, float u);
 ink2_status ink2_test_attn_core(int fast, int hd, int nk, const float *q, const float *k, const float *v, float sink,
                                 float *out);
+
+// Inkling 2 Mini's --train-gpu (Metal; src/inkling2_model.c): the backward's products through the training instance.
+// rows: y[t] = W x[t] for T rows (x stride n_in, y stride n_out); mvT: dx[t] += W^T dy[t] (strides n_out, n_in). Each
+// returns 1 when it wrote its whole output with the host loop's bits (a device output the guard flagged recomputed by
+// the references below), 0 when it wrote nothing (the caller runs its own loop on its untouched input).
+typedef struct ink2_train_dev {
+    void *ctx;
+    int (*rows)(void *ctx, const float *W, int n_out, int n_in, int T, const float *x, float *y);
+    int (*mvT)(void *ctx, const float *W, int n_out, int n_in, int T, const float *dy, float *dx);
+} ink2_train_dev;
+// The reference route's products as the host computes them, in this strict unit: one output of ink2_matvec (the
+// serial uncontracted dot), ink2_matvec over T strided columns, and one input of the backward's transposed chain
+// (src/inkling2_bwd.c b_mvT_range: fmaf from acc over ascending outputs, a zero dy skipped).
+float ink2_ref_dot(const float *row, const float *x, int n_in);
+void  ink2_ref_rows(const float *W, int n_out, int n_in, int T, const float *x, size_t xs, float *y, size_t ys);
+float ink2_ref_mvT_one(const float *W, int n_out, int n_in, int i, const float *dyt, float acc);
+// the experts' transposed chain for one input (inkling2_bwd.c b_moe_layer): fmaf from acc over every output, a zero
+// dy included
+float ink2_ref_mvT_one_all(const float *W, int n_out, int n_in, int i, const float *dyt, float acc);
+// Inkling's experts under --train-gpu: the reference route's expert layers (the forward's ink2_expert_layer_c and the
+// backward's b_moe_layer) run experts as the outer loop over every position's routing, each expert's positions in one
+// product, when the thread running them has this set (model_inkling2_lora_backward sets it for its call and restores
+// it). rows: y [T][n_out] = W x for expert e's matrix (stack 0 gate_up, 1 down) of layer; mvT: dx [T][n_in] += W^T dy
+// with every term. 1: done with the host loop's bits; 0: not done (the caller's loop runs on its untouched input).
+typedef struct ink2_train_experts {
+    void *ctx;
+    int (*rows)(void *ctx, int layer, int stack, int e, const float *W, int n_out, int n_in, int T, const float *x,
+                float *y);
+    int (*mvT)(void *ctx, int layer, int stack, int e, const float *W, int n_out, int n_in, int T, const float *dy,
+               float *dx);
+} ink2_train_experts;
+void ink2_set_train_experts(const ink2_train_experts *h);
+const ink2_train_experts *ink2_get_train_experts(void);
 
 #endif

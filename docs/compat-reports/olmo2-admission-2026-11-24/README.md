@@ -1,9 +1,49 @@
 # OLMo 2 and OLMo 3 admission
 
-Limits first: these fidelity measurements run on the CPU at default f16 KV.
+## Metal verification
+
+The original CPU measurements and smoke history follow this section.
+The new [OLMo 2 1B Instruct F16 results](reference-records/olmo2-1b-instruct/gold-metal.json)
+compare both Metal scoring routes with the publisher's float32 model
+on CPU. Both matched all 2,000 top tokens, including all 1,351 with
+a reference margin above 0.5 nats. The mean top-20 KL was 0.00008232
+for single-row scoring and 0.00012169 for batched scoring. Both 95%
+intervals overlap the original comparison interval.
+
+The reference used PyTorch 2.16.0 and Transformers at `046bdb8c`
+with SDPA. Each run used the same corpus and positions as the CPU
+admission below. The score files used context 4,096, batch limit 64,
+and f16 KV. The JSON labels single-row scores as `a` and batched scores
+as `b`. To repeat the bootstrap check, take each route as side `a` in
+[the original script](reference-records/scripts/r4506_bar_b.py)
+with the corresponding archived llama.cpp scores as its second input.
+
+[Four LoRA steps on the 1B file](../metal-training/olmo-2-0425-1b-instruct-f16.json)
+put all 113 recorded weights on Metal. Losses and adapter bytes matched
+the CPU, including a restart on Metal from the second CPU checkpoint.
+Metal runs weight products. Attention uses f32 KV on the CPU in this
+check. CUDA training remains unavailable.
+
+For [OLMo 3 7B Think Q8_0](reference-records/olmo3-7b-think/gold-metal.json),
+both routes matched all 1,370 publisher choices with a margin above
+0.5 nats. Single-row scoring matched 1,971 of 2,000 overall with
+mean KL 0.0013693. Batched scoring matched 1,972 with mean KL 0.0013659.
+Both 95% intervals lie below the original llama.cpp interval. The
+reference upcast the BF16 weights to float32 at use. The full model
+ran on Metal on an M5 Mac 128 GB. The 8 GB limit in the original report
+still applies to the smaller device.
+
+[Four steps on the 7B file](../metal-training/olmo-3-7b-think-q8_0.json)
+also matched the CPU losses and adapter bytes. Metal ran products for
+all 225 recorded weights. Restarting from CPU step two reproduced the
+final adapter. Both trained adapters reloaded on Metal.
+
+## Original admission
+
+The original fidelity measurements ran on the CPU at default f16 KV.
 Backend smoke pins are separate records, never inherited from another file.
-GPU training is refused because its gradient gate needs f32 KV rows, which
-the GPU trainer does not keep. fp4 KV can amplify different product sums
+The original device trainer could not keep the f32 KV rows required by
+the gradient check. The fp4 KV format can amplify different product sums
 across backends at wide direct-model batches; the compact-cache CPU/Metal
 identity gate covers batches below 8 and decode. The 7B Q8_0 file cannot fit
 with runtime state on the owned 8 GB macos-arm64-metal device.
@@ -128,7 +168,7 @@ CPU LoRA training's derivative gate runs on generated OLMo 2 and OLMo 3
 files with f32 KV rows: 168 sampled coordinates resolve, and a deliberately
 wrong per-head QK adjoint fails its live control. The learning, serving,
 thread and tape-width checks are generated-file checks, not training-quality
-measurements on these checkpoints. GPU training remains refused.
+measurements on these checkpoints. The original build refused GPU training.
 
 
 ## Chat smoke: failed first request and fixed rerun

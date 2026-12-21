@@ -17,6 +17,9 @@ LEGACY_DT = os.environ.get("ORNITH_LEGACY_DT") == "1"
 # ORNITH_TEST_MTP=1: emit the declared NextN/MTP block (an attention block at
 # index LAYERS plus its nextn.* head tensors), so the head can be bound and run
 MTP = os.environ.get("ORNITH_TEST_MTP") == "1"
+# ORNITH_TEST_TRUNK=1 (without ORNITH_TEST_MTP): no predictor declared at all, block_count the backbone alone -- the
+# trunk an external MTP-only companion attaches to (--draft mtp:FILE), as the published Qwen3.8 27B pair is split
+TRUNK = os.environ.get("ORNITH_TEST_TRUNK") == "1" and not MTP
 # ORNITH_TEST_MOE=1: the qwen35moe shape (Qwen3.5/3.6-35B-A3B): every block's
 # FFN is routed experts plus a sigmoid-gated shared expert, as in the
 # publishers' GGUFs (ffn_*_exps, ffn_gate_inp, ffn_*_shexp,
@@ -24,6 +27,10 @@ MTP = os.environ.get("ORNITH_TEST_MTP") == "1"
 MOE = os.environ.get("ORNITH_TEST_MOE") == "1"
 ARCH = "qwen35moe" if MOE else "qwen35"
 NEXP, NUSED, FFE, FFS = 8, 3, 16, 24
+# ORNITH_TEST_FFE=N: the routed experts and the shared expert N wide (MiniCPM-V 4.7 and Qwen3.5-35B-A3B: 512 each),
+# so a quantized file stores them in its type; unset, 16 and 24, under every block size (they stay F32)
+if os.environ.get("ORNITH_TEST_FFE"):
+    FFE = FFS = int(os.environ["ORNITH_TEST_FFE"])
 STATE, GROUPS, VHEADS, CONV = 8, 2, 4, 4
 # ORNITH_TEST_STATE=N: heads N wide (the DeltaNet's state and value width,
 # and the attention head size), the model N * VHEADS wide. The default 8 is
@@ -41,6 +48,18 @@ VOCAB = ["<unk>", "<s>", "</s>"] + [f"<0x{i:02X}>" for i in range(256)]
 TTYPE = [2, 3, 3] + [6] * 256
 
 
+# ORNITH_TEST_ROPE=N: rotate only the first N dims of each attention head (rope.dimension_count N), with MRoPE
+# sections in the published proportion (Qwen3.5-9B and MiMo-V2.6-Distill: 64 of a 256-wide head, [11, 11, 10, 0]);
+# unset, the whole head rotates with sections [2, 2, 0, 0], as before
+ROPE = int(os.environ["ORNITH_TEST_ROPE"]) if os.environ.get("ORNITH_TEST_ROPE") else None
+if ROPE is not None:
+    if ROPE < 2 or ROPE % 2 or ROPE > E // HEADS:
+        sys.exit(f"ORNITH_TEST_ROPE={ROPE}: an even count up to the head width {E // HEADS}")
+    _half = ROPE // 2
+    _s0 = round(_half * 11 / 32)
+    SECTIONS = [_s0, _s0, _half - 2 * _s0, 0]
+else:
+    SECTIONS = [2, 2, 0, 0]
 seed = int(os.environ.get("ORNITH_TEST_SEED", "0x35"), 0)
 def rnd():
     global seed
@@ -102,14 +121,14 @@ kvs = [
     # Current Qwen3.5 GGUFs include the auxiliary NextN/MTP predictor in
     # block_count.  It is not part of the autoregressive backbone and has a
     # different tensor layout, so the loader must subtract the declared count.
-    ks("general.architecture", ARCH), ku(f"{ARCH}.block_count", LAYERS + 1),
-    ku(f"{ARCH}.nextn_predict_layers", 1),
+    ks("general.architecture", ARCH), ku(f"{ARCH}.block_count", LAYERS + (0 if TRUNK else 1)),
+] + ([] if TRUNK else [ku(f"{ARCH}.nextn_predict_layers", 1)]) + [
     ku(f"{ARCH}.context_length", 256), ku(f"{ARCH}.embedding_length", E),
     ku(f"{ARCH}.feed_forward_length", FF), ku(f"{ARCH}.attention.head_count", HEADS),
     ku(f"{ARCH}.attention.head_count_kv", KV), ku(f"{ARCH}.attention.key_length", E // HEADS),
-    ku(f"{ARCH}.rope.dimension_count", E // HEADS), kf(f"{ARCH}.attention.layer_norm_rms_epsilon", 1e-5),
+    ku(f"{ARCH}.rope.dimension_count", ROPE or E // HEADS), kf(f"{ARCH}.attention.layer_norm_rms_epsilon", 1e-5),
     kf(f"{ARCH}.rope.freq_base", 10000.), ku(f"{ARCH}.full_attention_interval", 4),
-    kau(f"{ARCH}.rope.dimension_sections", [2, 2, 0, 0]),
+    kau(f"{ARCH}.rope.dimension_sections", SECTIONS),
     ku(f"{ARCH}.ssm.conv_kernel", CONV), ku(f"{ARCH}.ssm.inner_size", E),
     ku(f"{ARCH}.ssm.state_size", STATE), ku(f"{ARCH}.ssm.time_step_rank", VHEADS),
     ku(f"{ARCH}.ssm.group_count", GROUPS), ks("tokenizer.ggml.model", "llama"),

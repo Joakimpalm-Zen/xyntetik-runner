@@ -370,11 +370,44 @@ static bool schema_atem_constrainable_raw(struct jv *tools, char *err, int errca
     return true;
 }
 
-static snode *schema_compile_atem_turn_prefix(struct jv *tools, bool allow_user,
-                                              const char *only_tool,
-                                              struct jv *final_schema,
-                                              const char *prefix,
-                                              char *err, int errcap) {
+// Muse-Glimmer-1.5's commentary message, offered beside the recipients of a turn: `commentary<|message|>`, its
+// text, then the next message's `<|eom|><|start|>assistant to=` hands off to the same recipient choice again, at
+// most `commentary - 1` more times. Its controls are the raw frame's handoff marker, the one place a control
+// token may appear inside free text (engine.c constraint_spelling_ok, sval_raw_marker_opens).
+#define ATEM15_COMMENTARY_NEXT "<|eom|><|start|>assistant to="
+#define ATEM15_COMMENTARY_MAX 4
+static snode *schema_compile_atem_turn_prefix_c(struct jv *tools, bool allow_user, const char *only_tool,
+                                                struct jv *final_schema, const char *prefix, int commentary,
+                                                char *err, int errcap);
+
+static snode *atem15_commentary_tail(struct jv *tools, bool allow_user, const char *only_tool,
+                                     struct jv *final_schema, int commentary, char *err, int errcap) {
+    snode *tail = atem_seq(2);
+    snode *text = atem_raw(ATEM15_COMMENTARY_NEXT);
+    snode *next = text ? schema_compile_atem_turn_prefix_c(tools, allow_user, only_tool, final_schema, "",
+                                                           commentary - 1, err, errcap) : NULL;
+    if (!tail || !text || !next) goto fail;
+    next->whitespace_significant = true;   // the recipient follows `to=` byte for byte
+    text->lits = calloc(1, sizeof(*text->lits));
+    text->alts = calloc(1, sizeof(*text->alts));
+    if (!text->lits || !text->alts || !(text->lits[0] = strdup(ATEM15_COMMENTARY_NEXT))) goto fail;
+    text->n_lits = 1;
+    text->alts[text->n_alts++] = next;
+    next = NULL;
+    text->whitespace_significant = true;
+    if (!atem_seq_add(tail, atem_lit("<|message|>"))) goto fail;
+    if (!atem_seq_add(tail, text)) { text = NULL; goto fail; }
+    tail->whitespace_significant = true;
+    return tail;
+fail:
+    if (!err[0]) snprintf(err, errcap, "out of memory compiling atem commentary");
+    schema_free(next); schema_free(text); schema_free(tail);
+    return NULL;
+}
+
+static snode *schema_compile_atem_turn_prefix_c(struct jv *tools, bool allow_user, const char *only_tool,
+                                                struct jv *final_schema, const char *prefix, int commentary,
+                                                char *err, int errcap) {
     err[0] = 0;
     if (!tools || tools->type != J_ARR || tools->n <= 0 || tools->n > 59) {
         snprintf(err, errcap, "atem turn needs 1 to 59 tools");
@@ -391,7 +424,7 @@ static snode *schema_compile_atem_turn_prefix(struct jv *tools, bool allow_user,
         if (!only_tool || (name && !strcmp(name, only_tool))) selected++;
     }
     if (!selected) { snprintf(err, errcap, "named atem tool is not declared"); goto fail; }
-    int branches = selected + (allow_user ? 1 : 0);
+    int branches = selected + (allow_user ? 1 : 0) + (commentary > 0 ? 1 : 0);
     names->lits = calloc((size_t)branches, sizeof(*names->lits));
     choice->alts = calloc((size_t)branches, sizeof(*choice->alts));
     if (!names->lits || !choice->alts) goto fail;
@@ -429,6 +462,14 @@ static snode *schema_compile_atem_turn_prefix(struct jv *tools, bool allow_user,
         }
         choice->alts[choice->n_alts++] = answer;
     }
+    if (commentary > 0) {
+        names->lits[names->n_lits++] = strdup("commentary");
+        snode *tail = names->lits[names->n_lits - 1]
+                    ? atem15_commentary_tail(tools, allow_user, only_tool, final_schema, commentary, err, errcap)
+                    : NULL;
+        if (!tail) goto fail;
+        choice->alts[choice->n_alts++] = tail;
+    }
     if (!atem_seq_add(root, names)) goto fail;
     names = NULL;
     if (!atem_seq_add(root, choice)) goto fail;
@@ -440,11 +481,21 @@ fail:
     return NULL;
 }
 
+static snode *schema_compile_atem_turn_raw_c(struct jv *tools, bool allow_user, const char *only_tool,
+                                             struct jv *final_schema, enum atem_turn_start start, int commentary,
+                                             char *err, int errcap);
+
 static snode *schema_compile_atem_turn_raw(struct jv *tools, bool allow_user,
                                 const char *only_tool,
                                 struct jv *final_schema,
                                 enum atem_turn_start start,
                                 char *err, int errcap) {
+    return schema_compile_atem_turn_raw_c(tools, allow_user, only_tool, final_schema, start, 0, err, errcap);
+}
+
+static snode *schema_compile_atem_turn_raw_c(struct jv *tools, bool allow_user, const char *only_tool,
+                                             struct jv *final_schema, enum atem_turn_start start, int commentary,
+                                             char *err, int errcap) {
     // After a self-addressed reasoning turn the model closes it with <|eom|>
     // (a decoded-empty control the engine consumes) and opens the next turn
     // as `<|start|>assistant to=NAME<|message|>`: <|start|> is decoded-empty
@@ -452,17 +503,17 @@ static snode *schema_compile_atem_turn_raw(struct jv *tools, bool allow_user,
     // to be empty, which rejected every real transition at its first byte
     // (the lab, 2026-09-16: finish "error" right after the self turn).
     if (start == ATEM_TURN_DIRECT || start == ATEM_TURN_AFTER_REASONING)
-        return schema_compile_atem_turn_prefix(
+        return schema_compile_atem_turn_prefix_c(
             tools, allow_user, only_tool, final_schema,
-            start == ATEM_TURN_DIRECT ? " to=" : "assistant to=", err, errcap);
+            start == ATEM_TURN_DIRECT ? " to=" : "assistant to=", commentary, err, errcap);
     if (start != ATEM_TURN_EITHER) {
         snprintf(err, errcap, "invalid atem turn start");
         return NULL;
     }
-    snode *direct = schema_compile_atem_turn_prefix(
-        tools, allow_user, only_tool, final_schema, " to=", err, errcap);
-    snode *after = direct ? schema_compile_atem_turn_prefix(
-        tools, allow_user, only_tool, final_schema, "assistant to=", err, errcap) : NULL;
+    snode *direct = schema_compile_atem_turn_prefix_c(
+        tools, allow_user, only_tool, final_schema, " to=", commentary, err, errcap);
+    snode *after = direct ? schema_compile_atem_turn_prefix_c(
+        tools, allow_user, only_tool, final_schema, "assistant to=", commentary, err, errcap) : NULL;
     snode *root = after ? sn_new(SN_UNION) : NULL;
     if (!root) {
         schema_free(direct); schema_free(after);
@@ -500,18 +551,22 @@ static snode *schema_compile_atem_turn_raw(struct jv *tools, bool allow_user,
 // a stop there ends the turn, and past the last admitted call it is too short
 // to spell another separator.
 #define ATEM_CALL_SEP "<|eom|><|start|>assistant"
-static snode *atem_more_calls(jv *tools, const char *only, int remaining,
-                              char *err, int errcap) {
+static snode *atem_more_calls_c(jv *tools, const char *only, int remaining, int commentary,
+                                char *err, int errcap);
+
+// `commentary` (Muse-Glimmer-1.5): the message after a call may be commentary before the next call
+static snode *atem_more_calls_c(jv *tools, const char *only, int remaining, int commentary,
+                                char *err, int errcap) {
     snode *raw = atem_raw_bounded("<|eot|>", remaining
         ? (int)sizeof(ATEM_CALL_SEP) - 1 + NATIVE_END_BYTES : NATIVE_END_BYTES);
     if (!raw) goto oom;
     raw->whitespace_significant = true;
     if (!remaining) return raw;
     snode *seq = atem_seq(2);
-    snode *call = seq ? schema_compile_atem_turn_raw(tools, false, only, NULL,
-                                                 ATEM_TURN_DIRECT, err, errcap)
+    snode *call = seq ? schema_compile_atem_turn_raw_c(tools, false, only, NULL,
+                                                   ATEM_TURN_DIRECT, commentary, err, errcap)
                       : NULL;
-    snode *tail = call ? atem_more_calls(tools, only, remaining - 1, err, errcap)
+    snode *tail = call ? atem_more_calls_c(tools, only, remaining - 1, commentary, err, errcap)
                        : NULL;
     raw->lits = calloc(1, sizeof(*raw->lits));
     raw->alts = calloc(1, sizeof(*raw->alts));
@@ -531,8 +586,16 @@ oom:
     return NULL;
 }
 
+static snode *schema_compile_atem_parallel_raw_c(struct jv *tools, const char *only_tool, int commentary,
+                                                char *err, int errcap);
+
 static snode *schema_compile_atem_parallel_raw(struct jv *tools, const char *only_tool,
                                     char *err, int errcap) {
+    return schema_compile_atem_parallel_raw_c(tools, only_tool, 0, err, errcap);
+}
+
+static snode *schema_compile_atem_parallel_raw_c(struct jv *tools, const char *only_tool, int commentary,
+                                                char *err, int errcap) {
     // one to NATIVE_PARALLEL_MAX_CALLS calls; it was a fixed PAIR until
     // 2026-10-09 (see atem_more_calls). The first call opens in either form,
     // direct or after a reasoning turn, as the single-call turn does: with
@@ -541,11 +604,11 @@ static snode *schema_compile_atem_parallel_raw(struct jv *tools, const char *onl
     // after it follow the spelled separator, which ends in `assistant`, so
     // they stay direct.
     snode *root = atem_seq(2);
-    snode *first = root ? schema_compile_atem_turn_raw(
-        tools, false, only_tool, NULL, ATEM_TURN_EITHER, err, errcap) : NULL;
-    snode *rest = first ? atem_more_calls(tools, only_tool,
-                                          NATIVE_PARALLEL_MAX_CALLS - 1,
-                                          err, errcap) : NULL;
+    snode *first = root ? schema_compile_atem_turn_raw_c(
+        tools, false, only_tool, NULL, ATEM_TURN_EITHER, commentary, err, errcap) : NULL;
+    snode *rest = first ? atem_more_calls_c(tools, only_tool,
+                                            NATIVE_PARALLEL_MAX_CALLS - 1, commentary,
+                                            err, errcap) : NULL;
     if (!root || !first || !rest) {
         schema_free(first); schema_free(rest); schema_free(root);
         if (!err[0]) snprintf(err, errcap, "out of memory compiling parallel atem turn");
@@ -2293,6 +2356,25 @@ snode *schema_compile_atem_parallel(struct jv *tools, const char *only_tool,
     refd r;
     if (!refd_init(&r, tools, NULL, err, errcap)) return NULL;
     snode *n = schema_compile_atem_parallel_raw(r.tools, only_tool, err, errcap);
+    refd_free(&r);
+    return n;
+}
+
+snode *schema_compile_atem15_turn(struct jv *tools, bool allow_user, const char *only_tool,
+                                  struct jv *final_schema, enum atem_turn_start start,
+                                  char *err, int errcap) {
+    refd r;
+    if (!refd_init(&r, tools, final_schema, err, errcap)) return NULL;
+    snode *n = schema_compile_atem_turn_raw_c(r.tools, allow_user, only_tool, r.final, start,
+                                              ATEM15_COMMENTARY_MAX, err, errcap);
+    refd_free(&r);
+    return n;
+}
+
+snode *schema_compile_atem15_parallel(struct jv *tools, const char *only_tool, char *err, int errcap) {
+    refd r;
+    if (!refd_init(&r, tools, NULL, err, errcap)) return NULL;
+    snode *n = schema_compile_atem_parallel_raw_c(r.tools, only_tool, ATEM15_COMMENTARY_MAX, err, errcap);
     refd_free(&r);
     return n;
 }

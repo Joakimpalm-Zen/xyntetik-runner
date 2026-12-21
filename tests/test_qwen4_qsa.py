@@ -120,6 +120,21 @@ def test_cpu_adapter_training_past_the_qsa_budget(runner_bin, sparse, tmp_path, 
     ((), "CPU-only"),  # the transposed-product CUDA assist
 ])
 def test_cpu_training_refuses_unsupported_modes(runner_bin, sparse, tmp_path, extra, reason):
+    if extra in (("--train-gpu",), ()):
+        caps = json.loads(subprocess.check_output([runner_bin, "--caps"]))
+        if (caps.get("gpu") or {}).get("backend") == "metal":
+            if extra:
+                data = tmp_path / "train.txt"
+                data.write_text(TEXT, encoding="utf-8")
+                adapter = tmp_path / "trained.gguf"
+                rc, _, err = run(runner_bin, sparse, "--gpu", "off", "-c", "32", "-t", "2",
+                                 "--train", data, "--train-ctx", "20", "--train-steps", "1",
+                                 "--train-out", adapter, *extra, **NO_DEVICE)
+                assert rc == 0, err
+                prod = json.loads(adapter.with_suffix(".gguf.train.json").read_bytes())["products"]
+                assert prod["device"] == "metal" and prod["tensors_on_device"] > 0
+                return
+            reason = "unset RUNNER_TRAIN_GPU"
     env = dict(NO_DEVICE)
     if not extra:
         env["RUNNER_TRAIN_GPU"] = "1"
@@ -1125,3 +1140,17 @@ def test_qwen4_rope_dim_exceeding_indexer_dim_is_refused(runner_bin, tmp_path):
     assert rc_fit != 0 and want in (out_fit.decode("utf-8", "replace") + err_fit), (out_fit, err_fit)
     rc_ld, _, err_ld = run(runner_bin, bad, "-p", "hi", "-n", "1", "--gpu", "off", "-c", "64")
     assert rc_ld != 0 and want in err_ld, err_ld
+
+
+def test_deltanet_wider_than_both_embedding_and_query(runner_bin, tmp_path):
+    # Four value heads of width 16 need 64 outputs per row. Both other widths are 32.
+    # Leave spare batch capacity so a short stride fails by overlapping adjacent rows.
+    model = make(tmp_path / "wide-state.gguf", QWEN4EXP_TEST_STATE="16", QWEN4EXP_TEST_EMBD="32")
+    args = ("-b", "128", "--score-tokens", "17")
+    solo, _ = score(runner_bin, model, *args)
+    batch, log = score(runner_bin, model, *args, RUNNER_SCORE_CHUNKED=1)
+    route = next(json.loads(s.removeprefix("score: route ")) for s in log.splitlines()
+                 if s.startswith("score: route "))
+    assert route["paths"]["keep"]["rows_max"] > 1
+    assert len(solo["logprobs"]) == 16
+    assert batch["logprobs"] == pytest.approx(solo["logprobs"], abs=1e-4)

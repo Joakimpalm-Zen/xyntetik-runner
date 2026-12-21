@@ -165,3 +165,17 @@ def test_the_fit_says_such_a_file_loads_on_the_cpu(runner_bin, tmp_path, latent,
     assert p.returncode == 0, p.stderr
     assert "present, but the load runs on the CPU: " + why in p.stdout, p.stdout
     assert "layers on the GPU" not in p.stdout, p.stdout
+
+
+def test_hot_set_discounts_each_expert_bank_at_its_own_count(runner_bin, pair):
+    """Two active experts per layer. Padded rows change width, not the number used."""
+    latent, (original, padded) = pair
+    for model, first_width in ((original, 16), (padded, 24)):
+        fit = json.loads(subprocess.check_output(
+            [runner_bin, "-m", model, "--info", "fit", "--format", "json", "--gpu", "off"],
+            cwd=ROOT, timeout=120))
+        # Two F32 matrices per expert (up and down). The router, shared
+        # expert and latent projections are always active.
+        unused = (4 - 2) * first_width + (6 - 2) * 24
+        expected = model.stat().st_size - unused * 2 * (latent or 32) * 4
+        assert fit["estimate"]["hot_set_bytes"] == expected

@@ -2,7 +2,7 @@
 
 - A full-weight run refuses every KV cache its backward does not read, as LoRA training does
   (tests/test_train_kv_refusal.py).
-- --train-kv-f32 is a training flag, refused outside a --train run.
+- --train-kv-f32 is a training flag, refused outside a --train or --train-dpo run.
 - A full-weight run is deterministic (two runs, byte-identical variants), writes a variant whose bytes are the -m file
   outside the trained tensors, and names what it trained in the provenance record.
 - A quantized file is refused, and the refusal names the float route (train the F32 file, then --rewrite --quant).

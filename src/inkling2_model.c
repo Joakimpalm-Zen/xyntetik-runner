@@ -138,6 +138,42 @@ typedef struct {
     long n_step_try;      // steps attempted so far (for step_fail_at)
     long n_fwd_try;       // forwards attempted so far (TEST-ONLY RUNNER_INKLING2_TEST_FWD_FAIL)
     long step_fail_at;    // TEST-ONLY (RUNNER_INKLING2_CUDA_TEST_STEP_FAIL=k): the k-th step attempt fails; -1 none
+    // a LoRA adapter's deltas on the device (dev_lora): on unless the handle has no delta kernels or the TEST-ONLY
+    // host-delta control (RUNNER_TEST_INK2_HOST_DELTA=1) holds them on the host. This instance's own device copies,
+    // one pair per adapted projection (keyed by its view), all of one adapter identity (lora_pairs_id, the model's
+    // lora_id when they were made: a new one, or the adapter's release, drops them all), never the shared handle's
+    // table; a pair that could not be made leaves that projection to the host for the identity. The deltas the
+    // device added and the ones the host did, and the pairs' bytes, for the route record
+    bool lora_on;
+    struct ink2_lora_pair_ent { const ink2_tensor *W; int rk, n_in, n_out; gpu_ink2_lora_pair *p; } *lora_pairs;
+    int n_lora_pairs;
+    uint64_t lora_pairs_id;
+    size_t lora_pair_bytes;
+    long n_lora_dev, n_lora_host, n_lora_pair_fail;
+    // --train-gpu (Metal, the reference route; model_inkling2_train_gpu): the model whose training context runs the
+    // products, the instance's own ops while it trains (lin only: the matrices the device holds are marked with this
+    // instance), the backward's products (model_inkling2_train_dev), the placed matrices by address (the backward's
+    // lookup; slot -1 once demoted) and the counts the record reads
+    model_t *tm;
+    ink2_dev_ops tops;
+    ink2_train_dev tdev;
+    struct ink2_tplace { uintptr_t addr; size_t bytes; int slot; const ink2_tensor *t; } *tplace;
+    int n_tplace;
+    const ink2_tensor **talias;   // views whose rows another placed view already holds (charged and counted once)
+    int n_talias;
+    const float **tseen;          // every matrix offered, by its rows: the unique count
+    int n_tseen;
+    long t_dev_out;         // outputs the device computed (rows: T * n_out a call; transposes: T * n_in)
+    long t_guard;           // of those, the outputs the guard handed to the host (recomputed with the CPU's loop)
+    long t_fallback;        // device calls that failed or could not be staged, each recomputed whole on the host
+    int t_experts;          // the expert stacks: resident on the CPU (decoded on use), counted there
+    size_t t_expert_bytes;
+    // the expert products' device path (ink2_train_experts, model_inkling2_train_experts): the calls the device ran
+    // and the ones the host did, the failures (one turns the device experts off for the run: t_exp_off)
+    ink2_train_experts texp;
+    bool t_exp_off;
+    long t_exp_dev, t_exp_host, t_exp_fail;
+    long t_exp_stage_at, t_exp_stage_n;   // TEST-ONLY RUNNER_TEST_INK2_TRAIN_EXP_STAGE_FAIL=k: the k-th call's staging fails
 } ink2_rt;
 
 static ink2_rt *rt_of(model_t *m) { return (ink2_rt *)m->ink2; }
@@ -501,6 +537,49 @@ static int dev_attn(void *dev, int app, const ink2_attn_dims *d, int T, const in
         r->gpu_err = true;
         return -1;
     }
+    return 0;
+}
+// this instance's adapter copies, all of them (a new adapter identity, the adapter's release, the instance's free)
+static void lora_pairs_drop(ink2_rt *r) {
+    for (int i = 0; i < r->n_lora_pairs; i++) gpu_ink2_lora_pair_free(r->lora_pairs[i].p);
+    free(r->lora_pairs);
+    r->lora_pairs = NULL;
+    r->n_lora_pairs = 0;
+    r->lora_pair_bytes = 0;
+}
+// An adapter's delta on a projection this instance holds: the pair for it (made on its first use under this adapter
+// identity), then gpu_ink2_lora in the host's chains. Declined (the host adds it) when the deltas are held on the
+// host, the view is not this instance's, or its pair could not be made; a device failure makes the output NaN and
+// the instance refuse further forwards, as a product's.
+static int dev_lora(void *dev, const ink2_tensor *W, const float *a, const float *b, int rk, float scale, int n_out,
+                    int n_in, int T, const float *x, float *y) {
+    ink2_rt *r = dev;
+    if (!r->lora_on || !W || W->dev != r || !r->gpu) return 1;
+    if (r->gpu_err) return -1;
+    struct ink2_lora_pair_ent *ent = NULL;
+    for (int i = 0; i < r->n_lora_pairs; i++)
+        if (r->lora_pairs[i].W == W) { ent = &r->lora_pairs[i]; break; }
+    if (ent && (ent->rk != rk || ent->n_in != n_in || ent->n_out != n_out)) {   // never under one identity; refuse
+        return 1;
+    }
+    if (!ent) {
+        struct ink2_lora_pair_ent *grown = realloc(r->lora_pairs, sizeof *grown * (size_t)(r->n_lora_pairs + 1));
+        if (!grown) return 1;
+        r->lora_pairs = grown;
+        ent = &r->lora_pairs[r->n_lora_pairs++];
+        *ent = (struct ink2_lora_pair_ent){ W, rk, n_in, n_out,
+                                            gpu_ink2_lora_pair_new(r->gpu, a, sizeof(float) * (size_t)rk * n_in,
+                                                                   b, sizeof(float) * (size_t)n_out * rk) };
+        if (ent->p) r->lora_pair_bytes += gpu_ink2_lora_pair_bytes(ent->p);
+        else r->n_lora_pair_fail++;
+    }
+    if (!ent->p) return 1;   // its pair could not be made: the host, for this identity
+    if (!gpu_ink2_lora(r->gpu, ent->p, rk, scale, n_out, n_in, T, x, y)) {
+        if (!r->gpu_err) fprintf(stderr, "error: inkling2_loop: an adapter delta failed on the device\n");
+        r->gpu_err = true;
+        return -1;
+    }
+    r->n_lora_dev++;
     return 0;
 }
 // G2b step 2b: one application's whole attention block on the device (gpu_ink2_attn_block). A sequence that begins
@@ -1363,8 +1442,10 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     // the instance's own device functions, read-only, in place before any of its views is marked: a forward reads
     // them through its own views and cache only, so no other instance's bind writes what it reads
     static const ink2_dev_ops ops = { dev_lin_scaled, dev_experts, dev_attn, dev_block, dev_msg, dev_moe, dev_step,
-                                      dev_prompt };
+                                      dev_prompt, dev_lora };
     r->hdr.ops = &ops;
+    const char *hd = getenv("RUNNER_TEST_INK2_HOST_DELTA");
+    r->lora_on = gpu_ink2_lora_ok(r->gpu) && !(hd && !strcmp(hd, "1"));
     if (!dev_mark(r)) {
         pthread_mutex_unlock(&g_share_mu);
         fprintf(stderr, "error: inkling2_loop: this instance's views could not be marked for the device; the load is "
@@ -1888,8 +1969,15 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
     // Two server slots run safely without a global thread-count lock: tpool_run serializes on shared_pool, and
     // distinct pools run concurrently on their own threads with identical bit outputs.
     tpool *prev_tp = ink2_set_tpool(m->tp);
-    ink2_lora lcb = { m, ink2_lora_slot_cb };
+    ink2_lora lcb = { m, ink2_lora_slot_cb, &r->n_lora_host };
     const ink2_lora *lora = m->lora ? &lcb : NULL;
+    // Drop the previous adapter even when the new one has scale zero
+    // or all its projections run on the host and never enter dev_lora.
+    if (r->lora_pairs_id != m->lora_id || (!m->lora && r->n_lora_pairs)) {
+        lora_pairs_drop(r);
+        r->lora_pairs_id = m->lora_id;
+        r->n_lora_dev = r->n_lora_host = r->n_lora_pair_fail = 0;
+    }
     // RUNNER_INKLING2_ROWS=FILE (TEST-ONLY, the wired path's bit-for-bit check): every forward's rows, appended
     // in call order, raw float32 [T][n_vocab], as the read harness writes them
     pthread_once(&rows_dump_once, rows_dump_read);
@@ -2166,6 +2254,293 @@ bool model_inkling2_fit(model_t *m, inkling2_fit *f) {
     return true;
 }
 
+// ---- --train-gpu (Metal) on the reference route: the float32 matrices on the device in the file's order within the
+// budget, their products in the host loops' exact arithmetic with a guard (src/kernels_ink2.metal), every flagged
+// output and every failed call recomputed with the CPU's own loop (src/inkling2.c's references), the experts on the
+// CPU reference path. The CPU route is untouched when --train-gpu is not given: nothing here runs, no view is marked.
+// The placement holding W's n_out x n_in block, by address (an integer: W may be another allocation's, a matrix the
+// device does not hold), and the block's first row: the byte offset checked for whole rows, then divided. -1 none.
+static int tplace_find(const ink2_rt *r, const float *W, int n_out, int n_in, size_t *row0) {
+    if (n_in < 1 || n_out < 1 || !r->n_tplace) return -1;
+    const uintptr_t a = (uintptr_t)W;
+    int lo = 0, hi = r->n_tplace - 1, k = -1;
+    while (lo <= hi) {   // the last placement starting at or before W
+        const int mid = lo + (hi - lo) / 2;
+        if (r->tplace[mid].addr <= a) { k = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    if (k < 0 || r->tplace[k].slot < 0) return -1;
+    const uintptr_t off = a - r->tplace[k].addr;
+    if (off >= r->tplace[k].bytes) return -1;
+    const size_t row_b = sizeof(float) * (size_t)n_in;
+    if (off % row_b) return -1;
+    const size_t rows = r->tplace[k].bytes / row_b, first = (size_t)(off / row_b);
+    if ((size_t)n_out > rows - first) return -1;
+    *row0 = first;
+    return k;
+}
+
+// a device call failed or could not be staged: the matrix is the CPU's from now on, on both sides (unmarked for the
+// forward with any view sharing its rows, out of the backward's lookup, demoted in the training context's record)
+static void tplace_demote(ink2_rt *r, int k) {
+    const int slot = r->tplace[k].slot;
+    if (slot < 0) return;
+    r->tplace[k].slot = -1;
+    ink2g_set_dev(r->g, r->tplace[k].t, NULL, 0);
+    for (int i = 0; i < r->n_talias; i++)
+        if (r->talias[i]->dev_i == slot && r->talias[i]->dev) ink2g_set_dev(r->g, r->talias[i], NULL, 0);
+    gpu_train_ink2_demote(r->tm, slot);   // no-op when the failed device call has demoted it already
+    r->t_fallback++;
+}
+static int tplace_of_view(const ink2_rt *r, const ink2_tensor *W) {
+    for (int k = 0; k < r->n_tplace; k++)
+        if (r->tplace[k].slot >= 0 && r->tplace[k].slot == W->dev_i) return k;
+    return -1;
+}
+
+static void guard_rows(ink2_rt *r, const float *base, int n_out, int n_in, int T, const float *x, size_t xs, float *y,
+                       size_t ys, const unsigned char *fl) {
+    for (int t = 0; t < T; t++)
+        for (int o = 0; o < n_out; o++)
+            if (fl[(size_t)t * n_out + o]) {
+                y[(size_t)t * ys + o] = ink2_ref_dot(base + (size_t)o * n_in, x + (size_t)t * xs, n_in);
+                r->t_guard++;
+            }
+}
+
+// the forward's products (ops->lin of a view this instance marked; dev_i is its training slot)
+static int ink2_train_lin(const ink2_tensor *W, int64_t row0, int n_out, int n_in, int T, const float *x,
+                          size_t x_stride, float *y, size_t y_stride, float scale) {
+    (void)scale;   // the reference route's host product reads no scale either (ink2_lin's float32 branch)
+    ink2_rt *r = (ink2_rt *)W->dev;
+    const float *base = W->data + (size_t)row0 * (size_t)n_in;
+    unsigned char *fl = malloc((size_t)T * (size_t)n_out);
+    if (fl && gpu_train_ink2_rows(r->tm, W->dev_i, (size_t)row0, n_out, n_in, T, x, x_stride, y, y_stride, fl) == 0) {
+        r->t_dev_out += (long)T * n_out;
+        guard_rows(r, base, n_out, n_in, T, x, x_stride, y, y_stride, fl);
+        free(fl);
+        return 0;
+    }
+    free(fl);   // the device call failed, or its flags could not be staged: demoted and counted alike
+    const int k = tplace_of_view(r, W);
+    if (k >= 0) tplace_demote(r, k);
+    ink2_ref_rows(base, n_out, n_in, T, x, x_stride, y, y_stride);
+    return 0;
+}
+
+// the backward's products (inkling2_bwd.c's f_rows, f_matvec_d, b_matvec_T_add), by the weight's address
+static int ink2_train_rows_cb(void *ctx, const float *W, int n_out, int n_in, int T, const float *x, float *y) {
+    ink2_rt *r = ctx;
+    size_t row0 = 0;
+    const int k = tplace_find(r, W, n_out, n_in, &row0);
+    if (k < 0) return 0;
+    unsigned char *fl = malloc((size_t)T * (size_t)n_out);
+    if (!fl || gpu_train_ink2_rows(r->tm, r->tplace[k].slot, row0, n_out, n_in, T, x, (size_t)n_in, y, (size_t)n_out,
+                                   fl)) {
+        free(fl);
+        tplace_demote(r, k);   // the device call failed, or its flags could not be staged: demoted and counted alike
+        return 0;              // y unwritten: the caller's loop computes it whole
+    }
+    r->t_dev_out += (long)T * n_out;
+    guard_rows(r, W, n_out, n_in, T, x, (size_t)n_in, y, (size_t)n_out, fl);
+    free(fl);
+    return 1;
+}
+
+static int ink2_train_mvT_cb(void *ctx, const float *W, int n_out, int n_in, int T, const float *dy, float *dx) {
+    ink2_rt *r = ctx;
+    size_t row0 = 0;
+    const int k = tplace_find(r, W, n_out, n_in, &row0);
+    if (k < 0) return 0;
+    const size_t n = (size_t)T * (size_t)n_in;
+    float *out = malloc(sizeof(float) * n);
+    unsigned char *fl = malloc(n);
+    if (!out || !fl || gpu_train_ink2_mvT(r->tm, r->tplace[k].slot, row0, n_out, n_in, T, dy, dx, out, fl)) {
+        free(out);
+        free(fl);
+        tplace_demote(r, k);   // the device call failed, or its output could not be staged: demoted and counted alike
+        return 0;              // dx untouched: the caller's chain runs from it
+    }
+    r->t_dev_out += (long)n;
+    // each input's own value: the device's, or (flagged) the host chain from the caller's dx, which nothing has
+    // written yet (every element reads only its own dx)
+    for (int t = 0; t < T; t++)
+        for (int i = 0; i < n_in; i++) {
+            const size_t e = (size_t)t * n_in + (size_t)i;
+            if (fl[e]) {
+                dx[e] = ink2_ref_mvT_one(W, n_out, n_in, i, dy + (size_t)t * n_out, dx[e]);
+                r->t_guard++;
+            } else {
+                dx[e] = out[e];
+            }
+        }
+    free(out);
+    free(fl);
+    return 1;
+}
+
+// the expert products on the device (the layers' hook): a call's host staging, the device call, the guard's host
+// recomputes; a decline is the host's call, counted; a failure (the device's or the staging's) turns the device experts
+// off for the run, counted, and the call is the host's
+static int texp_fail(ink2_rt *r) {
+    if (!r->t_exp_off) gpu_train_ink2_experts_off(r->tm);
+    r->t_exp_off = true;
+    r->t_exp_fail++;
+    r->t_exp_host++;
+    return 0;
+}
+static bool texp_stage_fails(ink2_rt *r) { return r->t_exp_stage_at > 0 && ++r->t_exp_stage_n == r->t_exp_stage_at; }
+static int ink2_texp_rows(void *ctx, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                          const float *x, float *y) {
+    ink2_rt *r = ctx;
+    if (r->t_exp_off) { r->t_exp_host++; return 0; }
+    unsigned char *fl = texp_stage_fails(r) ? NULL : malloc((size_t)T * (size_t)n_out);
+    if (!fl) return texp_fail(r);
+    const int rc = gpu_train_ink2_expert_rows(r->tm, layer, stack, e, W, n_out, n_in, T, x, y, fl);
+    if (rc != 0) {
+        free(fl);
+        if (rc < 0) return texp_fail(r);
+        r->t_exp_host++;
+        return 0;
+    }
+    r->t_dev_out += (long)T * n_out;
+    guard_rows(r, W, n_out, n_in, T, x, (size_t)n_in, y, (size_t)n_out, fl);
+    free(fl);
+    r->t_exp_dev++;
+    return 1;
+}
+static int ink2_texp_mvT(void *ctx, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                         const float *dy, float *dx) {
+    ink2_rt *r = ctx;
+    if (r->t_exp_off) { r->t_exp_host++; return 0; }
+    const size_t n = (size_t)T * (size_t)n_in;
+    const bool inj = texp_stage_fails(r);
+    float *out = inj ? NULL : malloc(sizeof(float) * n);
+    unsigned char *fl = inj ? NULL : malloc(n);
+    if (!out || !fl) { free(out); free(fl); return texp_fail(r); }
+    const int rc = gpu_train_ink2_expert_mvT(r->tm, layer, stack, e, W, n_out, n_in, T, dy, dx, out, fl);
+    if (rc != 0) {
+        free(out); free(fl);
+        if (rc < 0) return texp_fail(r);
+        r->t_exp_host++;
+        return 0;
+    }
+    r->t_dev_out += (long)n;
+    for (int t = 0; t < T; t++)   // each input's own value: the device's, or (flagged) the host chain from its dx
+        for (int i = 0; i < n_in; i++) {
+            const size_t k = (size_t)t * n_in + (size_t)i;
+            if (fl[k]) {
+                dx[k] = ink2_ref_mvT_one_all(W, n_out, n_in, i, dy + (size_t)t * n_out, dx[k]);
+                r->t_guard++;
+            } else {
+                dx[k] = out[k];
+            }
+        }
+    free(out); free(fl);
+    r->t_exp_dev++;
+    return 1;
+}
+const ink2_train_experts *model_inkling2_train_experts(model_t *m) {
+    ink2_rt *r = rt_of(m);
+    return r && r->tm ? &r->texp : NULL;
+}
+
+const ink2_train_dev *model_inkling2_train_dev(model_t *m) {
+    ink2_rt *r = rt_of(m);
+    return r && r->tm && r->n_tplace ? &r->tdev : NULL;
+}
+
+typedef struct { ink2_rt *r; model_t *m; bool oom; } tplace_ctx;
+static int tplace_one(void *c_, const ink2_tensor *t) {
+    tplace_ctx *c = c_;
+    ink2_rt *r = c->r;
+    const size_t floats = (size_t)(t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3]);
+    // a view whose rows another view already offered (a tied matrix): placed, charged and counted once; it shares the
+    // first view's slot (or its place on the CPU)
+    for (int i = 0; i < r->n_tseen; i++)
+        if (r->tseen[i] == t->data) {
+            for (int k = 0; k < r->n_tplace; k++)
+                if (r->tplace[k].addr == (uintptr_t)t->data && r->tplace[k].slot >= 0) {
+                    const ink2_tensor **na = realloc(r->talias, sizeof *na * (size_t)(r->n_talias + 1));
+                    if (!na) { c->oom = true; return 1; }
+                    r->talias = na;
+                    r->talias[r->n_talias++] = t;
+                    return ink2g_set_dev(r->g, t, r, r->tplace[k].slot) ? 1 : 0;
+                }
+            return 0;
+        }
+    const float **ns = realloc(r->tseen, sizeof *ns * (size_t)(r->n_tseen + 1));
+    if (!ns) { c->oom = true; return 1; }
+    r->tseen = ns;
+    r->tseen[r->n_tseen++] = t->data;
+    const int slot = gpu_train_ink2_place(c->m, t->data, floats, t->name);
+    if (slot < 0) return 0;   // left on the CPU (the training context counts it)
+    struct ink2_tplace *np = realloc(r->tplace, sizeof *np * (size_t)(r->n_tplace + 1));
+    if (!np) { c->oom = true; return 1; }
+    r->tplace = np;
+    r->tplace[r->n_tplace++] = (struct ink2_tplace){ (uintptr_t)t->data, sizeof(float) * floats, slot, t };
+    return ink2g_set_dev(r->g, t, r, slot) ? 1 : 0;
+}
+
+bool model_inkling2_train_gpu(model_t *m) {
+    ink2_rt *r = rt_of(m);
+    if (!r || r->route != 'R' || !m->train_gpu) {
+        fprintf(stderr, "error: --train-gpu: inkling2_loop trains on the reference route with a Metal training "
+                "context; neither is here\n");
+        return false;
+    }
+    r->tm = m;
+    r->tops = (ink2_dev_ops){ 0 };
+    r->tops.lin = ink2_train_lin;
+    r->hdr.ops = &r->tops;
+    r->tdev = (ink2_train_dev){ r, ink2_train_rows_cb, ink2_train_mvT_cb };
+    tplace_ctx c = { r, m, false };
+    if (ink2g_each_matrix(r->g, tplace_one, &c)) {
+        fprintf(stderr, "error: --train-gpu: %s placing inkling2_loop's float32 matrices on the device\n",
+                c.oom ? "out of memory" : "a matrix could not be marked");
+        return false;
+    }
+    for (int i = 1; i < r->n_tplace; i++)   // by address (as integers), for the backward's lookup
+        for (int j = i; j > 0 && r->tplace[j - 1].addr > r->tplace[j].addr; j--) {
+            struct ink2_tplace x = r->tplace[j]; r->tplace[j] = r->tplace[j - 1]; r->tplace[j - 1] = x;
+        }
+    // the experts: every stack resident on the CPU (decoded to float32 on use), counted there; their products on the
+    // device in slots bounded by the budget left after the matrices and the host expert cache's own bound
+    r->texp = (ink2_train_experts){ r, ink2_texp_rows, ink2_texp_mvT };
+    const char *esf = getenv("RUNNER_TEST_INK2_TRAIN_EXP_STAGE_FAIL");
+    r->t_exp_stage_at = esf && *esf ? atol(esf) : 0;
+    gpu_train_ink2_expert_cap(m, r->ec_budget);
+    const ink2_shape *s = &r->s;
+    r->t_experts = 2 * s->n_block;
+    r->t_expert_bytes = sizeof(float) * (size_t)s->n_block * (size_t)s->n_expert * (size_t)3 * (size_t)s->ff *
+                        (size_t)s->hidden;
+    gpu_train_count_cpu(m, r->t_experts, r->t_expert_bytes);
+    fprintf(stderr, "train-gpu: inkling2_loop: %d of %d float32 matrices on the device; the %d expert stacks reside "
+            "on the CPU with decoded rows cached on the device within budget. A guarded "
+            "output is recomputed on the host.\n", r->n_tplace, r->n_tseen, r->t_experts);
+    return true;
+}
+
+void model_inkling2_train_expert_counts(const model_t *m, long *dev_calls, long *host_calls, long *failed) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    *dev_calls = r ? r->t_exp_dev : 0;
+    *host_calls = r ? r->t_exp_host : 0;
+    *failed = r ? r->t_exp_fail : 0;
+}
+void model_inkling2_train_counts(const model_t *m, int *placed, int *matrices, int *experts, size_t *expert_bytes,
+                                 long *dev_outputs, long *guard, long *fallback) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    int live = 0;
+    for (int k = 0; r && k < r->n_tplace; k++) live += r->tplace[k].slot >= 0;
+    *placed = live;
+    *matrices = r ? r->n_tseen : 0;
+    *dev_outputs = r ? r->t_dev_out : 0;
+    *experts = r ? r->t_experts : 0;
+    *expert_bytes = r ? r->t_expert_bytes : 0;
+    *guard = r ? r->t_guard : 0;
+    *fallback = r ? r->t_fallback : 0;
+}
+
 void model_inkling2_free(model_t *m) {
     ink2_rt *r = rt_of(m);
     if (!r) return;
@@ -2175,6 +2550,13 @@ void model_inkling2_free(model_t *m) {
     r->kv = NULL;
     share_release(r);   // the file's shared device copy: freed with its last instance
     free(r->dev_of);
+    lora_pairs_drop(r);    // this instance's adapter copies (its own buffers, not the shared handle's)
+    if (getenv("RUNNER_TEST_INK2_LORA_LIVE"))   // TEST-ONLY: the cleanup check
+        fprintf(stderr, "inkling2_loop: adapter device pairs alive after this instance's free: %ld\n",
+                gpu_ink2_lora_pairs_live());
+    free(r->tplace);       // --train-gpu's placements (the device copies are the training context's)
+    free(r->talias);
+    free(r->tseen);
     free(r->post_stage);   // D1d.3b
     if (r->g) ink2g_close(r->g);
     free(r->last_sel);
@@ -2636,6 +3018,13 @@ bool model_inkling2_last_ok(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
     return r && r->last_ok;
 }
+// --info adapter: whether a load of this file adds an adapter's deltas on the device (the fast route on Metal, its
+// device route requested); the answer --info gives before any load, as gpu_qwen35_ok's
+bool model_inkling2_lora_device(const model_t *m) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    const char *hd = getenv("RUNNER_TEST_INK2_HOST_DELTA");
+    return INK2_METAL && r && r->route == 'F' && ink2_device_requested() && !(hd && !strcmp(hd, "1"));
+}
 // the device failed under this instance (gpu_err): it refuses every forward from then on
 bool model_inkling2_device_failed(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
@@ -2644,18 +3033,22 @@ bool model_inkling2_device_failed(const model_t *m) {
 const char *model_inkling2_route_detail(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
     if (!r || !r->gpu) return "";
-    static _Thread_local char buf[128];
+    static _Thread_local char buf[192];
     // R4.48.52: placed=P when the whole placement left product weights on the host (the load line's count), and exp
     // by the layers whose expert body the device runs: on (every layer), part (some), off (none)
     const char p = r->placed ? r->placed : 'W';
     const int hl = r->share ? r->share->host_exp_layers : 0;
-    snprintf(buf, sizeof buf, "placed=%c attn=%s exp=%s msg=%s router=%s step=%s",
-             p == 'W' && r->share && r->share->host_n > 0 ? 'P' : p,
-             r->block_on ? "block" : r->attn_on ? "core" : "host",
-             !r->exp_on || hl >= r->s.n_block ? "off" : hl > 0 ? "part" : "on",
-             r->msg_on ? "on" : "off",
-             r->route_on ? "on" : "off",
-             r->step_on ? "on" : "off");
+    int k = snprintf(buf, sizeof buf, "placed=%c attn=%s exp=%s msg=%s router=%s step=%s",
+                     p == 'W' && r->share && r->share->host_n > 0 ? 'P' : p,
+                     r->block_on ? "block" : r->attn_on ? "core" : "host",
+                     !r->exp_on || hl >= r->s.n_block ? "off" : hl > 0 ? "part" : "on",
+                     r->msg_on ? "on" : "off",
+                     r->route_on ? "on" : "off",
+                     r->step_on ? "on" : "off");
+    // a loaded adapter: its deltas the device added and the ones the host did, so far
+    if (m->lora && k > 0 && (size_t)k < sizeof buf)
+        snprintf(buf + k, sizeof buf - (size_t)k, " lora=dev:%ld,host:%ld,pairs:%d,bytes:%zu,fail:%ld", r->n_lora_dev,
+                 r->n_lora_host, r->n_lora_pairs, r->lora_pair_bytes, r->n_lora_pair_fail);
     return buf;
 }
 // R4.48.54: TEST-ONLY, the 'dev buffers' term the placement counted, and the same term over the handle's buffers now

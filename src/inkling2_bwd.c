@@ -79,9 +79,21 @@ static void f_mv_range(void *cv, int64_t t0, int64_t t1) {
     for (int64_t t = t0; t < t1; t++)
         f_matvec(c->W, c->n_out, c->n_in, c->x + (size_t)t * c->n_in, c->y + (size_t)t * c->n_out);
 }
+// --train-gpu (Metal): the training instance's products for the thread running a backward call
+// (model_inkling2_lora_backward sets it and restores what it found); NULL, the CPU route, otherwise, and always in
+// ink2_par's workers, which run the plain loops. A matrix the device does not hold (an expert's rows, one the budget
+// left on the CPU) is declined and runs the loops here.
+static _Thread_local const ink2_train_dev *bwd_dev;
+
 static void f_rows(const float *W, int n_out, int n_in, int T, const float *x, float *y) {
+    if (bwd_dev && bwd_dev->rows(bwd_dev->ctx, W, n_out, n_in, T, x, y)) return;
     mv_par_ctx c = { W, x, y, n_out, n_in };
     ink2_par(T, (int64_t)n_out * n_in, f_mv_range, &c);
+}
+// one column of a matrix the device may hold (f_matvec itself stays the host loop f_mv_range runs per column)
+static void f_matvec_d(const float *W, int n_out, int n_in, const float *x, float *y) {
+    if (bwd_dev && bwd_dev->rows(bwd_dev->ctx, W, n_out, n_in, 1, x, y)) return;
+    f_matvec(W, n_out, n_in, x, y);
 }
 
 static ink2_status f_lora_apply(const float *a, const float *b, int r, float scale, int n_out, int n_in,
@@ -211,6 +223,7 @@ static void b_mvT_range(void *cv, int64_t idx0, int64_t idx1) {
 }
 // dx [T][n_in] += W^T [n_in][n_out] @ dy [T][n_out]
 static void b_matvec_T_add(const float *W, int n_out, int n_in, int T, const float *dy, float *dx) {
+    if (bwd_dev && bwd_dev->mvT(bwd_dev->ctx, W, n_out, n_in, T, dy, dx)) return;
     mvT_ctx c = { W, dy, dx, n_out, n_in, T };
     ink2_par((int64_t)T * n_in, (int64_t)n_out, b_mvT_range, &c);
 }
@@ -495,6 +508,156 @@ static ink2_status b_kv_conv_add(int g, const float *cw, const float *wd, int H,
 }
 
 // ---- Sparse MoE backward (per block, recomputes router & per-expert acts per token)
+// --train-gpu's experts (ink2_get_train_experts set): b_moe_layer with every position's routing first, then each expert
+// in ascending order over the positions that chose it (its products as one call each: the device's, or the loops
+// below per position), then each position's router adjoint. Every value is b_moe_layer's: a position's experts reach
+// its dx in ascending order, each chain from the running sum the one before left (gathered, then written back), and
+// its router adjoint after them, as there.
+static ink2_status b_moe_layer_train(const ink2_shape *s, const ink2_weights *w, int block, int T, const float *x,
+                                     const float *d_out, float *d_x, int ctrl, const float *wr, const float *br,
+                                     const char *n13, const char *n2e) {
+    const ink2_train_experts *tx = ink2_get_train_experts();
+    const int H = s->hidden, E = s->n_expert, K = s->n_used, F = s->ff;
+    const size_t TE = (size_t)T * E;
+    float *scT = malloc(sizeof(float) * TE * 3), *denT = malloc(sizeof(float) * (size_t)T);
+    unsigned char *chT = malloc(TE);
+    int *idx = malloc(sizeof(int) * (size_t)T);
+    float *xe = malloc(sizeof(float) * (size_t)T * H), *gu = malloc(sizeof(float) * (size_t)T * 2 * F);
+    float *af = malloc(sizeof(float) * (size_t)T * F), *dn = malloc(sizeof(float) * (size_t)T * H);
+    float *ddn = malloc(sizeof(float) * (size_t)T * H), *dact = malloc(sizeof(float) * (size_t)T * F);
+    float *dxe = malloc(sizeof(float) * (size_t)T * H), *dxo = malloc(sizeof(float) * (size_t)T * H);
+    if (bwd_alloc_fail("moe") || !scT || !denT || !chT || !idx || !xe || !gu || !af || !dn || !ddn || !dact || !dxe ||
+        !dxo) {
+        fprintf(stderr, "error: inkling2_loop b_moe_layer: out of memory allocating router/expert scratch\n");
+        free(scT); free(denT); free(chT); free(idx); free(xe); free(gu); free(af); free(dn); free(ddn); free(dact);
+        free(dxe); free(dxo);
+        return INK2_BAD_INPUT;
+    }
+    float *wtT = scT + TE, *dwtT = wtT + TE;
+    for (int t = 0; t < T; t++) {   // the router forward, as b_moe_layer's
+        const float *xt = x + (size_t)t * H;
+        float *sc = scT + (size_t)t * E, *wt = wtT + (size_t)t * E, *dwt = dwtT + (size_t)t * E;
+        unsigned char *chosen = chT + (size_t)t * E;
+        for (int e = 0; e < E; e++) {
+            float l = 0.0f;
+            const float *row = wr + (size_t)e * H;
+            for (int h = 0; h < H; h++) l += row[h] * xt[h];
+            sc[e] = ink2b_sigmoid(l);
+            chosen[e] = 0;
+            dwt[e] = 0.0f;
+        }
+        for (int k = 0; k < K; k++) {
+            int best = -1; float bv = 0.0f;
+            for (int e = 0; e < E; e++) {
+                if (chosen[e]) continue;
+                float v = sc[e] + br[e];
+                if (best < 0 || v > bv) { best = e; bv = v; }
+            }
+            if (best < 0) break;
+            chosen[best] = 1;
+        }
+        float sum = 0.0f;
+        for (int e = 0; e < E; e++) if (chosen[e]) sum += sc[e];
+        denT[t] = sum + 1e-20f;
+        for (int e = 0; e < E; e++) wt[e] = chosen[e] ? sc[e] / denT[t] * s->route_scale : 0.0f;
+    }
+    ink2_status st = INK2_OK;
+    for (int e = 0; e < E && st == INK2_OK; e++) {
+        int n = 0;
+        for (int t = 0; t < T; t++) if (chT[(size_t)t * E + e]) idx[n++] = t;
+        if (!n) continue;
+        const ink2_tensor *t13 = w->get_expert(w->ctx, n13, e);
+        const float *g13 = t13 ? t13->data : NULL;   // held across the second lookup (the provider keeps two)
+        const ink2_tensor *t2 = w->get_expert(w->ctx, n2e, e);
+        if (!t13 || !t2) {
+            fprintf(stderr, "error: inkling2_loop b_moe_layer: failed decoding expert %d in block %d\n", e, block);
+            st = INK2_NO_TENSOR;
+            break;
+        }
+        const float *g2 = t2->data;
+        for (int k = 0; k < n; k++) memcpy(xe + (size_t)k * H, x + (size_t)idx[k] * H, sizeof(float) * (size_t)H);
+        if (!tx->rows(tx->ctx, block, 0, e, g13, 2 * F, H, n, xe, gu))
+            for (int k = 0; k < n; k++) f_matvec(g13, 2 * F, H, xe + (size_t)k * H, gu + (size_t)k * 2 * F);
+        for (int k = 0; k < n; k++)
+            for (int j = 0; j < F; j++) {
+                float gj = gu[(size_t)k * 2 * F + j], uj = gu[(size_t)k * 2 * F + F + j];
+                float sg_cap = p_tanhf(gj / s->gate_cap) * s->gate_cap;
+                float sig = ink2b_sigmoid(gj);
+                float su_cap = p_tanhf(uj / s->up_cap) * s->up_cap;
+                af[(size_t)k * F + j] = sg_cap * sig * su_cap;
+            }
+        if (!tx->rows(tx->ctx, block, 1, e, g2, H, F, n, af, dn))
+            for (int k = 0; k < n; k++) f_matvec(g2, H, F, af + (size_t)k * F, dn + (size_t)k * H);
+        for (int k = 0; k < n; k++) {
+            const int t = idx[k];
+            const float *dout = d_out + (size_t)t * H, *down = dn + (size_t)k * H;
+            float *ddown = ddn + (size_t)k * H;
+            const float wte = wtT[(size_t)t * E + e];
+            float dw = 0.0f;
+            for (int h = 0; h < H; h++) {
+                dw += dout[h] * down[h];
+                ddown[h] = wte * dout[h];
+            }
+            dwtT[(size_t)t * E + e] = dw;
+        }
+        // d_act = g2^T @ ddown: each chain from 0 over every h
+        memset(dact, 0, sizeof(float) * (size_t)n * F);
+        if (!tx->mvT(tx->ctx, block, 1, e, g2, H, F, n, ddn, dact)) {
+            for (int k = 0; k < n; k++)
+                for (int j = 0; j < F; j++) {
+                    float acc = 0.0f;
+                    for (int h = 0; h < H; h++) acc = fmaf(g2[(size_t)h * F + j], ddn[(size_t)k * H + h], acc);
+                    dact[(size_t)k * F + j] = acc;
+                }
+        }
+        for (int k = 0; k < n; k++)   // SoftcappedSwiGLU VJP in place on gu
+            for (int j = 0; j < F; j++) {
+                float gj = gu[(size_t)k * 2 * F + j], uj = gu[(size_t)k * 2 * F + F + j];
+                float tg = p_tanhf(gj / s->gate_cap);
+                float sg_cap = tg * s->gate_cap;
+                float sig = ink2b_sigmoid(gj);
+                float tu = p_tanhf(uj / s->up_cap);
+                float su_cap = tu * s->up_cap;
+                float dg_cap = 1.0f - tg * tg;
+                float dsig = sig * (1.0f - sig);
+                float du_cap = 1.0f - tu * tu;
+                float da = dact[(size_t)k * F + j];
+                gu[(size_t)k * 2 * F + j]     = da * su_cap * (dg_cap * sig + sg_cap * dsig);
+                gu[(size_t)k * 2 * F + F + j] = da * sg_cap * sig * du_cap;
+            }
+        // dxt += g13^T @ gu, each position's chain from its running dx (gathered here, written back after)
+        for (int k = 0; k < n; k++) memcpy(dxe + (size_t)k * H, d_x + (size_t)idx[k] * H, sizeof(float) * (size_t)H);
+        memcpy(dxo, dxe, sizeof(float) * (size_t)n * H);
+        if (!tx->mvT(tx->ctx, block, 0, e, g13, 2 * F, H, n, gu, dxo)) {
+            for (int k = 0; k < n; k++)
+                for (int i = 0; i < H; i++) {
+                    float acc = dxe[(size_t)k * H + i];
+                    for (int j = 0; j < 2 * F; j++) acc = fmaf(g13[(size_t)j * H + i], gu[(size_t)k * 2 * F + j], acc);
+                    dxo[(size_t)k * H + i] = acc;
+                }
+        }
+        for (int k = 0; k < n; k++) memcpy(d_x + (size_t)idx[k] * H, dxo + (size_t)k * H, sizeof(float) * (size_t)H);
+    }
+    // each position's router adjoint after its experts, as b_moe_layer's
+    for (int t = 0; t < T && st == INK2_OK && !(ctrl & CTRL_DROP_ROUTER); t++) {
+        const float *sc = scT + (size_t)t * E, *wt = wtT + (size_t)t * E, *dwt = dwtT + (size_t)t * E;
+        const unsigned char *chosen = chT + (size_t)t * E;
+        float *dxt = d_x + (size_t)t * H;
+        float sum_wd = 0.0f;
+        for (int e = 0; e < E; e++) if (chosen[e]) sum_wd += wt[e] * dwt[e];
+        for (int e = 0; e < E; e++) {
+            if (!chosen[e]) continue;
+            float d_sc = (s->route_scale * dwt[e] - sum_wd) / denT[t];
+            float d_lg = d_sc * sc[e] * (1.0f - sc[e]);
+            const float *row = wr + (size_t)e * H;
+            for (int h = 0; h < H; h++) dxt[h] = fmaf(row[h], d_lg, dxt[h]);
+        }
+    }
+    free(scT); free(denT); free(chT); free(idx); free(xe); free(gu); free(af); free(dn); free(ddn); free(dact);
+    free(dxe); free(dxo);
+    return st;
+}
+
 static ink2_status b_moe_layer(const ink2_shape *s, const ink2_weights *w, int block, int T,
                                const float *x, const float *d_out, float *d_x, int ctrl) {
     char n1[160], n2[160], n13[160], n2e[160];
@@ -519,6 +682,8 @@ static ink2_status b_moe_layer(const ink2_shape *s, const ink2_weights *w, int b
         }
     }
 
+    if (ink2_get_train_experts() && w->get_expert)
+        return b_moe_layer_train(s, w, block, T, x, d_out, d_x, ctrl, wr, br, n13, n2e);
     float *scr = bwd_alloc_fail("moe") ? NULL : malloc(sizeof(float) * ((size_t)E * 3 + (size_t)F * 4 + (size_t)H * 2));
     unsigned char *chosen = malloc((size_t)E);
     if (!scr || !chosen) {
@@ -852,11 +1017,20 @@ static ink2_status b_attn_fwd_save(const ink2_shape *s, const ink2_weights *w, m
         }
     }
 
-    for (int t = 0; t < T; t++) {
-        f_matvec(L->wt[W_G], Q, H, xq + (size_t)t * H, af->ga_tmp + (size_t)t * Q);
-        for (int i = 0; i < Q; i++)
-            af->at_gate[(size_t)t * Q + i] = af->att_raw[(size_t)t * Q + i] * ink2b_sigmoid(af->ga_tmp[(size_t)t * Q + i]);
-        f_matvec(L->wt[W_O], H, Q, af->at_gate + (size_t)t * Q, att_out + (size_t)t * H);
+    if (bwd_dev) {
+        // on the device, both projections over the whole window, each output the same serial dot as the loop below
+        f_rows(L->wt[W_G], Q, H, T, xq, af->ga_tmp);
+        for (int t = 0; t < T; t++)
+            for (int i = 0; i < Q; i++)
+                af->at_gate[(size_t)t * Q + i] = af->att_raw[(size_t)t * Q + i] * ink2b_sigmoid(af->ga_tmp[(size_t)t * Q + i]);
+        f_rows(L->wt[W_O], H, Q, T, af->at_gate, att_out);
+    } else {
+        for (int t = 0; t < T; t++) {
+            f_matvec(L->wt[W_G], Q, H, xq + (size_t)t * H, af->ga_tmp + (size_t)t * Q);
+            for (int i = 0; i < Q; i++)
+                af->at_gate[(size_t)t * Q + i] = af->att_raw[(size_t)t * Q + i] * ink2b_sigmoid(af->ga_tmp[(size_t)t * Q + i]);
+            f_matvec(L->wt[W_O], H, Q, af->at_gate + (size_t)t * Q, att_out + (size_t)t * H);
+        }
     }
     st = apply_lora_from_model(m, block, LW_O, H, Q, T, af->at_gate, att_out);
 fail:
@@ -1064,17 +1238,32 @@ static ink2_status b_msg_step_fwd(const ink2_shape *s, const ink2_weights *w, in
         fprintf(stderr, "error: inkling2_loop b_msg_step_fwd: missing %s_message_gate tensors for block %d\n", role, block);
         return INK2_NO_TENSOR;
     }
-    float *gh = bwd_alloc_fail("msg_fwd") ? NULL : malloc(sizeof(float) * ((size_t)2 * H + (size_t)r));
+    // on the device (bwd_dev) every position's down projection in one product first: dall [T][r]
+    const int pre = bwd_dev && T > 1;
+    float *gh = bwd_alloc_fail("msg_fwd") ? NULL
+              : malloc(sizeof(float) * ((size_t)2 * H + (size_t)r) * (size_t)(pre ? T : 1));
     if (!gh) {
         fprintf(stderr, "error: inkling2_loop b_msg_step_fwd: out of memory allocating message gate forward buffer\n");
         return INK2_BAD_INPUT;
     }
     float *d = gh + 2 * H;
+    float *dall = pre ? gh + (size_t)T * 2 * H : NULL;
+    if (pre) {
+        for (int t = 0; t < T; t++) {
+            f_unweighted_norm(x + (size_t)t * H, H, s->eps, gh + (size_t)t * 2 * H);
+            f_unweighted_norm(msg + (size_t)t * H, H, s->eps, gh + (size_t)t * 2 * H + H);
+        }
+        f_rows(wd->data, r, 2 * H, T, gh, dall);
+    }
     for (int t = 0; t < T; t++) {
         const float *xt = x + (size_t)t * H, *mt = msg + (size_t)t * H;
-        f_unweighted_norm(xt, H, s->eps, gh);
-        f_unweighted_norm(mt, H, s->eps, gh + H);
-        f_matvec(wd->data, r, 2 * H, gh, d);
+        if (pre) {
+            d = dall + (size_t)t * r;
+        } else {
+            f_unweighted_norm(xt, H, s->eps, gh);
+            f_unweighted_norm(mt, H, s->eps, gh + H);
+            f_matvec(wd->data, r, 2 * H, gh, d);
+        }
         float *ot = out + (size_t)t * H;
         for (int h = 0; h < H; h++) {
             float fa = 0.0f, ga = 0.0f;
@@ -1100,17 +1289,34 @@ static ink2_status b_msg_step_bwd(const ink2_shape *s, const ink2_weights *w, in
         fprintf(stderr, "error: inkling2_loop b_msg_step_bwd: missing %s_message_gate tensors for block %d\n", role, block);
         return INK2_NO_TENSOR;
     }
-    float *scr = bwd_alloc_fail("msg_bwd") ? NULL : malloc(sizeof(float) * ((size_t)4 * H + (size_t)r * 2 + (size_t)H * 2));
+    // on the device (bwd_dev) every position's down projection in one product first: dall [T][r]
+    const int pre = bwd_dev && T > 1;
+    float *scr = bwd_alloc_fail("msg_bwd") ? NULL
+               : malloc(sizeof(float) * ((size_t)4 * H + (size_t)r * 2 + (size_t)H * 2 +
+                                         (pre ? (size_t)T * ((size_t)2 * H + (size_t)r) : 0)));
     if (!scr) {
         fprintf(stderr, "error: inkling2_loop b_msg_step_bwd: out of memory allocating message gate backward buffer\n");
         return INK2_BAD_INPUT;
     }
     float *gh = scr, *d_gh = gh + 2 * H, *d = d_gh + 2 * H, *d_d = d + r, *d_fa = d_d + r, *d_ga = d_fa + H;
+    float *ghall = pre ? d_ga + H : NULL, *dall = pre ? ghall + (size_t)T * 2 * H : NULL;
+    if (pre) {
+        for (int t = 0; t < T; t++) {
+            f_unweighted_norm(x + (size_t)t * H, H, s->eps, ghall + (size_t)t * 2 * H);
+            f_unweighted_norm(msg + (size_t)t * H, H, s->eps, ghall + (size_t)t * 2 * H + H);
+        }
+        f_rows(wd->data, r, 2 * H, T, ghall, dall);
+    }
     for (int t = 0; t < T; t++) {
         const float *xt = x + (size_t)t * H, *mt = msg + (size_t)t * H, *dout = d_out + (size_t)t * H;
-        f_unweighted_norm(xt, H, s->eps, gh);
-        f_unweighted_norm(mt, H, s->eps, gh + H);
-        f_matvec(wd->data, r, 2 * H, gh, d);
+        if (pre) {
+            memcpy(gh, ghall + (size_t)t * 2 * H, sizeof(float) * (size_t)2 * H);
+            memcpy(d, dall + (size_t)t * r, sizeof(float) * (size_t)r);
+        } else {
+            f_unweighted_norm(xt, H, s->eps, gh);
+            f_unweighted_norm(mt, H, s->eps, gh + H);
+            f_matvec(wd->data, r, 2 * H, gh, d);
+        }
         float *dxt = d_x + (size_t)t * H, *dmt = d_msg + (size_t)t * H;
         for (int h = 0; h < H; h++) {
             float fa = 0.0f, ga = 0.0f;
@@ -1160,7 +1366,20 @@ static int ink2_lora_cb(void *ctx, int block, int slot, const float **a, const f
     return model_lora_slot((const model_t *)ctx, block, slot, a, b, r, scale, n_in, n_out) ? 1 : 0;
 }
 
+static bool ink2_lora_backward(model_t *m, const int32_t *toks, int T, const float *pos_w, double *loss_out);
+// The backward with the training instance's device products when --train-gpu placed any (bwd_dev), for this call only
 bool model_inkling2_lora_backward(model_t *m, const int32_t *toks, int T, const float *pos_w, double *loss_out) {
+    const ink2_train_dev *was = bwd_dev;
+    const ink2_train_experts *was_x = ink2_get_train_experts();
+    bwd_dev = model_inkling2_train_dev(m);
+    ink2_set_train_experts(model_inkling2_train_experts(m));   // the forward inside this call reads it too
+    const bool ok = ink2_lora_backward(m, toks, T, pos_w, loss_out);
+    ink2_set_train_experts(was_x);
+    bwd_dev = was;
+    return ok;
+}
+
+static bool ink2_lora_backward(model_t *m, const int32_t *toks, int T, const float *pos_w, double *loss_out) {
     const void *sp = NULL, *wp = NULL;
     if (!model_inkling2_parts(m, &sp, &wp) || !sp || !wp) {
         fprintf(stderr, "error: inkling2_loop backward: model runtime parts unavailable\n");
@@ -1244,7 +1463,7 @@ bool model_inkling2_lora_backward(model_t *m, const int32_t *toks, int T, const 
             const float *erow = emb->data + (size_t)ids[t] * H;
             f_rms_norm(erow, H, s->eps, emb_nw->data, ckpt[0] + (size_t)t * H);
         }
-        ink2_lora lcb = { m, ink2_lora_cb };
+        ink2_lora lcb = { m, ink2_lora_cb, NULL };
         ink2_status fst = ink2_forward_chunk_lora(s, w, &lcb, &fw_c, 0, T, ids, NULL, 0, app_out_buf, sel_buf);
         if (fst != INK2_OK) {
             fprintf(stderr, "error: inkling2_loop backward: forward pass failed (status %d)\n", (int)fst);
@@ -1309,14 +1528,18 @@ bool model_inkling2_lora_backward(model_t *m, const int32_t *toks, int T, const 
         const ink2_tensor *nw = w->get(w->ctx, "model.norm.weight");
         const ink2_tensor *wo = w->get(w->ctx, "lm_head.weight");
         int nkv = final_nb + 1;
+        // the head in chunks of HC positions: 1 on the CPU route (row by row, as it always ran); on the device 16, so
+        // each product is one call (every row and every transposed column the same serial chain either way, and a
+        // position without a loss term contributes an all-zero row the transposed chain skips, as not calling it)
+        const int HC = bwd_dev ? (T < 16 ? T : 16) : 1;
         float *fin = malloc(sizeof(float) * TH * 4);
-        float *raw = malloc(sizeof(float) * (size_t)V * 3);
+        float *raw = malloc(sizeof(float) * (size_t)V * (size_t)(2 * HC + 1));
         if (!fq || !nw || !wo || !fin || !raw) {
             fprintf(stderr, "error: inkling2_loop backward: out of memory allocating head buffers\n");
             ok = false;
         } else {
             float *hn = fin + TH, *d_hn = hn + TH, *d_fin = d_hn + TH;
-            float *th = raw + V, *d_raw = th + V;
+            float *th = raw + (size_t)V * HC, *d_raw = th + V;
             memset(d_hn, 0, sizeof(float) * TH);
             memset(d_fin, 0, sizeof(float) * TH);
 
@@ -1346,31 +1569,41 @@ bool model_inkling2_lora_backward(model_t *m, const int32_t *toks, int T, const 
                     free(bscr);
                 }
             }
-            // Head forward + softmax loss + head VJP row-by-row
-            for (int t = 0; ok && t < T; t++) {
-                const float *hnt = hn + (size_t)t * H;
-                f_matvec(wo->data, V, H, hnt, raw);
-                for (int j = 0; j < V; j++) {
-                    float thv = p_tanhf(raw[j] / s->final_cap);
-                    th[j] = thv;
-                    row_logits[j] = thv * s->final_cap;
-                }
-                if (m->tape_logits_cb) m->tape_logits_cb(m->tape_logits_ud, t, row_logits);
-                if (t < T - 1 && (!pos_w || pos_w[t] != 0.0f)) {
-                    int target = ids[t + 1];
-                    double wt = pos_w ? (double)pos_w[t] : 1.0;
-                    float mx = row_logits[0];
-                    for (int j = 1; j < V; j++) if (row_logits[j] > mx) mx = row_logits[j];
-                    double sum = 0.0;
-                    for (int j = 0; j < V; j++) sum += exp((double)row_logits[j] - (double)mx);
-                    total_loss += wt * (((double)mx + log(sum)) - (double)row_logits[target]);
+            // Head forward + softmax loss + head VJP, HC rows at a time
+            for (int t0 = 0; ok && t0 < T; t0 += HC) {
+                const int nc = T - t0 < HC ? T - t0 : HC;
+                if (nc == 1) f_matvec_d(wo->data, V, H, hn + (size_t)t0 * H, raw);
+                else f_rows(wo->data, V, H, nc, hn + (size_t)t0 * H, raw);
+                bool any = false;
+                for (int c = 0; c < nc; c++) {
+                    const int t = t0 + c;
+                    const float *rawt = raw + (size_t)c * V;
+                    float *d_rawt = d_raw + (size_t)c * V;
                     for (int j = 0; j < V; j++) {
-                        double p = exp((double)row_logits[j] - (double)mx) / sum;
-                        double d = wt * (p - (j == target ? 1.0 : 0.0));
-                        d_raw[j] = (float)d * (1.0f - th[j] * th[j]);
+                        float thv = p_tanhf(rawt[j] / s->final_cap);
+                        th[j] = thv;
+                        row_logits[j] = thv * s->final_cap;
                     }
-                    b_matvec_T_add(wo->data, V, H, 1, d_raw, d_hn + (size_t)t * H);
+                    if (m->tape_logits_cb) m->tape_logits_cb(m->tape_logits_ud, t, row_logits);
+                    if (t < T - 1 && (!pos_w || pos_w[t] != 0.0f)) {
+                        int target = ids[t + 1];
+                        double wt = pos_w ? (double)pos_w[t] : 1.0;
+                        float mx = row_logits[0];
+                        for (int j = 1; j < V; j++) if (row_logits[j] > mx) mx = row_logits[j];
+                        double sum = 0.0;
+                        for (int j = 0; j < V; j++) sum += exp((double)row_logits[j] - (double)mx);
+                        total_loss += wt * (((double)mx + log(sum)) - (double)row_logits[target]);
+                        for (int j = 0; j < V; j++) {
+                            double p = exp((double)row_logits[j] - (double)mx) / sum;
+                            double d = wt * (p - (j == target ? 1.0 : 0.0));
+                            d_rawt[j] = (float)d * (1.0f - th[j] * th[j]);
+                        }
+                        any = true;
+                    } else {
+                        memset(d_rawt, 0, sizeof(float) * (size_t)V);   // no loss term: a row the chain skips whole
+                    }
                 }
+                if (any) b_matvec_T_add(wo->data, V, H, nc, d_raw, d_hn + (size_t)t0 * H);
             }
             // norm -> final_input backward
             if (ok) {

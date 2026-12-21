@@ -111,3 +111,31 @@ def test_metal_qwen4_auto_can_use_cpu(runner_bin, sparse, control):
     assert "Qwen4 Metal projections active" not in err, err
     if control == "startup-failure":
         assert "Qwen4 Metal projections could not start; using CPU" in err, err
+
+
+@pytest.mark.parametrize("case,extra,env,host", [
+    ("everything on the device", (), {}, False),
+    ("experts kept on the host", ("--cpu-moe",), {}, True),
+    ("a type without its kernel", (), {"RUNNER_METAL_INIT_INJECT_FAILURE": "no-kernel:F32"}, True),
+])
+def test_metal_qwen4_counts_its_host_share(runner_bin, sparse, case, extra, env, host):
+    """The route record counts the host's share beside Metal's dispatches: a product the route declined
+    (host_projections) and an attention call it declined (host_qwen4_attention), zero where the device ran all."""
+    args = ("--score", "-p", TEXT[:46], "-c", "128", "-b", "8", "-t", "2", *extra)
+    rc, out, err = run(runner_bin, sparse, *args, **env)
+    assert rc == 0 and "Qwen4 Metal projections active" in err, err
+    prefix = "score: route "
+    route = json.loads(next(line[len(prefix):] for line in err.splitlines() if line.startswith(prefix)))
+    kernels = route["kernels"]
+    assert route["backend"] == "metal" and kernels["host_qwen4_attention"] == 0, (case, kernels)
+    assert (kernels["host_projections"] > 0) == host, (case, kernels)
+    if not host:
+        assert kernels["metal_projections"] > 0
+        # Debugging one pass forces its attention onto the host while the other passes stay on Metal.
+        rc, _, err = run(runner_bin, sparse, *args, RUNNER_DEBUG_ACT="1")
+        assert rc == 0, err
+        debug = json.loads(next(line[len(prefix):] for line in err.splitlines() if line.startswith(prefix)))["kernels"]
+        assert 0 < debug["metal_qwen4_attention"] < kernels["metal_qwen4_attention"]
+        assert debug["host_qwen4_attention"] > 0 and debug["host_projections"] == 0
+    rc, cpu, err = run(runner_bin, sparse, *args, "--gpu", "off")
+    assert rc == 0 and json.loads(cpu)["tokens"] == json.loads(out)["tokens"], err

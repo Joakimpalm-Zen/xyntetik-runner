@@ -32,12 +32,15 @@ The other gates:
   test-cuda-olmo2);
 - a LoRA adapter serves on it as the house holds every family to (R4.50.3): a zero adapter is the base byte for
   byte, and an adapter on all seven projections sits within 5e-4 of the merged weights (the two sum in different
-  orders), while moving the score; training is on the CPU (--train-gpu refuses it by name: its gradient gate
-  needs f32 KV rows, which the GPU trainer does not keep), and its gradient is gated by test-lora-grad
-  (Makefile) and its learning and determinism by tests/test_train.py.
+  orders), while moving the score; it trains on the CPU and, on Metal, under --train-gpu (the step's weight
+  products on the device in the CPU's order, attention on the host's KV rows, f32 under --train-kv-f32, so the
+  adapter is the CPU training's to the byte); CUDA's --train-gpu refuses it by name (its gradient gate needs f32
+  KV rows, which the CUDA trainer does not keep). Its gradient is gated by test-lora-grad (Makefile; in --train-
+  gpu's device mode too on Metal) and its learning and determinism by tests/test_train.py.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -299,12 +302,56 @@ def test_an_adapter_on_every_projection_serves_as_the_merged_weights(runner_bin,
     assert max(abs(a - b) for a, b in zip(base, merged)) > 1e-3, "the adapter does not move the score: vacuous"
 
 
-def test_train_gpu_is_refused_by_name(runner_bin, files, tmp_path):
-    corpus = tmp_path / "corpus.txt"
+def _train(runner_bin, model, out, *extra):
+    corpus = out.parent / "corpus.txt"
     corpus.write_text("the quick brown fox jumps over the lazy dog " * 8)
-    p = subprocess.run([str(runner_bin), "-m", str(files["olmo2"]), "--train", str(corpus), "--train-steps", "1",
-                        "--train-out", str(tmp_path / "a.gguf"), "--train-gpu"], cwd=ROOT, capture_output=True,
-                       timeout=120)
-    err = p.stderr.decode(errors="replace")
-    assert p.returncode != 0, err
-    assert "--train-gpu: olmo2's backward runs on the CPU only: its gradient gate needs f32 KV rows" in err, err
+    p = subprocess.run([str(runner_bin), "-m", str(model), "--train", str(corpus), "--train-steps", "2",
+                        "--lora-rank", "4", "--train-out", str(out), "-t", "2", *extra], cwd=ROOT, capture_output=True,
+                       timeout=300, env=dict(os.environ, RUNNER_TRAIN_PROF="1"))
+    return p.returncode, p.stderr.decode(errors="replace")
+
+
+def _backend(runner_bin):
+    caps = json.loads(subprocess.run([str(runner_bin), "--caps"], capture_output=True, timeout=30).stdout)
+    return (caps.get("gpu") or {}).get("backend")
+
+
+@pytest.mark.parametrize("kv", [[], ["--train-kv-f32"]], ids=["kv-f16", "kv-f32"])
+def test_train_gpu_on_metal_is_the_cpu_training_and_refused_elsewhere(runner_bin, files, tmp_path, kv):
+    """Check both cache precisions, each against CPU training with the same cache."""
+    if _backend(runner_bin) != "metal":
+        out = tmp_path / "a.gguf"
+        rc, err = _train(runner_bin, files["olmo2"], out, "--train-gpu", *kv)
+        assert rc != 0 and not out.exists(), err
+        if kv:
+            assert "--train-kv-f32 keeps an f32 KV cache" in err, err
+        else:
+            assert "--train-gpu: olmo2's backward runs on the CPU only: its gradient gate needs f32 KV rows" in err, err
+        return
+    for name in ("olmo2-plain", "olmo2", "olmo2-gqa"):
+        cpu_out, gpu_out = tmp_path / f"{name}-cpu.gguf", tmp_path / f"{name}-gpu.gguf"
+        rc, err = _train(runner_bin, files[name], cpu_out, *kv)
+        assert rc == 0, err[-600:]
+        rc, err = _train(runner_bin, files[name], gpu_out, "--train-gpu", *kv)
+        assert rc == 0, err[-600:]
+        cpu = json.loads(Path(str(cpu_out) + ".train.json").read_text())
+        gpu = json.loads(Path(str(gpu_out) + ".train.json").read_text())
+        assert cpu["kv_cache"] == gpu["kv_cache"] == ("f32" if kv else "f16")
+        prod = gpu["products"]
+        assert prod["attention_device_calls"] == prod["attention_failed_calls"] == 0
+        assert prod["device"] == "metal" and prod["tensors_on_device"] > 0 and prod["tensors_on_cpu"] == 0, prod
+        counts = re.findall(r"device: mm [0-9.]+s/(\d+) \(kernel [0-9.]+\) mvt [0-9.]+s/(\d+)", err)
+        assert len(counts) == 2 and all(int(a) > 0 and int(b) > 0 for a, b in counts), err[-600:]
+        assert gpu_out.read_bytes() == cpu_out.read_bytes(), name
+
+
+@pytest.mark.parametrize("cache", ["q8", "k8v4", "fp4"])
+def test_train_f32_rejects_a_compressed_cache_request(runner_bin, files, tmp_path, cache):
+    """The conflict must survive a head width too narrow for a compressed cache."""
+    device = ["--train-gpu"] if _backend(runner_bin) == "metal" else []
+    for name in ("olmo2", "olmo2-h32-gqa"):
+        for args in (["--train-kv-f32", "--kv", cache], [*device, "--kv", cache, "--train-kv-f32"]):
+            out = tmp_path / "conflict.gguf"
+            rc, err = _train(runner_bin, files[name], out, *args)
+            assert rc != 0 and not out.exists(), (name, args, err[-400:])
+            assert "--train-kv-f32 keeps an f32 KV cache" in err, err[-400:]

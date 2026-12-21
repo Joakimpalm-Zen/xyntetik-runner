@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Memory-bounded CPU float32 reference for the pinned Qwen4 MoE model."""
+"""Stream a CPU float32 reference for Qwen4-35B-A3B and Qwen3.8-Flash-Next.
+
+The checkpoint's model_type selects the pinned Transformers module, qwen4_moe
+for Qwen4-35B-A3B or qwen4_exp for Flash Next. The self-test compares the
+module definitions and checks each streamed forward against its stock model."""
 
 import argparse
 from bisect import bisect_right
@@ -26,12 +30,69 @@ import torch
 from torch import nn
 import transformers
 from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
-from transformers.models.qwen4_moe import modeling_qwen4_moe as qwen
+from transformers.models.qwen4_exp import modeling_qwen4_exp
+from transformers.models.qwen4_moe import modeling_qwen4_moe
 
 
 TRANSFORMERS_VERSION = "5.27.0"
 TRANSFORMERS_COMMIT = "dbe0f7546e32e2dc3fdc19123b303289908d2e90"
 TRANSFORMERS_WHEEL_SHA256 = "ce1887eb0c67d2d2a9fb7638c3f979a4b0619845ac9343a88a0c3bf7068d3b84"
+
+
+class Family:
+    """A publisher model family of the pinned library: its generated module and class-name prefix, so qwen.TextConfig
+    is Qwen4MoeTextConfig or Qwen4ExpTextConfig; module-level names (select_topk_indices) resolve on the module."""
+
+    def __init__(self, model_type, module, prefix):
+        self.model_type = model_type
+        self.module = module
+        self.prefix = prefix
+
+    def __getattr__(self, name):
+        module, prefix = self.__dict__["module"], self.__dict__["prefix"]
+        return getattr(module, prefix + name) if hasattr(module, prefix + name) else getattr(module, name)
+
+
+FAMILIES = {
+    "qwen4_moe": Family("qwen4_moe", modeling_qwen4_moe, "Qwen4Moe"),
+    "qwen4_exp": Family("qwen4_exp", modeling_qwen4_exp, "Qwen4Exp"),
+}
+qwen = FAMILIES["qwen4_moe"]   # the family in use: select_family
+
+
+def select_family(model_type):
+    global qwen
+    if model_type not in FAMILIES:
+        raise ValueError(f"model_type {model_type!r} is none of the pinned Qwen4 families {sorted(FAMILIES)}")
+    qwen = FAMILIES[model_type]
+    return qwen
+
+
+def checked_families():
+    """The two generated modules' top-level definitions, docstrings aside and the class prefix normalised, are the
+    same but for PreTrainedModel (qwen4_moe also ignores the mtp.* keys on load, which this driver never loads): a
+    later pin where they part needs its own review before either family's rows are compared."""
+    import ast
+
+    def definitions(family):
+        source = Path(family.module.__file__).read_text()
+        source = source.replace(family.prefix, "Qwen4X").replace(family.model_type, "qwen4_x")
+        out = {}
+        for node in ast.parse(source).body:
+            if not isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                continue
+            for inner in ast.walk(node):
+                if (isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and inner.body
+                        and isinstance(inner.body[0], ast.Expr) and isinstance(inner.body[0].value, ast.Constant)
+                        and isinstance(inner.body[0].value.value, str)):
+                    inner.body = inner.body[1:] or [ast.Pass()]
+            out[node.name] = ast.dump(node)
+        return out
+    a, b = (definitions(FAMILIES[name]) for name in ("qwen4_exp", "qwen4_moe"))
+    differing = sorted(name for name in a.keys() | b.keys() if a.get(name) != b.get(name))
+    if differing != ["Qwen4XPreTrainedModel"]:
+        raise RuntimeError(f"the pinned Qwen4 family modules part beyond PreTrainedModel: {differing}")
+    print(f"qwen4_exp and qwen4_moe modules: {len(a)} definitions, the same but for PreTrainedModel")
 
 
 class TensorHashes:
@@ -173,11 +234,11 @@ class Checkpoint:
 def build_streamed(config, checkpoint, dtype=torch.float32, audit=None):
     """Attach weight-residency hooks to the publisher's CPU/eager model."""
     with torch.device("meta"):
-        model = qwen.Qwen4MoeForCausalLM(config).eval()
+        model = qwen.ForCausalLM(config).eval()
     # RoPE owns non-persistent, initialized constants, so build it on the CPU.
-    model.model.rotary_emb = qwen.Qwen4MoeTextRotaryEmbedding(config)
+    model.model.rotary_emb = qwen.TextRotaryEmbedding(config)
     for path, module in list(model.named_modules()):
-        if isinstance(module, qwen.Qwen4MoeTextNGramEmbedding):
+        if isinstance(module, qwen.TextNGramEmbedding):
             module.ngram_embedding = checkpoint.embedding(
                 path + ".ngram_embedding", module.ngram_embedding, dtype, audit
             )
@@ -206,7 +267,7 @@ def build_streamed(config, checkpoint, dtype=torch.float32, audit=None):
     direct_readers = {
         module.conv1d: module
         for module in model.modules()
-        if isinstance(module, (qwen.Qwen4MoeTextPLELayer, qwen.Qwen4MoeTextGatedDeltaNet))
+        if isinstance(module, (qwen.TextPLELayer, qwen.TextGatedDeltaNet))
     }
     parameters_by_scope = {}
     for path, module in model.named_modules():
@@ -239,6 +300,63 @@ def build_streamed(config, checkpoint, dtype=torch.float32, audit=None):
     return model
 
 
+def plan(directory):
+    """From config.json and model.safetensors.index.json alone (no weights): every parameter, buffer and Engram table
+    of the family's text forward bound to a stored key, every key it leaves out vision's or the MTP head's, and the
+    files each module streams from -- the active shard set per layer, for a targeted fetch. The index carries no
+    shapes; the run checks those against the shards."""
+    stored = json.loads((directory / "config.json").read_text())
+    select_family(stored.get("model_type"))
+    if stored["text_config"].get("model_type") != qwen.model_type + "_text":
+        raise ValueError(f"text_config is not {qwen.model_type}_text")
+    config = eager_config(qwen.TextConfig.from_dict(stored["text_config"]))
+    checkpoint = Checkpoint(directory)
+    with torch.device("meta"):
+        model = qwen.ForCausalLM(config).eval()
+    model.model.rotary_emb = qwen.TextRotaryEmbedding(config)
+    tables = {}
+    for path, module in model.named_modules():
+        if isinstance(module, qwen.TextNGramEmbedding):
+            stem = checkpoint.stored_name(path + ".ngram_embedding.weight").removesuffix(".weight")
+            shards = sorted((key for key in checkpoint.keys if key.startswith(stem + ".shard_")),
+                            key=lambda key: int(key.removeprefix(stem + ".shard_").removesuffix(".weight")))
+            if not shards or shards != [f"{stem}.shard_{i}.weight" for i in range(len(shards))]:
+                raise ValueError(f"{stem}: missing or non-contiguous Engram shards")
+            tables[path + ".ngram_embedding"] = shards
+
+    def scope(path):
+        parts = path.split(".")
+        return ".".join(parts[:3]) if parts[:2] == ["model", "layers"] else ".".join(parts[:2]) if parts[0] == "model" else parts[0]
+    bound, files = set(), {}
+    for path, module in model.named_modules():
+        if path in tables:
+            bound.update(tables[path])
+            files.setdefault(scope(path) + " (Engram)", set()).update(checkpoint.keys[key] for key in tables[path])
+            continue
+        named = [(name, value) for name, value in module.named_parameters(recurse=False)]
+        named += [(name, value) for name, value in module.named_buffers(recurse=False) if value.is_meta]
+        for name, _ in named:
+            key = checkpoint.stored_name(f"{path}.{name}" if path else name)
+            if key not in checkpoint.keys:
+                raise ValueError(f"{key}: the text forward reads it and the index has no such key")
+            bound.add(key)
+            files.setdefault(scope(path), set()).add(checkpoint.keys[key])
+    outside = {"vision": [], "mtp": [], "other": []}
+    for key in sorted(checkpoint.keys.keys() - bound):
+        outside["vision" if key.startswith("model.visual.") else "mtp" if key.startswith("mtp.") else "other"].append(key)
+    if outside["other"]:
+        raise ValueError(f"index keys outside the text forward, the vision tower and the MTP head: {outside['other']}")
+    return {
+        "family": qwen.model_type,
+        "model_class": type(model).__name__,
+        "text_keys": len(bound),
+        "engram_tables": {path: len(shards) for path, shards in tables.items()},
+        "outside_text_forward": {group: len(keys) for group, keys in outside.items()},
+        "files_per_module": {name: sorted(names) for name, names in files.items()},
+        "text_files": sorted({file for names in files.values() for file in names}),
+    }
+
+
 def eager_config(config):
     config._attn_implementation = "eager"
     config._experts_implementation = "eager"
@@ -246,27 +364,28 @@ def eager_config(config):
 
 
 def checked_dispatch(model):
-    # Transformers v5.27.0, modeling_qwen4_moe.py:1472/1860 and integrations/moe.py:780.
+    # Transformers v5.27.0, modeling_qwen4_moe.py:1472/1860 (modeling_qwen4_exp.py: the same definitions) and
+    # integrations/moe.py:780.
     # Query the same registries with the same per-module settings as the publisher.
     if getattr(model, "_use_kernels", False):
         raise ValueError("the reference uses the publisher's PyTorch fallbacks without Hub kernels")
     attention = set()
     experts = set()
     for module in model.modules():
-        if isinstance(module, (qwen.Qwen4MoeTextAttention, qwen.Qwen4MoeVisionAttention)):
+        if isinstance(module, (qwen.TextAttention, qwen.VisionAttention)):
             name = module.config._attn_implementation
             selected = qwen.ALL_ATTENTION_FUNCTIONS.get_interface(name, qwen.eager_attention_forward)
             if name != "eager" or selected is not qwen.eager_attention_forward:
                 raise ValueError(f"attention dispatcher selected {name!r}, expected eager")
             attention.add(name)
-        if isinstance(module, qwen.Qwen4MoeTextExperts):
+        if isinstance(module, qwen.TextExperts):
             name = module.config._experts_implementation
             original = module.forward.__wrapped__
             if name != "eager" or ALL_EXPERTS_FUNCTIONS.get_interface(name, original) is not original:
                 raise ValueError(f"expert dispatcher selected {name!r}, expected eager")
             experts.add(name)
     if attention != {"eager"} or experts != {"eager"}:
-        raise ValueError("expected both eager attention and eager experts in the Qwen4 model")
+        raise ValueError(f"expected both eager attention and eager experts in the {qwen.model_type} model")
     return {"attention": "eager", "experts": "eager"}
 
 
@@ -302,7 +421,7 @@ def compared_environment(lock):
 
 
 def text_trunk(model):
-    if isinstance(model, qwen.Qwen4MoeForConditionalGeneration):
+    if isinstance(model, qwen.ForConditionalGeneration):
         return model.model.language_model
     return model.model
 
@@ -349,7 +468,7 @@ class Traces:
         def capture_group_gap(forward, gap_handle, kept_handle):
             @wraps(forward)
             def record(*args, **kwargs):
-                select = qwen.select_topk_indices
+                select = qwen.module.select_topk_indices
                 calls = 0
 
                 def capture(scores, budget, *select_args, **select_kwargs):
@@ -362,7 +481,7 @@ class Traces:
                     calls += 1
                     return chosen
 
-                with patch.object(qwen, "select_topk_indices", capture):
+                with patch.object(qwen.module, "select_topk_indices", capture):
                     result = forward(*args, **kwargs)
                 if calls != 1:
                     raise ValueError(f"indexer called the group selector {calls} times")
@@ -472,7 +591,11 @@ def linux_measurements():
 def run_reference(args, fallbacks):
     environment = compared_environment(args.environment_lock)
     config_path = args.checkpoint / "config.json"
-    config = eager_config(qwen.Qwen4MoeTextConfig.from_dict(json.loads(config_path.read_text())["text_config"]))
+    stored = json.loads(config_path.read_text())
+    select_family(stored.get("model_type"))
+    if stored["text_config"].get("model_type") != qwen.model_type + "_text":
+        raise ValueError(f"text_config is not {qwen.model_type}_text")
+    config = eager_config(qwen.TextConfig.from_dict(stored["text_config"]))
     data = json.loads(args.tokens.read_text())
     if not isinstance(data, list) or not data or any(type(i) is not int or not 0 <= i < config.vocab_size for i in data):
         raise ValueError("tokens must be a non-empty JSON list of in-vocabulary token IDs")
@@ -537,6 +660,7 @@ def run_reference(args, fallbacks):
         "dispatch": dispatch,
         "fallbacks": fallbacks,
         "environment": environment,
+        "family": qwen.model_type,
         "model_class": type(model).__name__,
         "rotary_buffer_dtypes": rotary,
         "engram_shards": shard_lists,
@@ -575,7 +699,7 @@ def run_reference(args, fallbacks):
 
 
 def tiny_config():
-    return eager_config(qwen.Qwen4MoeTextConfig(
+    return eager_config(qwen.TextConfig(
         vocab_size=64, hidden_size=32, num_hidden_layers=2,
         layer_types=["linear_attention", "indexed_attention"],
         num_attention_heads=4, num_key_value_heads=2, head_dim=8,
@@ -594,7 +718,7 @@ def tiny_config():
 
 
 def compare_tiny(config, stock_dir, root, checkpoint, dtype):
-    direct, loading = qwen.Qwen4MoeForConditionalGeneration.from_pretrained(
+    direct, loading = qwen.ForConditionalGeneration.from_pretrained(
         stock_dir, dtype=dtype, local_files_only=True, attn_implementation="eager",
         experts_implementation="eager", use_kernels=False, output_loading_info=True,
     )
@@ -669,7 +793,7 @@ def compare_tiny(config, stock_dir, root, checkpoint, dtype):
     text_keys = {key for key in checkpoint.keys if not key.startswith("model.visual.")}
     if audit.records.keys() != text_keys:
         raise RuntimeError("tiny fixture did not hash every index entry")
-    print(f"tiny sharded Qwen4 {dtype}: stock rotary {stock_rotary.inv_freq.dtype}, "
+    print(f"tiny sharded {qwen.model_type} {dtype}: stock rotary {stock_rotary.inv_freq.dtype}, "
           "bit-identical logits and traces past the sparse budget")
 
 
@@ -685,20 +809,29 @@ def self_test():
     torch.testing.assert_close(order, torch.tensor([[0, 1]]))
     torch.testing.assert_close(top.exp(), torch.full((1, 2), 0.25, dtype=torch.float64))
     torch.testing.assert_close(tail.exp(), torch.tensor([0.5], dtype=torch.float64))
+    checked_families()
+    for model_type in FAMILIES:
+        select_family(model_type)
+        tiny_family()
+
+
+@torch.inference_mode()
+def tiny_family():
+    """The tiny sharded control for the family in use: its stock forward of the store against the streamed one."""
     config = tiny_config()
     torch.manual_seed(20261208)
-    vision = qwen.Qwen4MoeVisionConfig(
+    vision = qwen.VisionConfig(
         depth=1, hidden_size=32, intermediate_size=64, num_heads=4,
         out_hidden_size=32, num_position_embeddings=16,
     )
-    stock_config = eager_config(qwen.Qwen4MoeConfig(text_config=deepcopy(config), vision_config=vision))
-    source = qwen.Qwen4MoeForConditionalGeneration(stock_config).eval().to(torch.bfloat16)
+    stock_config = eager_config(qwen.Config(text_config=deepcopy(config), vision_config=vision))
+    source = qwen.ForConditionalGeneration(stock_config).eval().to(torch.bfloat16)
     state = source.state_dict()
     # Exercise numbered, uneven shards in the real publisher's namespace.
     table_key = next(k for k in state if k.endswith("ngram_embedding.weight"))
     table = state.pop(table_key)
     weight_map = {}
-    with tempfile.TemporaryDirectory(prefix="qwen4-reference-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"{qwen.model_type}-reference-") as tmp:
         root = Path(tmp)
         stock_config.save_pretrained(root)
         for shard, rows in enumerate((table[:27], table[27:])):
@@ -713,6 +846,28 @@ def self_test():
             "metadata": {"total_size": total_size}, "weight_map": weight_map,
         }))
         checkpoint = Checkpoint(root)
+        layout = plan(root)
+        if (layout["family"] != qwen.model_type or layout["outside_text_forward"]["vision"] == 0
+                or layout["engram_tables"] != {"model.layers.0.ple.ple_embedding.ngram_embedding": 2}
+                or layout["files_per_module"]["model.layers.0 (Engram)"] != ["engram-0.safetensors", "engram-1.safetensors"]):
+            raise RuntimeError(f"the metadata plan of the tiny store is wrong: {layout}")
+        # a key the text forward reads missing, or a key no part claims, is refused
+        index = json.loads(checkpoint.index.read_text())
+        for change in ("drop", "stray"):
+            altered = root / f"plan-{change}"
+            altered.mkdir()
+            (altered / "config.json").write_text((root / "config.json").read_text())
+            weight_map = dict(index["weight_map"])
+            if change == "drop":
+                del weight_map["lm_head.weight"]
+            else:
+                weight_map["model.language_model.extra.weight"] = "trunk.safetensors"
+            (altered / "model.safetensors.index.json").write_text(json.dumps({**index, "weight_map": weight_map}))
+            try:
+                plan(altered)
+            except ValueError:
+                continue
+            raise RuntimeError(f"the metadata plan accepted an index with a {change}ped key")
         for dtype in (torch.float32, torch.bfloat16):
             output = root / str(dtype).removeprefix("torch.")
             output.mkdir()
@@ -722,6 +877,8 @@ def self_test():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--plan", type=Path, metavar="DIR",
+                        help="bind the text forward to DIR's config.json and model.safetensors.index.json, no weights")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--checkpoint-repo", help="published checkpoint repository")
     parser.add_argument("--revision", help="pinned checkpoint revision")
@@ -748,7 +905,9 @@ def main():
     torch.set_num_interop_threads(1)
     torch.use_deterministic_algorithms(True)
     fallbacks = checked_pytorch_fallbacks()
-    if args.self_test:
+    if args.plan:
+        print(json.dumps(plan(args.plan), indent=2))
+    elif args.self_test:
         compared_environment(args.environment_lock)
         self_test()
     else:

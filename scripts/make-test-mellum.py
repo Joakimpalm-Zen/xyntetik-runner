@@ -2,7 +2,9 @@
 """Small separate-bank Mellum MoE with Q/K norm, wider Q than embedding,
 3:1 sliding/global attention and full-layer YaRN. The mixed sibling uses
 legacy Q5_0 and Q8_0 down banks on alternating layers, as the release file
-does; its other matrices stay F32 for an independent fixture.
+does; its other matrices stay F32 for an independent fixture. The q5_0 sibling
+stores all three expert banks (gate, up, down) as Q5_0, for the fused gate-up
+and the grouped GEMM of that type.
 """
 import random
 import struct
@@ -42,6 +44,7 @@ tensors = [
     ("output.weight", [E, len(V)], pack(weights(E * len(V)))),
 ]
 mixed_down = {}
+q5_0_banks = {}
 for l in range(L):
     pre = f"blk.{l}."
     tensors.extend([
@@ -54,9 +57,12 @@ for l in range(L):
         (pre + "attn_k_norm.weight", [D], ones(D)),
         (pre + "ffn_norm.weight", [E], ones(E)),
         (pre + "ffn_gate_inp.weight", [E, X], pack(weights(E * X, .24))),
-        (pre + "ffn_gate_exps.weight", [E, F, X], pack(weights(E * F * X))),
-        (pre + "ffn_up_exps.weight", [E, F, X], pack(weights(E * F * X))),
     ])
+    for bank in ("gate", "up"):
+        vals = weights(E * F * X)
+        name = pre + f"ffn_{bank}_exps.weight"
+        tensors.append((name, [E, F, X], pack(vals)))
+        q5_0_banks[name] = (name, [E, F, X], b"".join(q5_0_row(vals[i:i+E]) for i in range(0, len(vals), E)), T_Q5_0)
     # Distinct experts, including negative and positive extrema; a real router
     # selects among them on different residuals. Down-bank types alternate.
     down = weights(F * E * X)
@@ -67,6 +73,7 @@ for l in range(L):
     kind = T_Q5_0 if l % 2 else T_Q8_0
     payload = b"".join(quant(down[i:i+F]) for i in range(0, len(down), F))
     mixed_down[name] = (name, [F, E, X], payload, kind)
+    q5_0_banks[name] = (name, [F, E, X], b"".join(q5_0_row(down[i:i+F]) for i in range(0, len(down), F)), T_Q5_0)
 
 kv = [
     ks("general.architecture", "mellum"),
@@ -91,3 +98,4 @@ kv = [
 ]
 write_gguf(prefix + ".gguf", tensors, kv)
 write_gguf(prefix + "-mixed.gguf", [mixed_down.get(t[0], t) for t in tensors], kv)
+write_gguf(prefix + "-q5_0.gguf", [q5_0_banks.get(t[0], t) for t in tensors], kv)

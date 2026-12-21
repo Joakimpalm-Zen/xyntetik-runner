@@ -2,7 +2,8 @@
 """A tiny flint GGUF for the architecture's fixture tests.
 
     scripts/make-test-flint.py OUT.gguf [--rope-mismatch] [--no-rope-pattern]
-                                        [--sinks-off] [--window N]
+                                        [--sinks-off] [--window N] [--wide]
+                                        [--experts N:K] [--sel-bias] [--q4_1]
 
 Four blocks: two leading dense SiLU blocks, then two blocks of four routed
 experts (top 2 by sigmoid score, renormalised) with an always-on shared
@@ -13,7 +14,16 @@ seeded pseudo-random F32. `--rope-mismatch` makes the rope pattern disagree
 with the sliding pattern on one block, `--no-rope-pattern` drops the rope
 array: both are files Runner refuses. `--sinks-off` sets every sink to
 -1e4 (no mass on the sink) and `--window N` changes the window, so a test can
-show each takes part.
+show each takes part. `--wide` widens every row to a multiple of 32 (width
+64, heads of 16, expert FFN 32, shared 64) to fit whole Q4_1 blocks,
+the published file's type; `--experts N:K` routes
+top K of N experts; `--sel-bias` adds each MoE block's selection-only bias
+(exp_probs_b, DeepSeek V3's balancing term, which flint's files may carry):
+it changes which experts win, never the weights the winners carry. The bias
+comes from its own formula, not the seeded stream, so a file with it and one
+without hold the same weights. `--q4_1` (with --wide) stores every matrix but
+the token embedding as Q4_1, the published file's type (the runner's
+--quantize writes no Q4_1).
 
 The arithmetic is checked elsewhere, against transformers' own flint in
 float32 on a converted random model
@@ -21,10 +31,13 @@ float32 on a converted random model
 binding: what loads, what is refused, and that the loaded model is finite
 and deterministic.
 """
+import struct
 import sys
 
 from gguf_fixture import (s, ku, kf, ks, kb, kas, kaf, kai, kab, pack,
-                          write_gguf)
+                          write_gguf, q4_1_row)
+
+T_Q4_1 = 3
 
 argv = sys.argv[1:]
 WINDOW = 4
@@ -33,6 +46,14 @@ if "--window" in argv:
     WINDOW = int(argv[k + 1])
     del argv[k:k + 2]
 SINKS_OFF = "--sinks-off" in argv
+WIDE = "--wide" in argv
+SEL_BIAS = "--sel-bias" in argv
+Q4_1 = "--q4_1" in argv
+EXPERTS = None
+if "--experts" in argv:
+    k = argv.index("--experts")
+    EXPERTS = tuple(int(x) for x in argv[k + 1].split(":"))
+    del argv[k:k + 2]
 args = [a for a in argv if not a.startswith("--")]
 if len(args) != 1:
     sys.exit(f"usage: {sys.argv[0]} OUT.gguf [--rope-mismatch] [--no-rope-pattern]")
@@ -42,6 +63,10 @@ NO_ROPE = "--no-rope-pattern" in sys.argv
 
 E, HEADS, KV, HD, LAYERS = 32, 4, 2, 8, 4
 FF, FF_EXP, N_EXP, USED, FF_SH = 48, 16, 4, 2, 32
+if WIDE:
+    E, HD, FF, FF_EXP, FF_SH = 64, 16, 64, 32, 64
+if EXPERTS:
+    N_EXP, USED = EXPERTS
 DENSE = 2
 SWA = [False, True, True, False]
 ROPE = list(SWA)
@@ -120,4 +145,13 @@ for i in range(LAYERS):
             (f"blk.{i}.ffn_up_shexp.weight", [E, FF_SH], pack(flist(E * FF_SH, 0.5))),
             (f"blk.{i}.ffn_down_shexp.weight", [FF_SH, E], pack(flist(FF_SH * E, 0.5))),
         ]
+        if SEL_BIAS:   # sigmoid scores sit in (0, 1): steps of 0.3 reorder them often
+            t.append((f"blk.{i}.exp_probs_b.bias", [N_EXP],
+                      pack([0.3 * (((e * 37 + i * 11) % 7) - 3) / 3.0 for e in range(N_EXP)])))
+if Q4_1:   # every matrix whose rows are whole Q4_1 blocks, the embedding kept F32
+    for i, (name, dims, payload) in enumerate(t):
+        if len(dims) >= 2 and dims[0] % 32 == 0 and name != "token_embd.weight":
+            vals = struct.unpack(f"<{len(payload) // 4}f", payload)
+            rows = [vals[r:r + dims[0]] for r in range(0, len(vals), dims[0])]
+            t[i] = (name, dims, b"".join(q4_1_row(list(r)) for r in rows), T_Q4_1)
 write_gguf(OUT, t, kvs)

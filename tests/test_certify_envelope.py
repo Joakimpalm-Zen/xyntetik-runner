@@ -381,7 +381,7 @@ class ServingGuidanceTable(unittest.TestCase):
             self.assertEqual(g["differs"], allowed.get(p["name"], []),
                              (p["name"], g))
         for name in ("qwen3", "qwen35", "qwen35-nothink", "nemotron", "apertus",
-                     "gemma4", "granite42"):
+                     "gemma4", "granite42", "muse15"):
             self.assertIn(name, checked)
 
 

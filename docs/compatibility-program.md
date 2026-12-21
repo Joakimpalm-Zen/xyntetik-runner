@@ -73,6 +73,31 @@ against pinned publisher templates/tokenizers. Text-only checks and
 accounted-for deviations do not establish token identity for every family.
 Keep template baselines, allowlists, and coverage declarations deliberate.
 
+Qwen4 tokenizes protocol markers separately from caller text. Checking
+the rendered string alone can hide a change to the tokens the model reads.
+Set `RUNNER_QWEN4_ENCODER` to a Python interpreter with Transformers,
+tiktoken and blobfile. Set `RUNNER_QWEN4_PUBLISHER` to a directory with
+`encoding_qwen4.py`, `tokenization_qwen4.py`, `tokenizer_config.json` and
+`tiktoken.model` from `Qwen/Qwen4-35B-A3B` at
+`e45bb9529f2e6c3f4c2c91984926a3e1619f296d`. The helper checks the four
+file hashes and loads only those copies. The comparison uses the encoder's
+IDs and also tokenizes each segment with the GGUF tokenizer. A missing
+encoder leaves the tokens unchecked and fails `--require-tokens`.
+The compatibility Jinja comes from the same revision's `tokenizer-compat`
+directory. The harness reads its tokenizer settings from that directory.
+
+```sh
+python3 scripts/template-conformance.py --require-tokens \
+  --family qwen4 --family qwen4-unsloth-gguf \
+  --family qwen38-flash-next --family qwen38-flash-next-gguf
+```
+
+Flash Next's publisher template rejects a leading developer turn and
+a tool loop without a user query. Runner supports these inputs as
+extensions. The harness checks that the publisher still rejects them
+and compares Runner's prompt bytes with the pinned four-part file's
+template. It reports these separately from publisher matches.
+
 The tokenizer each family reads, and the template GGUF of a family whose
 oracle is a GGUF's own template, is a small vocab-only file pinned in
 `tests/compatibility/tokenizer-sources.json` (R6.166): the KV metadata of a
