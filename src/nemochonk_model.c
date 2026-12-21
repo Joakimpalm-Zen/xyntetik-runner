@@ -187,8 +187,33 @@ static void nc_mxfp4_matvec_q8_ref(const uint8_t *W, const nc_q8_block *xq,
     }
 }
 
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
-static inline __m128i nc_hsum4x4_epi32(__m512i p16) {
+// Keep the baseline ISA of the distributed binary. Only these two kernels
+// and their reduction helper may use the wider instructions. The compiler's
+// CPU check includes OS support for saving the extended register state.
+#if defined(__x86_64__) && (__GNUC__ >= 9 || (defined(__clang__) && __clang_major__ >= 12))
+#define NC_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
+static bool nc_use_vnni(void) {
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni");
+}
+#elif defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+#define NC_VNNI
+static bool nc_use_vnni(void) { return true; }
+#endif
+
+static const char *nc_host_mx_kernel(void) {
+#ifdef NC_VNNI
+    if (nc_use_vnni()) return "avx512vnni";
+#endif
+#ifdef __AVX2__
+    return "avx2";
+#else
+    return "scalar";
+#endif
+}
+
+#ifdef NC_VNNI
+NC_VNNI static inline __m128i nc_hsum4x4_epi32(__m512i p16) {
     __m128i sa = _mm512_castsi512_si128(p16);
     __m128i sb = _mm512_extracti32x4_epi32(p16, 1);
     __m128i sc = _mm512_extracti32x4_epi32(p16, 2);
@@ -198,7 +223,7 @@ static inline __m128i nc_hsum4x4_epi32(__m512i p16) {
     return _mm_hadd_epi32(ab, cd);
 }
 
-static void nc_mxfp4_matvec_q8_simd(const uint8_t *W, const nc_q8_block *xq,
+NC_VNNI static void nc_mxfp4_matvec_q8_vnni(const uint8_t *W, const nc_q8_block *xq,
                                     float *y, int n_in, int n_out, bool apply_act) {
     unsigned csr = nc_mxcsr_strict_enter();
     const int n_blocks = n_in >> 5;
@@ -326,67 +351,19 @@ static void nc_mxfp4_matvec_q8_simd(const uint8_t *W, const nc_q8_block *xq,
     }
     nc_mxcsr_strict_leave(csr);
 }
-#elif defined(__AVX2__)
-static void nc_mxfp4_matvec_q8_simd(const uint8_t *W, const nc_q8_block *xq,
-                                    float *y, int n_in, int n_out, bool apply_act) {
-    unsigned csr = nc_mxcsr_strict_enter();
-    const int n_blocks = n_in >> 5;
-    const size_t row_bytes = (size_t)n_blocks * 17u;
-    const __m128i tbl = _mm_loadu_si128((const __m128i *)g_nc_e2m1_u8);
-    const __m128i m0f = _mm_set1_epi8(0x0F);
-    const __m128i ones16 = _mm_set1_epi16(1);
-
-    for (int row_i = 0; row_i < n_out; row_i++) {
-        const uint8_t *wrow = W + (size_t)row_i * row_bytes;
-        float lanes[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-        for (int b = 0; b < n_blocks; b++) {
-            const uint8_t *wb = wrow + (size_t)b * 17u;
-            const nc_q8_block *xb = &xq[b];
-            __m128i q    = _mm_loadu_si128((const __m128i *)(wb + 1));
-            __m128i u_lo = _mm_shuffle_epi8(tbl, _mm_and_si128(q, m0f));
-            __m128i u_hi = _mm_shuffle_epi8(tbl, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
-            __m128i x_lo = _mm_loadu_si128((const __m128i *)(xb->qs));
-            __m128i x_hi = _mm_loadu_si128((const __m128i *)(xb->qs + 16));
-            __m128i p16_lo = _mm_maddubs_epi16(u_lo, x_lo);
-            __m128i p16_hi = _mm_maddubs_epi16(u_hi, x_hi);
-            // Max element of p16_lo + p16_hi is 4 * 24 * 127 = 12,192 < 32,767 (exact in int16!)
-            __m128i p32 = _mm_madd_epi16(_mm_add_epi16(p16_lo, p16_hi), ones16);
-            p32 = _mm_hadd_epi32(p32, p32);
-            p32 = _mm_hadd_epi32(p32, p32);
-            int32_t ib = _mm_cvtsi128_si32(p32) - 12 * xb->sum_q;
-            float sc = nc_e8m0_half_f32(wb[0]) * xb->d;
-            int l = b & 7;
-            lanes[l] = lanes[l] + ((float)ib * sc);
-        }
-        float val = nc_reduce8_f32(lanes);
-        y[row_i] = apply_act ? nc_clamped_relu2_scalar(val) : val;
-    }
-    nc_mxcsr_strict_leave(csr);
-}
-#else
-static void nc_mxfp4_matvec_q8_simd(const uint8_t *W, const nc_q8_block *xq,
-                                    float *y, int n_in, int n_out, bool apply_act) {
-    nc_mxfp4_matvec_q8_ref(W, xq, y, n_in, n_out, apply_act);
-}
-#endif
 
 // Multi-token L2-tiled MXFP4 x Canonical-Q8 dispatch for warm experts shared
 // across 2..256 tokens (prefill chunks & W=4 MTP verify): streams each 16-row
 // tile of W (<= 34.8 KiB, 100% resident in private L2 cache) from DDR5 ONCE
 // while reusing unpacked MXFP4 weights in AVX-512 registers across 4 token
 // columns at a time at 0-ULP bit-for-bit identity.
-static void nc_mxfp4_matmm_q8_simd(const uint8_t *W, const nc_q8_block *const *xq_cols,
+NC_VNNI static void nc_mxfp4_matmm_q8_vnni(const uint8_t *W, const nc_q8_block *const *xq_cols,
                                    float *const *y_cols, int n_cols,
                                    int n_in, int n_out, bool apply_act) {
-    if (n_cols <= 1) {
-        if (n_cols == 1) nc_mxfp4_matvec_q8_simd(W, xq_cols[0], y_cols[0], n_in, n_out, apply_act);
-        return;
-    }
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
     const int n_blocks = n_in >> 5;
     if (n_blocks < 8) {
         for (int c = 0; c < n_cols; c++)
-            nc_mxfp4_matvec_q8_simd(W, xq_cols[c], y_cols[c], n_in, n_out, apply_act);
+            nc_mxfp4_matvec_q8_vnni(W, xq_cols[c], y_cols[c], n_in, n_out, apply_act);
         return;
     }
     unsigned csr = nc_mxcsr_strict_enter();
@@ -509,16 +486,85 @@ static void nc_mxfp4_matmm_q8_simd(const uint8_t *W, const nc_q8_block *const *x
         }
     }
     nc_mxcsr_strict_leave(csr);
+}
+#endif
+
+#if defined(__AVX2__)
+static void nc_mxfp4_matvec_q8_base(const uint8_t *W, const nc_q8_block *xq,
+                                    float *y, int n_in, int n_out, bool apply_act) {
+    unsigned csr = nc_mxcsr_strict_enter();
+    const int n_blocks = n_in >> 5;
+    const size_t row_bytes = (size_t)n_blocks * 17u;
+    const __m128i tbl = _mm_loadu_si128((const __m128i *)g_nc_e2m1_u8);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i ones16 = _mm_set1_epi16(1);
+
+    for (int row_i = 0; row_i < n_out; row_i++) {
+        const uint8_t *wrow = W + (size_t)row_i * row_bytes;
+        float lanes[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        for (int b = 0; b < n_blocks; b++) {
+            const uint8_t *wb = wrow + (size_t)b * 17u;
+            const nc_q8_block *xb = &xq[b];
+            __m128i q    = _mm_loadu_si128((const __m128i *)(wb + 1));
+            __m128i u_lo = _mm_shuffle_epi8(tbl, _mm_and_si128(q, m0f));
+            __m128i u_hi = _mm_shuffle_epi8(tbl, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
+            __m128i x_lo = _mm_loadu_si128((const __m128i *)(xb->qs));
+            __m128i x_hi = _mm_loadu_si128((const __m128i *)(xb->qs + 16));
+            __m128i p16_lo = _mm_maddubs_epi16(u_lo, x_lo);
+            __m128i p16_hi = _mm_maddubs_epi16(u_hi, x_hi);
+            // Max element of p16_lo + p16_hi is 4 * 24 * 127 = 12,192 < 32,767 (exact in int16!)
+            __m128i p32 = _mm_madd_epi16(_mm_add_epi16(p16_lo, p16_hi), ones16);
+            p32 = _mm_hadd_epi32(p32, p32);
+            p32 = _mm_hadd_epi32(p32, p32);
+            int32_t ib = _mm_cvtsi128_si32(p32) - 12 * xb->sum_q;
+            float sc = nc_e8m0_half_f32(wb[0]) * xb->d;
+            int l = b & 7;
+            lanes[l] = lanes[l] + ((float)ib * sc);
+        }
+        float val = nc_reduce8_f32(lanes);
+        y[row_i] = apply_act ? nc_clamped_relu2_scalar(val) : val;
+    }
+    nc_mxcsr_strict_leave(csr);
+}
 #else
+static void nc_mxfp4_matvec_q8_base(const uint8_t *W, const nc_q8_block *xq,
+                                    float *y, int n_in, int n_out, bool apply_act) {
+    nc_mxfp4_matvec_q8_ref(W, xq, y, n_in, n_out, apply_act);
+}
+#endif
+
+static void nc_mxfp4_matvec_q8_simd(const uint8_t *W, const nc_q8_block *xq,
+                                    float *y, int n_in, int n_out, bool apply_act) {
+#ifdef NC_VNNI
+    if (nc_use_vnni()) {
+        nc_mxfp4_matvec_q8_vnni(W, xq, y, n_in, n_out, apply_act);
+        return;
+    }
+#endif
+    nc_mxfp4_matvec_q8_base(W, xq, y, n_in, n_out, apply_act);
+}
+
+static void nc_mxfp4_matmm_q8_simd(const uint8_t *W, const nc_q8_block *const *xq_cols,
+                                   float *const *y_cols, int n_cols,
+                                   int n_in, int n_out, bool apply_act) {
+    if (n_cols <= 1) {
+        if (n_cols == 1) nc_mxfp4_matvec_q8_simd(W, xq_cols[0], y_cols[0], n_in, n_out, apply_act);
+        return;
+    }
+#ifdef NC_VNNI
+    if (nc_use_vnni()) {
+        nc_mxfp4_matmm_q8_vnni(W, xq_cols, y_cols, n_cols, n_in, n_out, apply_act);
+        return;
+    }
+#endif
     size_t row_bytes = (size_t)(n_in >> 5) * 17u;
     for (int r0 = 0; r0 < n_out; r0 += 8) {
         int rn = (n_out - r0) < 8 ? (n_out - r0) : 8;
         const uint8_t *wstrip = W + (size_t)r0 * row_bytes;
         for (int c = 0; c < n_cols; c++) {
-            nc_mxfp4_matvec_q8_simd(wstrip, xq_cols[c], y_cols[c] + r0, n_in, rn, apply_act);
+            nc_mxfp4_matvec_q8_base(wstrip, xq_cols[c], y_cols[c] + r0, n_in, rn, apply_act);
         }
     }
-#endif
 }
 
 void nc_mxfp4_expert_ref_cpu(const void *w1_mxfp4, const void *w2_mxfp4,
@@ -2181,8 +2227,8 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     if (rt->mtp_bound)
         snprintf(mtp_place, sizeof mtp_place, "; MTP block: %d on the %s", sh->n_expert, rt->on_cuda ? "device" : "CPU");
     snprintf(rt->route_detail, sizeof rt->route_detail,
-             "%s,mxfp4_q8_canon,fp8_dsa",
-             rt->on_cuda ? NC_DEV_ROUTE : "cpu");
+             "%s,mxfp4_q8_canon,fp8_dsa,host_mx=%s",
+             rt->on_cuda ? NC_DEV_ROUTE : "cpu", exp_cpu ? nc_host_mx_kernel() : "none");
     fprintf(stderr, "nemochonk: %d trunk blocks (%d GDP, %d MQA, %d DenseFFN, %d Shortcut-MoE), "
                     "backend=%s, hot=%d/%d experts, -c %d -b %d -t %d, routed experts: %ld on the device, %ld on "
                     "the CPU (%d MoE layers x %d)%s\n",

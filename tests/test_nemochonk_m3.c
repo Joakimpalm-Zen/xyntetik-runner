@@ -163,6 +163,46 @@ static void sb_free(st_bld *b) {
 // -----------------------------------------------------------------------------
 // 1. Full-dimension (768 -> 4096 -> 768) MXFP4 x Canonical-Q8 0-ULP parity test
 // -----------------------------------------------------------------------------
+// Cross both sides of the eight-block VNNI loop on both expert products.
+// MXFP4 0x7 and 0xf are +6 and -6 at E8M0 127. The zero Q8 vector
+// must give zero even with those extreme weights in every lane.
+static void test_mxfp4_host_tails(void) {
+    enum { max_dim = 9 * 32, max_bytes = max_dim * 9 * 17 };
+    uint8_t *up = malloc(max_bytes), *down = malloc(max_bytes);
+    assert(up && down);
+    float ref[max_dim], simd[max_dim];
+    nc_q8_block z[9] = {0};
+    for (int b = 0; b < max_dim * 9; ++b) {
+        uint8_t *u = up + b * 17, *d = down + b * 17;
+        u[0] = 127;
+        d[0] = b % 3 == 0 ? 127 : (uint8_t)(b % 2);
+        memset(u + 1, b % 2 ? 0x7f : 0xf7, 16);
+        memset(d + 1, b % 2 ? 0xff : 0x77, 16);
+    }
+    for (int nb = 7; nb <= 9; ++nb) {
+        const int in = nb * 32, mid = (16 - nb) * 32;
+        for (int mode = 0; mode < 3; ++mode) {
+            for (int b = 0; b < nb; ++b) {
+                z[b].d = mode ? 1.0f / 127.0f : 0.0f;
+                z[b].sum_q = 0;
+                for (int k = 0; k < 32; ++k) {
+                    int q = ((k < 16) != (b % 2)) ? 127 : -127;
+                    z[b].qs[k] = !mode || (mode == 2 && !k) ? 0 : q;
+                    z[b].sum_q += z[b].qs[k];
+                }
+            }
+            nc_mxfp4_expert_ref_cpu(up, down, z, ref, in, mid);
+            nc_mxfp4_expert_simd_cpu(up, down, z, simd, in, mid);
+            assert(memcmp(ref, simd, (size_t)in * sizeof(float)) == 0);
+            if (!mode) {
+                for (int i = 0; i < in; ++i) assert(simd[i] == 0.0f);
+            } else assert(simd[0] != 0.0f);
+        }
+    }
+    free(up);
+    free(down);
+}
+
 static void test_mxfp4_canonical_zero_ulp(void) {
     const int lat = 768;
     const int n_ff = 4096;
@@ -1223,6 +1263,7 @@ int main(int argc, char **argv) {
     }
 
     if (argc != 1) return 1;
+    test_mxfp4_host_tails();
     test_mxfp4_canonical_zero_ulp();
     test_gdp_recurrence_and_wy();
     test_end_to_end_hot_warm_invariance();
