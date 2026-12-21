@@ -416,7 +416,7 @@ Policy decision 2026-12-21: only selected files from Inkling 2, Qwen4, NemoChonk
 <tbody>
 <tr><td colspan="5"><b>Inkling 2 Mini (Thinking Machines Lab)</b>, text path only</td></tr>
 <tr><td><a href="#inkling-2-mini-selective-q6_k-expiq3_xxs-mix"><code>Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf</code></a></td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.json">Metal + CPU passed</a> 1.26.0<br>2026-12-19</td></tr>
-<tr><td><a href="#inkling-2-mini-selective-q6_k-expnvfp4-mix"><code>Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf</code></a></td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/inkling-2-mini-selective-q6_k-expnvfp4-mix.json">Metal + CPU passed</a> 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#inkling-2-mini-selective-q6_k-expnvfp4-mix"><code>Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf</code></a></td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/inkling-2-mini-selective-q6_k-expnvfp4-mix.json">Metal + CPU passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td><a href="#inkling-2-mini-ud-q4_k_xl"><code>Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/inkling-2-mini-ud-q4_k_xl.json">Metal + CPU passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td><a href="#inkling-2-mini-ud-q8_k_xl"><code>Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/inkling-2-mini-ud-q8_k_xl.json">Metal + CPU passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
@@ -1595,7 +1595,7 @@ Text path only. Selective-precision rewrite of the publisher's Inkling 2 Mini ch
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.27.0 on 2026-12-21.
 - **CPU:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `57801880b605`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.27.0 2026-12-21 on macos-arm64-metal at commit `54ac40c4b9ba`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.27.0, 2026-12-21).
 - **LoRA adapter serving:** supported (runner 1.27.0, 2026-12-21).
 

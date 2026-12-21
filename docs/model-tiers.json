@@ -13751,29 +13751,29 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.26.0",
-          "date": "2026-12-19",
+          "runner_version": "1.27.0",
+          "date": "2026-12-21",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "57801880b605d19ac87331ba168e1216252a5927",
+          "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
           "caps": {
-            "version": "1.26.0",
+            "version": "1.27.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
           },
           "output_sha256": "fe50eaa7d85e32c5d3c1243f0e14e5b1a577f6b55bb246aaade90ac2294b0b26",
-          "ran": "env RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
+          "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "cd34c89d774d81116d0198309683c0c36c41c56a9b0d3c06c354a7d73f2ab872",
+            "binary_sha256": "7d0b2354528cc6c023a92f5728cd99a691cc31badab3727eb8cb89b7e4b90847",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "57801880b605d19ac87331ba168e1216252a5927",
+            "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "flags": "make STRICT=1 runner",
             "release_asset": false,
             "provenance": "local build"
           }
