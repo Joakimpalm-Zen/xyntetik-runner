@@ -31,6 +31,7 @@ last position a rewritten history still replays. A raw completion has no
 message boundary and keeps the mark one token short of its prompt.
 """
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -236,14 +237,34 @@ def test_the_responses_and_messages_surfaces_resume_at_the_message_boundary(orni
 
 
 def test_inkling_turn_mark_survives_only_while_attention_rows_are_live(tmp_path):
-    """Use the ordinary server path, including Metal on a capable Mac."""
+    """Prove the mark and eviction on CPU and on any available device."""
     from inkling2_tiny import _kvs, _tensors, _write
 
     fixture = _write(tmp_path / "ink.gguf", _kvs(), _tensors())
+    exe = find_runner(ROOT)
+    caps = json.loads(subprocess.check_output([exe, "--caps"], timeout=60))
+    device = {"cuda": "CUDA", "metal": "Metal"}.get((caps.get("gpu") or {}).get("backend"))
+    _inkling_turns(exe, fixture, tmp_path / "cpu.log", None)
+    if device:
+        _inkling_turns(exe, fixture, tmp_path / "device.log", device)
+
+
+def _inkling_turns(exe, fixture, log, device):
     prefix = list(b"An earlier prompt.")
     path = "/v1/completions"
-    with RunnerServer(find_runner(ROOT), str(fixture), ctx=96, parallel=1,
-                      extra_args=["-b", "8", "-t", "2"]) as srv:
+    env = os.environ.copy()
+    if device:
+        env["RUNNER_INKLING2_" + device.upper()] = "1"
+        env["RUNNER_GPU_FALLBACK"] = "fail"
+    with RunnerServer(exe, str(fixture), ctx=96, parallel=1, log_path=log, env=env,
+                      extra_args=["-b", "8", "-t", "2", "--gpu", "auto" if device else "off"]) as srv:
+        placement = b"inkling2_loop: the weights on "
+        startup = log.read_bytes()
+        if device:
+            assert placement + device.encode() in startup, startup
+        else:
+            assert placement not in startup, startup
+
         def complete(ids, count, cache=True):
             return _post(srv, {"prompt": ids, "temperature": 0, "max_tokens": count,
                                "cache_prompt": cache, "ignore_eos": True, "logprobs": 8}, path)

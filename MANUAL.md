@@ -2212,6 +2212,13 @@ their outputs in selection order. Other layers keep the individual
 launches. `RUNNER_MOE_EAGER=1` selects individual launches throughout
 for comparison.
 
+On Qwen4, prompt batches can use tensor cores even when the CPU selects
+the experts. Rounding in earlier products can tip a close routing choice
+and change later tokens. To investigate a difference between a batch and
+single steps, compare the same prompt with `RUNNER_CUDA_TC=0` and check
+the route for `tc=off`. This can slow prefill. It does not guarantee
+identical results across devices.
+
 `RUNNER_CUDA_TC=0`, `RUNNER_METAL_MM=0`, `RUNNER_METAL_ATTN_COOP=0`,
 `RUNNER_METAL_MV=0` and `RUNNER_METAL_MOE_MM=0` pin the
 byte-identical scalar paths for identity investigations, and `RUNNER_MOE_EAGER=1`
