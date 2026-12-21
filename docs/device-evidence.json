@@ -75,19 +75,19 @@
         "gpu_backend": "metal"
       },
       "last_verified": {
-        "date": "2026-12-18",
-        "commit": "75764505acfb08584cb588a246733c4cfae06150",
-        "ran": "Engine 75764505 (pin 980dd15e plus the NemoChonk sanitizer-flavor build fix): strict default, T3 and debug builds 0 warnings; full RUNNER_RELEASE_GATE=1 make STRICT=1 test PASS: root 4289 passed plus 44 subtests, 248 listed skips, 0 unlisted; client 56/0; C skips 64/64 listed. Conformance 576/0; Gemma CPU compat complete; release-check stale scan proven (CUDA receipt pending); Metal soak 0 findings; real-file tolerance 5/5, twin refusals 0; gold-logits 25/0; strict T3 test-metal PASS. First head bd83d05a stopped at the strict sanitizer build (sprintf deprecation), fixed in 75764505.",
+        "date": "2026-12-21",
+        "commit": "684915dbf8af341ed932db6b69bca011c67ec367",
+        "ran": "Strict builds at 684915db. Tools f21bcada for steps 1 and 4. Root 5260 passed plus 44 subtests, 248 listed skips. C skips 50/50 listed. Client 56 passed. Conformance 576 passed. Gemma E4B CPU compatibility complete. Release check passed. Metal soak zero findings, tolerance 5/5, gold logits 25/25. Step 8 first failed at the Qwen4 loss comparison. Revised T3 test at 9a32dbb9 passed all three layouts, the default rerun and full T3 Metal suite passed.",
         "result": "pass",
         "caps": {
-          "version": "1.26.0",
+          "version": "1.27.0",
           "os": "macos",
           "arch": "arm64",
-          "cpu_cores": 8,
+          "cpu_cores": null,
           "gpu_backend": "metal",
-          "gpu_name": "Apple M1"
+          "gpu_name": null
         },
-        "evidence": "docs/device-runs-2026-12-18/macos-arm64-metal/macos-gates.md"
+        "evidence": "docs/device-runs-2026-12-21/macos-arm64-metal/macos-gates.md"
       }
     }
   ]

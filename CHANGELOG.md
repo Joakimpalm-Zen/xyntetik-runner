@@ -38,6 +38,7 @@ Runner 1.27.0 brings more inference and LoRA training to Metal on Apple silicon 
 - The Linux CPU gold-logits suite passed all 25 tests. Training replay matched the checksum-verified 1.24.0 release binary.
 - Linux CUDA on the GeForce RTX 5060 Ti passed 37 device checks, 13 smoke checks, the activation probe, both Inkling memory tests and the release suite with zero unlisted skips. All 11 available Linux Tier 1 retests matched. The two-part Qwen3.8 Flash Next base was unavailable for one CPU retest. [Linux results](docs/device-runs-2026-12-21/linux-x86_64-cuda/release-1.27.0.md)
 - Windows CUDA on the GeForce RTX 5070 passed all 37 device checks, the release smoke and activation probe, and the release suite with zero unlisted skips. Spark and dense training passed the f32 gradient checks on both CUDA hosts. [Windows results](docs/device-runs-2026-12-21/windows-x86_64-cuda/release-1.27.0.md)
+- All eight macOS release steps passed on Apple M5. Conformance passed 576 tests with the optional client SDKs installed. The original T3 Metal test stopped at a Qwen4 loss comparison. The revised check requires the same loss at binary32 precision across different summation orders and exact binary64 agreement on the CPU. All three layouts passed the unchanged gradient checks. [macOS results](docs/device-runs-2026-12-21/macos-arm64-metal/macos-gates.md)
 
 ### Known limits
 
