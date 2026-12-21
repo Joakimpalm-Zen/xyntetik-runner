@@ -733,6 +733,11 @@ c | linux:cuda, win32:cuda | test-inkling2-metal | inkling2 metal: SKIP (Metal-o
 c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-mamba2 skipped: macOS-only backend | platform: the Metal suites are macOS's
 c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-lfm2: skipped (not a Metal build) | platform: the Metal suites are macOS's
 c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-olmo2: skipped (not a Metal build) | platform: the Metal suites are macOS's
+c | linux:cuda, win32:cuda | ./test-attn-bw | metal gemma4 identity skipped: macOS-only backend | platform: the Metal suites run on macOS
+c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-mellum: skipped (not a Metal build) | platform: the Metal suites run on macOS
+c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-mm-tol: skipped (not a Metal build) | platform: the Metal suites run on macOS
+c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-muse: skipped (not a Metal build) | platform: the Metal suites run on macOS
+c | linux:cuda, win32:cuda | ./test-attn-bw | test-nemochonk-metal: skipped (not a Metal build) | platform: the Metal suites run on macOS
 c | linux:cuda, win32:cuda | ./test-attn-bw | metal i-quant gate skipped: macOS-only backend | platform: the Metal suites are macOS's
 c | linux:cuda, win32:cuda, darwin:metal | scripts/check-generated.py | skip: src/kernels.ptx is not present; src/kernels_ptx.h target is checked separately | design: raw PTX is regenerated in the pinned toolchain job; test-gates-core runs the embedded PTX roster, ISA and parameter checks
 c | linux:cuda | ./test-populate | populate: cached [[]mglru] (skipped: file not owned or writable; mincore untrusted), * | design: test-populate drives the load through the branch that declines to populate and asserts the decline; the line is the load's own report
