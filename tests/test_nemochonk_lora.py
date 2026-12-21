@@ -15,6 +15,7 @@ Metal load applies the adapter on the device.
 import json
 import os
 import pathlib
+import platform
 import re
 import subprocess
 import sys
@@ -505,11 +506,13 @@ def test_fit_charges_the_live_adapter_buffers(runner_bin, fx, tmp_path):
 
 
 def test_host_experts_report_the_cpu_kernel(runner_bin, fx):
-    """The portable build must still dispatch on a VNNI-capable Linux CPU."""
+    """Host experts report the CPU kernel selected by the portable build."""
     scores, detail = _score_route(runner_bin, fx, "--gpu", "off")
     assert scores
-    kernel = re.search(r"host_mx=(avx512vnni|avx2|scalar)\b", detail)
+    kernel = re.search(r"host_mx=(avx512vnni|avx2|neon|neon_dot|scalar)\b", detail)
     assert kernel, detail
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        assert kernel[1] in ("neon", "neon_dot")
     if sys.platform == "linux" and pathlib.Path("/proc/cpuinfo").is_file():
         flags = [set(line.split()) for line in pathlib.Path("/proc/cpuinfo").read_text().splitlines()
                  if line.startswith("flags")]

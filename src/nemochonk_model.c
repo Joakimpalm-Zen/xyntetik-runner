@@ -23,6 +23,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define NC_NEON 1
+#endif
+
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 static inline unsigned nc_mxcsr_strict_enter(void) {
@@ -153,6 +158,7 @@ static inline float nc_reduce8_f32(const float acc[8]) {
 // Native MXFP4 x Canonical-Q8 Dot-Product Kernels:
 // 1. Portable C reference
 // 2. AVX-512 VNNI (vpshufb + vpdpbusd) and AVX2 (vpshufb + vpmaddubsw)
+// 3. AArch64 NEON with optional dot-product instructions
 // Guaranteed 0-ULP bit-identical to each other and to sm_120 CUDA.
 // -----------------------------------------------------------------------------
 static const uint8_t g_nc_e2m1_u8[16] = {
@@ -207,6 +213,10 @@ static const char *nc_host_mx_kernel(void) {
 #endif
 #ifdef __AVX2__
     return "avx2";
+#elif defined(NC_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    return "neon_dot";
+#elif defined(NC_NEON)
+    return "neon";
 #else
     return "scalar";
 #endif
@@ -525,6 +535,39 @@ static void nc_mxfp4_matvec_q8_base(const uint8_t *W, const nc_q8_block *xq,
         y[row_i] = apply_act ? nc_clamped_relu2_scalar(val) : val;
     }
     nc_mxcsr_strict_leave(csr);
+}
+#elif defined(NC_NEON)
+// Decode each nibble through the same offset table as the scalar kernel.
+// Centering the decoded bytes makes both inputs signed for SDOT. Even
+// with -128 in an activation, four products fit in one signed 16-bit lane.
+static void nc_mxfp4_matvec_q8_base(const uint8_t *W, const nc_q8_block *xq,
+                                    float *y, int n_in, int n_out, bool apply_act) {
+    const int blocks = n_in >> 5;
+    const uint8x16_t table = vsubq_u8(vld1q_u8(g_nc_e2m1_u8), vdupq_n_u8(12));
+    for (int row = 0; row < n_out; row++) {
+        float lanes[8] = {0};
+        for (int b = 0; b < blocks; b++, W += 17) {
+            const uint8x16_t q = vld1q_u8(W + 1);
+            const int8x16_t lo = vreinterpretq_s8_u8(vqtbl1q_u8(table, vandq_u8(q, vdupq_n_u8(15))));
+            const int8x16_t hi = vreinterpretq_s8_u8(vqtbl1q_u8(table, vshrq_n_u8(q, 4)));
+            const int8x16_t x0 = vld1q_s8(xq[b].qs);
+            const int8x16_t x1 = vld1q_s8(xq[b].qs + 16);
+#ifdef __ARM_FEATURE_DOTPROD
+            int32x4_t dot = vdotq_s32(vdupq_n_s32(0), lo, x0);
+            int32_t ib = vaddvq_s32(vdotq_s32(dot, hi, x1));
+#else
+            int16x8_t dot = vmull_s8(vget_low_s8(lo), vget_low_s8(x0));
+            dot = vmlal_high_s8(dot, lo, x0);
+            dot = vmlal_s8(dot, vget_low_s8(hi), vget_low_s8(x1));
+            dot = vmlal_high_s8(dot, hi, x1);
+            int32_t ib = vaddlvq_s16(dot);
+#endif
+            const float sc = nc_e8m0_half_f32(W[0]) * xq[b].d;
+            lanes[b & 7] += (float)ib * sc;
+        }
+        const float val = nc_reduce8_f32(lanes);
+        y[row] = apply_act ? nc_clamped_relu2_scalar(val) : val;
+    }
 }
 #else
 static void nc_mxfp4_matvec_q8_base(const uint8_t *W, const nc_q8_block *xq,
