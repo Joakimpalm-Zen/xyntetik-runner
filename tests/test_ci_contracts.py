@@ -1766,25 +1766,28 @@ class GateShellKeepsGoing(unittest.TestCase):
     target still fails, naming each failed gate; a plain make still stops at the first one."""
 
     RECIPE = (
-        "SHELL := {shell}\n"
-        "export GATE_FAILURES := {failures}\n"
+        "SHELL := ./gate-shell.sh\n"
+        "export GATE_FAILURES := failures\n"
         "gates:\n"
         "\t@: > \"$$GATE_FAILURES\"\n"
-        "\techo first >> {ran}\n"
-        "\techo second >> {ran}; exit 3\n"
-        "\techo third >> {ran}\n"
-        "\t@sh {summary} \"$$GATE_FAILURES\" gates\n"
+        "\techo first >> ran.txt\n"
+        "\techo second >> ran.txt; exit 3\n"
+        "\techo third >> ran.txt\n"
+        "\t@sh ./gate-summary.sh \"$$GATE_FAILURES\" gates\n"
     )
 
     def run_make(self, extra):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix="gate test ") as td:
             td = pathlib.Path(td)
             ran = td / "ran.txt"
             mk = td / "gates.mk"
-            mk.write_text(self.RECIPE.format(shell=ROOT / "scripts/gate-shell.sh", failures=td / "failures",
-                                             ran=ran, summary=ROOT / "scripts/gate-summary.sh"))
+            # GNU make and sh both parse the recipe. Keep native Windows
+            # drive letters, backslashes and spaces out of both parsers.
+            for script in ("gate-shell.sh", "gate-summary.sh"):
+                shutil.copy2(ROOT / "scripts" / script, td / script)
+            mk.write_text(self.RECIPE)
             # a nested make takes only the flags this test gives it, never the calling make's (R6.161.8)
-            p = subprocess.run(["make", "-f", str(mk), *extra, "gates"], cwd=td, env=nested_make_env(),
+            p = subprocess.run(["make", "-f", mk.name, *extra, "gates"], cwd=td, env=nested_make_env(),
                                capture_output=True, text=True)
             return p, (ran.read_text().split() if ran.exists() else [])
 
