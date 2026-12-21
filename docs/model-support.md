@@ -28,10 +28,9 @@ Three rules:
 Every validated file is on one list, by family. Validation is not on a clock:
 a file is validated when the project runs a bigger validation round or has an
 immediate need, not with every release, and a mark says when that last happened.
-The project retired its tiers on 2026-11-07; the [transition log](#transition-log)
-keeps the record from when they applied. Upcoming means planned and not supported
-yet: a file listed there is never counted as validated. Leaving Upcoming is by
-evidence, not by whether the weights fit in memory.
+Tier 1 files receive active validation. Tier 2 files receive fixes on report
+and keep their regression coverage. Earlier decisions remain in the
+[transition log](#transition-log). Upcoming files await validation.
 
 ## What a row claims, and what it does not
 
@@ -233,7 +232,16 @@ instead of carrying a copy, so none can drift and nothing watches them:
 <a id="overview"></a>
 ## Validation runs at a glance
 
-Policy decision 2026-12-08: for the next release the owner names the Tier 1 roster; pull (the 1,000-download bar) decides only the rows he left to it, read at that release.
+Policy decision 2026-12-21: only selected files from Inkling 2, Qwen4, NemoChonk Nano and Muse Glimmer 1.5 qualify for Tier 1.
+
+**Tier 1 files**
+
+- [Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf](#inkling-2-mini-selective-q6_k-expiq3_xxs-mix)
+- [Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf](#inkling-2-mini-selective-q6_k-expnvfp4-mix)
+- [Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf](#muse-glimmer-1.5-30b-ud-q5_k_xl)
+- [NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf](#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4)
+- [Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf](#qwen4-35b-a3b-iq3-640k-recovered)
+- [Qwen4-35B-A3B-Q2_K.gguf](#qwen4-35b-a3b-q2_k-bartowski)
 
 ✅ *version date*: recorded gate · blank: nobody has run it yet · n/a: declared limit, linked to the manual · failed *version date*: recorded failure · Train shows the model's `--info adapter` answer. For companion files the probe runs on the base model alone. Trunk only means the verdict does not cover training the draft head. A ✅ indicates LoRA eligibility. It makes no claim about training quality. Links labelled Metal show separate checks. A pass covers four LoRA updates against CPU and an adapter reload. [Repeat the checks](compat-reports/metal-training/README.md). Metal + CPU means some weight products stayed on CPU. Metal refused means both requests returned the expected error before writing an adapter. A family's line sums up every file of its models, per backend and for Train: ✅ all recorded · 🟨 *k of n*: k of its n files recorded, a declared limit beside them counted as not run · a hyphen: none run · n/a: a declared limit on every file · failed: a recorded failure on any file. For Train, recorded means the LoRA backward admits the file, and a refusal counts as a declared limit. A mark with <sup>b</sup> was recorded on borrowed hardware: dated evidence the project may use and does not depend on. Each file name links to its envelope below.
 
@@ -407,8 +415,8 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Inkling 2 Mini (Thinking Machines Lab)</b>, text path only</td></tr>
-<tr><td><a href="#inkling-2-mini-selective-q6_k-expiq3_xxs-mix"><code>Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.json">Metal + CPU passed</a> 1.26.0<br>2026-12-19</td></tr>
-<tr><td><a href="#inkling-2-mini-selective-q6_k-expnvfp4-mix"><code>Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/inkling-2-mini-selective-q6_k-expnvfp4-mix.json">Metal + CPU passed</a> 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#inkling-2-mini-selective-q6_k-expiq3_xxs-mix"><code>Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf</code></a></td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.json">Metal + CPU passed</a> 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#inkling-2-mini-selective-q6_k-expnvfp4-mix"><code>Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf</code></a></td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/inkling-2-mini-selective-q6_k-expnvfp4-mix.json">Metal + CPU passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td><a href="#inkling-2-mini-ud-q4_k_xl"><code>Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/inkling-2-mini-ud-q4_k_xl.json">Metal + CPU passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td><a href="#inkling-2-mini-ud-q8_k_xl"><code>Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/inkling-2-mini-ud-q8_k_xl.json">Metal + CPU passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
@@ -521,14 +529,14 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Muse-Glimmer-1.5-30B</b>, 1 model: CPU - · CUDA - · Metal ✅ · Train ✅</summary>
+<summary><b>Muse-Glimmer-1.5-30B</b>, 1 model: CPU 🟨 1 of 3 · CUDA 🟨 1 of 3 · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Muse-Glimmer-1.5-30B</b>, text path only</td></tr>
 <tr><td><a href="#muse-glimmer-1.5-30b-int4-q4_k"><code>Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf</code></a></td><td></td><td></td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/muse-glimmer-1.5-30b-int4-q4_k.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#muse-glimmer-1.5-30b-q8_0"><code>Muse-Glimmer-1.5-30B-Q8_0.gguf</code></a></td><td></td><td></td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/muse-glimmer-1.5-30b-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
-<tr><td><a href="#muse-glimmer-1.5-30b-ud-q5_k_xl"><code>Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf</code></a></td><td></td><td></td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/muse-glimmer-1.5-30b-ud-q5_k_xl.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
+<tr><td><a href="#muse-glimmer-1.5-30b-ud-q5_k_xl"><code>Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf</code></a></td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/muse-glimmer-1.5-30b-ud-q5_k_xl.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 </tbody>
 </table>
 </details>
@@ -549,12 +557,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>NemoChonk Nano</b>, 1 model: CPU - · CUDA ✅ · Metal ✅ · Train ✅</summary>
+<summary><b>NemoChonk Nano</b>, 1 model: CPU ✅ · CUDA ✅ · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>NemoChonk Nano 95B A7B Preview (Mistral AI)</b></td></tr>
-<tr><td><a href="#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4"><code>NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf</code></a></td><td></td><td nowrap>✅ 1.26.0<br>2026-12-18</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4"><code>NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf</code></a></td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -732,8 +740,8 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td colspan="5"><b>Qwen4-35B-A3B</b></td></tr>
 <tr><td><a href="#qwen4-35b-a3b-gsq-rco-q2_k_xl"><code>Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-gsq-rco-q2_k_xl.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-iq2_s-iq3-mix-recovered"><code>Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-iq2_s-iq3-mix-recovered.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
-<tr><td><a href="#qwen4-35b-a3b-iq3-640k-recovered"><code>Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-iq3-640k-recovered.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
-<tr><td><a href="#qwen4-35b-a3b-q2_k-bartowski"><code>Qwen4-35B-A3B-Q2_K.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-q2_k-bartowski.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
+<tr><td><a href="#qwen4-35b-a3b-iq3-640k-recovered"><code>Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/qwen4-35b-a3b-iq3-640k-recovered.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
+<tr><td><a href="#qwen4-35b-a3b-q2_k-bartowski"><code>Qwen4-35B-A3B-Q2_K.gguf</code></a></td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/qwen4-35b-a3b-q2_k-bartowski.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-ud-iq2_s"><code>Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-ud-iq2_s.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-ud-q8_k_xl"><code>Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-ud-q8_k_xl.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 </tbody>
@@ -1562,12 +1570,12 @@ Text path only. Selective-precision GGUF of the publisher's Inkling 2 Mini check
 - **Known limitations:** Text only. The fast CUDA route uses RUNNER_INKLING2_CUDA=1. The figures are for Runner 1.24.0's released binary; the released 1.23.0 binary reads the same CPU anchor rows, and its CUDA speed is not part of this record. Raw plain top-1 is 92.92% and the weakest 64-position windows read 0.09902 (raw) and 0.08147 (chat); on chat the CUDA q8-ring row reads 8% more mean KL than the CPU float32-K/V row, 88.5% of it in the user turns. On the sealed gate 7 larger files are closer to the reference in all 8 documents, the 14.30 GB selective file by R = 2.1288. At -c 102400 --kv q8 --kv-ring on -b 256 on a 16 GB Linux card (256 MiB kept free), dev free is 14.83 GiB of 15.48 GiB (after Runner's own context and its 0.20 GiB of buffers); out of that come weights 11.16 GiB, K/V rings and histories 1.79 GiB, prompt program 0.04 GiB and 0.25 GiB kept free, 13.24 GiB in all: about 1.6 GiB to spare idle; placement under VRAM pressure was not measured. Runner is slower than llama.cpp b12921 on this file at -c 102400 with q8 K/V: prompt 0.17x after a 512-token prompt and 0.24x after 98,304 tokens, decode 0.74x and 0.75x. With --kv q8 --kv-ring on, --session-out and --suspend-after are refused: the ring cache's image could not be resumed. The importance matrix (sha256 780f78dd...) is not published and the stage 2-3 code is not public yet, so a reader cannot rebuild the file byte for byte. Not measured on Windows. Speculative decoding and shared prefix cache are unavailable. The vision tower is not loaded. See MANUAL.md#inkling-2-mini and docs/inkling2-cuda.md. The Metal chat smoke used RUNNER_INKLING2_METAL=1 at 1,024 tokens with float32 K/V on macOS ARM64. All 24 layers used Metal for projections. The CPU handled expert routing. With independent expert routing, the mean absolute logit difference was 1.79e-07 of the logit range (limit 1e-5). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 9.99e-13). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) placed 321 dense float32 matrices on Metal and 48 expert stacks on CPU. Metal ran all 38,496 expert products using a cache of decoded weights capped at 4 GiB. The CPU recomputed 0 of 280,063,808 outputs. All four losses matched CPU and the adapters were byte-identical. Both reloaded adapters applied all LoRA updates on Metal.
 - **Still missing:** Downstream task benchmarks; Windows CUDA; quality at depth against the publisher's float32 reference (the card's depth reads are against the parent GGUF).
 - **Evidence:** [docs/compat-reports/inkling2-mini-selective-q6_k-expiq3_xxs-mix-2026-12-08/README.md](compat-reports/inkling2-mini-selective-q6_k-expiq3_xxs-mix-2026-12-08/README.md), [docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expiq3_xxs-mix-cpu.json](cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expiq3_xxs-mix-cpu.json), [docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expiq3_xxs-mix-cuda.json](cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expiq3_xxs-mix-cuda.json), [docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md](compat-reports/inkling2-qwen4-metal-2026-12-12/README.md).
-- **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.25.0 on 2026-12-12.
-- **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cpu.txt)
-- **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `57801880b605`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.macos-arm64-metal.metal.txt)
-- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
-- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
+- **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.27.0 on 2026-12-21.
+- **CPU:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cpu.txt)
+- **CUDA:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cuda.txt)
+- **Metal:** ✅ v1.27.0 2026-12-21 on macos-arm64-metal at commit `54ac40c4b9ba`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.27.0, 2026-12-21).
+- **LoRA adapter serving:** supported (runner 1.27.0, 2026-12-21).
 
 <a id="inkling-2-mini-selective-q6_k-expnvfp4-mix"></a>
 ##### `Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf`
@@ -1584,12 +1592,12 @@ Text path only. Selective-precision rewrite of the publisher's Inkling 2 Mini ch
 - **Known limitations:** Text only. The fast CUDA route uses RUNNER_INKLING2_CUDA=1 and requires Runner 1.23.0 or later for IQ3_XXS/IQ4_NL expert kernels and the 64K residency ladder (the released 1.22.1 Linux binary, sha256 6dd59612..., loads and generates on CPU with --gpu off; on CUDA, 1.22.1 has no IQ3_XXS or IQ4_NL expert kernels and no per-stack ladder; not measured on a released 1.22.1 CUDA binary). The resident CUDA decode step accepts NVFP4 and BF16 expert stacks only, so decode on this file runs on the per-op device route while prompt prefill runs on the resident prompt program. Raw plain top-1 is 94.27% and the weakest 64-position sliding windows read 6.68e-02 (raw) and 4.84e-02 (chat); mean KL is about 2.3 times UD-Q4_K_XL (17.63 GB; on that card it does not fit whole and was placed by the ladder with 4 expert stacks on the host). At -c 65536 --kv q8 --kv-ring on -b 256 on a 16 GB Linux card (256 MiB reserve), dev free is 14.77 GiB of 15.48 GiB (after Runner's own context and its 0.20 GiB of buffers); out of that come weights 13.09 GiB, K/V rings and histories 1.17 GiB, prompt program 0.04 GiB, and 0.25 GiB kept free, 14.55 GiB in all: about 0.2 GiB to spare idle. With 256 MiB held by another process (dev free 14.52 GiB), weights, rings, and the kept 0.25 GiB are 14.51 GiB, so the file is still whole by about 10 MiB and the 0.04 GiB prompt program no longer fits (-37% prompt speed, decode unchanged); a little more pressure than that (including a 512 MiB reserve on non-Linux hosts) moves an expert stack to the host, and that state was not measured. Runner is slower than llama.cpp on this file (prompt about 0.212x vs llama-bench default context; decode 0.570x at 64K like-for-like). With --kv q8 --kv-ring on, --session-out and --suspend-after are refused: the ring cache's image could not be resumed. The importance matrix (sha256 780f78dd...) is not published, so a reader cannot rebuild the file byte for byte. Not measured on Windows; Windows CUDA 12 GB device cannot hold this file. Speculative decoding and the shared prefix cache are unavailable; vision tower is not loaded. See MANUAL.md#inkling-2-mini and docs/inkling2-cuda.md. The Metal chat smoke used RUNNER_INKLING2_METAL=1 at 1,024 tokens with float32 K/V on macOS ARM64. All 24 layers used Metal for projections. The CPU handled expert routing. With independent expert routing, the mean absolute logit difference was 9.53e-08 of the logit range (limit 1e-5). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 1.1e-12). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) placed 321 dense float32 matrices on Metal and 48 expert stacks on CPU. Metal ran all 38,472 expert products using a cache of decoded weights capped at 4 GiB. The CPU recomputed 0 of 280,063,808 outputs. All four losses matched CPU and the adapters were byte-identical. Both reloaded adapters applied all LoRA updates on Metal.
 - **Still missing:** Downstream task benchmarks; Windows CUDA.
 - **Evidence:** [docs/compat-reports/inkling2-mini-selective-q6_k-expnvfp4-mix-2026-12-01/README.md](compat-reports/inkling2-mini-selective-q6_k-expnvfp4-mix-2026-12-01/README.md), [docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cpu.json](cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cpu.json), [docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cuda.json](cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cuda.json), [docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md](compat-reports/inkling2-qwen4-metal-2026-12-12/README.md).
-- **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.25.0 on 2026-12-12.
-- **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt)
-- **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt)
+- **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.27.0 on 2026-12-21.
+- **CPU:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt)
+- **CUDA:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt)
 - **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `57801880b605`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.macos-arm64-metal.metal.txt)
-- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
-- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA training:** supported (runner 1.27.0, 2026-12-21).
+- **LoRA adapter serving:** supported (runner 1.27.0, 2026-12-21).
 
 <a id="inkling-2-mini-ud-q4_k_xl"></a>
 ##### `Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file`
@@ -2202,11 +2210,11 @@ Text path only. Text generation, native atem calls and LoRA on Metal.
 - **Still missing:** CUDA validation, vision, numerical checks at the full declared context and downstream task quality.
 - **Evidence:** [docs/compat-reports/metal-training/muse-glimmer-1.5-30b-ud-q5_k_xl/gold-metal.json](compat-reports/metal-training/muse-glimmer-1.5-30b-ud-q5_k_xl/gold-metal.json), [docs/compat-reports/metal-training/muse-glimmer-1.5-30b/reference.json](compat-reports/metal-training/muse-glimmer-1.5-30b/reference.json), [docs/compat-reports/metal-training/muse-glimmer-1.5-30b-ud-q5_k_xl.json](compat-reports/metal-training/muse-glimmer-1.5-30b-ud-q5_k_xl.json).
 - **Validation run:** on macos-arm64-metal, metal backend; last run 1.26.0 on 2026-12-20.
-- **CPU:** ☐ not run
-- **CUDA:** ☐ not run
+- **CPU:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `da37b52d6e9a9f88`, [pin](../tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-ud-q5_k_xl.linux-x86_64-cuda.cpu.txt)
+- **CUDA:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `da37b52d6e9a9f88`, [pin](../tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-ud-q5_k_xl.linux-x86_64-cuda.cuda.txt)
 - **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `739b527c1333`, output sha256 `da37b52d6e9a9f88`, [pin](../tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-ud-q5_k_xl.macos-arm64-metal.metal.txt)
-- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
-- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA training:** supported (runner 1.27.0, 2026-12-21).
+- **LoRA adapter serving:** supported (runner 1.27.0, 2026-12-21).
 
 ### Muse-Glimmer-30B
 
@@ -2318,19 +2326,18 @@ Single-stream text generation on CPU and supported CUDA GPUs, with the routed ex
 - **Upstream checkpoint:** mistralai/NemoChonk-Nano-95B-A7B-Preview at revision `9cd610c3f4de`.
 - **Quantization:** Q8_0 matrices and MXFP4 routed experts.
 - **Licence:** `mistral-5-ecosystem-open-weight-license`, as the mistralai/NemoChonk-Nano-95B-A7B-Preview model card states it.
-- **Published, with a limit:** The 2026-10-27 download policy applies to this new release. Its card reports agreement with an independent float32 implementation. The publisher's float32 comparison is owed.
 - **Features claimed:** text, reasoning, mtp. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison is feasible and owed):** A development build before the 1.26.0 release against an independent CPU float32 PyTorch implementation that read the publisher's checkpoint shards: 1,976 of 2,047 top predictions agreed on a 2,048-token sample, with mean KLD 0.003425. This is agreement with an independent implementation and not the publisher's code. The publisher's float32 comparison is owed.
 - **Context tested:** 262144.
 - **Known limitations:** Text only. The conversion omits vision. One stream at a time. The tested CUDA placement needs roughly 40 GiB of host memory beside a 16 GB GPU. Drafting was slower on average on the eight prompts measured. On Metal, the default places 60 of 512 routed experts per layer on the device. With `--hot-experts 512`, all 40 blocks and all 14,336 routed experts ran on Metal. All 603,979,776 logits across 2,304 positions matched CPU byte for byte, including 256 positions of sparse attention. With the built-in drafter, CPU and Metal reproduced the 354-token greedy response and accepted 203 of 453 proposed tokens. Four rank-8 LoRA steps used Metal for all 3,087 recorded weights. The losses and adapter bytes matched CPU. Resuming on Metal from the CPU checkpoint at step two reproduced the same adapter. Both adapters changed scores when reloaded on Metal.
 - **Still missing:** The publisher's float32 comparison, a second engine, Windows, and quality across the full context window.
 - **Evidence:** [docs/compat-reports/nemochonk-2026-12-18/README.md](compat-reports/nemochonk-2026-12-18/README.md), [MANUAL.md#support-matrix](../MANUAL.md#support-matrix).
-- **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.26.0 on 2026-12-18.
-- **CPU:** ☐ not run
-- **CUDA:** ✅ v1.26.0 2026-12-18 on linux-x86_64-cuda at commit `fe463dc72196`, output sha256 `731fb5792e53f4f7`, [pin](../tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt)
+- **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.27.0 on 2026-12-21.
+- **CPU:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `731fb5792e53f4f7`, [pin](../tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cpu.txt)
+- **CUDA:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `731fb5792e53f4f7`, [pin](../tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt)
 - **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `0479c3a2de2d`, output sha256 `731fb5792e53f4f7`, [pin](../tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.macos-arm64-metal.metal.txt)
-- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
-- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA training:** supported (runner 1.27.0, 2026-12-21).
+- **LoRA adapter serving:** supported (runner 1.27.0, 2026-12-21).
 
 ### NVIDIA Nemotron 3.5 Bolt
 
@@ -2752,6 +2759,7 @@ The separate Qwen3-4B tool-use adapter on its Q4_K_M base met the mean KLD thres
 - **Quantization:** adapter (F32/F16 LoRA tensors).
 - **Licence:** `apache-2.0`, as the Qwen/Qwen3-4B model card states it.
 - **Runs with:** [Qwen3-4B](#qwen3-4b-q4_k_m-bartowski), loaded beside it with `--lora`; the smoke and its pin are of that composed run.
+- **Published, with a limit:** Outside the four families selected for active validation. Compatibility and prior results are retained.
 - **Features claimed:** adapters. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Metal missed the fidelity bar against the reconstructed adapted parent (mean KLD at most 0.05 and margin-qualified top-1 at least 97%) with single-row and batched scoring. The reference used Qwen/Qwen3-4B at 1cfa9a720891 (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). For this reconstructed reference, the published rank-8 adapter was applied to the unquantized Qwen parent in float32. Each of the 252 attention and MLP projections adds 2 × B(A(x)) before the next operation. Runner reproduced the published Q8_0 merge byte for byte from the Q4_K_M base and this adapter. To isolate the merge step, the Q8_0 file was compared with the same base serving the adapter on Metal. Over 4,095 predictions, single-row and batched scoring matched 4,042 and 4,049 top tokens respectively. All other picks were within 0.5 nats of the live adapter’s best token. Mean top-20 KLD was 0.001094 and 0.001086 respectively (scripts/kld-compare-raw.py). Against the reconstructed parent, single-row scoring gave mean KLD 0.049976, 1,785/2,000 matching top tokens and 1,475/1,522 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.049974, 1,786/2,000 matching top tokens and 1,475/1,522 matches with a reference margin above 0.5 nats. On the 29 held-out prompts from the tool-use training record at 199ae554eef5 (data/eval.jsonl, raw completions at temperature 0, up to 64 tokens, no tools executed), the extracted JSON matched the expected calls for 29/29 Metal and 29/29 CPU replies. Scoring the entire text as JSON gave 0/29 and 0/29 respectively. The two backends returned identical bytes on 29/29. Replies hit the token limit in 29/29 Metal and 29/29 CPU cases. The merged and live-adapter Metal replies matched byte for byte on all 29 prompts. Batched CPU gave mean KLD 0.049973 and 1,475/1,522 high-margin matches. Batched Metal with dense prefill GEMM disabled (`RUNNER_METAL_MM=0`) gave mean KLD 0.049974 and 1,475/1,522 high-margin matches.
 - **Context tested:** 512.
@@ -2925,6 +2933,7 @@ The NextN/MTP predictor head for Qwen3.8-27B, loaded with --draft mtp:FILE besid
 - **Quantization:** Q8_0.
 - **Licence:** `apache-2.0`, as the Qwen/Qwen3.8-27B model card states it.
 - **Runs with:** [Qwen3.8-27B](#qwen3.8-27b-gsq-rco-iq3_s-recovered), loaded beside it with `--draft mtp:FILE`; the smoke and its pin are of that composed run.
+- **Published, with a limit:** Outside the four families selected for active validation. Compatibility and prior results are retained.
 - **Features claimed:** mtp. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** The trunk's greedy output is the reference: the head proposes, the trunk's verify walk decides, so greedy text with and without the head is the same.
 - **Context tested:** not recorded.
@@ -2979,6 +2988,7 @@ Experimental: part 2 of this 4-part set was republished on 2026-12-08 with metad
 - **Upstream checkpoint:** Qwen/Qwen3.8-Flash-Next.
 - **Quantization:** IQ3_S codebook mix with the MTP head (4 parts).
 - **Licence:** `qwen-community-1.0`, as the Qwen/Qwen3.8-Flash-Next model card states it.
+- **Published, with a limit:** Outside the four families selected for active validation. Compatibility and prior results are retained.
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Publisher float32 smoke comparison against `Qwen/Qwen3.8-Flash-Next@de4b8e4d` using `scripts/qwen4-reference.py` on CPU (Transformers 5.27.0, eager, full vocabulary). On the first 1,024 tokens of gold-corpus-2k, CPU and ordered Metal each scored 827/1,023 top tokens correctly against the reference, with mean KLD 0.194235 and 701/792 (88.51%) agreement above a 0.5-nat margin. This missed the joint targets of at most 0.05 mean KLD and at least 97% high-margin agreement.
 - **Context tested:** 2048.
@@ -3002,6 +3012,7 @@ Experimental: the NextN/MTP head for Qwen3.8-Flash-Next as a companion file for 
 - **Quantization:** Q8_0.
 - **Licence:** `qwen-community-1.0`, as the Qwen/Qwen3.8-Flash-Next model card states it.
 - **Runs with:** [Qwen3.8-Flash-Next](#qwen3.8-flash-next-gsq-rco-iq3_s), loaded beside it with `--draft mtp:FILE`; the smoke and its pin are of that composed run.
+- **Published, with a limit:** Outside the four families selected for active validation. Compatibility and prior results are retained.
 - **Features claimed:** mtp. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison is feasible and owed):** The trunk's greedy output is the reference: the head proposes and the trunk decides. The trunk itself is experimental (see the trunk row).
 - **Context tested:** not recorded.
@@ -3073,19 +3084,18 @@ v9A uses recovered scales with IQ3_XXS and IQ3_S routed experts. Runner placed 4
 - **Upstream checkpoint:** Qwen/Qwen4-35B-A3B at revision `e45bb9529f2e`.
 - **Quantization:** v9A IQ3_XXS and IQ3_S (2 parts, Q8_0 host embedding table).
 - **Licence:** `apache-2.0`, as the Qwen/Qwen4-35B-A3B model card states it.
-- **Published, with a limit:** This new research build is outside the release roster selected on 2026-12-08. The card reports the shortfall against the publisher's float32 reference.
 - **Features claimed:** text, reasoning, tools (qwen4). A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Publisher float32 smoke comparison against `Qwen/Qwen4-35B-A3B@e45bb952` using `scripts/qwen4-reference.py` on CPU (Transformers 5.27.0, eager, full vocabulary). On the first 1,024 tokens of gold-corpus-2k, CPU and ordered Metal each scored 869/1,023 top tokens correctly against the reference, with mean KLD 0.117170 and 722/765 (94.38%) agreement above a 0.5-nat margin. This missed the joint targets of at most 0.05 mean KLD and at least 97% high-margin agreement. Runner 1.25.0, CUDA, F16 KV against Qwen's float32 reference. Mean KLD on raw text, chat and 32K code was 0.11874, 0.11582 and 0.04844, respectively. The code comparison uses the reference top 256 plus a tail bucket.
 - **Context tested:** 32774.
 - **Known limitations:** Text only. Keep both parts together. The default cap is 33,215 tokens. The 640,000 setting requires RUNNER_QWEN4_CTX_CAP=1048576. Full-window quality remains untested. With `RUNNER_QWEN4_METAL=1` and `RUNNER_QWEN4_METAL_CPU_ORDER=1` at context 4,096, Metal matched CPU top tokens and reported target log probabilities at all 143 and 1,023 positions, comparing single-row and batched runs separately. Metal ran projections, attention scores and values, and the DeltaNet recurrence. Softmax and DeltaNet gates used the host. Without CPU ordering, single-row Metal agreed with CPU on 143/143 top tokens (maximum target log probability difference 0.00027848 nats) and with llama.cpp `b344b48` on 127/143 (137/143 within 0.5 nats on both sides). Four rank-8 LoRA updates with `--train-gpu` placed all 4,336 tracked weight tensors on Metal. Losses and adapter bytes matched CPU, including a restart on Metal from the second CPU checkpoint step. The reloaded adapter ran on Metal with no host adapter calls.
 - **Still missing:** Only the 32K code window with F16 KV met both fidelity targets.
 - **Evidence:** [docs/compat-reports/qwen4-recovered-2026-12-14/README.md](compat-reports/qwen4-recovered-2026-12-14/README.md), [MANUAL.md#published-artifacts](../MANUAL.md#published-artifacts), [docs/compat-reports/metal-training/qwen4-35b-a3b-iq3-640k-recovered/ordered-short.json](compat-reports/metal-training/qwen4-35b-a3b-iq3-640k-recovered/ordered-short.json), [docs/compat-reports/metal-training/qwen4-35b-a3b-iq3-640k-recovered/ordered-publisher.json](compat-reports/metal-training/qwen4-35b-a3b-iq3-640k-recovered/ordered-publisher.json).
-- **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.1 on 2026-12-14.
-- **CPU:** ✅ v1.25.1 2026-12-14 on linux-x86_64-cuda at commit `8f9a6a248722`, output sha256 `4adabaca0163deaf`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cpu.txt)
-- **CUDA:** ✅ v1.25.1 2026-12-14 on linux-x86_64-cuda at commit `8f9a6a248722`, output sha256 `4adabaca0163deaf`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cuda.txt)
+- **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.27.0 on 2026-12-21.
+- **CPU:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `4adabaca0163deaf`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cpu.txt)
+- **CUDA:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `4adabaca0163deaf`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cuda.txt)
 - **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `d3d23a7a0fa7`, output sha256 `4adabaca0163deaf`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.macos-arm64-metal.metal.txt)
-- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
-- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA training:** supported (runner 1.27.0, 2026-12-21).
+- **LoRA adapter serving:** supported (runner 1.27.0, 2026-12-21).
 
 <a id="qwen4-35b-a3b-q2_k-bartowski"></a>
 ##### `Qwen4-35B-A3B-Q2_K.gguf`
@@ -3102,12 +3112,12 @@ Reads 0.2292 mean KLD on raw text, 0.2330 on chat, and 0.0870 at 32K depth again
 - **Known limitations:** Outside the fidelity bar against Qwen's float32 reference (0.2292 raw / 0.2330 chat / 0.0870 depth against 0.05; margin>=0.5 top-1 89.5-90.2% on gold vs 97%). Text path only; default context cap is 33,215 tokens. The Metal chat smoke used RUNNER_QWEN4_METAL=1 at 512 tokens on macOS ARM64. With `RUNNER_QWEN4_METAL=1` and `RUNNER_QWEN4_METAL_CPU_ORDER=1` at context 4,096, Metal matched CPU top tokens and reported target log probabilities at all 143 and 1,023 positions, comparing single-row and batched runs separately. Metal ran projections, attention scores and values, and the DeltaNet recurrence. Softmax and DeltaNet gates used the host. Without CPU ordering, single-row Metal agreed with CPU on 143/143 top tokens (maximum target log probability difference 0.00027561 nats) and with llama.cpp `b344b48` on 130/143 (139/143 within 0.5 nats on both sides). Four rank-8 LoRA updates with `--train-gpu` placed all 4,390 tracked weight tensors on Metal. Losses and adapter bytes matched CPU, including a restart on Metal from the second CPU checkpoint step. The reloaded adapter ran on Metal with no host adapter calls.
 - **Still missing:** Fidelity within the 0.05 house bar.
 - **Evidence:** [MANUAL.md#support-matrix](../MANUAL.md#support-matrix), [CHANGELOG.md](../CHANGELOG.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json), [docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md](compat-reports/inkling2-qwen4-metal-2026-12-12/README.md), [docs/compat-reports/metal-training/qwen4-35b-a3b-q2_k-bartowski/ordered-short.json](compat-reports/metal-training/qwen4-35b-a3b-q2_k-bartowski/ordered-short.json), [docs/compat-reports/metal-training/qwen4-35b-a3b-q2_k-bartowski/ordered-publisher.json](compat-reports/metal-training/qwen4-35b-a3b-q2_k-bartowski/ordered-publisher.json).
-- **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
-- **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `89e097d2a9cb27e9`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cpu.txt)
-- **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `6e14354eb14ab927`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cuda.txt)
+- **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.27.0 on 2026-12-21.
+- **CPU:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `89e097d2a9cb27e9`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cpu.txt)
+- **CUDA:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `6e14354eb14ab927`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cuda.txt)
 - **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `979bde095035`, output sha256 `89e097d2a9cb27e9`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt)
-- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
-- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA training:** supported (runner 1.27.0, 2026-12-21).
+- **LoRA adapter serving:** supported (runner 1.27.0, 2026-12-21).
 
 <a id="qwen4-35b-a3b-ud-iq2_s"></a>
 ##### `Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf` (2 parts)
@@ -3458,7 +3468,7 @@ Text path only: Accio-Lab's finetune of Qwen3.6-35B-A3B, not a Qwen release. Non
 <a id="transition-log"></a>
 ## Transition log
 
-The record from when tiers applied (retired 2026-11-07), oldest first. Last validated release is the Runner version of the newest passing gate the roster had recorded on the row when it moved; none recorded means the roster held no gate for it then, which is every row at the 2026-10-22 migration.
+Changes in validation scope, oldest first. Last validated release is the Runner version of the newest passing gate the roster had recorded on the row when it moved; none recorded means the roster held no gate for it then, which is every row at the 2026-10-22 migration.
 
 | Effective | Row | Tier | Reason | Last validated release |
 |---|---|---|---|---|
@@ -3641,5 +3651,18 @@ The record from when tiers applied (retired 2026-11-07), oldest first. Last vali
 | 2026-12-20 | [Muse-Glimmer-1.5-30B, `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`](#muse-glimmer-1.5-30b-int4-q4_k) | Tier 2, maintained on report | Requested text checkpoint. Maintained on report. | none recorded |
 | 2026-12-20 | [Muse-Glimmer-1.5-30B, `Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf`](#muse-glimmer-1.5-30b-ud-q5_k_xl) | Tier 2, maintained on report | Requested text checkpoint. Maintained on report. | none recorded |
 | 2026-12-20 | [Muse-Glimmer-1.5-30B, `Muse-Glimmer-1.5-30B-Q8_0.gguf`](#muse-glimmer-1.5-30b-q8_0) | Tier 2, maintained on report | Requested text checkpoint. Maintained on report. | none recorded |
+| 2026-12-21 | [Nemotron 3.5 Bolt E4B, `Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf`](#nemotron-3.5-bolt-e4b-q4_k_m) | Tier 2, maintained on report | Outside the four families selected for active validation. Compatibility and prior results are retained. | 1.26.0 |
+| 2026-12-21 | [Qwen3.8-27B, `Qwen3.8-27B-MTP-Q8_0.gguf`](#qwen3.8-27b-mtp-q8_0) | Tier 2, maintained on report | Outside the four families selected for active validation. Compatibility and prior results are retained. | 1.26.0 |
+| 2026-12-21 | [Qwen3-4B Runner ToolUse, `Qwen3-4B-ToolUse-LoRA.gguf`](#qwen3-4b-runner-tooluse-lora) | Tier 2, maintained on report | Outside the four families selected for active validation. Compatibility and prior results are retained. | 1.26.0 |
+| 2026-12-21 | [Qwen3.8-Flash-Next, `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf`](#qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head) | Tier 2, maintained on report | Outside the four families selected for active validation. Compatibility and prior results are retained. | 1.26.0 |
+| 2026-12-21 | [Qwen3.8-Flash-Next, `Qwen3.8-Flash-Next-MTP-Q8_0.gguf`](#qwen3.8-flash-next-mtp-q8_0) | Tier 2, maintained on report | Outside the four families selected for active validation. Compatibility and prior results are retained. | 1.26.0 |
+| 2026-12-21 | [Qwen3-4B, `Qwen_Qwen3-4B-Q4_K_M.gguf`](#qwen3-4b-q4_k_m-bartowski) | Tier 2, maintained on report | Outside the four families selected for active validation. Compatibility and prior results are retained. | 1.26.0 |
+| 2026-12-21 | [SmolLM2-135M-Instruct (Hugging Face), `SmolLM2-135M-Instruct-Q8_0.gguf`](#smollm2-135m-instruct-q8_0) | Tier 2, maintained on report | Outside the four families selected for active validation. Compatibility and prior results are retained. | 1.26.0 |
+| 2026-12-21 | [Mellum2.1-12B-A2.5B-Thinking (JetBrains), `Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf`](#mellum2.1-12b-a2.5b-thinking-q4_k_m) | Tier 2, maintained on report | Outside the four families selected for active validation. Compatibility and prior results are retained. | 1.26.0 |
+| 2026-12-21 | [NemoChonk Nano 95B A7B Preview (Mistral AI), `NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf`](#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4) | Tier 1, actively validated | Selected for active CPU, CUDA and Metal validation. | 1.26.0 |
+| 2026-12-21 | [OLMo 3 7B Think, `Olmo-3-7B-Think-Q8_0.gguf`](#olmo-3-7b-think-q8_0) | Tier 2, maintained on report | Outside the four families selected for active validation. Compatibility and prior results are retained. | 1.26.0 |
+| 2026-12-21 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf`](#qwen4-35b-a3b-iq3-640k-recovered) | Tier 1, actively validated | Selected for active CPU, CUDA and Metal validation. | 1.26.0 |
+| 2026-12-21 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-Q2_K.gguf`](#qwen4-35b-a3b-q2_k-bartowski) | Tier 1, actively validated | Selected for active CPU, CUDA and Metal validation. | 1.26.0 |
+| 2026-12-21 | [Muse-Glimmer-1.5-30B, `Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf`](#muse-glimmer-1.5-30b-ud-q5_k_xl) | Tier 1, actively validated | Selected for active CPU, CUDA and Metal validation. | 1.26.0 |
 
 <!-- model-tiers:rows:end -->
