@@ -36,6 +36,7 @@ Runner 1.27.0 brings more inference and LoRA training to Metal on Apple silicon 
 ### Gates
 
 - The Linux CPU gold-logits suite passed all 25 tests. Training replay matched the checksum-verified 1.24.0 release binary.
+- Linux CUDA on the GeForce RTX 5060 Ti passed 37 device checks, 13 smoke checks, the activation probe, both Inkling memory tests and the release suite with zero unlisted skips. All 11 available Linux Tier 1 retests matched. The two-part Qwen3.8 Flash Next base was unavailable for one CPU retest. [Linux results](docs/device-runs-2026-12-21/linux-x86_64-cuda/release-1.27.0.md)
 
 ### Known limits
 
