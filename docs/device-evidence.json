@@ -20,19 +20,19 @@
         "gpu_backend": "cuda"
       },
       "last_verified": {
-        "date": "2026-11-26",
-        "commit": "0ea15c6e0050e4e413c50d70a045ea54545213b9",
-        "ran": "scripts/cuda-gate.sh: test-tc-overflow, test-cuda-iquants, test-cuda-gated, test-cuda-kv-fp4, test-cuda-kv-f32, test-cuda-nvfp4, test-cuda-qwen4exp, test-cuda-qwen35moe, test-cuda-q3k, test-cuda-tc-kq, test-cuda-i8, test-cuda-moe-legacy, test-cuda-varff, test-cuda-tc2-bytes, test-cuda-moe-twin, test-cuda-keepn, test-cuda-moe-replay, test-cuda-batch-identity, test-cuda-hybrids, test-cuda-olmo2, test-cuda-attn-wide, test-cuda-spec-identity, test-cuda-longrope, test-cuda-batch-columns, test-cuda-batch-q35, test-cuda-moe-limb-fixture, cpu_cuda_check (Qwen3-0.6B-Q8_0.gguf, 64 tokens)",
+        "date": "2026-12-21",
+        "commit": "f21bcadafdad48d59f3fdb00f2c5048dd888e0c0",
+        "ran": "scripts/cuda-gate.sh: test-tc-overflow, test-cuda-iquants, test-cuda-gated, test-cuda-kv-fp4, test-cuda-kv-f32, test-cuda-nvfp4, test-cuda-qwen4exp, test-cuda-qwen35moe, test-cuda-q3k, test-cuda-tc-kq, test-cuda-i8, test-cuda-moe-legacy, test-cuda-varff, test-cuda-tc2-bytes, test-cuda-moe-twin, test-cuda-keepn, test-cuda-moe-replay, test-cuda-batch-identity, test-cuda-hybrids, test-cuda-olmo2, test-cuda-qknorm-full, test-cuda-qwen4, test-cuda-kv-lazy, test-cuda-kv-lazy-asan, test-cuda-attn-wide, test-cuda-spec-identity, test-cuda-longrope, test-cuda-batch-columns, test-cuda-batch-q35, test-cuda-moe-limb-fixture, test-cuda-ink2-decode-core, test-cuda-ink2-prompt-core, test-cuda-ink2-pytest, test-cuda-ink2-dense-group, cpu_cuda_check (Qwen3-0.6B-Q8_0.gguf, 64 tokens)",
         "result": "pass",
         "caps": {
-          "version": "1.22.0",
+          "version": "1.27.0",
           "os": "windows",
           "arch": "x86_64",
           "cpu_cores": 16,
           "gpu_backend": "cuda",
           "gpu_name": "NVIDIA GeForce RTX 5070"
         },
-        "evidence": "docs/device-runs-2026-11-26/windows-x86_64-cuda/cuda-gate-20261126T063529Z.json"
+        "evidence": "docs/device-runs-2026-12-21/windows-x86_64-cuda/cuda-gate-20261221T120419Z.json"
       }
     },
     {
