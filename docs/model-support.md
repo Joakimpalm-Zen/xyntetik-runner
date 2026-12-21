@@ -562,7 +562,7 @@ Policy decision 2026-12-21: only selected files from Inkling 2, Qwen4, NemoChonk
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>NemoChonk Nano 95B A7B Preview (Mistral AI)</b></td></tr>
-<tr><td><a href="#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4"><code>NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf</code></a></td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4"><code>NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf</code></a></td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -2335,7 +2335,7 @@ Single-stream text generation on CPU and supported CUDA GPUs, with the routed ex
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.27.0 on 2026-12-21.
 - **CPU:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `731fb5792e53f4f7`, [pin](../tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `731fb5792e53f4f7`, [pin](../tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `0479c3a2de2d`, output sha256 `731fb5792e53f4f7`, [pin](../tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.27.0 2026-12-21 on macos-arm64-metal at commit `54ac40c4b9ba`, output sha256 `731fb5792e53f4f7`, [pin](../tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.27.0, 2026-12-21).
 - **LoRA adapter serving:** supported (runner 1.27.0, 2026-12-21).
 
