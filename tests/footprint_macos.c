@@ -1,5 +1,6 @@
 // Independent macOS readings for test_phys_footprint.py. Use SDK types for
 // both calls. Runner itself asks task_info for TASK_VM_INFO.
+#ifdef __APPLE__
 #include <errno.h>
 #include <libproc.h>
 #include <mach/vm_statistics.h>
@@ -37,3 +38,4 @@ int accelerator_dirty(int pid, uint64_t *bytes) {
         if (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start > 1000000000) return ETIMEDOUT;
     }
 }
+#endif
