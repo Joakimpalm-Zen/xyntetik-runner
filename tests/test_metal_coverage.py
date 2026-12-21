@@ -32,6 +32,7 @@ Two more coverage notes, since neither is obvious from the file:
 * the split expert layout and the shared always-on expert are both refused by
   Metal today. Untested, that refusal could silently become a wrong answer.
 """
+import json
 import os
 import pathlib
 import subprocess
@@ -66,7 +67,6 @@ MOE_REFUSED = [
 
 @pytest.fixture(scope="module")
 def has_metal(runner_bin):
-    import json
     caps = json.loads(subprocess.run([runner_bin, "--caps"], cwd=ROOT,
                                      stdout=subprocess.PIPE, check=True).stdout)
     if (caps.get("gpu") or {}).get("backend") != "metal":
@@ -113,6 +113,22 @@ def _both(runner_bin, model):
     assert cpu.returncode == 0, cpu.stderr.decode(errors="replace")
     assert gpu.returncode == 0, gpu.stderr.decode(errors="replace")
     assert cpu.stdout, "CPU produced no output; nothing to compare against"
+    # The dry bind lacks the runtime RoPE tables even for supported
+    # sliding-window models. Compare each prediction to the actual route.
+    fit = json.loads(subprocess.check_output(
+        [runner_bin, "-m", str(model), "--info", "fit", "--format", "json", "--gpu", "auto"],
+        cwd=ROOT, timeout=60))
+    reasons = [n["message"] for n in fit["notes"] if n["code"] == "runs_on_cpu"]
+    if b"Metal backend" in gpu.stderr:
+        assert not reasons, reasons
+        assert fit["verdict"]["plan"] == "device"
+        placement = fit["plans"]["device"]["placement"]
+        assert placement["backend"] == "metal"
+        assert placement["per_kv_format"]["f16"]["gpu_layers"] > 0
+    else:
+        assert fit["verdict"]["plan"] == "host" and reasons
+        if str(model).endswith(".moe3.gguf"):
+            assert "split expert layout" in reasons[0]
     return cpu, gpu
 
 

@@ -1092,7 +1092,14 @@ static bool metal_moe_type_ok(int type) {
 // is quiet when the load asks it ahead, through gpu_takes, to decide the route before the context is fixed: one
 // function decides both, and a reason prints once
 static _Thread_local bool admit_quiet;
-#define ADMIT_SAY(...) do { if (!admit_quiet) fprintf(stderr, __VA_ARGS__); } while (0)
+static _Thread_local model_fit *admit_fit;
+#define ADMIT_SAY(...) do {                                                         \
+    if (admit_fit) {                                                               \
+        char *reason = admit_fit->metal_reason;                                    \
+        snprintf(reason, sizeof admit_fit->metal_reason, __VA_ARGS__);             \
+        reason[strcspn(reason, "\n")] = '\0';                                      \
+    } else if (!admit_quiet) fprintf(stderr, __VA_ARGS__);                         \
+} while (0)
 
 // Only products that always pass through enc_mv_n may carry a scale.
 // Other projections can reach fused kernels that omit the multiplier.
@@ -2675,7 +2682,9 @@ static bool metal_admit(model_t *m) {
                     m->arch);
             return false;
         }
-        if (model_is_swa(m, l) && !m->rope_inv_freq_local) {
+        // rope_setup builds the local table from the window metadata only
+        // for a live instance. A header plan has no runtime tables yet.
+        if (model_is_swa(m, l) && (m->plan_only ? m->swa_window <= 0 : !m->rope_inv_freq_local)) {
             ADMIT_SAY( "gpu: '%s' sliding-window rope table is missing — using CPU\n",
                     m->arch);
             return false;
@@ -3025,8 +3034,10 @@ void gpu_metal_placement(model_t *m, model_fit *f) {
             [dev release];
             return;
         }
-        if (!gpu_takes(m, false)) {
-            snprintf(f->metal_reason, sizeof f->metal_reason, "Metal does not support this model layout or weight type");
+        admit_fit = f;
+        bool admitted = gpu_takes(m, false);
+        admit_fit = NULL;
+        if (!admitted) {
             [dev release];
             return;
         }
