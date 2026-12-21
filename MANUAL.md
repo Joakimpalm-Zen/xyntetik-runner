@@ -3403,7 +3403,10 @@ Types are `keep`, `q8_0`, `q4_0`,
 a rule that would not make the tensor smaller leaves that tensor at its source type and
 is reported the same way, so the built file can differ from the plan as written.
 `scripts/type-plan-size.py` predicts the exact size and per-type histogram, including
-fallbacks and declines, before you build.
+fallbacks and declines, before you build. For example, use
+`{"name":"output.weight","type":"q5_k"}` to select just the output head.
+The estimate includes generated NVFP4 scale tensors and respects the
+precision floor for NemoChonk indexer weights.
 
 <a id="cli-merge-lora"></a>
 #### `--rewrite OUT --merge-lora`
