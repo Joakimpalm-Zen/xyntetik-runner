@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 
 #include "runner.h"
+#include "inkling2.h"
 #include "fpclass.h"
 #include "metal_library.h"
 #include "compat.h"   // plat_ram_available_bytes: the residency guard below
@@ -7251,7 +7252,80 @@ void gpu_ink2_free(gpu_ink2 *h) {
 static _Atomic unsigned long metal_product_dispatches, metal_qwen_attn_dispatches;
 
 unsigned long gpu_metal_product_dispatches(void) { return metal_product_dispatches; }
+static _Atomic unsigned long metal_product_buffers;
+unsigned long gpu_metal_product_buffers(void) { return metal_product_buffers; }
 unsigned long gpu_metal_qwen4_attn_dispatches(void) { return metal_qwen_attn_dispatches; }
+
+static void metal_product_encode(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce, id<MTLBuffer> weights,
+                                 size_t off, int type, int ni, int no, int n, size_t xo, size_t yo) {
+    const int tile = n < 4 ? n : 4;
+    const mv_args args = { ni, no, off, 0, n, ni, no, tile };
+    [ce setComputePipelineState:h->mv[type]];
+    [ce setBuffer:weights offset:0 atIndex:0];
+    [ce setBuffer:h->x offset:xo atIndex:1];
+    [ce setBuffer:h->y offset:yo atIndex:2];
+    [ce setBytes:&args length:sizeof args atIndex:3];
+    [ce setBuffer:h->x offset:xo atIndex:4];
+    [ce dispatchThreadgroups:MTLSizeMake(((size_t)no + 3) / 4, ((size_t)n + tile - 1) / tile, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+// The handle's staging buffers are shared by slots. Check the complete group under the same lock
+// as metal_product, then use disjoint ranges until the outputs have been copied back. Never grow
+// scratch for a group or retry an unsuccessful submission.
+int gpu_ink2_lin_group(gpu_ink2 *h, const ink2_lin_ctx *parts, int n) {
+    @autoreleasepool {
+    if (!h || !parts || n < 1 || n > INK2_LIN_PARTS_MAX) return -1;
+    size_t xo[INK2_LIN_PARTS_MAX], yo[INK2_LIN_PARTS_MAX], nx = 0, ny = 0;
+    int rc = -1;
+    pthread_mutex_lock(&h->lock);
+    for (int i = 0; i < n; i++) {
+        const ink2_lin_ctx *p = &parts[i];
+        const ink2_tensor *w = p->W;
+        if (!w || !p->x || !p->y || p->n_in <= 0 || p->n_out <= 0 || p->row0 < 0 ||
+            !gpu_ink2_runs(h, w->qtype) || h->mv[w->qtype].threadExecutionWidth != 32 ||
+            w->dev_i < 0 || w->dev_i >= h->n || !w->q_row_bytes ||
+            p->n_in % ggml_block_size(w->qtype) || w->q_row_bytes != ggml_row_size(w->qtype, p->n_in))
+            goto done;
+        size_t rows = h->t[w->dev_i].bytes / w->q_row_bytes;
+        if ((uint64_t)p->row0 > rows || (size_t)p->n_out > rows - (size_t)p->row0) goto done;
+        xo[i] = nx;
+        yo[i] = ny;
+        nx += sizeof(float) * (size_t)p->n_in;
+        ny += sizeof(float) * (size_t)p->n_out;
+        if (p->T != 1 || nx > h->x.length || ny > h->y.length) { rc = 1; goto done; }
+        nx = (nx + 15) & ~(size_t)15;
+        ny = (ny + 15) & ~(size_t)15;
+    }
+    id<MTLCommandBuffer> cb = [h->q commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (!ce) goto done;
+    for (int i = 0; i < n; i++) {
+        const ink2_lin_ctx *p = &parts[i];
+        const ink2_tensor *w = p->W;
+        const ink2_mtl_tensor *t = &h->t[w->dev_i];
+        memcpy((char *)h->x.contents + xo[i], p->x, sizeof(float) * (size_t)p->n_in);
+        metal_product_encode(h, ce, t->rows, t->off + (size_t)p->row0 * w->q_row_bytes,
+                             w->qtype, p->n_in, p->n_out, 1, xo[i], yo[i]);
+    }
+    [ce endEncoding];
+    metal_product_buffers++;
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted || metal_command_failed(cb)) goto done;
+    for (int i = 0; i < n; i++) {
+        const ink2_lin_ctx *p = &parts[i];
+        const float *y = (const float *)((const char *)h->y.contents + yo[i]);
+        if (p->scale == 1.0f) memcpy(p->y, y, sizeof(float) * (size_t)p->n_out);
+        else for (int j = 0; j < p->n_out; j++) p->y[j] = y[j] * p->scale;
+    }
+    metal_product_dispatches += n;
+    rc = 0;
+done:
+    pthread_mutex_unlock(&h->lock);
+    return rc;
+    }
+}
 
 static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int type,
                           const float *x, int xs, float *y, int ys,
@@ -7273,17 +7347,9 @@ static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int ty
         id<MTLCommandBuffer> cb = [h->q commandBuffer];
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
         if (!ce) { ok = false; break; }
-        const int tile = n < 4 ? n : 4;
-        const mv_args args = { ni, no, off, 0, n, ni, no, tile };
-        [ce setComputePipelineState:h->mv[type]];
-        [ce setBuffer:weights offset:0 atIndex:0];
-        [ce setBuffer:h->x offset:0 atIndex:1];
-        [ce setBuffer:h->y offset:0 atIndex:2];
-        [ce setBytes:&args length:sizeof args atIndex:3];
-        [ce setBuffer:h->x offset:0 atIndex:4];
-        [ce dispatchThreadgroups:MTLSizeMake(((size_t)no + 3) / 4, ((size_t)n + tile - 1) / tile, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        metal_product_encode(h, ce, weights, off, type, ni, no, n, 0, 0);
         [ce endEncoding];
+        metal_product_buffers++;
         [cb commit];
         [cb waitUntilCompleted];
         ok = cb.status == MTLCommandBufferStatusCompleted;

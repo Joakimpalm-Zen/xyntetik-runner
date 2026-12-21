@@ -476,6 +476,21 @@ static int dev_lin_scaled(const ink2_tensor *W, int64_t row0, int n_out, int n_i
     }
     return 0;
 }
+#ifdef RUNNER_GPU_METAL
+static int dev_lin_group(const ink2_lin_ctx *parts, int n) {
+    ink2_rt *r = parts[0].W->dev;
+    if (r->gpu_err || !r->gpu) return -1;
+    if (r->no_factor || r->lin_fail_at >= 0) return 1;   // keep the per-product test controls
+    int rc = gpu_ink2_lin_group(r->gpu, parts, n);
+    if (rc <= 0) r->n_lin += n;
+    if (rc < 0) {
+        fprintf(stderr, "error: inkling2_loop: grouped products of %s failed on the device\n", parts[0].W->name);
+        r->gpu_err = true;
+    }
+    return rc;
+}
+#endif
+
 // G2b step 1: one application's expert body on the device (gpu_ink2_experts), the host router's choice handed over
 static int dev_experts(const ink2_shape *s, const ink2_tensor *t13, const ink2_tensor *t2, int T, const float *x,
                        const unsigned char *chosen, const float *wt, float *out) {
@@ -1443,7 +1458,11 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     // the instance's own device functions, read-only, in place before any of its views is marked: a forward reads
     // them through its own views and cache only, so no other instance's bind writes what it reads
     static const ink2_dev_ops ops = { dev_lin_scaled, dev_experts, dev_attn, dev_block, dev_msg, dev_moe, dev_step,
-                                      dev_prompt, dev_lora };
+                                      dev_prompt, .lora = dev_lora,
+#ifdef RUNNER_GPU_METAL
+                                      .lin_group = dev_lin_group,
+#endif
+                                    };
     r->hdr.ops = &ops;
     const char *hd = getenv("RUNNER_TEST_INK2_HOST_DELTA");
     r->lora_on = gpu_ink2_lora_ok(r->gpu) && !(hd && !strcmp(hd, "1"));

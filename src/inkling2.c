@@ -574,17 +574,6 @@ static void ink2_matvec(const float *W, int n_out, int n_in, const float *x, flo
 // x_stride and y_stride floats apart. On a tensor without a view (the reference route) it is ink2_matvec position by
 // position, the serial order of step 1; scale must be 1 there (the reference provider folds an expert's factor into
 // its decode). On a view (the fast route) see ink2_lin_range.
-enum { INK2_LIN_PARTS_MAX = 32 };
-typedef struct {
-    const ink2_tensor *W;
-    int64_t row0;
-    int n_out, n_in, T;
-    const float *x;
-    size_t xs;
-    float *y;
-    size_t ys;
-    float scale;
-} ink2_lin_ctx;
 static void ink2_lin(const ink2_tensor *W, int64_t row0, int n_out, int n_in, int T, const float *x, size_t x_stride,
                      float *y, size_t y_stride, float scale);
 static void ink2_lin_parts(const ink2_lin_ctx *parts, int np, int64_t work);
@@ -1081,6 +1070,22 @@ static void ink2_lin_parts_range(void *c, int64_t i0, int64_t i1) {
 static void ink2_lin_parts(const ink2_lin_ctx *parts, int np, int64_t work) {
     if (np <= 0) return;
     int can_fuse = (np > 1) && (np <= INK2_LIN_PARTS_MAX) && ink2_decode_fuse_enabled();
+    // The chosen experts share a stack. Keep one product per expert, but submit the independent
+    // products of a decode stage together. A decline leaves every product on its original path.
+    if (can_fuse && parts[0].T == 1) {
+        const ink2_dev_ops *dev = ink2_ops_of(parts[0].W->dev);
+        if (dev && dev->lin_group) {
+            int k = 1;
+            while (k < np && parts[k].W == parts[0].W) k++;
+            if (k == np) {
+                int rc = dev->lin_group(parts, np);
+                if (rc < 0)
+                    for (int i = 0; i < np; i++)
+                        for (int j = 0; j < parts[i].n_out; j++) parts[i].y[j] = NAN;
+                if (rc <= 0) return;
+            }
+        }
+    }
     for (int s = 0; s < np && can_fuse; s++) {
         const ink2_dev_ops *lo = ink2_ops_of(parts[s].W->dev);
         if (!parts[s].W->q || parts[s].W->q_act8 || (lo && lo->lin)) can_fuse = 0;

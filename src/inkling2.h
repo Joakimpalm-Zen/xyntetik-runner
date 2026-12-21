@@ -222,9 +222,22 @@ typedef int (*ink2_dev_prompt_fn)(void *dev, int p0, int T, const float *emb_row
 // (the host adds it); below 0: a device failure (the output is then NaN, as a failed product's).
 typedef int (*ink2_dev_lora_fn)(void *dev, const ink2_tensor *W, const float *a, const float *b, int r, float scale,
                                 int n_out, int n_in, int T, const float *x, float *y);
+enum { INK2_LIN_PARTS_MAX = 32 };
+typedef struct ink2_lin_ctx {
+    const ink2_tensor *W;
+    int64_t row0;
+    int n_out, n_in, T;
+    const float *x;
+    size_t xs;
+    float *y;
+    size_t ys;
+    float scale;
+} ink2_lin_ctx;
+// A group of independent single-row products. 0 done, 1 declined before submission, negative on failure.
 typedef struct ink2_dev_ops { ink2_dev_lin_fn lin; ink2_dev_experts_fn experts; ink2_dev_attn_fn attn;
                               ink2_dev_block_fn block; ink2_dev_msg_fn msg; ink2_dev_moe_fn moe;
-                              ink2_dev_step_fn step; ink2_dev_prompt_fn prompt; ink2_dev_lora_fn lora; } ink2_dev_ops;
+                              ink2_dev_step_fn step; ink2_dev_prompt_fn prompt; ink2_dev_lora_fn lora;
+                              int (*lin_group)(const ink2_lin_ctx *, int); } ink2_dev_ops;
 typedef struct { const ink2_dev_ops *ops; } ink2_dev_hdr;   // the first member of every binder's instance
 // TEST-ONLY: how many times the host attention core ran in this process (G2b step 2a's check that it did not)
 long ink2_attn_host_core_calls(void);

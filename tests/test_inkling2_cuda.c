@@ -1335,6 +1335,59 @@ static void test_handle_api(void) {
 }
 
 #ifdef RUNNER_GPU_METAL
+// The tiny Q8 fixture has 4 blocks, the 2 middle ones visited 3 times (8 applications),
+// and 2 active experts. At each application 2 gate_up + 2 down products need only 2 submissions.
+static void test_metal_groups(const char *file) {
+    model_t *m = load_route(file, true, false, 8, "fast");
+    CHECK(m && !strcmp(model_backend_name(m), "metal"), "group test is on Metal");
+    if (!m) return;
+    ink2_set_decode_fuse(0);
+    unsigned long p = gpu_metal_product_dispatches(), b = gpu_metal_product_buffers();
+    float *single = rows_steps(m);
+    unsigned long logical = gpu_metal_product_dispatches() - p;
+    CHECK(single && logical && gpu_metal_product_buffers() - b == logical,
+          "ungrouped: %lu logical products, one buffer each", logical);
+    ink2_set_decode_fuse(1);
+    p = gpu_metal_product_dispatches(); b = gpu_metal_product_buffers();
+    float *group = rows_steps(m);
+    unsigned long buffers = gpu_metal_product_buffers() - b;
+    CHECK(group && single && !memcmp(group, single, sizeof(float) * (size_t)N_TOK * m->n_vocab) &&
+          logical == gpu_metal_product_dispatches() - p && buffers + N_TOK * 8 * 2 == logical,
+          "grouped: %lu products, %lu buffers, 16 waits saved per token with identical logits", logical, buffers);
+    free(single); free(group);
+    plat_setenv("RUNNER_METAL_INJECT_FAILURE", "always");
+    float *row = model_inkling2_forward(m, PROMPT, 1, 0, true, true);
+    plat_setenv("RUNNER_METAL_INJECT_FAILURE", "");
+    CHECK(!row && !model_inkling2_last_ok(m) && !strcmp(model_backend_name(m), "metal") &&
+          !model_inkling2_forward(m, PROMPT, 1, 0, true, true), "failed submission poisons the device forward");
+    drop(m);
+}
+
+// A single matrix on the two basis vectors. Exactly one input and output row fit at first.
+static void test_metal_group_scratch(gpu_ink2 *h, int i, const float x[6], const float want[4]) {
+    ink2_tensor w = { .dev = h, .dev_i = i, .qtype = T_F32, .q_row_bytes = 3 * sizeof(float) };
+    float y[4] = { 7, 7, 7, 7 };
+    ink2_lin_ctx parts[] = { { &w, 0, 2, 3, 1, x, 3, y, 2, 1 },
+                             { &w, 0, 2, 3, 1, x + 3, 3, y + 2, 2, 1 } };
+    unsigned long b = gpu_metal_product_buffers(), p = gpu_metal_product_dispatches();
+    CHECK(gpu_ink2_lin_group(h, parts, 2) == 1 && gpu_metal_product_buffers() == b &&
+          gpu_metal_product_dispatches() == p && y[0] == 7 && y[1] == 7 && y[2] == 7 && y[3] == 7,
+          "undersized staging refuses the whole group before submission");
+    CHECK(gpu_ink2_lin(h, i, T_F32, w.q_row_bytes, 0, 2, 3, 2, x, y, 1) &&
+          gpu_metal_product_buffers() == b + 2 && !memcmp(want, y, sizeof y),
+          "two single products still give the hand-calculated columns");
+    CHECK(gpu_ink2_reserve(h, 32, 32), "two aligned vector slots");
+    memset(y, 0, sizeof y);
+    plat_setenv("RUNNER_METAL_INJECT_FAILURE", "always");
+    int rc = gpu_ink2_lin_group(h, parts, 2);
+    plat_setenv("RUNNER_METAL_INJECT_FAILURE", "");
+    CHECK(rc < 0 && gpu_metal_product_buffers() == b + 3 && gpu_metal_product_dispatches() == p + 2 &&
+          !y[0] && !y[1] && !y[2] && !y[3], "submission failure publishes neither result");
+    CHECK(gpu_ink2_lin_group(h, parts, 2) == 0 && gpu_metal_product_buffers() == b + 4 &&
+          gpu_metal_product_dispatches() == p + 4 && !memcmp(want, y, sizeof y),
+          "one buffer holds both hand-calculated columns");
+}
+
 static void test_metal_extended_quants(gpu_ink2 *h) {
     unsigned char q2[18] = { 0x00, 0x3c, 0xe4 };  // fp16 1 and codes -1, 0, +1, +2
     float x[64] = { 1, 2, 4, 8 }, out = 0;
@@ -1434,11 +1487,13 @@ int main(int argc, char **argv) {
               gpu_ink2_lin(h, i, T_F32, 3 * sizeof(float), 0, 2, 3, 2, x, got, 1) &&
               !memcmp(want, got, sizeof got),
               "Metal maps each basis vector to the corresponding matrix column, even when scratch holds one column");
+        test_metal_group_scratch(h, i, x, want);
         test_metal_extended_quants(h);
         test_metal_attention(h);
         gpu_ink2_free(h);
         unsetenv("RUNNER_INKLING2_METAL");  // portability: ok (Metal builds are macOS-only)
         unsetenv("RUNNER_INKLING2_CUDA");   // portability: ok (Metal builds are macOS-only)
+        if (argc > 3) test_metal_groups(argv[3]);
         for (int f = 1; f < argc; f++) {
             if (f == 5 || f == 6) continue;  // adapter-only and duplicate context fixture
             model_t *g = load_route(argv[f], true, false, 8, "fast");
