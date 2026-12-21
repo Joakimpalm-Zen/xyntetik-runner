@@ -356,6 +356,7 @@ static bool gguf_open_one_x(gguf_file *g, const char *path, bool header_only) {
                 goto fail;
             }
             if (end > g->data_bytes) g->data_bytes = end;
+            t->header_offset = data_start + off;
             t->data = NULL;
             continue;
         }

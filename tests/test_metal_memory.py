@@ -96,7 +96,7 @@ SEAM = "RUNNER_TEST_METAL_HELD_AFTER_FREE"
 
 # Every exported function of src/metal.m that sends a message, directly or through
 # a helper. Exported functions that send none need no pool.
-ENTRY_POINTS = ["gpu_available", "gpu_max_working_set", "gpu_init", "gpu_lora_bind", "gpu_lora_unbind",
+ENTRY_POINTS = ["gpu_available", "gpu_max_working_set", "gpu_metal_placement", "gpu_init", "gpu_lora_bind", "gpu_lora_unbind",
                 "gpu_free", "gpu_forward_batch", "gpu_mtp_run", "gpu_batch_create", "gpu_batch_free", "gpu_batch_decode",
                 "gpu_rope_changed", "gpu_kv_reserve", "gpu_kv_rows", "gpu_rope_table_in_use",
                 "gpu_ink2_bind", "gpu_ink2_put", "gpu_ink2_test_contract", "gpu_ink2_reserve",
@@ -211,6 +211,9 @@ def test_inkling2_metal_fit_reports_cpu_when_device_budget_is_too_small(runner_b
     args = [runner_bin, "-m", model, "--gpu", "auto", "-c", "128", "-b", "8", "-t", "2", "--kv", "f32"]
     fit = subprocess.run([*args, "--info", "fit", "--format", "json"], capture_output=True, timeout=60)
     data = json.loads(fit.stdout)
+    placement = data["plans"]["device"]["placement"]
+    assert placement["mode"] == "cpu" and placement["memory"] == "unified"
+    assert placement["device"] and placement["device"] == data["machine"]["gpu"]
     assert data["detail"]["inkling2_loop"]["device"]["placed"] == "cpu"
     assert data["plans"]["host"]["code"] == "fits"
     assert data["plans"]["device"]["code"] == "does_not_fit"

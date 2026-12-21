@@ -78,3 +78,27 @@ def test_a_seam_says_so_and_never_raises_a_limit(runner_bin, model):
     assert "test seam: RUNNER_TEST_RAM_AVAILABLE_MB=1048576 is above the measured" in err, err[-800:]
     _, err = _load(runner_bin, model, 400, ws_mb=1048576)
     assert "test seam: RUNNER_TEST_METAL_WORKING_SET_MB=1048576 is above the measured" in err, err[-800:]
+
+
+@pytest.mark.parametrize("ram_mb,ws_mb", [(40, 560), (400, 560), (400, 1024)])
+def test_fit_uses_the_same_unified_placement_as_load(runner_bin, model, ram_mb, ws_mb):
+    _metal_or_skip(runner_bin)
+    layers, _ = _load(runner_bin, model, ram_mb, ws_mb)
+    env = dict(os.environ, RUNNER_TEST_METAL_WORKING_SET_MB=str(ws_mb), RUNNER_TEST_RAM_AVAILABLE_MB=str(ram_mb))
+    args = [str(runner_bin), "-m", str(model), "--info", "fit", "-c", "32768"]
+    fit = json.loads(subprocess.check_output([*args, "--format", "json"], env=env, timeout=60))
+    if ram_mb == 40:
+        assert layers == 0 and fit["verdict"]["plan"] == "host"
+        assert any(n["code"] == "runs_on_cpu" for n in fit["notes"])
+        return
+    assert fit["verdict"]["plan"] == "device"
+    plan = fit["plans"]["device"]
+    place = plan["placement"]
+    assert place["backend"] == "metal" and place["memory"] == "unified"
+    assert place["mode"] == ("partial" if ws_mb == 560 else "full")
+    assert place["budget_bytes"] == ws_mb << 20
+    assert place["per_kv_format"]["f16"]["gpu_layers"] == layers > 0
+    assert plan["required_host_bytes"] == fit["plans"]["host"]["required_host_bytes"]
+    assert "Metal" in subprocess.check_output(args, env=env, timeout=60, text=True)
+    off = json.loads(subprocess.check_output([*args, "--gpu", "off", "--format", "json"], env=env, timeout=60))
+    assert off["verdict"]["plan"] == "host" and off["plans"]["device"] is None

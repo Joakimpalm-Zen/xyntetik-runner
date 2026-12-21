@@ -371,6 +371,9 @@ void   gpu_moe_eager_force(int on);
 // the context, so a route decided for a device is one the backend will take, and aloud before it opens a device,
 // so a declined model prints its one reason and loads no driver (R22.11 PR 3a).
 bool   gpu_takes(const model_t *m, bool say);
+#ifdef RUNNER_GPU_METAL
+void gpu_metal_placement(model_t *plan, model_fit *fit);
+#endif
 bool   gpu_init(model_t *m);                     // false = unsupported, use CPU
 // process n tokens starting at pos (prompt batches); on success returns true
 // and sets *logits to the last token's logits when want_logits (else NULL).

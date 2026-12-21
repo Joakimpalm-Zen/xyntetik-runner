@@ -4011,8 +4011,10 @@ scratch; the token embedding stays in RAM (the forward reads each token's row
 there) and so does a per-layer embedding table. Measured against the loader's
 own split on an RTX 3070 (2026-10-21, six models from 4B to 14B, contexts 4k
 and 16k, all four KV formats): the same layer count in 48 of 48 cases. On
-Apple silicon and integrated CUDA devices the GPU shares RAM, and the RAM
-answer above is the whole answer.
+Apple silicon and integrated CUDA devices the GPU shares RAM. Count the
+RAM estimate once. On Apple silicon the Metal line also reports how the
+model is expected to run. The GPU working set limits the initial mapping.
+Later cache growth or allocation failures can still change the outcome.
 
 ```console
 $ runner -m granite-4.2-8b-Q4_K_M.gguf --info fit -c 16384
@@ -4130,17 +4132,26 @@ at the requested precision. It is absent when plain inference already
 uses expanded MLA. For f32 KV, double the f16 cache figure before adding
 the workspace. The ordinary fit verdict does not model f32 KV.
 
-**Plans.** `plans.host` is the plan with every layer on the host, and `plans.device` the plan a discrete GPU load
+**Plans.** `plans.host` gives the RAM estimate and `plans.device` the plan a GPU load
 would make (null when there is none: no GPU, `--gpu off`, or a file the load runs on the CPU, which a
 `runs_on_cpu` note then says). Each plan has `code`, `kv_format`, `required_host_bytes`, `available_host_bytes` and
 `spare_host_bytes`: both plans are judged by the RAM the host must hold, since the device's own budget decides the
-split itself. `plans.device.placement` holds the split: `backend` (`cuda`), `device` (its name), `budget_bytes`
+split itself. `plans.device.placement` holds the split: `backend` (`cuda` or `metal`), `device` (its name), `budget_bytes`
 (the offload budget), `scratch_and_headroom_bytes` (the planner's one figure for both) and `headroom_bytes` (the
 loader's headroom within it), `per_kv_format` (for each format the file can use: `gpu_layers` of `layers`,
 `kv_ring` when that split is charged the ring, `host_bytes`, `device_bytes`, `device_weight_bytes`; null for a
 format it cannot use), `full_offload_kv_format` (the first smaller cache that puts every layer on the GPU when the
 default does not, as the `full offload` line), and `experts_on_host` (`default` for a router the load keeps on the
 host, `cpu_moe` under `--cpu-moe`, else null).
+
+For a generic Metal plan, `placement.memory` is `unified` and `budget_bytes`
+is the recommended GPU working set. The host and device plans share the same
+RAM estimate, including any Metal workspace. Do not add them. The per-format
+`host_bytes` includes the shared weights and cache. Separate device byte
+counts are null. `placement.mode` is `full` or `partial` for the requested
+cache. A mixed Qwen4 graph uses Metal operations inside the host graph
+(`mode: mixed`) with no layer split or `per_kv_format` table.
+Earlier versions can report a host plan for a Metal run.
 
 **Closed lists.** v1 uses these values only; a later release can add to them, and a client reads an unknown
 value as it reads an unknown key.
@@ -4169,12 +4180,15 @@ value as it reads an unknown key.
 **`inkling2_loop`.** Its own planner answers: `detail.inkling2_loop` holds `applications`, `route` (`fast` or
 `reference`), `batch`, `mapped_bytes`, `dense_f32_bytes` and `expert_cache_bytes` (the reference route's; null on
 the fast route), `small_f32_bytes`, `cache_bytes` and `cache_kv_format`, `sliding_applications`, `window`,
-`logits_bytes`, `total_bytes`, and `device`: the CUDA route's placement when `RUNNER_INKLING2_CUDA=1` made one
+`logits_bytes`, `total_bytes`, and `device`: the Metal or opt-in CUDA route's placement
 (`placed`: `all_weights`, `experts_on_host` or `cpu`; `device_weight_bytes`, `host_weight_bytes`, `host_tensors`,
 `ladder_bytes`, `ladder_stacks`, `buffer_bytes`, `small_bytes`, `prompt_bytes`, `slot_bytes`, `kept_bytes`,
 `reserve_bytes`, `non_weight_bytes`, `free_bytes`, `total_bytes`, `os_budget_bytes`, `os_usage_bytes`,
 `os_budget_bound`), else null; `plans.device.placement.budget_bytes` holds the effective device budget the fit
-used. Its host plan charges `total_bytes`
+used. The legacy `placed` names the strategy. Even `all_weights` can leave
+individual products or expert stacks on the host. Read `placement.mode`
+(`full`, `mixed` or `cpu`) for the resulting placement and `placement.device`
+for the GPU name. Its host plan charges `total_bytes`
 against available RAM. Its device plan is judged by device memory, so its host-byte fields are null, and so is
 the verdict's `spare_bytes` when the verdict is the device plan's.
 

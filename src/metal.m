@@ -1092,7 +1092,14 @@ static bool metal_moe_type_ok(int type) {
 // is quiet when the load asks it ahead, through gpu_takes, to decide the route before the context is fixed: one
 // function decides both, and a reason prints once
 static _Thread_local bool admit_quiet;
-#define ADMIT_SAY(...) do { if (!admit_quiet) fprintf(stderr, __VA_ARGS__); } while (0)
+static _Thread_local model_fit *admit_fit;
+#define ADMIT_SAY(...) do {                                                         \
+    if (admit_fit) {                                                               \
+        char *reason = admit_fit->metal_reason;                                    \
+        snprintf(reason, sizeof admit_fit->metal_reason, __VA_ARGS__);             \
+        reason[strcspn(reason, "\n")] = '\0';                                      \
+    } else if (!admit_quiet) fprintf(stderr, __VA_ARGS__);                         \
+} while (0)
 
 // Only products that always pass through enc_mv_n may carry a scale.
 // Other projections can reach fused kernels that omit the multiplier.
@@ -2554,7 +2561,7 @@ static int metal_fit_layers(model_t *m, uint64_t budget, int cap,
     bool ok = true;
     for (uint64_t t = 0; t < m->gf.n_tensors && ok; t++) {
         gguf_tensor *w = &m->gf.tensors[t];
-        uint64_t beg = (uint64_t)((uint8_t *)w->data - (uint8_t *)m->gf.map);
+        uint64_t beg = m->gf.header_only ? w->header_offset : (uint64_t)((uint8_t *)w->data - (uint8_t *)m->gf.map);
         uint64_t end = beg + w->nbytes;
         int li = strncmp(w->name, "blk.", 4) ? -1 : atoi(w->name + 4);
         if (li < 0) {
@@ -2675,7 +2682,9 @@ static bool metal_admit(model_t *m) {
                     m->arch);
             return false;
         }
-        if (model_is_swa(m, l) && !m->rope_inv_freq_local) {
+        // rope_setup builds the local table from the window metadata only
+        // for a live instance. A header plan has no runtime tables yet.
+        if (model_is_swa(m, l) && (m->plan_only ? m->swa_window <= 0 : !m->rope_inv_freq_local)) {
             ADMIT_SAY( "gpu: '%s' sliding-window rope table is missing — using CPU\n",
                     m->arch);
             return false;
@@ -2921,9 +2930,9 @@ static bool metal_check_pipelines(model_t *m, gpu_t *g) {
 
 // How many leading layers run on the device, and how much of the mapping
 // is wrapped for them.
-static bool metal_choose_split(model_t *m, gpu_t *g, id<MTLDevice> dev,
+static bool metal_choose_split(model_t *m, id<MTLDevice> dev,
                                size_t page, int *gpu_K_out, size_t *wlen_out,
-                               uint64_t *ws_limit_out) {
+                               uint64_t *ws_limit_out, char *reason, size_t cap_reason) {
     // weights: wrap the mmap zero-copy (page aligned; length page-rounded —
     // mmap always maps whole pages, so the rounded tail is valid memory).
     // wlen is a prefix limit in part-0 file-offset space; for a multi-part
@@ -2960,10 +2969,11 @@ static bool metal_choose_split(model_t *m, gpu_t *g, id<MTLDevice> dev,
         if (need_split && m->gf.n_maps > 1) {
             // Either the whole set exceeds the budget or a layer split was
             // forced; both need the prefix arithmetic one mapping cannot span.
-            return gpu_init_fail(m, g, nil,
+            snprintf(reason, cap_reason,
                 "a split GGUF takes a full Metal offload only — a partial "
                 "layer split cannot span its separate part mappings (merge "
                 "to one file with --quantize --quant keep for a split)");
+            return false;
         }
         if (need_split) {
             bool layout_ok = false;
@@ -2977,14 +2987,13 @@ static bool metal_choose_split(model_t *m, gpu_t *g, id<MTLDevice> dev,
                          "(%s is stored after a layer, or names a layer out of range; "
                          "a split wraps a file prefix)", refused ? refused : "a tensor");
                 if (wlen > budget) {
-                    char msg[320];
-                    snprintf(msg, sizeof msg, "model exceeds the Metal working set and %s", why);
-                    return gpu_init_fail(m, g, nil, msg);
+                    snprintf(reason, cap_reason, "model exceeds the Metal working set and %s", why);
+                    return false;
                 }
-                fprintf(stderr, "gpu: --gpu-layers ignored — %s\n", why);
+                if (!m->plan_only) fprintf(stderr, "gpu: --gpu-layers ignored — %s\n", why);
             } else if (fit < 1) {
-                return gpu_init_fail(m, g, nil,
-                    "not even one layer fits the Metal working set");
+                snprintf(reason, cap_reason, "not even one layer fits the Metal working set");
+                return false;
             } else if (wlen > budget && cap <= 0 &&
                        !metal_partial_pays(m, wrap_end, split_why, sizeof split_why)) {
                 // Auto-selected partial offload that would make things WORSE:
@@ -2992,7 +3001,8 @@ static bool metal_choose_split(model_t *m, gpu_t *g, id<MTLDevice> dev,
                 // fit in RAM together, else the pinned part starves the
                 // streaming part (gemma-4-26B on 8 GB: 1.5 to 0.21 tok/s;
                 // Phi-3.5-mini at -c 8192: 0.09 against 7.8, R3.67).
-                return gpu_init_fail(m, g, nil, split_why);
+                snprintf(reason, cap_reason, "%s", split_why);
+                return false;
             } else {
                 gpu_K = fit;
                 if (gpu_K < m->n_layer) {
@@ -3009,6 +3019,53 @@ static bool metal_choose_split(model_t *m, gpu_t *g, id<MTLDevice> dev,
     // buffers are made (metal_place_weights), from the buffers made.
     *ws_limit_out = ws_limit;
     return true;
+}
+
+// A header fit runs the same layout, working set and residency checks as
+// startup. No weight pointers, pipelines or device buffers are needed.
+void gpu_metal_placement(model_t *m, model_fit *f) {
+    @autoreleasepool {
+        id<MTLDevice> dev = metal_device_create();
+        if (!dev) return;
+        f->gpu_budget = dev.recommendedMaxWorkingSetSize;
+        if (gpu_qwen4_metal_requested(m)) {
+            // Projections on Metal inside a host graph, not a layer split.
+            f->metal_mode = "mixed";
+            [dev release];
+            return;
+        }
+        admit_fit = f;
+        bool admitted = gpu_takes(m, false);
+        admit_fit = NULL;
+        if (!admitted) {
+            [dev release];
+            return;
+        }
+        const uint64_t kv[] = { f->kv_f16, f->kv_q8, f->kv_k8v4, f->kv_fp4 };
+        int requested = f->requested_kv;
+        if (requested < 0 || requested > FIT_KV_FP4 || !kv[requested]) requested = FIT_KV_F16;
+        for (int k = 0; k < 4; ++k) {
+            f->gpu_layers[k] = -1;
+            if (k && !kv[k]) continue;
+            m->kv_q8 = k == FIT_KV_Q8;
+            m->kv_fp4 = k == FIT_KV_FP4;
+            m->kv_split = k == FIT_KV_K8V4;
+            int layers = 0;
+            size_t len;
+            char why[384] = "";
+            if (!metal_choose_split(m, dev, 16384, &layers, &len, &f->gpu_budget, why, sizeof why)) {
+                layers = 0;
+            } else if (metal_recurrent(m) && layers < m->n_layer) {
+                snprintf(why, sizeof why, "Metal cannot split this recurrent model across CPU and GPU");
+                layers = 0;
+            }
+            f->gpu_layers[k] = layers;
+            if (k != requested) continue;
+            if (!layers) snprintf(f->metal_reason, sizeof f->metal_reason, "%s", why);
+            else f->metal_mode = layers < m->n_layer ? "partial" : "full";
+        }
+        [dev release];
+    }
 }
 
 // The weights on the device: zero-copy wraps of the mapping, or one copied
@@ -3411,7 +3468,9 @@ bool gpu_init(model_t *m) {
     int gpu_K;
     size_t wlen;
     uint64_t ws_limit;
-    if (!metal_choose_split(m, g, dev, page, &gpu_K, &wlen, &ws_limit)) return false;
+    char reason[384];
+    if (!metal_choose_split(m, dev, page, &gpu_K, &wlen, &ws_limit, reason, sizeof reason))
+        return gpu_init_fail(m, g, nil, reason);
     if (metal_recurrent(m) && gpu_K < m->n_layer) {
         // a split's host suffix would fold the state the device prefix also
         // folds, through a seam no gate has measured
