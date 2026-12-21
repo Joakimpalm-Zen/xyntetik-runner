@@ -15786,29 +15786,29 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.26.0",
-          "date": "2026-12-20",
+          "runner_version": "1.27.0",
+          "date": "2026-12-21",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "739b527c13339128b3190c1461742ee4124e4591",
+          "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
           "caps": {
-            "version": "1.26.0",
+            "version": "1.27.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
           },
           "output_sha256": "da37b52d6e9a9f88d32a32bb3868a838a6e8acf7a04936565aa5632d3ba7fd06",
-          "ran": "runner -m Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-ud-q5_k_xl.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "d41eb04c4f613409f1243571a02ebc5c0118ff109cc150f4d9aecc4c2ca468cc",
+            "binary_sha256": "7d0b2354528cc6c023a92f5728cd99a691cc31badab3727eb8cb89b7e4b90847",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "739b527c13339128b3190c1461742ee4124e4591",
+            "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "flags": "make STRICT=1 runner",
             "release_asset": false,
             "provenance": "local build"
           }
