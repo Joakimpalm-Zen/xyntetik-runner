@@ -233,3 +233,29 @@ def test_the_responses_and_messages_surfaces_resume_at_the_message_boundary(orni
         d2 = ask(second)
         n2 = d2["usage"]["input_tokens"]
         assert _reuse(d2) == ("turn_anchor", a1, n2 - a1), (_reuse(d2), a1, n2)
+
+
+def test_inkling_turn_mark_survives_only_while_attention_rows_are_live(tmp_path):
+    """Use the ordinary server path, including Metal on a capable Mac."""
+    from inkling2_tiny import _kvs, _tensors, _write
+
+    fixture = _write(tmp_path / "ink.gguf", _kvs(), _tensors())
+    prefix = list(b"An earlier prompt.")
+    path = "/v1/completions"
+    with RunnerServer(find_runner(ROOT), str(fixture), ctx=96, parallel=1,
+                      extra_args=["-b", "8", "-t", "2"]) as srv:
+        def complete(ids, count, cache=True):
+            return _post(srv, {"prompt": ids, "temperature": 0, "max_tokens": count,
+                               "cache_prompt": cache, "ignore_eos": True, "logprobs": 8}, path)
+
+        # The eight-token attention window gets eight extra batch rows.
+        # A short reply leaves the mark intact. The long one evicts it.
+        for reply, reason, kept in [(3, "turn_mark", len(prefix) - 1), (24, "recurrent_reset", 0)]:
+            first = complete(prefix, reply)
+            assert first["usage"]["completion_tokens"] == reply
+            branch = prefix + list(b" New turn")
+            warm = complete(branch, 4)
+            assert _reuse(warm) == (reason, kept, len(branch) - kept)
+            cold = complete(branch, 4, cache=False)
+            assert _reuse(cold)[1] == 0
+            assert warm["choices"][0]["logprobs"] == cold["choices"][0]["logprobs"]
