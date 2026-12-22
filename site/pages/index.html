@@ -78,7 +78,7 @@ bare: yes
       <a class="card card-link accent reveal" href="/runner/reproducible-lora-training-receipts/">
         <span class="big">VERIFIED</span>
         <h3>Prove afterwards what the model said.</h3>
-        <p>Every served turn can be a signed record, and records chain. Someone else replays them on the same build and gets one of three verdicts: VERIFIED, DIVERGED or UNVERIFIABLE. Since 1.16.0 that covers tool calls, turns cut by a stop sequence, reasoning budgets and the loop guard, and turns the server cut on a cancel or a timeout. One command gathers the records, the model's signature and the measured envelope into an evidence pack a reviewer checks offline.</p>
+        <p>Every served turn can be a signed record, and records chain. Someone else replays them on the same build and gets one of three verdicts: VERIFIED, DIVERGED or UNVERIFIABLE. That covers tool calls, turns cut by a stop sequence, reasoning budgets and the loop guard, and turns the server cut on a cancel or a timeout. One command gathers the records, the model's signature and the measured envelope into an evidence pack a reviewer checks offline.</p>
         <p>The same discipline runs through the whole lifecycle: a model it does not know is refused by name, a training run records its seed and config, and a 4-bit merge that would erase the fine-tune is refused instead of written.</p>
         <span class="measured">Replay and pack checks are gated in CI on every release. None of the engines measured claims this.</span>
         <span class="more">Records a reviewer can check &rarr;</span>
@@ -122,7 +122,7 @@ bare: yes
           </tr>
           <tr>
             <td>How close is the output to the model publisher's own implementation?</td>
-            <td><span class="y win">Closer than llama.cpp on 20 of 23 rows with the published 1.6.1 Linux binary, which reads identically to the published 1.5.0 binary at every scored position</span></td>
+            <td><span class="y win">Closer than llama.cpp on 20 of 23 rows, measured 2026-10-25</span></td>
             <td><span class="n">llama.cpp, given its stronger configuration at each size</span></td>
           </tr>
         </tbody>
@@ -144,7 +144,7 @@ bare: yes
     <div class="reveal">
       <p class="eyebrow">Before any of that</p>
       <h2>It read 16 MB of a 5 GB model and already knew.</h2>
-      <p>Before you download anything, Runner looks at the first few megabytes of a model file and tells you whether it will run on your machine, how much lands on the graphics card, and what each memory setting would buy you. On the 1.0.1 release it named the right split in 70 of 72 tests on an RTX 3070, and 1.16.0 extends that to hybrid models and DeepSeek-V2's cache, where it now predicts the loader's own split. Not sure which file to try? <code>runner recommend</code> lists the model files that fit this machine, largest first, offline.</p>
+      <p>Before you download anything, Runner looks at the first few megabytes of a model file and tells you whether it will run on your machine, how much lands on the graphics card, and what each memory setting would buy you. On the 1.0.1 release (October 2026) it named the right split in 70 of 72 tests on an RTX 3070, and it predicts the loader's own split on hybrid models and DeepSeek-V2's cache too. Not sure which file to try? <code>runner recommend</code> lists the model files that fit this machine, largest first, offline.</p>
       <p>Once it fits, the same file can be shrunk with a one-line plan and the cost shown, and the notes a model keeps while it reads fit in about 41% of the usual memory with full agreement on models from 4B to 30B.</p>
       <a class="more" href="/runner/#fit">Ask before you download &rarr;</a>
       <div class="callout mt-2">
@@ -160,7 +160,8 @@ bare: yes
     <div class="sticky reveal">
       <p class="eyebrow">Try it</p>
       <h2>Sixty seconds to a served model.</h2>
-      <p>Download the binary and its checksum file, verify, fetch a model, serve. It speaks the OpenAI and Anthropic APIs, so Claude Code, Codex, OpenCode and your own apps point at it without changes.</p>
+      <p>Download the binary and its checksum file, verify, then start a model: Runner fetches it, checks it against the Hub's SHA-256 record and serves it. It speaks the OpenAI and Anthropic APIs, so Claude Code, Codex, OpenCode and your own apps point at it without changes.</p>
+      <p>The large file wants a 16 GB card beside 64 GB of RAM. On an NVIDIA card, put <code>RUNNER_INKLING2_CUDA=1</code> in front of the Inkling line; on macOS 15 or later both use the Apple GPU by default.</p>
       <p class="small muted">Linux and Windows assets, the macOS quarantine note, building from source and the container image are on the <a href="/runner/#sixty-seconds">Runner page</a>.</p>
     </div>
     <div class="reveal">
@@ -168,8 +169,13 @@ bare: yes
 curl -LO https://github.com/Joakimpalm-Zen/xyntetik-runner/releases/latest/download/SHA256SUMS
 shasum -a 256 --check --ignore-missing SHA256SUMS
 chmod +x runner-macos-arm64 &amp;&amp; mv runner-macos-arm64 runner
-curl -L -o model.gguf https://huggingface.co/ibm-granite/granite-4.1-3b-GGUF/resolve/main/granite-4.1-3b-Q8_0.gguf
-./runner -m model.gguf --serve</code></pre>
+
+# small: Inkling 2 Mini, 12.2 GB, whole on a 16 GB graphics card
+./runner -hf Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF --serve
+# large: NemoChonk Nano, a 95B model in one 55 GB file
+./runner -hf Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF --serve
+# on an 8 GB machine, start here: 3.6 GB
+./runner -hf ibm-granite/granite-4.1-3b-GGUF:Q8_0 --serve</code></pre>
 <pre><code>curl localhost:8080/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Say hello in one sentence."}]}'</code></pre>
       <div class="btn-row">
@@ -183,15 +189,15 @@ curl -L -o model.gguf https://huggingface.co/ibm-granite/granite-4.1-3b-GGUF/res
 <section class="section" id="dojo">
   <div class="wrap split">
     <div class="sticky reveal">
-      <p class="eyebrow">Xyntetik Dojo, new and free</p>
+      <p class="eyebrow">Xyntetik Dojo, free</p>
       <h2>Run your coding agents as a team.</h2>
-      <p>Stop being the messenger between terminals. Dojo puts Claude Code, Codex and pi on a local Runner model in one macOS window, here or over SSH, and lets them message each other while you watch every line.</p>
-      <p>The bus never answers a prompt, never sends your half-written text, and every message carries its sender from the pane's token. It keeps a record of its traffic, takes secrets out of what one pane reads of another, and once you mark a coordinator, a worker reads only the panes you let it. A Runner pane serves the largest roster model whose resident weights fit in half of this Mac's RAM, for the pi panes.</p>
+      <p>Stop being the messenger between terminals. Dojo puts Claude Code, Codex, Antigravity and local models in one window, on your Mac or Ubuntu machine or over SSH, and lets them message each other while you watch every line. Bocka keeps one plan for all of them, and Deshi is a coding agent made for the model Runner serves.</p>
+      <p>The bus never answers a prompt, never sends your half-written text, and every message carries its sender from the pane's token. It keeps a record of its traffic, takes secrets out of what one pane reads of another, and once you mark a coordinator, a worker reads only the panes you let it. The Runner tab checks a model's memory needs before you download it.</p>
       <div class="btn-row">
         <a class="btn btn-primary" href="/dojo/">What Dojo does</a>
         <a class="btn" href="{{dojo}}" rel="noopener">Install from GitHub</a>
       </div>
-      <p class="small muted">Apache 2.0, SwiftPM only, three commands to install. macOS 14 or later.</p>
+      <p class="small muted">Apache 2.0. One command on macOS 14 or later, one package on Ubuntu 24.04 or later.</p>
     </div>
     <figure class="fig shot-img reveal">
       <img src="/assets/dojo-rollcall.png" alt="Six panes: two Claude Code, two Codex and a pi on a local model answer a roll call sent over the bus from the sixth, with Runner serving in the strip along the bottom" width="1800" height="1125" loading="lazy">
@@ -206,10 +212,25 @@ curl -L -o model.gguf https://huggingface.co/ibm-granite/granite-4.1-3b-GGUF/res
       <p class="eyebrow">The Xyntetik-Lab on Hugging Face</p>
       <h2><img class="hf-logo" src="https://huggingface.co/front/assets/huggingface_logo-noborder.svg" width="38" height="35" alt="Hugging Face"> Model files, with the measurements behind them.</h2>
     </div>
-    <div class="grid-4">
+    <div class="grid-3">
+      <a class="card card-link reveal" href="{{hf}}/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF" rel="noopener">
+        <h3>Qwen4-35B-A3B on a 16 GB card</h3>
+        <p>All 40 layers on an RTX 5060 Ti, at 640,000 configured positions, generating at 67 tokens a second in a short run.</p>
+        <span class="more">Get the file &rarr;</span>
+      </a>
+      <a class="card card-link reveal" href="{{hf}}/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF" rel="noopener">
+        <h3>Inkling 2 Mini, whole on a 16 GB card</h3>
+        <p>12.2 GB with a 102,400-token context, inside the fidelity bar against the publisher's float32 model.</p>
+        <span class="more">Get the file &rarr;</span>
+      </a>
+      <a class="card card-link reveal" href="{{hf}}/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF" rel="noopener">
+        <h3>NemoChonk Nano, a 95B model beside a 16 GB card</h3>
+        <p>One 55 GB file: 60 of each layer's 512 experts on the card, the rest in about 40 GiB of system memory.</p>
+        <span class="more">Get the file &rarr;</span>
+      </a>
       <a class="card card-link reveal" href="{{hf}}/Qwen3.8-27B-GSQ-RCO-IQ3_S-recovered-GGUF" rel="noopener">
         <h3>A 3-bit Qwen3.8-27B that fits a 16 GB card whole</h3>
-        <p>Every block scale retrained against the original; the lab's most downloaded file, shown side by side with its source.</p>
+        <p>Every block scale retrained against the original; the lab's most downloaded file so far, shown side by side with its source.</p>
         <span class="more">Get the file &rarr;</span>
       </a>
       <a class="card card-link reveal" href="https://huggingface.co/collections/Joakimpalm-Zen/xyntetik-kvist-distilled-agents-6ab9f930af19ca84df9ebf6b" rel="noopener">
@@ -222,15 +243,11 @@ curl -L -o model.gguf https://huggingface.co/ibm-granite/granite-4.1-3b-GGUF/res
         <p>Nine preregistered cuts on one frozen Muse-Glimmer-30B; two run with up to 6% of the decoder gone and still pass the fidelity bar.</p>
         <span class="more">See the surgery &rarr;</span>
       </a>
-      <a class="card card-link reveal" href="https://huggingface.co/collections/Joakimpalm-Zen/xyntetik-research-genesis-6abcfa50b6707dec9bfee356" rel="noopener">
-        <h3>GENESIS: learning with no human text</h3>
-        <p>Eighteen preregistered experiments on tiny models that only ever saw programs they ran themselves, failures included.</p>
-        <span class="more">Read the record &rarr;</span>
-      </a>
     </div>
     <div class="btn-row">
       <a class="btn btn-primary" href="{{hf}}" rel="noopener">Step inside the lab</a>
       <a class="btn" href="https://huggingface.co/collections/Joakimpalm-Zen/runner-releases-6aa98baaed03bba0e8a561ae" rel="noopener">Xyntetik-Runner releases</a>
+      <a class="btn" href="https://huggingface.co/collections/Joakimpalm-Zen/xyntetik-research-genesis-6abcfa50b6707dec9bfee356" rel="noopener">GENESIS: learning with no human text</a>
       <a class="btn" href="/evidence/#artifacts">The artifact ledger</a>
     </div>
     <p class="small muted mt-1">Every published file's card links to its row in the Runner support roster, where a recorded mark is a reproduced greedy smoke at that Runner version and date, not a verdict on the answers. Nothing is re-tested on a schedule: the <a href="{{repo}}#validated-models">README's model list</a> says when each file last passed, and with which Runner.</p>
@@ -239,7 +256,7 @@ curl -L -o model.gguf https://huggingface.co/ibm-granite/granite-4.1-3b-GGUF/res
 
 <section class="section" id="about-teaser">
   <div class="wrap rows reveal">
-    <div><span>Who builds it</span><p>Zenova AB, in Sweden. Runner is the released engine and Dojo the released window for coding agents on it. Suite, the desktop app around them, Bocka, the plan of record, and Lunta, a writing app, are private; Shade is the research lab that feeds them. The engine is free forever under Apache 2.0, and your prompts never leave your machine. <a href="/about/">About Xyntetik</a>.</p></div>
+    <div><span>Who builds it</span><p>Zenova AB, in Sweden. Runner is the released engine and Dojo the released window for coding agents on it. Suite, the desktop app around them, is private; Shade is the research lab that feeds them. The engine is free forever under Apache 2.0, and your prompts never leave your machine. <a href="/about/">About Xyntetik</a>.</p></div>
     <div><span>Funded in the open</span><p>Contributions pay for measurement time on real hardware, the thing every number on this page cost. <a href="https://buy.stripe.com/9B69AUddpdx9auHgP27N600" rel="noopener">Support this work</a> or read <a href="/support/">what contributions enable</a>.</p></div>
   </div>
 </section>
