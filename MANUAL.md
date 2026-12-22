@@ -1117,6 +1117,8 @@ holds the weights.
 | Granite 4.1 3B Q8_0 | 3.6 GB | Quick-start choice; passes the project's measured fidelity gate. |
 | Gemma 4 E2B Q4_0 mix | 2.63 GB | Smaller smoke test; **fails** the fidelity gate. |
 | Qwen3-30B-A3B selective precision | 17.99 GB | Lead project artifact; passes the fidelity gate. |
+| Inkling 2 Mini selective mix | 12.22 GB | The README's small quick-start file, whole on a 16 GB graphics card; passes the fidelity gate. |
+| NemoChonk Nano 95B Preview | 55.11 GB | The README's large quick-start file, split between a 16 GB graphics card and about 40 GiB of host memory; not measured under the fidelity gate. |
 
 Project artifacts have their measured status in the
 [published-artifact ledger](#published-artifacts):
@@ -1422,6 +1424,43 @@ targets over longer windows, with [separate results for each input and KV format
   Both configurations fit an RTX 5060 Ti 16 GB with less than 75 MiB to spare
   in Runner's budget. Reduce `-c` if placement differs. These runs verified
   capacity and short generation. Scoring covered up to 32,773 predictions.
+- **Inkling 2 Mini, selective precision.** The [12.22 GB file](https://huggingface.co/Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF)
+  is made to run whole on a 16 GB CUDA card at a 102,400-token context with
+  a q8 K/V ring (Runner 1.24.0 or later). It **passes the bar** against the
+  publisher's float32 reference over 1,991 positions a corpus on the CPU
+  route: 0.0326 mean KLD, 92.92% top-1 and 98.94% margin-qualified top-1 on
+  raw text, and 0.0199 / 95.73% / 99.15% on chat
+  ([record](docs/compat-reports/inkling2-mini-selective-q6_k-expiq3_xxs-mix-2026-12-08/README.md)).
+  The [14.30 GB file](https://huggingface.co/Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expNVFP4-mix-GGUF)
+  keeps 33 of the publisher's 40 NVFP4 expert stacks byte for byte, for a
+  64K context: 0.01968 / 94.27% / 99.47% on raw text and 0.00920 / 97.44% /
+  99.83% on chat, measured on a pre-release build
+  ([record](docs/compat-reports/inkling2-mini-selective-q6_k-expnvfp4-mix-2026-12-01/README.md)).
+  Both are text only. The CUDA route is opt-in with `RUNNER_INKLING2_CUDA=1`;
+  on macOS 15 or later Metal is the default. llama.cpp also loads both files
+  and is faster on them today; each card carries the comparison.
+- [NemoChonk Nano 95B A7B Preview, Q8_0 with MXFP4 experts](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF)
+  (55.11 GB) is **not measured under the fidelity bar**: the publisher's
+  float32 comparison is owed. Against an independent CPU float32
+  implementation that read the publisher's checkpoint, 1,976 of 2,047 top
+  predictions agreed on a 2,048-token sample, with mean KLD 0.003425. Text
+  only, one stream at a time. On a 16 GB RTX 5060 Ti with a 64 GB host, 60
+  of each layer's 512 routed experts sit on the card and the tested placement
+  needs roughly 40 GiB of host memory; one session reached 262,144 tokens
+  and retrieved three planted values
+  ([record](docs/compat-reports/nemochonk-2026-12-18/README.md)).
+- [Cloudflare Clef IQ3_S with a recovery adapter](https://huggingface.co/Joakimpalm-Zen/Cloudflare-clef-IQ3_S-recovered-GGUF)
+  is a research artifact that **does not meet the bar**: 0.0736 mean KLD and
+  95.6% margin-qualified top-1 against the base file's 0.0879 and 94.0%.
+  The repository holds the full decision model (the IQ3_S backbone with
+  Clef's own BF16 decision head), the text-only backbone and a rank-16 LoRA
+  adapter trained by distillation from the BF16 parent. With the adapter,
+  92.95% of 2,000 typed decisions get the parent's answer (92.25% without).
+- [gemma-4-31B-it made by `runner derive`](https://huggingface.co/Joakimpalm-Zen/gemma-4-31B-it-derive-GGUF)
+  (22.0 GB) **passes the bar** against Google's float32 model on one text
+  over 3,600 positions: mean KLD 0.0354, top-1 96.81% and margin-qualified
+  top-1 98.66%. No task benchmark was run; the card leads with its weakest
+  number.
 - [Qwen3.8-27B GSQ-RCO IQ3_S, recovered scales](https://huggingface.co/Joakimpalm-Zen/Qwen3.8-27B-GSQ-RCO-IQ3_S-recovered-GGUF)
   (11.77 GB): it reads 0.41 mean KLD against Qwen's float32 reference, 8x
   the bar, and is a learned derivative, not a faithful quantization. It is
