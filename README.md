@@ -25,49 +25,40 @@ exists to replace those guesses with answers you can check.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="site/assets/readme-fit-dark.svg">
-    <img src="site/assets/readme-fit-light.svg" alt="runner --fit (today --info fit) reading the first 16 MB of Granite 4.2 8B on an RTX 3070: FITS, 35 of 40 layers on the GPU" width="560">
+    <img src="site/assets/readme-fit-light.svg" alt="runner --info fit reading the first 16 MB of Granite 4.2 8B on an RTX 3070: FITS, 35 of 40 layers on the GPU" width="560">
   </picture>
 </p>
 <p align="center"><sub>Real output: Runner asked about Granite 4.2 8B on an RTX 3070 (October 2026), shortened to fit. <a href="docs/compat-reports/fit-capture-1.0.2-2026-10-06-rtx3070.md">Full capture</a></sub></p>
 
+Runner is one program, written from scratch in plain C, that runs AI models
+on your own machine: ordinary processors, NVIDIA graphics cards and Apple
+Silicon, on Linux, macOS and Windows. It reads standard GGUF model files and
+speaks the OpenAI and Anthropic APIs, so your apps and coding agents connect
+without changes. There is no Python and no installer underneath it, and your
+prompts never leave your machine. Free forever under Apache 2.0, built in
+Sweden.
+
 - **Ask before you download.** Runner reads the first few megabytes of a
-  model and tells you whether it fits your machine, and how. It called the
-  real split in 70 of 72 tests (release 1.0.1, October 2026) and was never
-  too optimistic.
-- **Shrink a model and see what it cost.** One command and a one-line plan
-  built a Qwen3-30B that is smaller than the official 4-bit file and closer
-  to the original.
-- **Read longer documents in the same memory.** The context cache fits in
-  about 41% of the usual space, with full agreement on models from 4B to 30B.
+  model and tells you whether it fits your machine, and how.
+  [Will it fit](#fit)
+- **Big models on a small card.** All 40 layers of a 35B model run on a 16 GB
+  graphics card, and a 95B model runs on the same card with most of its
+  experts in system memory. [Model files](#files) · [How fast](#speed)
 - **Leave it running.** A 63 GB model sitting idle holds 35 MB of your
   memory. On the same Mac, llama-server holds 60.8 GB.
+  [Idle memory](#designed-to-stay-on)
+- **Shrink and train the file you serve.** One command makes a smaller file
+  and measures what it cost. Another trains an adapter through the 4-bit file
+  itself and writes the same adapter twice, byte for byte.
+  [Make your own file](#models-and-conversion) · [Training](#adaptation)
 - **Trust what comes out.** A tool call still parses when the model runs out
-  of words, a fine-tune comes out the same twice, byte for byte, and any run
-  can be signed and replayed by someone else.
+  of words, and any run can be signed and replayed by someone else.
+  [Tool calls](#truncation) · [Prove what a model did](#record-and-verify-a-run)
 
 It takes about a minute to try: [quick start](#quick-start).
 
-## What is it?
-
-- **One file.** A single program written from scratch in plain C. No Python,
-  no installer, nothing underneath it. Download it and run it.
-- **Runs on what you have.** Ordinary processors, NVIDIA graphics cards and
-  Apple Silicon, on Linux, macOS and Windows.
-- **Speaks what your tools speak.** Standard GGUF model files and the OpenAI
-  and Anthropic APIs, so your apps and coding agents connect without changes.
-- **Measured, not assumed.** Twelve model families have been scored against
-  their publishers' own implementations, and Runner is closer to the
-  reference than llama.cpp on 20 of 23 rows
-  ([the measurement](docs/golden-pass-2026-10-25.md)). A model it does not know is
-  refused by name, never guessed at.
-- **Yours.** Free forever under Apache 2.0, built in Sweden, and your prompts
-  never leave your machine.
-
 <p align="center">
-  <a href="https://buy.stripe.com/9B69AUddpdx9auHgP27N600"><img src="site/assets/support-button.svg" alt="Support this work" height="44"></a>
-</p>
-<p align="center">
-  If a file here saved you memory or time, a contribution funds the hardware time behind the next one.<br>
+  <a href="https://buy.stripe.com/9B69AUddpdx9auHgP27N600">Support this work</a> ·
   <a href="https://github.com/Joakimpalm-Zen/xyntetik-runner/issues/new?template=model_request.yml">Request a model</a> ·
   <a href="https://github.com/Joakimpalm-Zen/xyntetik-runner/issues/new?template=result_report.yml">Report a result</a> ·
   <a href="https://github.com/Joakimpalm-Zen/xyntetik-runner/issues/new?template=bug_report.yml">Report a bug</a> ·
@@ -75,27 +66,20 @@ It takes about a minute to try: [quick start](#quick-start).
 </p>
 
 > **Published release: 1.27.0.** Runner brings more model families and LoRA training to Metal on Apple silicon. Use `--info fit` to see which layers or operations can run on Metal and how much unified memory the model needs. Some operations still run on the CPU. See the [CHANGELOG](CHANGELOG.md) for per-model limits and a known Gemma 4 adapter precision issue.
-
-On macOS 15 or later, a source build selects Metal for supported Inkling 2
-Mini and Qwen4 text inference under the default `--gpu auto`. Use `--gpu off`
-to select CPU inference. The [Metal chat tests](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
-passed on macOS ARM64 for four Inkling 2 Mini and four Qwen4-35B-A3B files.
-See the [model roster](docs/model-support.md#overview) for results by file
-and the [support matrix](MANUAL.md#support-matrix) for
-placement and context limits.
-
+>
 > **Version `1.27.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
 > ([versioning policy](docs/versioning.md)). This page is the short version;
 > every flag, endpoint, limit and measurement is in the [manual](MANUAL.md).
 
-**On this page:** [Quick start](#quick-start) · [The Xyntetik-Lab](#files) ·
-[Will it fit](#fit) · [Make your own file](#models-and-conversion) ·
+**On this page:** [Quick start](#quick-start) · [Model files](#files) ·
+[How fast](#speed) · [Will it fit](#fit) ·
+[Make your own file](#models-and-conversion) ·
 [More context, less memory](#long-contexts) · [Idle memory](#designed-to-stay-on) ·
 [Tool calls](#truncation) · [Training](#adaptation) ·
-[Validated models](#validated-models) ·
-[Also in the box](#more) · [All commands](#all-commands) ·
-[Prove what a model did](#record-and-verify-a-run)
+[Validated models](#validated-models) · [Also in the box](#more) ·
+[Prove what a model did](#record-and-verify-a-run) ·
+[All commands](MANUAL.md#command-line-reference)
 
 <a id="quick-start"></a>
 <a id="sixty-seconds-to-a-served-model"></a>
@@ -122,13 +106,22 @@ Recent Homebrew versions load a formula from a tap outside Homebrew's own only
 after you trust it; the first line trusts this one formula.
 
 **2. Start a model.** Runner downloads it, checks it against the Hub's
-SHA-256 record and serves it on `http://127.0.0.1:8080`:
+SHA-256 record and serves it on `http://127.0.0.1:8080`. Pick the size that
+suits the machine:
 
 ```sh
-./runner -hf Joakimpalm-Zen/Qwen3-30B-A3B-derive-GGUF --serve
-# on an 8 GB machine, start smaller:
+# small: Inkling 2 Mini, 12.2 GB, whole on a 16 GB graphics card
+./runner -hf Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF --serve
+# large: NemoChonk Nano, a 95B model in one 55 GB file, on a 16 GB card beside 64 GB of RAM
+./runner -hf Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF --serve
+# on an 8 GB machine, start here: 3.6 GB
 ./runner -hf ibm-granite/granite-4.1-3b-GGUF:Q8_0 --serve
 ```
+
+On macOS 15 or later the first two use the Apple GPU by default. On an
+NVIDIA card, put `RUNNER_INKLING2_CUDA=1` in front of the Inkling line;
+without it that model runs on the processor. Not sure what your machine
+holds? [Ask before you download](#fit).
 
 **3. Send a request:**
 
@@ -140,6 +133,13 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 Prefer to chat in the terminal? `./runner -m model.gguf -i`.
 
+<a id="serving-and-apis"></a>**4. Point your tools at it.** The server speaks
+Chat Completions, Responses, Completions, Embeddings and Anthropic Messages,
+with each model family's own tool format. OpenCode, Claude Code, Codex CLI,
+Continue, Cline and pi are checked against it every release.
+[Coding-agent setup](MANUAL.md#coding-agent-evidence) ·
+[Endpoints](MANUAL.md#endpoints)
+
 <a id="files"></a>
 <a id="published-artifacts"></a>
 ## <img src="https://huggingface.co/front/assets/huggingface_logo-noborder.svg" width="30" height="28" alt="Hugging Face"> The Xyntetik-Lab on Hugging Face
@@ -148,42 +148,86 @@ The lab publishes everything it makes, with the measurements and the
 failures left in.
 **[Step inside the lab](https://huggingface.co/Joakimpalm-Zen)** to check the
 [Xyntetik-Runner releases](https://huggingface.co/collections/Joakimpalm-Zen/runner-releases-6aa98baaed03bba0e8a561ae),
-or follow one of these.
+or start with one of these.
 
+**Files to run**
+
+- **Qwen4-35B-A3B on a 16 GB GPU.** Choose [v9A](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF)
+  for 640,000 positions and higher expert precision or [v7U](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF)
+  for 1,048,576 positions. Runner placed all 40 layers
+  on an RTX 5060 Ti with paged FP4 KV and the embedding table in host RAM.
+  These are configured capacities. The [fidelity tests](docs/compat-reports/qwen4-recovered-2026-12-14/README.md)
+  went up to 32K and favored v9A on all six comparisons.
+- **Inkling 2 Mini, whole on a 16 GB GPU.** The [12.2 GB file](https://huggingface.co/Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF)
+  holds a 102,400-token context and meets the fidelity bar against the
+  publisher's float32 model: 0.0326 mean KLD and 98.94% margin-qualified top-1
+  on raw text. The [14.3 GB file](https://huggingface.co/Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expNVFP4-mix-GGUF)
+  keeps 33 of the publisher's 40 NVFP4 expert stacks byte for byte and reads
+  closer still, at a 64K context.
+  [The 12.2 GB record](docs/compat-reports/inkling2-mini-selective-q6_k-expiq3_xxs-mix-2026-12-08/README.md)
+- **[NemoChonk Nano, a 95B model on a 16 GB GPU and system memory](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF)**
+  One 55 GB file. Runner keeps 60 of each layer's 512 experts on the card and
+  the rest in about 40 GiB of system memory. One session reached 262,144
+  tokens and retrieved three planted values. Agreement was measured against
+  an independent float32 implementation; the publisher's own is still owed.
+  [The record](docs/compat-reports/nemochonk-2026-12-18/README.md)
 - **[Can a model half the size do its parent's job?](https://huggingface.co/collections/Joakimpalm-Zen/xyntetik-kvist-distilled-agents-6ab9f930af19ca84df9ebf6b)**
   Kvist-14B was distilled from a 30B model for one thing, tool-calling agents
   on a 24 GB card, and it solves 57 of the 60 held-out tasks its parent
   solves. The training record shows every gate it had to pass.
-- **[What survives when you cut pieces out of a 30B model?](https://huggingface.co/collections/Joakimpalm-Zen/xyntetik-research-model-surgery-and-scale-recovery-6aa98bab0ecb9723f310c770)**
-  Nine preregistered surgeries on one frozen Muse-Glimmer-30B. Two of the
-  results run with up to 6% of the decoder gone and still pass the fidelity
-  bar against the original.
-- **Qwen4-35B-A3B on a 16 GB GPU.** Choose [v7U](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF)
-  for 1,048,576 positions or [v9A](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF)
-  for 640,000 positions and higher expert precision. Runner placed all 40 layers
-  on an RTX 5060 Ti with paged FP4 KV and the embedding table in host RAM.
-  These are configured capacities. The [fidelity tests](docs/compat-reports/qwen4-recovered-2026-12-14/README.md)
-  went up to 32K and favored v9A on all six comparisons.
 - **[A 3-bit Qwen3.8-27B that fits a 16 GB card whole](https://huggingface.co/Joakimpalm-Zen/Qwen3.8-27B-GSQ-RCO-IQ3_S-recovered-GGUF)**
   Another lab's file with every block scale retrained against the original.
   It is the account's most downloaded file so far, and the card shows it side
   by side with the source.
+
+On macOS 15 or later, Inkling 2 Mini, Qwen4 and NemoChonk Nano use Metal
+under the default `--gpu auto`; `--gpu off` selects the CPU. The
+[Metal chat tests](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
+passed on macOS ARM64 for four Inkling 2 Mini and four Qwen4-35B-A3B files.
+See the [model roster](docs/model-support.md#overview) for results by file
+and the [support matrix](MANUAL.md#support-matrix) for placement and context
+limits.
+
+**Research records**
+
+- **[What survives when you cut pieces out of a 30B model?](https://huggingface.co/collections/Joakimpalm-Zen/xyntetik-research-model-surgery-and-scale-recovery-6aa98bab0ecb9723f310c770)**
+  Nine preregistered surgeries on one frozen Muse-Glimmer-30B. Two of the
+  results run with up to 6% of the decoder gone and still pass the fidelity
+  bar against the original.
 - **[The draft head Qwen3.8-Flash-Next shipped without](https://huggingface.co/Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF)**
   Built from the publisher's own weights so the released 3-bit trunk can
-  draft its next tokens; 69 to 82% of its guesses are accepted, and the card
-  says which engine it speeds up today and which it does not.
+  draft its next tokens; 69 to 82% of its guesses are accepted.
 - **[Can a model learn with no human text at all?](https://huggingface.co/collections/Joakimpalm-Zen/xyntetik-research-genesis-6abcfa50b6707dec9bfee356)**
   GENESIS: eighteen preregistered experiments on 0.7M-parameter models that
   only ever saw programs they ran themselves. Read what survived, and
   everything that did not.
 
+<a id="speed"></a>
+## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> How fast
+
+Generation speed of the lab's current files on a 16 GB NVIDIA graphics card,
+as each file's card records it:
+
+| File | Tokens per second | Measured with |
+|---|---|---|
+| [Qwen4-35B-A3B v9A](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF), 640,000 positions configured | 67 | Runner 1.25.0, median of three 64-token runs after warmup |
+| [Qwen4-35B-A3B v7U](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF), 1,048,576 positions configured | 67 | Runner 1.25.0, median of three 64-token runs |
+| [Inkling 2 Mini, 12.2 GB](https://huggingface.co/Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF), 102,400-token context | 47 after a 512-token prompt, 34 after a 98,304-token prompt | Runner 1.24.0, 64 tokens |
+| [NemoChonk Nano 95B](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF), 262,144-token context | 27 over eight coding prompts | a development build before 1.26.0 |
+| The same files on Apple Silicon | TBA | |
+| A current comparison with llama.cpp on these files | TBA | |
+
+These are single runs on one machine, not a benchmark suite. Each card
+carries its whole table, including where another engine is faster: on the
+Inkling 2 Mini files llama.cpp is, and the card says by how much. Apple
+Silicon figures and a current cross-engine table are not published yet; the
+two TBA rows are theirs. The older cross-engine tables, up to November 2026
+on an RTX 3070 and an 8 GB Apple M1, are in
+[docs/benchmarks.md](docs/benchmarks.md).
+
 <a id="fit"></a>
 <a id="runtime-and-hardware"></a>
 ## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> Know whether a model fits before you download it
-
-On an RTX 3070 with the 1.0.1 release (2026-10-03), `--info fit` named the same
-GPU and CPU split the loader then used in 70 of 72 cases and was one layer
-cautious in the other two (six models, two context sizes, four cache formats).
 
 **Why.** Finding out that a model does not fit usually means downloading
 20 GB and watching it crash. The answer is already written in the first few
@@ -205,18 +249,14 @@ curl -r 0-16777215 -L -o head.gguf \
   verdict       FITS — 35 of 40 layers on the GPU, 6.53 GiB of RAM to spare at ctx 16384
 ```
 
+On an RTX 3070 with the 1.0.1 release (2026-10-03), `--info fit` named the same
+GPU and CPU split the loader then used in 70 of 72 cases and was one layer
+cautious in the other two (six models, two context sizes, four cache formats).
+
 Not sure which file to try? `./runner recommend` lists the
 [supported files](docs/model-support.md) that fit this machine, largest first,
 each with its measured fidelity line or marked unmeasured. It works offline from
 the list built into the binary. [Details](MANUAL.md#cli-recommend)
-
-`./runner cached` lists the files already downloaded by `-hf` or `--pull`,
-with their sizes and freshly computed SHA-256 digests. It works offline;
-`--sizes-only` skips hashing for a quick list, and `--json` gives structured
-output. [Details](MANUAL.md#cli-cached)
-
-For a remote proof of concept, keep Runner on loopback and put TLS and a
-bearer API key in the [tested Caddy/Compose front](docs/reverse-proxy.md).
 
 `./runner --info caps` says what this machine and build can run, and
 `./runner -m model.gguf --info doctor` loads a model, probes it and reports.
@@ -227,7 +267,7 @@ bearer API key in the [tested Caddy/Compose front](docs/reverse-proxy.md).
 ## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> Make your own model file, measured
 
 A [17.1 GB Qwen3-30B-A3B file](https://huggingface.co/Joakimpalm-Zen/Qwen3-30B-A3B-derive-GGUF) came from one
-command, measured against Qwen's own float32 model and carded by Runner itself. It is 1.45 GB smaller than Qwen's
+command, measured against Qwen's own float32 model (2026-11-02) and carded by Runner itself. It is 1.45 GB smaller than Qwen's
 official 4-bit file and passes the fidelity bar that file fails: 0.0290 mean KLD and 99.01% margin-qualified top-1,
 where the official file reads 0.0909 and 94.80%.
 
@@ -244,11 +284,6 @@ how far it drifted from the publisher's model, and writes the numbers into the f
 
 **How.** One command, from a parent file and a target size:
 
-`--imatrix` calibrates rounding for `q3_k`, `q4_0`, `q4_k`, `q5_k`, `q6_k`, `q5_1`, `iq3_xxs` and `iq4_nl`, and for the
-`q5_0` a `q4_k` target falls back to on a row 256 does not divide,
-using ggml's type-specific weighted writers. The five added formats match pinned ggml bytes on a real tensor
-slice and deterministic boundary rows; [the fixture records the inputs and reference build](tests/fixtures/quant-golden/README.md).
-
 ```sh
 # hf:DIR is a local download of Qwen/Qwen3-30B-A3B (huggingface-cli download Qwen/Qwen3-30B-A3B --local-dir Qwen3-30B-A3B)
 ./runner derive -m Qwen3-30B-A3B-Q8_0.gguf -o out.gguf --target-size 17106040320 \
@@ -264,7 +299,8 @@ slice and deterministic boundary rows; [the fixture records the inputs and refer
 </p>
 
 [The record](docs/compat-reports/qwen3-30b-a3b-derive-2026-11-02/README.md) ·
-[`runner derive` options](MANUAL.md#cli-derive)
+[`runner derive` options](MANUAL.md#cli-derive) ·
+[Quantizer byte checks](tests/fixtures/quant-golden/README.md)
 
 **Lower-level tools.** derive strings these together, and each also runs on its own. A plan file sets each
 tensor's precision by name, `--prune-experts` drops the experts a mixture-of-experts model rarely uses, and
@@ -309,8 +345,8 @@ On a sliding-window model (gemma-3, gemma-4, gpt-oss and others) Runner keeps on
 ## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> A server that gives your memory back
 
 A 63 GB model, loaded and idle on a 128 GB Apple Silicon Mac, holds 35 MB of
-wired memory under Runner and 60.8 GB under llama-server. On an 8 GB Apple M1 it is
-8 MB against 3,819 MB.
+wired memory under Runner and 60.8 GB under llama-server (measured
+2026-09-01). On an 8 GB Apple M1 it is 8 MB against 3,819 MB.
 
 <p align="center">
   <picture>
@@ -345,7 +381,7 @@ curl -X POST http://127.0.0.1:8080/unload         # or hand everything back now
 
 Six engines, one tool call cut short by the token limit. Runner
 was the only one to return a call a program could run, at every budget from
-1 to 16 tokens.
+1 to 16 tokens (measured 2026-08-19).
 
 **Why.** A model only gets so many words per reply. If it runs out halfway
 through filling in a form for a tool, most engines hand your program half a
@@ -369,17 +405,18 @@ TensorRT-LLM and SGLang.
 ## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> Train the model file you actually serve
 
 Runner trains a LoRA adapter through the quantized file you serve, in the
-same binary, with no Python stack. On Apple silicon, `--train-gpu` uses Metal
-for supported forward and backward weight products. The optimizer runs on
-CPU. The [training record](docs/lora.md#training-on-the-gpu---train-gpu)
-shows how many weights ran on each device.
-With `--train-gpu` a step on a 7B model takes about ten seconds on a consumer
-NVIDIA GPU (90 s on the CPU beside it), and training covers dense models,
-the Qwen3.5 and Clef hybrids, and attention-only adapters on sparse-MoE
-models. On Qwen3-4B at 4 bits, exact tool calls on a held-out set went from
-0.69 to 1.00 in 316 steps; two runs wrote the same adapter, checksum for
-checksum, an independent tester reproduced that on a Tesla T4, and stock
-llama.cpp scores the adapter at the same 1.00.
+same binary, with no Python stack. On Qwen3-4B at 4 bits, exact tool calls on
+a held-out set went from 0.69 to 1.00 in 316 steps; two runs wrote the same
+adapter, checksum for checksum, an independent tester reproduced that on a
+Tesla T4, and stock llama.cpp scores the adapter at the same 1.00.
+
+`--train-gpu` moves the weight products to the graphics card. On a consumer
+NVIDIA GPU a step on a 7B model takes about ten seconds (90 s on the CPU
+beside it). On Apple silicon it uses Metal for supported forward and backward
+weight products; the optimizer runs on the CPU, and the
+[training record](docs/lora.md#training-on-the-gpu---train-gpu) shows how
+many weights ran on each device. Training covers dense models, the Qwen3.5
+and Clef hybrids, and attention-only adapters on sparse-MoE models.
 
 <p align="center">
   <picture>
@@ -426,12 +463,6 @@ class, date and Runner version; earlier class runs stay in the evidence.
 <a id="more"></a>
 ## Also in the box
 
-- <a id="serving-and-apis"></a>**OpenAI and Anthropic APIs.** Chat
-  Completions, Responses, Completions, Embeddings and Anthropic Messages on
-  `http://127.0.0.1:8080`, with each model family's own tool format.
-  OpenCode, Claude Code, Codex CLI, Continue, Cline and pi are checked
-  against it every release. [Endpoints](MANUAL.md#endpoints) ·
-  [Coding-agent setup](MANUAL.md#coding-agent-evidence)
 - <a id="structured-output"></a>**Structured output.** `--json`,
   `--json FILE` or the API's `response_format` guarantee the shape of
   the answer, a `oneOf` of objects told apart by a `const` included, and `"confirm_below": 0.8` reports whether the model was sure
@@ -445,6 +476,9 @@ class, date and Runner version; earlier class runs stay in the evidence.
 - **Multi-file models load as they are.** A standard split GGUF set loads
   from any of its parts, with no merge step.
   [Details](MANUAL.md#models-and-conversion)
+- **See what is already downloaded.** `./runner cached` lists the files
+  fetched by `-hf` or `--pull`, with sizes and freshly computed SHA-256
+  digests, offline. [Details](MANUAL.md#cli-cached)
 - **Expert layers in system RAM.** `--cpu-moe` keeps a mixture-of-experts
   model's expert layers off a small graphics card.
   [Details](MANUAL.md#placement-and-memory)
@@ -453,37 +487,34 @@ class, date and Runner version; earlier class runs stay in the evidence.
   loud and `--loop-guard` closes a turn that has started repeating itself.
   [Reasoning budget](MANUAL.md#reasoning-budget) ·
   [Loop guard](MANUAL.md#loop-guard)
-- **Draft decoding.** `--draft small.gguf`, `--draft mtp`, `--draft mtp:head.gguf`
-  (a NextN/MTP head shipped as a companion file) or `--draft lookup`. Metal
-  can run a single NextN head alongside a fully offloaded Qwen3.5 trunk. On CUDA
-  with every layer on the device, a server request with `draft_hints` uses
-  lookup by default. NemoChonk can draft three tokens per round with
-  `--draft mtp`. Compare it with plain decoding on your workload, as low
+- **Draft decoding.** `--draft small.gguf`, `--draft mtp` for a model's own
+  draft head (or a companion file, `--draft mtp:head.gguf`) and
+  `--draft lookup`. Compare it with plain decoding on your workload, as low
   acceptance can make drafting slower.
-  `RUNNER_GRAMMAR_FF=1` also drafts grammar-pinned tokens under JSON constraints,
-  with the plain path's tokens ([details](MANUAL.md#runtime-and-hardware)).
   [Details](MANUAL.md#draft-defaults)
 - **Pause and resume a generation.** Session images with `--sessions DIR`.
   [Details](docs/session-images.md)
+- **A TLS front for a remote proof of concept.** Runner stays on loopback;
+  TLS and a bearer API key go in the
+  [tested Caddy/Compose front](docs/reverse-proxy.md).
 - **Container image and clients.** `ghcr.io/joakimpalm-zen/xyntetik-runner`,
   a [Python client](python/README.md) and a
   [TypeScript client](clients/typescript/README.md).
   [Container](MANUAL.md#container-image)
 - **What loads.** 31 admitted architecture labels and 24 weight formats, verified on
-  download with `-hf`. [Support matrix](MANUAL.md#support-matrix)
-- **How Runner compares.** Closer to the publisher's reference than
-  llama.cpp on 20 of 23 measured rows, and level or ahead on the reference's
-  chosen token on 22 of 23. [The measurement](docs/golden-pass-2026-10-25.md) · [Evidence](MANUAL.md#evidence-and-tradeoffs) ·
+  download with `-hf`. A model Runner does not know is refused by name, never
+  guessed at. [Support matrix](MANUAL.md#support-matrix)
+- **How Runner compares.** Twelve model families were scored against their
+  publishers' own implementations on 2026-10-25: Runner was closer to the
+  reference than llama.cpp on 20 of 23 rows, and level or ahead on the
+  reference's chosen token on 22 of 23.
+  [The measurement](docs/golden-pass-2026-10-25.md) · [Evidence](MANUAL.md#evidence-and-tradeoffs) ·
   [Speed tables](docs/benchmarks.md) ·
   [Measure your own quantized file](docs/measure-a-quantized-file.md)
-
-<a id="all-commands"></a>
-## All commands
-
-**The complete list of Runner's commands and flags is the
-[command-line reference](MANUAL.md#command-line-reference)**, and every
-endpoint is in the [API reference](MANUAL.md#serving-and-apis).
-`./runner --help` prints the same list.
+- <a id="all-commands"></a>**Every command and flag.** The
+  [command-line reference](MANUAL.md#command-line-reference) is the complete
+  list, every endpoint is in the [API reference](MANUAL.md#serving-and-apis),
+  and `./runner --help` prints the same list.
 
 <a id="record-and-verify-a-run"></a>
 ## Prove what a model did
@@ -559,14 +590,9 @@ log. [SECURITY.md](SECURITY.md) has the threat model and
 
 [Apache 2.0](LICENSE).
 
-Third-party code: the GGUF block layouts, the i-quant grids and dequantizers,
-the reference and importance-weighted quantizers and the xIELU activation are
-ported from ggml and llama.cpp under the MIT License; [NOTICE](NOTICE) lists
-them file by file, and the MIT notice is
-[LICENSES/ggml-MIT.txt](LICENSES/ggml-MIT.txt). `src/ed25519.c` is the signing subset of TweetNaCl
-(Bernstein, van Gastel, Janssen, Lange, Schwabe, Smetsers), placed in the
-public domain by its authors; the file header records what was kept and what
-was changed. `src/mldsa/` is the ML-DSA-44 (FIPS 204) reference implementation
-from pq-crystals/dilithium (public domain / CC0, also Apache 2.0), pinned to the
-44 parameter set with two recorded changes: keys derive from a caller-supplied
-seed and signing is deterministic (`src/mldsa/sign.c` marks both).
+Third-party code is listed file by file in [NOTICE](NOTICE): the GGUF block
+layouts, the quantizers and dequantizers and the xIELU activation ported from
+ggml and llama.cpp under the MIT License ([LICENSES/ggml-MIT.txt](LICENSES/ggml-MIT.txt)), the signing
+subset of TweetNaCl (public domain) in `src/ed25519.c`, and the ML-DSA-44
+reference implementation from pq-crystals/dilithium (public domain / CC0,
+also Apache 2.0) in `src/mldsa/`.
