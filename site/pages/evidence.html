@@ -90,36 +90,12 @@ nav: evidence
   </div>
 </section>
 
-<section class="section" id="speed">
-  <div class="wrap">
-    <div class="section-head">
-      <p class="eyebrow">Speed today</p>
-      <h2>The lab's current files on a 16 GB card.</h2>
-      <p>Generation speed as each file's own card records it, on a 16 GB NVIDIA graphics card. These are single runs on one machine, not a benchmark suite. Each card carries its whole table, including where another engine is faster: on the Inkling 2 Mini files llama.cpp is, and the card says by how much.</p>
-    </div>
-    <div class="table-wrap">
-      <table class="data">
-        <thead><tr><th>file</th><th class="num">tokens per second</th><th>measured with</th></tr></thead>
-        <tbody>
-          <tr><td><a href="{{hf}}/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF">Qwen4-35B-A3B v9A</a>, 640,000 positions configured</td><td class="num">67</td><td>Runner 1.25.0, median of three 64-token runs after warmup</td></tr>
-          <tr><td><a href="{{hf}}/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF">Qwen4-35B-A3B v7U</a>, 1,048,576 positions configured</td><td class="num">67</td><td>Runner 1.25.0, median of three 64-token runs</td></tr>
-          <tr><td><a href="{{hf}}/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF">Inkling 2 Mini, 12.2 GB</a>, 102,400-token context</td><td class="num">47 after a 512-token prompt, 34 after a 98,304-token prompt</td><td>Runner 1.24.0, 64 tokens</td></tr>
-          <tr><td><a href="{{hf}}/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF">NemoChonk Nano 95B</a>, 262,144-token context</td><td class="num">27 over eight coding prompts</td><td>a development build before 1.26.0</td></tr>
-          <tr><td>The same files on Apple Silicon</td><td class="num">TBA</td><td></td></tr>
-          <tr><td>A current comparison with llama.cpp on these files</td><td class="num">TBA</td><td></td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="small muted mt-1">Apple Silicon figures and a current cross-engine table are not published yet; the two TBA rows are theirs. The cross-engine tables below are the earlier record.</p>
-  </div>
-</section>
-
 <section class="section tint" id="benchmarks">
   <div class="wrap">
     <div class="section-head">
       <p class="eyebrow">Throughput</p>
       <h2>Speed against llama.cpp, same files, same box.</h2>
-      <p><strong>The earlier record.</strong> The newest row in this section is from 2026-10-03, on Runner 1.0.0. It is kept as measured; a current cross-engine table is TBA.</p>
+      <p><strong>The earlier record.</strong> The newest row in this section is from 2026-10-03, on Runner 1.0.0. It is kept as measured.</p>
       <p>One machine, one method, both engines on the same GGUF files. Runner via <code>--bench-json -n 128 -b 64</code> (mean of 2), llama.cpp via <code>llama-bench -p 512 -n 128 -ngl 99 -r 2</code>, full GPU offload verified on every row. Absolute numbers depend on the hardware; the ratios are the result, and even those shift with the compute-to-bandwidth balance.</p>
     </div>
     <figure class="fig">
