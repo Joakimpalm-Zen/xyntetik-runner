@@ -211,7 +211,7 @@ as each file's card records it:
 | File | Tokens per second | Measured with |
 |---|---|---|
 | [Qwen4-35B-A3B v9A](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF), 640,000 positions configured | 67 | Runner 1.25.0, median of three 64-token runs after warmup |
-| [Qwen4-35B-A3B v7U](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF), 1,048,576 positions configured | 67 | Runner 1.25.0, the same three runs |
+| [Qwen4-35B-A3B v7U](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF), 1,048,576 positions configured | 67 | Runner 1.25.0, median of three 64-token runs |
 | [Inkling 2 Mini, 12.2 GB](https://huggingface.co/Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF), 102,400-token context | 47 after a 512-token prompt, 34 after a 98,304-token prompt | Runner 1.24.0, 64 tokens |
 | [NemoChonk Nano 95B](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF), 262,144-token context | 27 over eight coding prompts | a development build before 1.26.0 |
 | The same files on Apple Silicon | TBA | |
@@ -220,8 +220,8 @@ as each file's card records it:
 These are single runs on one machine, not a benchmark suite. Each card
 carries its whole table, including where another engine is faster: on the
 Inkling 2 Mini files llama.cpp is, and the card says by how much. Apple
-Silicon figures and a current cross-engine table are being measured and will
-replace the two TBA rows. The older cross-engine tables, up to November 2026
+Silicon figures and a current cross-engine table are not published yet; the
+two TBA rows are theirs. The older cross-engine tables, up to November 2026
 on an RTX 3070 and an 8 GB Apple M1, are in
 [docs/benchmarks.md](docs/benchmarks.md).
 
@@ -591,8 +591,8 @@ log. [SECURITY.md](SECURITY.md) has the threat model and
 [Apache 2.0](LICENSE).
 
 Third-party code is listed file by file in [NOTICE](NOTICE): the GGUF block
-layouts, quantizers and dequantizers ported from ggml and llama.cpp under the
-MIT License ([LICENSES/ggml-MIT.txt](LICENSES/ggml-MIT.txt)), the signing
+layouts, the quantizers and dequantizers and the xIELU activation ported from
+ggml and llama.cpp under the MIT License ([LICENSES/ggml-MIT.txt](LICENSES/ggml-MIT.txt)), the signing
 subset of TweetNaCl (public domain) in `src/ed25519.c`, and the ML-DSA-44
 reference implementation from pq-crystals/dilithium (public domain / CC0,
 also Apache 2.0) in `src/mldsa/`.
