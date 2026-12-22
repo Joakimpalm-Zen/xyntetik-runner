@@ -138,5 +138,5 @@ support/refusals. Check reload, target/draft cleanup, adapter/template
 identity, and VRAM-lease release when changing resource ownership.
 [Buffer lifetimes](buffer-lifetimes.md) lists each buffer's owner, its
 transfers and completion signal, and the CUDA graph constraints.
-See the [idle measurement](idle-coexistence-120b-m5max-2026-09-01.md) and
+See the [idle measurement](idle-coexistence-120b-128gb-mac-2026-09-01.md) and
 [residency reference](../MANUAL.md#serving-and-apis).

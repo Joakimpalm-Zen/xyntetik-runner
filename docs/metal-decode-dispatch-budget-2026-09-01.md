@@ -15,4 +15,4 @@ Measure idle CPU and wired/retained memory separately from decode speed.
 The profiler must not add ordinary-request synchronization or allocations
 when disabled. Existing ownership/failure, decode-only, batch, adapter,
 and numerical gates protect these boundaries. See [performance routes](performance.md)
-and [the idle measurement](idle-coexistence-120b-m5max-2026-09-01.md).
+and [the idle measurement](idle-coexistence-120b-128gb-mac-2026-09-01.md).

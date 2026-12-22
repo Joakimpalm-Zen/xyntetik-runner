@@ -6546,7 +6546,7 @@ says abundance does not dissolve the difference, it scales it: loaded idle,
 llama-server (`010be968`) wires **+60.8 GB**, half the machine held by an
 idle process, against Runner's **+35 MB**, and `/unload` hands everything
 back (RSS 229 MB). A cold first token there takes 10.1 s. Full table and method:
-[docs/idle-coexistence-120b-m5max-2026-09-01.md](docs/idle-coexistence-120b-m5max-2026-09-01.md).
+[docs/idle-coexistence-120b-128gb-mac-2026-09-01.md](docs/idle-coexistence-120b-128gb-mac-2026-09-01.md).
 
 For release history and benchmark narratives, see [CHANGELOG.md](CHANGELOG.md)
 and [docs/benchmarks.md](docs/benchmarks.md) (speed tables per host, last

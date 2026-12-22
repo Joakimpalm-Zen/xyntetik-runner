@@ -1,6 +1,6 @@
 # Inkling 2 Mini and Qwen4 on Metal, 2026-12-12
 
-Apple M5 Max, 128 GiB unified memory, macOS 27.0.1, Apple clang 21.0.0.
+Apple M5 Mac, 128 GiB unified memory, macOS 27.0.1, Apple clang 21.0.0.
 The build used `make STRICT=1 runner`. Metal was enabled with
 `RUNNER_INKLING2_METAL=1` or `RUNNER_QWEN4_METAL=1`. Every Metal run below
 recorded `backend=metal` and device projection dispatches.
