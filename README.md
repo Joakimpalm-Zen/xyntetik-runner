@@ -43,7 +43,7 @@ Sweden.
   [Will it fit](#fit)
 - **Big models on a small card.** All 40 layers of a 35B model run on a 16 GB
   graphics card, and a 95B model runs on the same card with most of its
-  experts in system memory. [Model files](#files) · [How fast](#speed)
+  experts in system memory. [Model files](#files)
 - **Leave it running.** A 63 GB model sitting idle holds 35 MB of your
   memory. On the same Mac, llama-server holds 60.8 GB.
   [Idle memory](#designed-to-stay-on)
@@ -73,7 +73,7 @@ It takes about a minute to try: [quick start](#quick-start).
 > every flag, endpoint, limit and measurement is in the [manual](MANUAL.md).
 
 **On this page:** [Quick start](#quick-start) · [Model files](#files) ·
-[How fast](#speed) · [Will it fit](#fit) ·
+[Will it fit](#fit) ·
 [Make your own file](#models-and-conversion) ·
 [More context, less memory](#long-contexts) · [Idle memory](#designed-to-stay-on) ·
 [Tool calls](#truncation) · [Training](#adaptation) ·
@@ -201,29 +201,6 @@ limits.
   GENESIS: eighteen preregistered experiments on 0.7M-parameter models that
   only ever saw programs they ran themselves. Read what survived, and
   everything that did not.
-
-<a id="speed"></a>
-## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> How fast
-
-Generation speed of the lab's current files on a 16 GB NVIDIA graphics card,
-as each file's card records it:
-
-| File | Tokens per second | Measured with |
-|---|---|---|
-| [Qwen4-35B-A3B v9A](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF), 640,000 positions configured | 67 | Runner 1.25.0, median of three 64-token runs after warmup |
-| [Qwen4-35B-A3B v7U](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF), 1,048,576 positions configured | 67 | Runner 1.25.0, median of three 64-token runs |
-| [Inkling 2 Mini, 12.2 GB](https://huggingface.co/Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF), 102,400-token context | 47 after a 512-token prompt, 34 after a 98,304-token prompt | Runner 1.24.0, 64 tokens |
-| [NemoChonk Nano 95B](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF), 262,144-token context | 27 over eight coding prompts | a development build before 1.26.0 |
-| The same files on Apple Silicon | TBA | |
-| A current comparison with llama.cpp on these files | TBA | |
-
-These are single runs on one machine, not a benchmark suite. Each card
-carries its whole table, including where another engine is faster: on the
-Inkling 2 Mini files llama.cpp is, and the card says by how much. Apple
-Silicon figures and a current cross-engine table are not published yet; the
-two TBA rows are theirs. The older cross-engine tables, up to November 2026
-on an RTX 3070 and an 8 GB Apple M1, are in
-[docs/benchmarks.md](docs/benchmarks.md).
 
 <a id="fit"></a>
 <a id="runtime-and-hardware"></a>
