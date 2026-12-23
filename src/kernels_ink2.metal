@@ -42,6 +42,196 @@ kernel void k_mv_q2_0(MV_PARAMS) {
     MV_TAIL;
 }
 
+
+struct ink2_moe_tile {
+    ulong w_off;
+    uint x_off;
+    uint y_off;
+    uint n_col;
+    uint pad;
+};
+struct ink2_moe_args {
+    int n_in;
+    int n_out;
+    int n_tiles;
+    int pad;
+};
+
+#define INK2_MOE_PARAMS \
+    device const uchar *wb            [[buffer(0)]], \
+    device const float *x_all         [[buffer(1)]], \
+    device float *y_all               [[buffer(2)]], \
+    device const ink2_moe_tile *tiles [[buffer(3)]], \
+    constant ink2_moe_args &a         [[buffer(4)]], \
+    uint3 tgpig                       [[threadgroup_position_in_grid]], \
+    uint tiisg                        [[thread_index_in_simdgroup]], \
+    uint sgitg                        [[simdgroup_index_in_threadgroup]], \
+    uint3 ntg                         [[threads_per_threadgroup]]
+
+kernel void k_ink2_moe_nvfp4(INK2_MOE_PARAMS) {
+    uint row = tgpig.x * (ntg.x / 32) + sgitg;
+    if (row >= (uint)a.n_out || (int)tgpig.y >= a.n_tiles) return;
+    const ink2_moe_tile td = tiles[tgpig.y];
+    const int ncol = (int)td.n_col;
+    const int nb = a.n_in / 64;
+    const ulong xs = (ulong)a.n_in;
+    const ulong ys = (ulong)a.n_out;
+    device const uchar *rw = wb + td.w_off + (ulong)row * nb * 36;
+    device const float *x0 = x_all + td.x_off;
+    uint sub0 = tiisg >> 4, sub1 = sub0 + 2;
+    uint qoff0 = 4 + (sub0 << 3) + (tiisg & 7), qoff1 = qoff0 + 16;
+    uint shift = (tiisg & 8) >> 1;
+    device float *y0 = y_all + td.y_off;
+    if (ncol == 4) {
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (int b = 0; b < nb; b++) {
+            device const uchar *blk = rw + (ulong)b * 36;
+            float w0 = kue4m3_nvfp4[blk[sub0]] * kv_mxfp4[(blk[qoff0] >> shift) & 15u];
+            float w1 = kue4m3_nvfp4[blk[sub1]] * kv_mxfp4[(blk[qoff1] >> shift) & 15u];
+            device const float *xp = x0 + (uint)(b * 64) + tiisg;
+            s0 += w0 * xp[0];      s0 += w1 * xp[32];
+            s1 += w0 * xp[xs];     s1 += w1 * xp[xs + 32];
+            s2 += w0 * xp[2 * xs]; s2 += w1 * xp[2 * xs + 32];
+            s3 += w0 * xp[3 * xs]; s3 += w1 * xp[3 * xs + 32];
+        }
+        float v0 = simd_sum(s0), v1 = simd_sum(s1), v2 = simd_sum(s2), v3 = simd_sum(s3);
+        if (tiisg == 0) { y0[row] = v0; y0[ys + row] = v1; y0[2 * ys + row] = v2; y0[3 * ys + row] = v3; }
+        return;
+    }
+    float s0 = 0, s1 = 0, s2 = 0;
+    for (int b = 0; b < nb; b++) {
+        device const uchar *blk = rw + (ulong)b * 36;
+        float w0 = kue4m3_nvfp4[blk[sub0]] * kv_mxfp4[(blk[qoff0] >> shift) & 15u];
+        float w1 = kue4m3_nvfp4[blk[sub1]] * kv_mxfp4[(blk[qoff1] >> shift) & 15u];
+        device const float *xp = x0 + (uint)(b * 64) + tiisg;
+        s0 += w0 * xp[0]; s0 += w1 * xp[32];
+        if (ncol > 1) { s1 += w0 * xp[xs]; s1 += w1 * xp[xs + 32]; }
+        if (ncol > 2) { s2 += w0 * xp[2 * xs]; s2 += w1 * xp[2 * xs + 32]; }
+    }
+    float v0 = simd_sum(s0);
+    if (tiisg == 0) y0[row] = v0;
+    if (ncol > 1) { float v1 = simd_sum(s1); if (tiisg == 0) y0[ys + row] = v1; }
+    if (ncol > 2) { float v2 = simd_sum(s2); if (tiisg == 0) y0[2 * ys + row] = v2; }
+}
+
+kernel void k_ink2_moe_iq3_xxs(INK2_MOE_PARAMS) {
+    uint row = tgpig.x * (ntg.x / 32) + sgitg;
+    if (row >= (uint)a.n_out || (int)tgpig.y >= a.n_tiles) return;
+    const ink2_moe_tile td = tiles[tgpig.y];
+    const int ncol = (int)td.n_col;
+    const int nb = a.n_in / 256;
+    const int nq = nb * 8;
+    const ulong xs = (ulong)a.n_in;
+    const ulong ys = (ulong)a.n_out;
+    device const uchar *rw = wb + td.w_off + (ulong)row * nb * 98;
+    device const float *x0 = x_all + td.x_off;
+    device float *y0 = y_all + td.y_off;
+    if (ncol == 4) {
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (int u = (int)tiisg; u < nq; u += 32) {
+            int b = u >> 3, ib = u & 7;
+            device const uchar *blk = rw + (ulong)b * 98;
+            device const float *xb = x0 + b * 256 + ib * 32;
+            float t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+            for (int l = 0; l < 4; l++) {
+                float w[8];
+                iq3xxs_dec8(blk, ib, l, w);
+                device const float *xp = xb + 8 * l;
+                for (int j = 0; j < 8; j++) {
+                    float wj = w[j];
+                    t0 += wj * xp[j];
+                    t1 += wj * xp[xs + j];
+                    t2 += wj * xp[2 * xs + j];
+                    t3 += wj * xp[3 * xs + j];
+                }
+            }
+            s0 += t0; s1 += t1; s2 += t2; s3 += t3;
+        }
+        float v0 = simd_sum(s0), v1 = simd_sum(s1), v2 = simd_sum(s2), v3 = simd_sum(s3);
+        if (tiisg == 0) { y0[row] = v0; y0[ys + row] = v1; y0[2 * ys + row] = v2; y0[3 * ys + row] = v3; }
+        return;
+    }
+    float s0 = 0, s1 = 0, s2 = 0;
+    for (int u = (int)tiisg; u < nq; u += 32) {
+        int b = u >> 3, ib = u & 7;
+        device const uchar *blk = rw + (ulong)b * 98;
+        device const float *xb = x0 + b * 256 + ib * 32;
+        float t0 = 0, t1 = 0, t2 = 0;
+        for (int l = 0; l < 4; l++) {
+            float w[8];
+            iq3xxs_dec8(blk, ib, l, w);
+            device const float *xp = xb + 8 * l;
+            for (int j = 0; j < 8; j++) t0 += w[j] * xp[j];
+            if (ncol > 1) for (int j = 0; j < 8; j++) t1 += w[j] * xp[xs + j];
+            if (ncol > 2) for (int j = 0; j < 8; j++) t2 += w[j] * xp[2 * xs + j];
+        }
+        s0 += t0;
+        if (ncol > 1) s1 += t1;
+        if (ncol > 2) s2 += t2;
+    }
+    float v0 = simd_sum(s0);
+    if (tiisg == 0) y0[row] = v0;
+    if (ncol > 1) { float v1 = simd_sum(s1); if (tiisg == 0) y0[ys + row] = v1; }
+    if (ncol > 2) { float v2 = simd_sum(s2); if (tiisg == 0) y0[2 * ys + row] = v2; }
+}
+
+kernel void k_ink2_moe_iq4_nl(INK2_MOE_PARAMS) {
+    uint row = tgpig.x * (ntg.x / 32) + sgitg;
+    if (row >= (uint)a.n_out || (int)tgpig.y >= a.n_tiles) return;
+    const ink2_moe_tile td = tiles[tgpig.y];
+    const int ncol = (int)td.n_col;
+    const int nb = a.n_in / 32;
+    const ulong xs = (ulong)a.n_in;
+    const ulong ys = (ulong)a.n_out;
+    device const uchar *rw = wb + td.w_off + (ulong)row * nb * 18;
+    device const float *x0 = x_all + td.x_off;
+    device float *y0 = y_all + td.y_off;
+    if (ncol == 4) {
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (int b = (int)tiisg; b < nb; b += 32) {
+            device const uchar *blk = rw + (ulong)b * 18;
+            float d = (float)*(device const half *)blk;
+            device const uchar *q = blk + 2;
+            device const float *xp = x0 + b * 32;
+            float t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+            for (int j = 0; j < 16; j++) {
+                float wlo = (float)kvalues_iq4nl[q[j] & 0xF];
+                float whi = (float)kvalues_iq4nl[q[j] >> 4];
+                t0 += wlo * xp[j] + whi * xp[j + 16];
+                t1 += wlo * xp[xs + j] + whi * xp[xs + j + 16];
+                t2 += wlo * xp[2 * xs + j] + whi * xp[2 * xs + j + 16];
+                t3 += wlo * xp[3 * xs + j] + whi * xp[3 * xs + j + 16];
+            }
+            s0 += d * t0; s1 += d * t1; s2 += d * t2; s3 += d * t3;
+        }
+        float v0 = simd_sum(s0), v1 = simd_sum(s1), v2 = simd_sum(s2), v3 = simd_sum(s3);
+        if (tiisg == 0) { y0[row] = v0; y0[ys + row] = v1; y0[2 * ys + row] = v2; y0[3 * ys + row] = v3; }
+        return;
+    }
+    float s0 = 0, s1 = 0, s2 = 0;
+    for (int b = (int)tiisg; b < nb; b += 32) {
+        device const uchar *blk = rw + (ulong)b * 18;
+        float d = (float)*(device const half *)blk;
+        device const uchar *q = blk + 2;
+        device const float *xp = x0 + b * 32;
+        float t0 = 0, t1 = 0, t2 = 0;
+        for (int j = 0; j < 16; j++) {
+            float wlo = (float)kvalues_iq4nl[q[j] & 0xF];
+            float whi = (float)kvalues_iq4nl[q[j] >> 4];
+            t0 += wlo * xp[j] + whi * xp[j + 16];
+            if (ncol > 1) t1 += wlo * xp[xs + j] + whi * xp[xs + j + 16];
+            if (ncol > 2) t2 += wlo * xp[2 * xs + j] + whi * xp[2 * xs + j + 16];
+        }
+        s0 += d * t0;
+        if (ncol > 1) s1 += d * t1;
+        if (ncol > 2) s2 += d * t2;
+    }
+    float v0 = simd_sum(s0);
+    if (tiisg == 0) y0[row] = v0;
+    if (ncol > 1) { float v1 = simd_sum(s1); if (tiisg == 0) y0[ys + row] = v1; }
+    if (ncol > 2) { float v2 = simd_sum(s2); if (tiisg == 0) y0[2 * ys + row] = v2; }
+}
+
 struct ink2_attn_args {
     uint pos, heads, kv_heads, dim;
     uint capacity, row_bytes, window, extent, keys, q8;

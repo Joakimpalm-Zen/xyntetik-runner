@@ -1659,6 +1659,74 @@ static void test_metal_nvfp4_lut_and_cols(gpu_ink2 *h) {
           bad_exact, bad_frac_bits, bad_f64);
 }
 
+static void test_metal_moe_tiles(gpu_ink2 *h) {
+    // Verify cross-expert single-dispatch tile kernels (NVFP4, IQ3_XXS, IQ4_NL) against
+    // per-expert gpu_ink2_lin across mixed column counts {1, 2, 3, 4, 9} and non-unit scales.
+    enum { NE = 5, NI = 256, NO = 12, TMAX = 19 };
+    const int ts[NE] = { 1, 2, 3, 4, 9 };
+    const float sc[NE] = { 1.0f, 0.5f, 1.25f, 1.0f, -0.75f };
+    const int types[3] = { T_NVFP4, T_IQ3_XXS, T_IQ4_NL };
+    const char *tnames[3] = { "NVFP4", "IQ3_XXS", "IQ4_NL" };
+    float x[TMAX * NI];
+    uint32_t seed = 0x13579bdfu;
+    for (int i = 0; i < TMAX * NI; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        x[i] = ((float)(int32_t)(seed >> 8) / 8388608.0f) * 0.25f;
+    }
+    CHECK(gpu_ink2_reserve(h, sizeof x + 256, (size_t)TMAX * NO * sizeof(float) + 256), "Metal MoE tile scratch reserve");
+    for (int ti = 0; ti < 3; ti++) {
+        const int qt = types[ti];
+        const size_t qrb = ggml_row_size(qt, NI);
+        const size_t wbytes = (size_t)NE * NO * qrb;
+        uint8_t *wbuf = calloc(1, wbytes);
+        CHECK(wbuf != NULL, "alloc %s weights", tnames[ti]);
+        for (size_t i = 0; i < wbytes; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            wbuf[i] = (uint8_t)(seed >> 24);
+        }
+        if (qt == T_IQ3_XXS || qt == T_IQ4_NL) {
+            // Keep finite non-NaN f16 block scales (0x3800 = 0.5).
+            const size_t bsz = qt == T_IQ3_XXS ? 98 : 18;
+            for (size_t off = 0; off < wbytes; off += bsz) {
+                wbuf[off] = 0x00; wbuf[off + 1] = 0x38;
+            }
+        }
+        int dev_i = gpu_ink2_put(h, wbuf, wbytes, NULL, 0);
+        CHECK(dev_i >= 0, "upload %s expert stack", tnames[ti]);
+        ink2_tensor wt;
+        memset(&wt, 0, sizeof wt);
+        wt.qtype = qt; wt.q_row_bytes = qrb; wt.dev = h; wt.dev_i = dev_i;
+        float y_grp[TMAX * NO], y_ref[TMAX * NO];
+        memset(y_grp, 0, sizeof y_grp);
+        memset(y_ref, 0, sizeof y_ref);
+        ink2_lin_ctx parts[NE];
+        int off = 0;
+        bool ref_ok = true;
+        for (int e = 0; e < NE; e++) {
+            parts[e] = (ink2_lin_ctx){ &wt, (int64_t)e * NO, NO, NI, ts[e],
+                                       x + (size_t)off * NI, NI,
+                                       y_grp + (size_t)off * NO, NO, sc[e] };
+            ref_ok = ref_ok && gpu_ink2_lin(h, dev_i, qt, qrb, (size_t)e * NO, NO, NI, ts[e],
+                                            x + (size_t)off * NI, y_ref + (size_t)off * NO, sc[e]);
+            off += ts[e];
+        }
+        unsigned long b0 = gpu_metal_product_buffers();
+        int rc = gpu_ink2_lin_group(h, parts, NE);
+        unsigned long db = gpu_metal_product_buffers() - b0;
+        int bad_bits = 0;
+        for (int k = 0; k < TMAX * NO; k++) {
+            uint32_t ua, ub;
+            memcpy(&ua, y_grp + k, sizeof ua);
+            memcpy(&ub, y_ref + k, sizeof ub);
+            if (ua != ub) bad_bits++;
+        }
+        CHECK(ref_ok && rc == 0 && db == 1 && bad_bits == 0,
+              "Metal cross-expert %s tile dispatch T={1,2,3,4,9} 1 CB (%lu) 0-ULP (%d bad bits)",
+              tnames[ti], db, bad_bits);
+        free(wbuf);
+    }
+}
+
 static void test_metal_attention(gpu_ink2 *h) {
     const int width = 32, capacity = 3;
     const unsigned char pack = 1;
@@ -1743,6 +1811,7 @@ int main(int argc, char **argv) {
               "Metal maps each basis vector to the corresponding matrix column, even when scratch holds one column");
         test_metal_group_scratch(h, i, x, want);
         test_metal_extended_quants(h);
+    test_metal_moe_tiles(h);
         test_metal_nvfp4_lut_and_cols(h);
         test_metal_attention(h);
         gpu_ink2_free(h);
