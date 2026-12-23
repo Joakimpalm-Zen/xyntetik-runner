@@ -2439,24 +2439,76 @@ constant float kv_mxfp4[16] = {
 // codes). The second level, a per-tensor or per-expert factor, is applied to the completed dot by the
 // caller (enc_mv_n: dot * scale, before the bias, as the CPU's mv_rows). Both libraries compile it: the
 // Inkling one takes this source ahead of its own.
+constant float kue4m3_nvfp4[256] = {
+             0.0f,  0.001953125f,   0.00390625f,  0.005859375f,    0.0078125f,  0.009765625f,   0.01171875f,  0.013671875f,
+        0.015625f,  0.017578125f,   0.01953125f,  0.021484375f,    0.0234375f,  0.025390625f,   0.02734375f,  0.029296875f,
+         0.03125f,   0.03515625f,    0.0390625f,   0.04296875f,     0.046875f,   0.05078125f,    0.0546875f,   0.05859375f,
+          0.0625f,    0.0703125f,     0.078125f,    0.0859375f,      0.09375f,    0.1015625f,     0.109375f,    0.1171875f,
+           0.125f,     0.140625f,      0.15625f,     0.171875f,       0.1875f,     0.203125f,      0.21875f,     0.234375f,
+            0.25f,      0.28125f,       0.3125f,      0.34375f,        0.375f,      0.40625f,       0.4375f,      0.46875f,
+             0.5f,       0.5625f,        0.625f,       0.6875f,         0.75f,       0.8125f,        0.875f,       0.9375f,
+             1.0f,        1.125f,         1.25f,        1.375f,          1.5f,        1.625f,         1.75f,        1.875f,
+             2.0f,         2.25f,          2.5f,         2.75f,          3.0f,         3.25f,          3.5f,         3.75f,
+             4.0f,          4.5f,          5.0f,          5.5f,          6.0f,          6.5f,          7.0f,          7.5f,
+             8.0f,          9.0f,         10.0f,         11.0f,         12.0f,         13.0f,         14.0f,         15.0f,
+            16.0f,         18.0f,         20.0f,         22.0f,         24.0f,         26.0f,         28.0f,         30.0f,
+            32.0f,         36.0f,         40.0f,         44.0f,         48.0f,         52.0f,         56.0f,         60.0f,
+            64.0f,         72.0f,         80.0f,         88.0f,         96.0f,        104.0f,        112.0f,        120.0f,
+           128.0f,        144.0f,        160.0f,        176.0f,        192.0f,        208.0f,        224.0f,        240.0f,
+           256.0f,        288.0f,        320.0f,        352.0f,        384.0f,        416.0f,        448.0f,          0.0f,
+             0.0f,  0.001953125f,   0.00390625f,  0.005859375f,    0.0078125f,  0.009765625f,   0.01171875f,  0.013671875f,
+        0.015625f,  0.017578125f,   0.01953125f,  0.021484375f,    0.0234375f,  0.025390625f,   0.02734375f,  0.029296875f,
+         0.03125f,   0.03515625f,    0.0390625f,   0.04296875f,     0.046875f,   0.05078125f,    0.0546875f,   0.05859375f,
+          0.0625f,    0.0703125f,     0.078125f,    0.0859375f,      0.09375f,    0.1015625f,     0.109375f,    0.1171875f,
+           0.125f,     0.140625f,      0.15625f,     0.171875f,       0.1875f,     0.203125f,      0.21875f,     0.234375f,
+            0.25f,      0.28125f,       0.3125f,      0.34375f,        0.375f,      0.40625f,       0.4375f,      0.46875f,
+             0.5f,       0.5625f,        0.625f,       0.6875f,         0.75f,       0.8125f,        0.875f,       0.9375f,
+             1.0f,        1.125f,         1.25f,        1.375f,          1.5f,        1.625f,         1.75f,        1.875f,
+             2.0f,         2.25f,          2.5f,         2.75f,          3.0f,         3.25f,          3.5f,         3.75f,
+             4.0f,          4.5f,          5.0f,          5.5f,          6.0f,          6.5f,          7.0f,          7.5f,
+             8.0f,          9.0f,         10.0f,         11.0f,         12.0f,         13.0f,         14.0f,         15.0f,
+            16.0f,         18.0f,         20.0f,         22.0f,         24.0f,         26.0f,         28.0f,         30.0f,
+            32.0f,         36.0f,         40.0f,         44.0f,         48.0f,         52.0f,         56.0f,         60.0f,
+            64.0f,         72.0f,         80.0f,         88.0f,         96.0f,        104.0f,        112.0f,        120.0f,
+           128.0f,        144.0f,        160.0f,        176.0f,        192.0f,        208.0f,        224.0f,        240.0f,
+           256.0f,        288.0f,        320.0f,        352.0f,        384.0f,        416.0f,        448.0f,        480.0f,
+};
+
 kernel void k_mv_nvfp4(MV_PARAMS) {
-    MV_HEAD;
+    uint row = tgpig.x * (ntg.x / 32) + sgitg;
+    if (row >= (uint)a.n_out) return;
+    int col_lo = (int)tgpig.y * a.col_tile;
+    int col_hi = min(col_lo + a.col_tile, a.n_col);
     int nb = a.n_in / 64;
     device const uchar *rw = wb + a.w_off + (ulong)row * nb * 36;
-    float s = 0;
-    for (int b = 0; b < nb; b++) {
-        device const uchar *blk = rw + (ulong)b * 36;
-        for (int j = (int)tiisg; j < 64; j += 32) {
-            int sub = j / 16, k = j % 16;
-            int bits = blk[sub], exp = (bits >> 3) & 15, mant = bits & 7;
-            float d = bits == 127 ? 0.0f : exp == 0 ? ldexp((float)mant, -9)
-                                      : ldexp(1.0f + (float)mant / 8.0f, exp - 7);
-            int packed = blk[4 + sub * 8 + k % 8];
-            int code = (packed >> (k >= 8 ? 4 : 0)) & 15;
-            s += d * kv_mxfp4[code] * x[b * 64 + j];
+    uint sub0 = tiisg >> 4, sub1 = sub0 + 2;
+    uint qoff0 = 4 + (sub0 << 3) + (tiisg & 7), qoff1 = qoff0 + 16;
+    uint shift = (tiisg & 8) >> 1;
+    for (int c0 = col_lo; c0 < col_hi; c0 += 4) {
+        int ncol = min(4, col_hi - c0);
+        device const float *x0 = x_all + (ulong)c0 * a.x_stride;
+        device const float *x1 = ncol > 1 ? x0 + a.x_stride : x0;
+        device const float *x2 = ncol > 2 ? x0 + (ulong)2 * a.x_stride : x0;
+        device const float *x3 = ncol > 3 ? x0 + (ulong)3 * a.x_stride : x0;
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (int b = 0; b < nb; b++) {
+            device const uchar *blk = rw + (ulong)b * 36;
+            float w0 = kue4m3_nvfp4[blk[sub0]] * kv_mxfp4[(blk[qoff0] >> shift) & 15u];
+            float w1 = kue4m3_nvfp4[blk[sub1]] * kv_mxfp4[(blk[qoff1] >> shift) & 15u];
+            uint xoff = (uint)(b * 64) + tiisg;
+            s0 += w0 * x0[xoff];
+            s0 += w1 * x0[xoff + 32];
+            if (ncol > 1) { s1 += w0 * x1[xoff]; s1 += w1 * x1[xoff + 32]; }
+            if (ncol > 2) { s2 += w0 * x2[xoff]; s2 += w1 * x2[xoff + 32]; }
+            if (ncol > 3) { s3 += w0 * x3[xoff]; s3 += w1 * x3[xoff + 32]; }
+        }
+        float sv[4] = { s0, s1, s2, s3 };
+        for (int c = 0; c < ncol; c++) {
+            float v = simd_sum(sv[c]);
+            device float *y = y_all + (ulong)(c0 + c) * a.y_stride;
+            if (tiisg == 0) y[row] = a.has_bias ? v + bias[row] : v;
         }
     }
-    MV_TAIL;
 }
 
 kernel void k_mv_mxfp4(MV_PARAMS) {

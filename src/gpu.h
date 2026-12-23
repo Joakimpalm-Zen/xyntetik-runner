@@ -891,6 +891,8 @@ int        gpu_qwen4_metal_mm_ordered(model_t *m, const gguf_tensor *w, const fl
                                      int ni, int no, const float *bias, int cols, bool batched);
 struct ink2_lin_ctx;
 int        gpu_ink2_lin_group(gpu_ink2 *h, const struct ink2_lin_ctx *parts, int n);
+int        gpu_ink2_lin_chain(gpu_ink2 *h, const struct ink2_lin_ctx *a, int na,
+                              const struct ink2_lin_ctx *b, int nb);
 struct gpu_ink2_lora_pair;
 // An adapter delta on the products route: y (T rows ys apart) += scale * B (A x) (x T rows xs apart) with the pair's
 // A and B, in lora_apply's chains output for output (k_ink2_lora_a / k_ink2_lora_b). False: nothing written.

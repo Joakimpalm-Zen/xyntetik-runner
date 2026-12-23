@@ -7259,75 +7259,244 @@ static _Atomic unsigned long metal_product_buffers;
 unsigned long gpu_metal_product_buffers(void) { return metal_product_buffers; }
 unsigned long gpu_metal_qwen4_attn_dispatches(void) { return metal_qwen_attn_dispatches; }
 
-static void metal_product_encode(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce, id<MTLBuffer> weights,
-                                 size_t off, int type, int ni, int no, int n, size_t xo, size_t yo) {
+static void metal_product_encode_bufs(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce, id<MTLBuffer> weights,
+                                      size_t off, int type, int ni, int no, int n,
+                                      id<MTLBuffer> xbuf, size_t xo, id<MTLBuffer> ybuf, size_t yo) {
     const int tile = n < 4 ? n : 4;
     const mv_args args = { ni, no, off, 0, n, ni, no, tile };
     [ce setComputePipelineState:h->mv[type]];
     [ce setBuffer:weights offset:0 atIndex:0];
-    [ce setBuffer:h->x offset:xo atIndex:1];
-    [ce setBuffer:h->y offset:yo atIndex:2];
+    [ce setBuffer:xbuf offset:xo atIndex:1];
+    [ce setBuffer:ybuf offset:yo atIndex:2];
     [ce setBytes:&args length:sizeof args atIndex:3];
-    [ce setBuffer:h->x offset:xo atIndex:4];
+    [ce setBuffer:xbuf offset:xo atIndex:4];
     [ce dispatchThreadgroups:MTLSizeMake(((size_t)no + 3) / 4, ((size_t)n + tile - 1) / tile, 1)
       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+static void metal_product_encode(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce, id<MTLBuffer> weights,
+                                 size_t off, int type, int ni, int no, int n, size_t xo, size_t yo) {
+    metal_product_encode_bufs(h, ce, weights, off, type, ni, no, n, h->x, xo, h->y, yo);
+}
+
+static bool metal_group_part_ok(const gpu_ink2 *h, const ink2_lin_ctx *p, size_t *xb_out, size_t *yb_out) {
+    const ink2_tensor *w = p->W;
+    if (!w || !p->x || !p->y || p->T <= 0 || p->n_in <= 0 || p->n_out <= 0 || p->row0 < 0 ||
+        p->xs < (size_t)p->n_in || p->ys < (size_t)p->n_out ||
+        !gpu_ink2_runs(h, w->qtype) || h->mv[w->qtype].threadExecutionWidth != 32 ||
+        w->dev_i < 0 || w->dev_i >= h->n || !w->q_row_bytes ||
+        p->n_in % ggml_block_size(w->qtype) || w->q_row_bytes != ggml_row_size(w->qtype, p->n_in))
+        return false;
+    size_t rows = h->t[w->dev_i].bytes / w->q_row_bytes;
+    if ((uint64_t)p->row0 > rows || (size_t)p->n_out > rows - (size_t)p->row0) return false;
+    if ((size_t)p->T > SIZE_MAX / (sizeof(float) * (size_t)p->n_in) ||
+        (size_t)p->T > SIZE_MAX / (sizeof(float) * (size_t)p->n_out))
+        return false;
+    *xb_out = sizeof(float) * (size_t)p->T * (size_t)p->n_in;
+    *yb_out = sizeof(float) * (size_t)p->T * (size_t)p->n_out;
+    return true;
+}
+
+static void metal_group_copy_in(id<MTLBuffer> xbuf, size_t xo, const ink2_lin_ctx *p, size_t xb) {
+    float *dst = (float *)((char *)xbuf.contents + xo);
+    if (p->xs == (size_t)p->n_in) {
+        memcpy(dst, p->x, xb);
+    } else {
+        const size_t row_b = sizeof(float) * (size_t)p->n_in;
+        for (int r = 0; r < p->T; r++)
+            memcpy(dst + (size_t)r * p->n_in, p->x + (size_t)r * p->xs, row_b);
+    }
+}
+
+static void metal_group_copy_out(id<MTLBuffer> ybuf, size_t yo, const ink2_lin_ctx *p, size_t yb) {
+    const float *src = (const float *)((const char *)ybuf.contents + yo);
+    if (p->ys == (size_t)p->n_out && p->scale == 1.0f) {
+        memcpy(p->y, src, yb);
+    } else {
+        const size_t row_b = sizeof(float) * (size_t)p->n_out;
+        for (int r = 0; r < p->T; r++) {
+            const float *sr = src + (size_t)r * p->n_out;
+            float *dr = p->y + (size_t)r * p->ys;
+            if (p->scale == 1.0f) memcpy(dr, sr, row_b);
+            else for (int j = 0; j < p->n_out; j++) dr[j] = sr[j] * p->scale;
+        }
+    }
+}
+
 // The handle's staging buffers are shared by slots. Check the complete group under the same lock
-// as metal_product, then use disjoint ranges until the outputs have been copied back. Never grow
-// scratch for a group or retry an unsuccessful submission.
+// as metal_product, then pack consecutive parts into waves using disjoint ranges until outputs are
+// copied back. Never grow scratch for a group or retry an unsuccessful submission.
 int gpu_ink2_lin_group(gpu_ink2 *h, const ink2_lin_ctx *parts, int n) {
     @autoreleasepool {
-    if (!h || !parts || n < 1 || n > INK2_LIN_PARTS_MAX) return -1;
+    if (!h || !parts || n < 1) return -1;
+    if (n > INK2_LIN_PARTS_MAX) return 1;
     // A tensor index is local to its binder. Check the entire group before using any index.
     const void *binder = parts[0].W ? parts[0].W->dev : NULL;
     if (!binder) return 1;
     for (int i = 1; i < n; i++)
         if (!parts[i].W || parts[i].W->dev != binder) return 1;
-    size_t xo[INK2_LIN_PARTS_MAX], yo[INK2_LIN_PARTS_MAX], nx = 0, ny = 0;
+
+    size_t xb[INK2_LIN_PARTS_MAX], yb[INK2_LIN_PARTS_MAX];
+    size_t xo[INK2_LIN_PARTS_MAX], yo[INK2_LIN_PARTS_MAX];
+    bool x_copy[INK2_LIN_PARTS_MAX];
+    int wave_end[INK2_LIN_PARTS_MAX], n_waves = 0;
     int rc = -1;
     pthread_mutex_lock(&h->lock);
+    const size_t xlen = h->x.length, ylen = h->y.length;
     for (int i = 0; i < n; i++) {
-        const ink2_lin_ctx *p = &parts[i];
-        const ink2_tensor *w = p->W;
-        if (!w || !p->x || !p->y || p->n_in <= 0 || p->n_out <= 0 || p->row0 < 0 ||
-            !gpu_ink2_runs(h, w->qtype) || h->mv[w->qtype].threadExecutionWidth != 32 ||
-            w->dev_i < 0 || w->dev_i >= h->n || !w->q_row_bytes ||
-            p->n_in % ggml_block_size(w->qtype) || w->q_row_bytes != ggml_row_size(w->qtype, p->n_in))
+        if (!metal_group_part_ok(h, &parts[i], &xb[i], &yb[i])) goto done;
+        if (xb[i] > xlen || yb[i] > ylen) { rc = 1; goto done; }
+    }
+    for (int i0 = 0; i0 < n;) {
+        size_t nx = 0, ny = 0;
+        int i1 = i0;
+        while (i1 < n) {
+            const ink2_lin_ctx *p = &parts[i1];
+            bool reuse = false;
+            size_t pxo = nx;
+            for (int k = i0; k < i1; k++) {
+                if (parts[k].x == p->x && parts[k].xs == p->xs &&
+                    parts[k].n_in == p->n_in && parts[k].T == p->T) {
+                    reuse = true;
+                    pxo = xo[k];
+                    break;
+                }
+            }
+            if ((!reuse && (nx > xlen || xb[i1] > xlen - nx)) || ny > ylen || yb[i1] > ylen - ny) break;
+            xo[i1] = pxo;
+            yo[i1] = ny;
+            x_copy[i1] = !reuse;
+            if (!reuse) nx = (nx + xb[i1] + 15) & ~(size_t)15;
+            ny = (ny + yb[i1] + 15) & ~(size_t)15;
+            i1++;
+        }
+        if (i1 == i0) { rc = 1; goto done; }
+        wave_end[n_waves++] = i1;
+        i0 = i1;
+    }
+    if (n > 1 && n_waves >= n) { rc = 1; goto done; }
+
+    for (int w = 0, i0 = 0; w < n_waves; w++) {
+        const int i1 = wave_end[w];
+        id<MTLCommandBuffer> cb = [h->q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (!ce) goto done;
+        for (int i = i0; i < i1; i++) {
+            const ink2_lin_ctx *p = &parts[i];
+            const ink2_tensor *wt = p->W;
+            const ink2_mtl_tensor *t = &h->t[wt->dev_i];
+            if (x_copy[i]) metal_group_copy_in(h->x, xo[i], p, xb[i]);
+            metal_product_encode(h, ce, t->rows, t->off + (size_t)p->row0 * wt->q_row_bytes,
+                                 wt->qtype, p->n_in, p->n_out, p->T, xo[i], yo[i]);
+        }
+        [ce endEncoding];
+        metal_product_buffers++;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || metal_command_failed(cb)) goto done;
+        for (int i = i0; i < i1; i++) metal_group_copy_out(h->y, yo[i], &parts[i], yb[i]);
+        metal_product_dispatches += (unsigned long)(i1 - i0);
+        i0 = i1;
+    }
+    rc = 0;
+done:
+    pthread_mutex_unlock(&h->lock);
+    return rc;
+    }
+}
+
+// Two-stage dependent projection chain on one binder in a single command buffer: stage a[0..na-1]
+// followed by a buffer barrier and stage b[0..nb-1]. Every b[i] MUST match a packed, unscaled a[j]
+// output (x == a[j].y, scale == 1.0f, matching T, contiguous n_in == a[j].n_out) and reads directly
+// from a[j]'s device output offset in h->y without a host round-trip. Never grows scratch; returns 1
+// cleanly before encoding if any b[i] lacks an exact stage-A match or the combined stages do not fit,
+// or -1 on error (no retry).
+int gpu_ink2_lin_chain(gpu_ink2 *h, const ink2_lin_ctx *a, int na, const ink2_lin_ctx *b, int nb) {
+    @autoreleasepool {
+    if (!h || !a || !b || na < 1 || nb < 1) return -1;
+    if (na > INK2_LIN_PARTS_MAX || nb > INK2_LIN_PARTS_MAX) return 1;
+    const void *binder = a[0].W ? a[0].W->dev : NULL;
+    if (!binder) return 1;
+    for (int i = 1; i < na; i++)
+        if (!a[i].W || a[i].W->dev != binder) return 1;
+    for (int i = 0; i < nb; i++)
+        if (!b[i].W || b[i].W->dev != binder) return 1;
+
+    size_t ax_b[INK2_LIN_PARTS_MAX], ay_b[INK2_LIN_PARTS_MAX];
+    size_t bx_b[INK2_LIN_PARTS_MAX], by_b[INK2_LIN_PARTS_MAX];
+    size_t ax_o[INK2_LIN_PARTS_MAX], ay_o[INK2_LIN_PARTS_MAX];
+    size_t bx_o[INK2_LIN_PARTS_MAX], by_o[INK2_LIN_PARTS_MAX];
+    bool ax_copy[INK2_LIN_PARTS_MAX];
+    int rc = -1;
+    pthread_mutex_lock(&h->lock);
+    const size_t xlen = h->x.length, ylen = h->y.length;
+    size_t nx = 0, ny = 0;
+    for (int i = 0; i < na; i++) {
+        if (!metal_group_part_ok(h, &a[i], &ax_b[i], &ay_b[i])) goto done;
+        bool reuse = false;
+        size_t pxo = nx;
+        for (int k = 0; k < i; k++) {
+            if (a[k].y == a[i].y) { rc = 1; goto done; }
+            if (a[k].x == a[i].x && a[k].xs == a[i].xs &&
+                a[k].n_in == a[i].n_in && a[k].T == a[i].T) {
+                reuse = true;
+                pxo = ax_o[k];
+            }
+        }
+        if ((!reuse && (nx > xlen || ax_b[i] > xlen - nx)) || ny > ylen || ay_b[i] > ylen - ny) {
+            rc = 1;
             goto done;
-        size_t rows = h->t[w->dev_i].bytes / w->q_row_bytes;
-        if ((uint64_t)p->row0 > rows || (size_t)p->n_out > rows - (size_t)p->row0) goto done;
-        xo[i] = nx;
-        yo[i] = ny;
-        nx += sizeof(float) * (size_t)p->n_in;
-        ny += sizeof(float) * (size_t)p->n_out;
-        if (p->T != 1 || nx > h->x.length || ny > h->y.length) { rc = 1; goto done; }
-        nx = (nx + 15) & ~(size_t)15;
-        ny = (ny + 15) & ~(size_t)15;
+        }
+        ax_o[i] = pxo;
+        ay_o[i] = ny;
+        ax_copy[i] = !reuse;
+        if (!reuse) nx = (nx + ax_b[i] + 15) & ~(size_t)15;
+        ny = (ny + ay_b[i] + 15) & ~(size_t)15;
+    }
+    for (int i = 0; i < nb; i++) {
+        if (!metal_group_part_ok(h, &b[i], &bx_b[i], &by_b[i])) goto done;
+        int src_a = -1;
+        for (int j = 0; j < na; j++) {
+            if (b[i].x == a[j].y && a[j].scale == 1.0f &&
+                a[j].T == b[i].T && a[j].n_out == b[i].n_in &&
+                a[j].ys == (size_t)a[j].n_out && b[i].xs == (size_t)b[i].n_in) {
+                src_a = j;
+                break;
+            }
+        }
+        if (src_a < 0) { rc = 1; goto done; }
+        bx_o[i] = ay_o[src_a];
+        if (ny > ylen || by_b[i] > ylen - ny) { rc = 1; goto done; }
+        by_o[i] = ny;
+        ny = (ny + by_b[i] + 15) & ~(size_t)15;
     }
     id<MTLCommandBuffer> cb = [h->q commandBuffer];
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     if (!ce) goto done;
-    for (int i = 0; i < n; i++) {
-        const ink2_lin_ctx *p = &parts[i];
-        const ink2_tensor *w = p->W;
-        const ink2_mtl_tensor *t = &h->t[w->dev_i];
-        memcpy((char *)h->x.contents + xo[i], p->x, sizeof(float) * (size_t)p->n_in);
-        metal_product_encode(h, ce, t->rows, t->off + (size_t)p->row0 * w->q_row_bytes,
-                             w->qtype, p->n_in, p->n_out, 1, xo[i], yo[i]);
+    for (int i = 0; i < na; i++) {
+        const ink2_lin_ctx *p = &a[i];
+        const ink2_tensor *wt = p->W;
+        const ink2_mtl_tensor *t = &h->t[wt->dev_i];
+        if (ax_copy[i]) metal_group_copy_in(h->x, ax_o[i], p, ax_b[i]);
+        metal_product_encode_bufs(h, ce, t->rows, t->off + (size_t)p->row0 * wt->q_row_bytes,
+                                  wt->qtype, p->n_in, p->n_out, p->T, h->x, ax_o[i], h->y, ay_o[i]);
+    }
+    [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    for (int i = 0; i < nb; i++) {
+        const ink2_lin_ctx *p = &b[i];
+        const ink2_tensor *wt = p->W;
+        const ink2_mtl_tensor *t = &h->t[wt->dev_i];
+        metal_product_encode_bufs(h, ce, t->rows, t->off + (size_t)p->row0 * wt->q_row_bytes,
+                                  wt->qtype, p->n_in, p->n_out, p->T, h->y, bx_o[i], h->y, by_o[i]);
     }
     [ce endEncoding];
     metal_product_buffers++;
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted || metal_command_failed(cb)) goto done;
-    for (int i = 0; i < n; i++) {
-        const ink2_lin_ctx *p = &parts[i];
-        const float *y = (const float *)((const char *)h->y.contents + yo[i]);
-        if (p->scale == 1.0f) memcpy(p->y, y, sizeof(float) * (size_t)p->n_out);
-        else for (int j = 0; j < p->n_out; j++) p->y[j] = y[j] * p->scale;
-    }
-    metal_product_dispatches += n;
+    for (int i = 0; i < na; i++) metal_group_copy_out(h->y, ay_o[i], &a[i], ay_b[i]);
+    for (int i = 0; i < nb; i++) metal_group_copy_out(h->y, by_o[i], &b[i], by_b[i]);
+    metal_product_dispatches += (unsigned long)(na + nb);
     rc = 0;
 done:
     pthread_mutex_unlock(&h->lock);
@@ -9211,7 +9380,9 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
 }
 void gpu_ink2_test_step_stats(gpu_ink2 *h, long out[3]) { (void)h; if (out) out[0] = out[1] = out[2] = -1; }
 bool gpu_ink2_attn_ok(const gpu_ink2 *h) {
-    return h && h->attn_logits && h->attn_values && h->attn_values.threadExecutionWidth == 32;
+    return h && h->attn_logits && h->attn_values &&
+           h->attn_values.threadExecutionWidth == 32 &&
+           h->attn_values.maxTotalThreadsPerThreadgroup >= 128;
 }
 bool gpu_ink2_kvq8_ok(const gpu_ink2 *h) { return gpu_ink2_attn_ok(h); }
 int gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max) {
@@ -9514,7 +9685,7 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
         [ce setBuffer:h->attn_sink offset:(size_t)t * skrow atIndex:1];
         [ce setBuffer:h->attn_scores offset:0 atIndex:2];
         [ce setBuffer:h->y offset:(size_t)t * qrow atIndex:3];
-        [ce dispatchThreadgroups:MTLSizeMake(nh, n, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [ce dispatchThreadgroups:MTLSizeMake(nh, n, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         t += n;
         if (t < T) [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }

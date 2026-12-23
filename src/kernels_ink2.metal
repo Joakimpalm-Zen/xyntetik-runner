@@ -84,29 +84,67 @@ kernel void k_ink2_weighted_values(device const uchar *values [[buffer(0)]],
                                    device float *out [[buffer(3)]],
                                    constant ink2_attn_args &a [[buffer(4)]],
                                    uint2 gid [[threadgroup_position_in_grid]],
-                                   uint lane [[thread_index_in_simdgroup]]) {
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint simd_id [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float s_sum;
     const uint row = gid.x + gid.y * a.heads, pos = a.pos + gid.y;
     const uint first = ink2_first_key(pos, a.window), count = pos + 1 - first;
     const uint channel = gid.x / (a.heads / a.kv_heads) * a.dim;
     device float *logits = scores + (ulong)row * a.keys;
-    float max_logit = sink[row];
-    for (uint j = lane; j < count; j += 32) max_logit = max(max_logit, logits[j]);
-    max_logit = simd_max(max_logit);
+    if (simd_id == 0) {
+        float max_logit = sink[row];
+        for (uint j = lane; j < count; j += 32) max_logit = max(max_logit, logits[j]);
+        max_logit = simd_max(max_logit);
 
-    float sum = lane == 0 ? exp(sink[row] - max_logit) : 0.0f;
-    for (uint j = lane; j < count; j += 32) {
-        float e = exp(logits[j] - max_logit);
-        logits[j] = e;
-        sum += e;
-    }
-    sum = simd_sum(sum);
-    simdgroup_barrier(mem_flags::mem_device);
-    for (uint i = lane; i < a.dim; i += 32) {
-        float acc = 0.0f;
-        for (uint j = 0; j < count; j++) {
-            device const uchar *v = values + (ulong)((first + j) % a.capacity) * a.row_bytes;
-            acc += (logits[j] / sum) * ink2_ring_value(v, channel + i, a.q8);
+        float sum = lane == 0 ? exp(sink[row] - max_logit) : 0.0f;
+        for (uint j = lane; j < count; j += 32) {
+            float e = exp(logits[j] - max_logit);
+            logits[j] = e;
+            sum += e;
         }
+        sum = simd_sum(sum);
+        if (lane == 0) s_sum = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    const float denom = s_sum;
+    for (uint j = tid; j < count; j += 128) logits[j] = logits[j] / denom;
+    threadgroup_barrier(mem_flags::mem_device);
+    const uint start = first % a.capacity;
+    const uint n1 = min(count, a.capacity - start);
+    const ulong row_bytes = (ulong)a.row_bytes;
+    for (uint i = tid; i < a.dim; i += 128) {
+        const uint col = channel + i;
+        float acc = 0.0f;
+        device const uchar *v = values + (ulong)start * row_bytes;
+        uint j = 0;
+        for (; j + 4 <= n1; j += 4, v += 4 * row_bytes) {
+            const float l0 = logits[j], l1 = logits[j + 1], l2 = logits[j + 2], l3 = logits[j + 3];
+            const float v0 = ink2_ring_value(v, col, a.q8);
+            const float v1 = ink2_ring_value(v + row_bytes, col, a.q8);
+            const float v2 = ink2_ring_value(v + 2 * row_bytes, col, a.q8);
+            const float v3 = ink2_ring_value(v + 3 * row_bytes, col, a.q8);
+            acc += l0 * v0;
+            acc += l1 * v1;
+            acc += l2 * v2;
+            acc += l3 * v3;
+        }
+        for (; j < n1; j++, v += row_bytes)
+            acc += logits[j] * ink2_ring_value(v, col, a.q8);
+        v = values;
+        for (; j + 4 <= count; j += 4, v += 4 * row_bytes) {
+            const float l0 = logits[j], l1 = logits[j + 1], l2 = logits[j + 2], l3 = logits[j + 3];
+            const float v0 = ink2_ring_value(v, col, a.q8);
+            const float v1 = ink2_ring_value(v + row_bytes, col, a.q8);
+            const float v2 = ink2_ring_value(v + 2 * row_bytes, col, a.q8);
+            const float v3 = ink2_ring_value(v + 3 * row_bytes, col, a.q8);
+            acc += l0 * v0;
+            acc += l1 * v1;
+            acc += l2 * v2;
+            acc += l3 * v3;
+        }
+        for (; j < count; j++, v += row_bytes)
+            acc += logits[j] * ink2_ring_value(v, col, a.q8);
         out[(ulong)row * a.dim + i] = acc;
     }
 }

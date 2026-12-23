@@ -489,6 +489,18 @@ static int dev_lin_group(const ink2_lin_ctx *parts, int n) {
     }
     return rc;
 }
+static int dev_lin_chain(const ink2_lin_ctx *a, int na, const ink2_lin_ctx *b, int nb) {
+    ink2_rt *r = a[0].W->dev;
+    if (r->gpu_err || !r->gpu) return -1;
+    if (r->no_factor || r->lin_fail_at >= 0) return 1;   // keep the per-product test controls
+    int rc = gpu_ink2_lin_chain(r->gpu, a, na, b, nb);
+    if (rc <= 0) r->n_lin += na + nb;
+    if (rc < 0) {
+        fprintf(stderr, "error: inkling2_loop: chained products of %s failed on the device\n", a[0].W->name);
+        r->gpu_err = true;
+    }
+    return rc;
+}
 #endif
 
 // G2b step 1: one application's expert body on the device (gpu_ink2_experts), the host router's choice handed over
@@ -959,9 +971,29 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             y_rows = T * (size_t)c.max_out_body;
             if ((size_t)c.max_out > y_rows) y_rows = (size_t)c.max_out;
         }
+        size_t x_bytes = sizeof(float) * (T + 16) * (size_t)c.max_in;   // + the 16 columns of padding the batched BF16 product reads
+        size_t y_bytes = sizeof(float) * y_rows;
+#ifdef RUNNER_GPU_METAL
+        // Pre-reserve disjoint staging for all K*T active expert routes of one T-token application so
+        // gpu_ink2_lin_group packs all <=128 active experts into 1 gate_up CB and 1 down CB (0-ULP, zero realloc).
+        if (!cm && T > 1 && sp->n_used > 0 && sp->n_expert > 0 && sp->hidden > 0 && sp->ff > 0) {
+            const size_t slots = (size_t)sp->n_used * T;
+            const size_t nparts = (size_t)(sp->n_expert < INK2_LIN_PARTS_MAX ? sp->n_expert : INK2_LIN_PARTS_MAX);
+            const size_t pad = nparts * 16;
+            const size_t xw = (size_t)(sp->hidden > sp->ff ? sp->hidden : sp->ff);
+            const size_t yw = (size_t)(sp->hidden > 2 * sp->ff ? sp->hidden : 2 * sp->ff);
+            if (slots <= (SIZE_MAX - pad) / (sizeof(float) * xw)) {
+                const size_t ex_b = sizeof(float) * slots * xw + pad;
+                if (ex_b > x_bytes) x_bytes = ex_b;
+            }
+            if (slots <= (SIZE_MAX - pad) / (sizeof(float) * yw)) {
+                const size_t ey_b = sizeof(float) * slots * yw + pad;
+                if (ey_b > y_bytes) y_bytes = ey_b;
+            }
+        }
+#endif
         if (c.n == 0 || y_rows == 0 ||
-            !gpu_ink2_reserve(h, sizeof(float) * (T + 16) * (size_t)c.max_in, sizeof(float) * y_rows) ||   // + the
-                                                                     // 16 columns of padding the batched BF16 product reads
+            !gpu_ink2_reserve(h, x_bytes, y_bytes) ||
             (exp_dev && !gpu_ink2_reserve_experts(h, (int)T, r->s.hidden, r->s.ff, r->s.n_expert, r->s.n_used)) ||
             (attn_dev && !gpu_ink2_reserve_attn(h, (int)T, q_max, nh_max, ext_max, n_ctx)) ||
             // R4.48.54: the loop's message step at the same chunk (its seven buffers for 3 roles x T rows), so it never
@@ -1461,6 +1493,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
                                       dev_prompt, .lora = dev_lora,
 #ifdef RUNNER_GPU_METAL
                                       .lin_group = dev_lin_group,
+                                      .lin_chain = dev_lin_chain,
 #endif
                                     };
     r->hdr.ops = &ops;
