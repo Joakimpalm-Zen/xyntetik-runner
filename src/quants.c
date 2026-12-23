@@ -1865,8 +1865,10 @@ static inline bool f32_tile_has_avx512(void) {
 
 #if defined(__clang__)
 #define F32_TILE_NOVECTOR _Pragma("clang loop vectorize(disable)")
-#else
+#elif defined(__GNUC__) && __GNUC__ >= 14
 #define F32_TILE_NOVECTOR _Pragma("GCC novector")
+#else
+#define F32_TILE_NOVECTOR
 #endif
 
 #define F32_TILE_ZMM_REDUCE_PAIR(zacc, wr0, xp0, xp1, idx_end, n_len, dst0, dst1) do { \
