@@ -1,0 +1,8 @@
+- Tier 1 now covers [six files](docs/model-support.md#overview) from Inkling 2, Qwen4, NemoChonk Nano and Muse Glimmer 1.5. Existing models outside this group keep their compatibility and validation history. New Linux checks cover Muse Glimmer 1.5 UD-Q5_K_XL on CPU and CUDA and NemoChonk Nano Q8_0-MXFP4 on CPU.
+  - NemoChonk uses AVX-512 VNNI for host experts on capable x86-64 CPUs, including during mixed CUDA execution. AArch64 builds use NEON with dot products where enabled. The release binary keeps its existing CPU requirements.
+  - Qwen4 Q2_K on CUDA groups the selected experts in each product while keeping host routing and the original sum order. The route reports `moe=eager+slots`.
+  - The type plan size predictor now handles exact tensor names, Q5_K and the other writer targets, including NVFP4 scale tensors. It also accounts for NemoChonk indexer precision.
+  - NemoChonk Nano can reuse the previous prompt boundary on the same server slot without extra cache allocation. Speculative verification drops the boundary and MTP keeps the existing behavior.
+  - Inkling 2 reuses the prompt boundary on the same slot while its sliding attention rows remain available.
+  - NemoChonk Nano server slots now share immutable device weights for the same verified file and placement. Fit accounts for each slot's private runtime and scratch buffers.
+  - Inkling 2 Mini on Metal submits independent products together within each attention, message and expert stage during decode. This reduces waits while retaining the existing kernels and accumulation order.

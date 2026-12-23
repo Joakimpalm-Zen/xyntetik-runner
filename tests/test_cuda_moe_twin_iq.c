@@ -200,6 +200,149 @@ static int exercise(CUmodule mod, const char *kind, int stride) {
     return 0;
 }
 
+// Q2_K routes eight experts at once. Compare to the individual eager launches,
+// including a repeated selection, a padded last warp group, and a second tile.
+static int exercise_q2k(CUmodule mod) {
+    CUfunction eager, fused;
+    CK(cu.ModuleGetFunction(&eager, mod, "k_mv_q2_K"));
+    CK(cu.ModuleGetFunction(&fused, mod, "k_moe_mv_q2_K"));
+    enum { ROWS = 9, NB = 33, X = NB * 256 + 5, Y = ROWS + 3, OFF = 16 };
+    const int sel[COLS] = {2, 0, 1, 0, 2, 1, 1, 0};
+    uint8_t weights[OFF + 3 * ROWS * NB * 84] = {0};
+    float x[COLS * X], got[COLS * Y], ref[COLS * Y];
+    CUdeviceptr dw, dx, dy, ds, bias = 0;
+    CK(cu.MemAlloc(&dw, sizeof weights)); CK(cu.MemAlloc(&dx, sizeof x));
+    CK(cu.MemAlloc(&dy, sizeof got)); CK(cu.MemAlloc(&ds, sizeof sel));
+    CK(cu.MemcpyHtoD(ds, sel, sizeof sel));
+    for (int i = 0; i < COLS * X; i++) x[i] = i < X ? 1.f : (i % 37 - 18) / 19.f;
+    CK(cu.MemcpyHtoD(dx, x, sizeof x));
+    const int blocks[] = {2, 7, 8, 9, 31, 32, 33};
+    for (size_t t = 0; t < sizeof blocks / sizeof *blocks; t++) {
+        int nb = blocks[t], n = nb * 256, stride = ROWS * nb * 84;
+        for (int b = 0; b < 3 * ROWS * nb; b++) {
+            uint8_t *p = weights + OFF + b * 84;
+            int expert = b / (ROWS * nb);
+            for (int j = 0; j < 80; j++)
+                p[j] = (b / nb) % ROWS ? (uint8_t)(b * 17 + 43 * j) :
+                       j < 16 ? 0x11 : expert * 0x55;
+            p[80] = p[82] = 0;
+            p[81] = p[83] = 0x3c; // d = dmin = 1
+        }
+        CK(cu.MemcpyHtoD(dw, weights, sizeof weights));
+        for (int xs = 0; xs <= X; xs += X) {
+            for (int i = 0; i < COLS * Y; i++) put_bits(&got[i], sentinel);
+            CK(cu.MemcpyHtoD(dy, got, sizeof got));
+            for (int c = 0; c < COLS; c++) {
+                mv_args a = {n, ROWS, OFF + sel[c] * stride, 0, 1, xs, Y};
+                CUdeviceptr in = dx + c * xs * sizeof(float), out = dy + c * Y * sizeof(float);
+                void *p[] = {&dw, &in, &out, &a, &bias};
+                KPARAMS_CHECK(k_mv_q2_K, p);
+                CK(cu.LaunchKernel(eager, 2, 1, 1, 256, 1, 1, 0, NULL, p, NULL));
+            }
+            CK(cu.MemcpyDtoH(ref, dy, sizeof ref));
+            CK(cu.MemcpyHtoD(dy, got, sizeof got));
+            moe_args a = {n, ROWS, OFF, stride, xs, Y};
+            void *p[] = {&dw, &dx, &dy, &a, &ds};
+            KPARAMS_CHECK(k_moe_mv_q2_K, p);
+            CK(cu.LaunchKernel(fused, 2, COLS, 1, 256, 1, 1, 0, NULL, p, NULL));
+            CK(cu.MemcpyDtoH(got, dy, sizeof got));
+            for (int c = 0; c < COLS; c++) {
+                if ((!xs && got[c * Y] != (sel[c] - 1) * n) ||
+                    memcmp(got + c * Y, ref + c * Y, Y * sizeof(float))) {
+                    fprintf(stderr, "FAIL Q2_K: blocks=%d xs=%d slot=%d\n", nb, xs, c);
+                    return 1;
+                }
+            }
+        }
+    }
+    CK(cu.MemFree(ds)); CK(cu.MemFree(dy)); CK(cu.MemFree(dx)); CK(cu.MemFree(dw));
+
+    // Also verify k_gemvb_q2_K_x4, _x8, _x16 bit-for-bit against single-column k_mv_q2_K
+    // across block counts, padded column widths 2..16, bias on/off, and sentinel tails.
+    CUfunction q2_x4, q2_x8, q2_x16;
+    CK(cu.ModuleGetFunction(&q2_x4, mod, "k_gemvb_q2_K_x4"));
+    CK(cu.ModuleGetFunction(&q2_x8, mod, "k_gemvb_q2_K_x8"));
+    CK(cu.ModuleGetFunction(&q2_x16, mod, "k_gemvb_q2_K_x16"));
+    enum { Q2C = 16, Q2R = 17, Q2NB = 33, Q2X = Q2NB * 256 + 7, Q2Y = Q2R + 3, Q2OFF = 32 };
+    size_t q2wb = Q2OFF + (size_t)Q2R * Q2NB * 84;
+    uint8_t *q2w = calloc(1, q2wb);
+    float *q2x = malloc((size_t)Q2C * Q2X * sizeof(float));
+    uint32_t *q2ref = malloc((size_t)Q2C * Q2Y * sizeof(uint32_t));
+    uint32_t *q2got = malloc((size_t)Q2C * Q2Y * sizeof(uint32_t));
+    float q2bias[Q2R];
+    if (!q2w || !q2x || !q2ref || !q2got) return 1;
+    for (int r = 0; r < Q2R; r++) q2bias[r] = (r - 8) * 0.125f;
+    uint32_t rng = 0x20261223u;
+    for (size_t i = 0; i < (size_t)Q2C * Q2X; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        q2x[i] = ((int32_t)(rng >> 9) - (1 << 22)) / (float)(1 << 20);
+    }
+    CUdeviceptr dbias = 0;
+    CK(cu.MemAlloc(&dw, q2wb));
+    CK(cu.MemAlloc(&dx, (size_t)Q2C * Q2X * sizeof(float)));
+    CK(cu.MemAlloc(&dy, (size_t)Q2C * Q2Y * sizeof(uint32_t)));
+    CK(cu.MemAlloc(&dbias, sizeof q2bias));
+    CK(cu.MemcpyHtoD(dx, q2x, (size_t)Q2C * Q2X * sizeof(float)));
+    CK(cu.MemcpyHtoD(dbias, q2bias, sizeof q2bias));
+    for (size_t t = 0; t < sizeof blocks / sizeof *blocks; t++) {
+        int nb = blocks[t], n = nb * 256;
+        for (int b = 0; b < Q2R * nb; b++) {
+            uint8_t *p = q2w + Q2OFF + (size_t)b * 84;
+            for (int j = 0; j < 80; j++) {
+                rng = rng * 1664525u + 1013904223u;
+                p[j] = (uint8_t)(rng >> 24);
+            }
+            uint16_t hd = (b % 5 == 0) ? 0 : 0x3500u + (uint16_t)((b * 13) & 0x3ff);
+            uint16_t hm = (b % 7 == 0) ? 0 : 0x3300u + (uint16_t)((b * 29) & 0x3ff);
+            memcpy(p + 80, &hd, 2);
+            memcpy(p + 82, &hm, 2);
+        }
+        CK(cu.MemcpyHtoD(dw, q2w, q2wb));
+        for (int hb = 0; hb <= 1; hb++) {
+            CUdeviceptr bp = hb ? dbias : 0;
+            for (size_t i = 0; i < (size_t)Q2C * Q2Y; i++) q2ref[i] = sentinel;
+            CK(cu.MemcpyHtoD(dy, q2ref, (size_t)Q2C * Q2Y * sizeof(uint32_t)));
+            unsigned grid = (Q2R + 7) / 8;
+            for (int c = 0; c < Q2C; c++) {
+                mv_args a = {n, Q2R, Q2OFF, hb, 1, Q2X, Q2Y};
+                CUdeviceptr in = dx + (size_t)c * Q2X * sizeof(float);
+                CUdeviceptr out = dy + (size_t)c * Q2Y * sizeof(uint32_t);
+                void *p[] = {&dw, &in, &out, &a, &bp};
+                CK(cu.LaunchKernel(eager, grid, 1, 1, 256, 1, 1, 0, NULL, p, NULL));
+            }
+            CK(cu.CtxSynchronize());
+            CK(cu.MemcpyDtoH(q2ref, dy, (size_t)Q2C * Q2Y * sizeof(uint32_t)));
+            const int widths[] = {2, 3, 4, 5, 7, 8, 9, 15, 16};
+            for (size_t wi = 0; wi < sizeof widths / sizeof *widths; wi++) {
+                int cols = widths[wi];
+                CUfunction fn = cols <= 4 ? q2_x4 : cols <= 8 ? q2_x8 : q2_x16;
+                for (size_t i = 0; i < (size_t)Q2C * Q2Y; i++) q2got[i] = sentinel;
+                CK(cu.MemcpyHtoD(dy, q2got, (size_t)Q2C * Q2Y * sizeof(uint32_t)));
+                mv_args a = {n, Q2R, Q2OFF, hb, cols, Q2X, Q2Y};
+                void *p[] = {&dw, &dx, &dy, &a, &bp};
+                CK(cu.LaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, NULL, p, NULL));
+                CK(cu.CtxSynchronize());
+                CK(cu.MemcpyDtoH(q2got, dy, (size_t)Q2C * Q2Y * sizeof(uint32_t)));
+                for (int c = 0; c < Q2C; c++) {
+                    for (int r = 0; r < Q2Y; r++) {
+                        uint32_t exp = (c < cols && r < Q2R) ? q2ref[(size_t)c * Q2Y + r] : sentinel;
+                        if (q2got[(size_t)c * Q2Y + r] != exp) {
+                            fprintf(stderr, "FAIL Q2_K gemvb nb=%d hb=%d cols=%d [%d,%d]: %08x != %08x\n",
+                                    nb, hb, cols, c, r, q2got[(size_t)c * Q2Y + r], exp);
+                            return 1;
+                        }
+                    }
+                }
+                passed++;
+            }
+        }
+    }
+    free(q2w); free(q2x); free(q2ref); free(q2got);
+    CK(cu.MemFree(dbias)); CK(cu.MemFree(dy)); CK(cu.MemFree(dx)); CK(cu.MemFree(dw));
+    puts("CUDA Q2_K indirect + gemvb x4/x8/x16: all grids match eager bit for bit");
+    return 0;
+}
+
 int main(void) {
     test_stdout_by_line();
     const char *visible = getenv("CUDA_VISIBLE_DEVICES");
@@ -241,6 +384,7 @@ int main(void) {
     CK(cu.PrimaryCtxRetain(&ctx, dev));
     CK(cu.CtxSetCurrent(ctx));
     CK(cu.ModuleLoadData(&mod, k_ptx_src));
+    if (exercise_q2k(mod)) return 1;
     if (exercise(mod, "iq2_s", 82) || exercise(mod, "iq3_xxs", 98) || exercise(mod, "iq3_s", 110))
         return 1;
     printf("CUDA IQ MoE twins: %u launch comparisons, 0 bit differences\n", passed);

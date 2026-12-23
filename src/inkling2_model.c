@@ -77,6 +77,7 @@ typedef struct {
     int verify_pos, verify_n;
     int32_t verify_ids[8];
     unsigned char *verify_save;
+    unsigned char *mark_save;   // convolution histories at the last prompt boundary
     size_t verify_bytes, verify_used;
     int *last_sel;      // [n_app][T][n_used] expert selections from last backward
     int last_sel_n;     // element count of last_sel
@@ -475,6 +476,33 @@ static int dev_lin_scaled(const ink2_tensor *W, int64_t row0, int n_out, int n_i
     }
     return 0;
 }
+#ifdef RUNNER_GPU_METAL
+static int dev_lin_group(const ink2_lin_ctx *parts, int n) {
+    ink2_rt *r = parts[0].W->dev;
+    if (r->gpu_err || !r->gpu) return -1;
+    if (r->no_factor || r->lin_fail_at >= 0) return 1;   // keep the per-product test controls
+    int rc = gpu_ink2_lin_group(r->gpu, parts, n);
+    if (rc <= 0) r->n_lin += n;
+    if (rc < 0) {
+        fprintf(stderr, "error: inkling2_loop: grouped products of %s failed on the device\n", parts[0].W->name);
+        r->gpu_err = true;
+    }
+    return rc;
+}
+static int dev_lin_chain(const ink2_lin_ctx *a, int na, const ink2_lin_ctx *b, int nb) {
+    ink2_rt *r = a[0].W->dev;
+    if (r->gpu_err || !r->gpu) return -1;
+    if (r->no_factor || r->lin_fail_at >= 0) return 1;   // keep the per-product test controls
+    int rc = gpu_ink2_lin_chain(r->gpu, a, na, b, nb);
+    if (rc <= 0) r->n_lin += na + nb;
+    if (rc < 0) {
+        fprintf(stderr, "error: inkling2_loop: chained products of %s failed on the device\n", a[0].W->name);
+        r->gpu_err = true;
+    }
+    return rc;
+}
+#endif
+
 // G2b step 1: one application's expert body on the device (gpu_ink2_experts), the host router's choice handed over
 static int dev_experts(const ink2_shape *s, const ink2_tensor *t13, const ink2_tensor *t2, int T, const float *x,
                        const unsigned char *chosen, const float *wt, float *out) {
@@ -943,9 +971,29 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             y_rows = T * (size_t)c.max_out_body;
             if ((size_t)c.max_out > y_rows) y_rows = (size_t)c.max_out;
         }
+        size_t x_bytes = sizeof(float) * (T + 16) * (size_t)c.max_in;   // + the 16 columns of padding the batched BF16 product reads
+        size_t y_bytes = sizeof(float) * y_rows;
+#ifdef RUNNER_GPU_METAL
+        // Pre-reserve disjoint staging for all K*T active expert routes of one T-token application so
+        // gpu_ink2_lin_group packs all <=128 active experts into 1 gate_up CB and 1 down CB (0-ULP, zero realloc).
+        if (!cm && T > 1 && sp->n_used > 0 && sp->n_expert > 0 && sp->hidden > 0 && sp->ff > 0) {
+            const size_t slots = (size_t)sp->n_used * T;
+            const size_t nparts = (size_t)(sp->n_expert < INK2_LIN_PARTS_MAX ? sp->n_expert : INK2_LIN_PARTS_MAX);
+            const size_t pad = nparts * 16;
+            const size_t xw = (size_t)(sp->hidden > sp->ff ? sp->hidden : sp->ff);
+            const size_t yw = (size_t)(sp->hidden > 2 * sp->ff ? sp->hidden : 2 * sp->ff);
+            if (slots <= (SIZE_MAX - pad) / (sizeof(float) * xw)) {
+                const size_t ex_b = sizeof(float) * slots * xw + pad;
+                if (ex_b > x_bytes) x_bytes = ex_b;
+            }
+            if (slots <= (SIZE_MAX - pad) / (sizeof(float) * yw)) {
+                const size_t ey_b = sizeof(float) * slots * yw + pad;
+                if (ey_b > y_bytes) y_bytes = ey_b;
+            }
+        }
+#endif
         if (c.n == 0 || y_rows == 0 ||
-            !gpu_ink2_reserve(h, sizeof(float) * (T + 16) * (size_t)c.max_in, sizeof(float) * y_rows) ||   // + the
-                                                                     // 16 columns of padding the batched BF16 product reads
+            !gpu_ink2_reserve(h, x_bytes, y_bytes) ||
             (exp_dev && !gpu_ink2_reserve_experts(h, (int)T, r->s.hidden, r->s.ff, r->s.n_expert, r->s.n_used)) ||
             (attn_dev && !gpu_ink2_reserve_attn(h, (int)T, q_max, nh_max, ext_max, n_ctx)) ||
             // R4.48.54: the loop's message step at the same chunk (its seven buffers for 3 roles x T rows), so it never
@@ -1442,7 +1490,12 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     // the instance's own device functions, read-only, in place before any of its views is marked: a forward reads
     // them through its own views and cache only, so no other instance's bind writes what it reads
     static const ink2_dev_ops ops = { dev_lin_scaled, dev_experts, dev_attn, dev_block, dev_msg, dev_moe, dev_step,
-                                      dev_prompt, dev_lora };
+                                      dev_prompt, .lora = dev_lora,
+#ifdef RUNNER_GPU_METAL
+                                      .lin_group = dev_lin_group,
+                                      .lin_chain = dev_lin_chain,
+#endif
+                                    };
     r->hdr.ops = &ops;
     const char *hd = getenv("RUNNER_TEST_INK2_HOST_DELTA");
     r->lora_on = gpu_ink2_lora_ok(r->gpu) && !(hd && !strcmp(hd, "1"));
@@ -1811,6 +1864,7 @@ bool model_inkling2_runtime(model_t *m, const model_params *p) {
         return false;
     }
     r->cache_ok = true;
+    m->ssm_mark_pos = -1;
     // R4.48.32: reflect the cache format this runtime actually initialized onto
     // model_t so route_collect, model_kv_name, receipts, --verify, --doctor,
     // /v1/runner/provenance, and engine model keys all read the real K/V type
@@ -1944,6 +1998,7 @@ static void alloc_fail_arm(void) {
 float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos, bool want_logits, bool keep_all) {
     ink2_rt *r = rt_of(m);
     if (r && (r->verify_n || r->verify_broken)) return NULL;
+    if (pos == 0) m->ssm_mark_pos = -1;   // fresh sequence
     if (r) r->last_ok = false;
     pthread_once(&alloc_fail_once, alloc_fail_arm);
     // TEST-ONLY: RUNNER_INKLING2_TEST_FWD_FAIL=k refuses this instance's k-th forward (from 0) on ANY route, as an
@@ -2090,16 +2145,17 @@ static size_t ink2_state(model_t *m, int pos, int n, void *buf, bool restore) {
     ink2_rt *r = rt_of(m);
     ink2_cache *c = &r->c;
     ink2_journal j = {buf, 0, restore};
+    const bool mark = n == GPU_INK2_HISTORY_ONLY;
     journal_span(&j, c->n_past, sizeof(int) * (size_t)c->n_app);
-    journal_span(&j, c->k0, sizeof(int) * (size_t)c->n_app);
+    if (!mark) journal_span(&j, c->k0, sizeof(int) * (size_t)c->n_app);
     journal_span(&j, &r->seq_block, sizeof r->seq_block);
     journal_span(&j, &r->post_host_newer, sizeof r->post_host_newer);
     journal_span(&j, &r->post_dev_newer, sizeof r->post_dev_newer);
     journal_span(&j, &r->last_was_step, sizeof r->last_was_step);
-    journal_span(&j, m->logits, sizeof(float) * (size_t)m->n_vocab);
+    if (!mark) journal_span(&j, m->logits, sizeof(float) * (size_t)m->n_vocab);
     for (int a = 0; a < c->n_app; a++) {
         journal_span(&j, c->conv[a], sizeof(float) * c->conv_floats[a]);
-        if (c->k[a]) {
+        if (!mark && c->k[a]) {
             const int first = pos - c->k0[a];
             const bool whole = !n || first + n > c->rows[a];
             const size_t off = whole ? 0 : (size_t)first * c->rb[a];
@@ -2108,12 +2164,39 @@ static size_t ink2_state(model_t *m, int pos, int n, void *buf, bool restore) {
             journal_span(&j, c->v[a] + off, bytes);
         }
     }
-    if (r->kv) {
+    if (r->kv && (!mark || r->block_on)) {
         const size_t bytes = gpu_ink2_kv_journal_bytes(r->kv, n);
         if (!bytes || (buf && !gpu_ink2_kv_journal(r->kv, pos, n, j.buf + j.bytes, restore))) return 0;
         j.bytes += bytes;
     }
     return j.bytes;
+}
+
+// Save only the fold. A device ring wraps one row at a time, while a
+// host window compacts in chunks. Its current base must stay with its
+// physical rows, even when the convolution cursors go back to the mark.
+bool model_inkling2_recurrent_mark(model_t *m, int pos, bool restore) {
+    ink2_rt *r = rt_of(m);
+    if (!r || !r->cache_ok || !r->last_ok || r->gpu_err || r->verify_broken ||
+        r->verify_n || m->lora || pos <= 0 ||
+        (restore && (pos != m->ssm_mark_pos || !r->mark_save))) return false;
+    m->ssm_mark_pos = -1;
+    const ink2_cache *c = &r->c;
+    for (int a = 0; a < c->n_app; ++a) {
+        if (!restore && c->n_past[a] != pos) return false;
+        int first = !c->max_chunk || ink2_app_global(&r->s, a) || pos < r->s.window
+                  ? 0 : pos - r->s.window + 1;
+        int oldest = c->k[a] ? c->k0[a] : c->n_past[a] - c->rows[a];
+        if (c->n_past[a] < pos || oldest > first) return false;
+    }
+    const size_t bytes = ink2_state(m, pos, GPU_INK2_HISTORY_ONLY, NULL, false);
+    if (!bytes) return false;
+    // The shape and device ownership are fixed for the life of this slot.
+    if (!r->mark_save && !(r->mark_save = malloc(bytes))) return false;
+    if (ink2_state(m, pos, GPU_INK2_HISTORY_ONLY, r->mark_save, restore) != bytes) return false;
+    if (restore) r->kept_n = 0;
+    m->ssm_mark_pos = pos;
+    return true;
 }
 
 bool model_inkling2_verify_enabled(const model_t *m) {
@@ -2144,6 +2227,7 @@ bool model_inkling2_test_state(model_t *m, void *buf, size_t bytes, bool restore
     if (!model_inkling2_verify_enabled(m) || !buf || !bytes || bytes != model_inkling2_test_state_bytes(m)) return false;
     ink2_rt *r = rt_of(m);
     if (r->verify_n || r->gpu_err || r->verify_broken) return false;
+    if (restore) m->ssm_mark_pos = -1;
     bool ok = ink2_state(m, 0, 0, buf, restore) == bytes;
     if (restore) {
         r->kept_n = 0;
@@ -2562,6 +2646,7 @@ void model_inkling2_free(model_t *m) {
     free(r->last_sel);
     free(r->rows);
     free(r->verify_save);
+    free(r->mark_save);
     free(r);
     m->ink2 = NULL;
 }

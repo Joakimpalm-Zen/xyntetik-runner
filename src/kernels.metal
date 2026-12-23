@@ -2439,24 +2439,76 @@ constant float kv_mxfp4[16] = {
 // codes). The second level, a per-tensor or per-expert factor, is applied to the completed dot by the
 // caller (enc_mv_n: dot * scale, before the bias, as the CPU's mv_rows). Both libraries compile it: the
 // Inkling one takes this source ahead of its own.
+constant float kue4m3_nvfp4[256] = {
+             0.0f,  0.001953125f,   0.00390625f,  0.005859375f,    0.0078125f,  0.009765625f,   0.01171875f,  0.013671875f,
+        0.015625f,  0.017578125f,   0.01953125f,  0.021484375f,    0.0234375f,  0.025390625f,   0.02734375f,  0.029296875f,
+         0.03125f,   0.03515625f,    0.0390625f,   0.04296875f,     0.046875f,   0.05078125f,    0.0546875f,   0.05859375f,
+          0.0625f,    0.0703125f,     0.078125f,    0.0859375f,      0.09375f,    0.1015625f,     0.109375f,    0.1171875f,
+           0.125f,     0.140625f,      0.15625f,     0.171875f,       0.1875f,     0.203125f,      0.21875f,     0.234375f,
+            0.25f,      0.28125f,       0.3125f,      0.34375f,        0.375f,      0.40625f,       0.4375f,      0.46875f,
+             0.5f,       0.5625f,        0.625f,       0.6875f,         0.75f,       0.8125f,        0.875f,       0.9375f,
+             1.0f,        1.125f,         1.25f,        1.375f,          1.5f,        1.625f,         1.75f,        1.875f,
+             2.0f,         2.25f,          2.5f,         2.75f,          3.0f,         3.25f,          3.5f,         3.75f,
+             4.0f,          4.5f,          5.0f,          5.5f,          6.0f,          6.5f,          7.0f,          7.5f,
+             8.0f,          9.0f,         10.0f,         11.0f,         12.0f,         13.0f,         14.0f,         15.0f,
+            16.0f,         18.0f,         20.0f,         22.0f,         24.0f,         26.0f,         28.0f,         30.0f,
+            32.0f,         36.0f,         40.0f,         44.0f,         48.0f,         52.0f,         56.0f,         60.0f,
+            64.0f,         72.0f,         80.0f,         88.0f,         96.0f,        104.0f,        112.0f,        120.0f,
+           128.0f,        144.0f,        160.0f,        176.0f,        192.0f,        208.0f,        224.0f,        240.0f,
+           256.0f,        288.0f,        320.0f,        352.0f,        384.0f,        416.0f,        448.0f,          0.0f,
+             0.0f,  0.001953125f,   0.00390625f,  0.005859375f,    0.0078125f,  0.009765625f,   0.01171875f,  0.013671875f,
+        0.015625f,  0.017578125f,   0.01953125f,  0.021484375f,    0.0234375f,  0.025390625f,   0.02734375f,  0.029296875f,
+         0.03125f,   0.03515625f,    0.0390625f,   0.04296875f,     0.046875f,   0.05078125f,    0.0546875f,   0.05859375f,
+          0.0625f,    0.0703125f,     0.078125f,    0.0859375f,      0.09375f,    0.1015625f,     0.109375f,    0.1171875f,
+           0.125f,     0.140625f,      0.15625f,     0.171875f,       0.1875f,     0.203125f,      0.21875f,     0.234375f,
+            0.25f,      0.28125f,       0.3125f,      0.34375f,        0.375f,      0.40625f,       0.4375f,      0.46875f,
+             0.5f,       0.5625f,        0.625f,       0.6875f,         0.75f,       0.8125f,        0.875f,       0.9375f,
+             1.0f,        1.125f,         1.25f,        1.375f,          1.5f,        1.625f,         1.75f,        1.875f,
+             2.0f,         2.25f,          2.5f,         2.75f,          3.0f,         3.25f,          3.5f,         3.75f,
+             4.0f,          4.5f,          5.0f,          5.5f,          6.0f,          6.5f,          7.0f,          7.5f,
+             8.0f,          9.0f,         10.0f,         11.0f,         12.0f,         13.0f,         14.0f,         15.0f,
+            16.0f,         18.0f,         20.0f,         22.0f,         24.0f,         26.0f,         28.0f,         30.0f,
+            32.0f,         36.0f,         40.0f,         44.0f,         48.0f,         52.0f,         56.0f,         60.0f,
+            64.0f,         72.0f,         80.0f,         88.0f,         96.0f,        104.0f,        112.0f,        120.0f,
+           128.0f,        144.0f,        160.0f,        176.0f,        192.0f,        208.0f,        224.0f,        240.0f,
+           256.0f,        288.0f,        320.0f,        352.0f,        384.0f,        416.0f,        448.0f,        480.0f,
+};
+
 kernel void k_mv_nvfp4(MV_PARAMS) {
-    MV_HEAD;
+    uint row = tgpig.x * (ntg.x / 32) + sgitg;
+    if (row >= (uint)a.n_out) return;
+    int col_lo = (int)tgpig.y * a.col_tile;
+    int col_hi = min(col_lo + a.col_tile, a.n_col);
     int nb = a.n_in / 64;
     device const uchar *rw = wb + a.w_off + (ulong)row * nb * 36;
-    float s = 0;
-    for (int b = 0; b < nb; b++) {
-        device const uchar *blk = rw + (ulong)b * 36;
-        for (int j = (int)tiisg; j < 64; j += 32) {
-            int sub = j / 16, k = j % 16;
-            int bits = blk[sub], exp = (bits >> 3) & 15, mant = bits & 7;
-            float d = bits == 127 ? 0.0f : exp == 0 ? ldexp((float)mant, -9)
-                                      : ldexp(1.0f + (float)mant / 8.0f, exp - 7);
-            int packed = blk[4 + sub * 8 + k % 8];
-            int code = (packed >> (k >= 8 ? 4 : 0)) & 15;
-            s += d * kv_mxfp4[code] * x[b * 64 + j];
+    uint sub0 = tiisg >> 4, sub1 = sub0 + 2;
+    uint qoff0 = 4 + (sub0 << 3) + (tiisg & 7), qoff1 = qoff0 + 16;
+    uint shift = (tiisg & 8) >> 1;
+    for (int c0 = col_lo; c0 < col_hi; c0 += 4) {
+        int ncol = min(4, col_hi - c0);
+        device const float *x0 = x_all + (ulong)c0 * a.x_stride;
+        device const float *x1 = ncol > 1 ? x0 + a.x_stride : x0;
+        device const float *x2 = ncol > 2 ? x0 + (ulong)2 * a.x_stride : x0;
+        device const float *x3 = ncol > 3 ? x0 + (ulong)3 * a.x_stride : x0;
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (int b = 0; b < nb; b++) {
+            device const uchar *blk = rw + (ulong)b * 36;
+            float w0 = kue4m3_nvfp4[blk[sub0]] * kv_mxfp4[(blk[qoff0] >> shift) & 15u];
+            float w1 = kue4m3_nvfp4[blk[sub1]] * kv_mxfp4[(blk[qoff1] >> shift) & 15u];
+            uint xoff = (uint)(b * 64) + tiisg;
+            s0 += w0 * x0[xoff];
+            s0 += w1 * x0[xoff + 32];
+            if (ncol > 1) { s1 += w0 * x1[xoff]; s1 += w1 * x1[xoff + 32]; }
+            if (ncol > 2) { s2 += w0 * x2[xoff]; s2 += w1 * x2[xoff + 32]; }
+            if (ncol > 3) { s3 += w0 * x3[xoff]; s3 += w1 * x3[xoff + 32]; }
+        }
+        float sv[4] = { s0, s1, s2, s3 };
+        for (int c = 0; c < ncol; c++) {
+            float v = simd_sum(sv[c]);
+            device float *y = y_all + (ulong)(c0 + c) * a.y_stride;
+            if (tiisg == 0) y[row] = a.has_bias ? v + bias[row] : v;
         }
     }
-    MV_TAIL;
 }
 
 kernel void k_mv_mxfp4(MV_PARAMS) {
@@ -2685,12 +2737,13 @@ kernel void k_colabsmax(device const float *x   [[buffer(0)]],
            4), staged scaled to half's range by the column's max|x| */ \
         for (int i = tid * 4; i < MM_TN * MM_TK; i += 128 * 4) { \
             int cc = i / MM_TK; \
-            bool live = col0 + cc < a.n_col; \
-            float xinv = live ? 16384.0f / xsc[col0 + cc] : 0.0f; \
-            for (int j = 0; j < 4; j++) { \
-                int idx = i + j, kk = idx % MM_TK; \
-                tg_x[idx] = (half)(live \
-                    ? x[(ulong)(col0 + cc) * a.x_stride + k0 + kk] * xinv : 0.0f); \
+            int kk = i % MM_TK; \
+            if (col0 + cc < a.n_col) { \
+                float xinv = 16384.0f / xsc[col0 + cc]; \
+                float4 xv = *(device const packed_float4 *)(x + (ulong)(col0 + cc) * a.x_stride + k0 + kk); \
+                *(threadgroup half4 *)(tg_x + i) = half4(xv * xinv); \
+            } else { \
+                *(threadgroup half4 *)(tg_x + i) = half4(0.0h); \
             } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
@@ -2725,6 +2778,79 @@ kernel void k_colabsmax(device const float *x   [[buffer(0)]],
         } \
     }
 
+// 64-element K-step variant of MM_BODY (same 64x32 output tile, same 8x8 MMA
+// accumulation order -> 0-ULP bit-identical to MM_BODY): halves threadgroup
+// barrier frequency, shares tg_c with {tg_w, tg_x} in a 12 KB union (down
+// from 14 KB), and lets formats with paired 32-element sub-blocks (Q5_K, Q6_K,
+// Q8_0) dequantize 16 halfs (dst[0..7] and dst[32..39]) from shared block
+// headers and high-bit bytes in one pass.
+#define MM_BODY_TK64(...) \
+    enum { MM_TK64 = 64 }; \
+    threadgroup union { \
+        struct { half w[MM_TM * MM_TK64]; half x[MM_TN * MM_TK64]; } s; \
+        float c[MM_TN * MM_TM]; \
+    } tg; \
+    const int row0 = (int)tgpig.x * MM_TM; \
+    const int col0 = (int)tgpig.y * MM_TN; \
+    const int tid  = (int)tpitg.x; \
+    simdgroup_float8x8 acc[MM_RPS][MM_CG]; \
+    for (int rg = 0; rg < MM_RPS; rg++) \
+        for (int cg = 0; cg < MM_CG; cg++) acc[rg][cg] = simdgroup_float8x8(0.0f); \
+    for (int k0 = 0; k0 < a.n_in; k0 += MM_TK64) { \
+        for (int p = 0; p < MM_RPS; p++) { \
+            int r = p * 32 + (tid >> 2), sub = (tid & 3) * 8; \
+            int row = row0 + r; \
+            threadgroup half *dst = tg.s.w + r * MM_TK64 + sub; \
+            if (row < a.n_out) { __VA_ARGS__; } \
+            else { \
+                *(threadgroup half4 *)(dst + 0)  = half4(0.0h); \
+                *(threadgroup half4 *)(dst + 4)  = half4(0.0h); \
+                *(threadgroup half4 *)(dst + 32) = half4(0.0h); \
+                *(threadgroup half4 *)(dst + 36) = half4(0.0h); \
+            } \
+        } \
+        for (int i = tid * 4; i < MM_TN * MM_TK64; i += 128 * 4) { \
+            int cc = i >> 6, kk = i & 63; \
+            if (col0 + cc < a.n_col && k0 + kk < a.n_in) { \
+                float xinv = 16384.0f / xsc[col0 + cc]; \
+                float4 xv = *(device const packed_float4 *)(x + (ulong)(col0 + cc) * a.x_stride + k0 + kk); \
+                *(threadgroup half4 *)(tg.s.x + i) = half4(xv * xinv); \
+            } else { \
+                *(threadgroup half4 *)(tg.s.x + i) = half4(0.0h); \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (int kk = 0; kk < MM_TK64 / 8; kk++) { \
+            simdgroup_half8x8 acols[MM_CG]; \
+            for (int cg = 0; cg < MM_CG; cg++) \
+                simdgroup_load(acols[cg], tg.s.x + cg * 8 * MM_TK64 + kk * 8, MM_TK64); \
+            for (int rg = 0; rg < MM_RPS; rg++) { \
+                simdgroup_half8x8 B; \
+                int wrg = (int)sgitg * MM_RPS + rg; \
+                simdgroup_load(B, tg.s.w + wrg * 8 * MM_TK64 + kk * 8, MM_TK64, \
+                               ulong2(0, 0), true); \
+                for (int cg = 0; cg < MM_CG; cg++) \
+                    simdgroup_multiply_accumulate(acc[rg][cg], acols[cg], B, \
+                                                  acc[rg][cg]); \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    for (int rg = 0; rg < MM_RPS; rg++) { \
+        int wrg = (int)sgitg * MM_RPS + rg; \
+        for (int cg = 0; cg < MM_CG; cg++) \
+            simdgroup_store(acc[rg][cg], tg.c + cg * 8 * MM_TM + wrg * 8, MM_TM); \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    for (int idx = tid; idx < MM_TN * MM_TM; idx += 128) { \
+        int cc = idx / MM_TM, rr = idx % MM_TM; \
+        if (col0 + cc < a.n_col && row0 + rr < a.n_out) { \
+            float r = tg.c[idx] * (xsc[col0 + cc] * (1.0f / 16384.0f)); \
+            y[(ulong)(col0 + cc) * a.y_stride + row0 + rr] = \
+                a.has_bias ? r + bias[row0 + rr] : r; \
+        } \
+    }
+
 kernel void k_mm_f32(MM_PARAMS) {
     MM_BODY({
         device const float *rw = (device const float *)(wb + a.w_off)
@@ -2742,12 +2868,23 @@ kernel void k_mm_f16(MM_PARAMS) {
 }
 
 kernel void k_mm_q8_0(MM_PARAMS) {
-    MM_BODY({
-        int nb = a.n_in / 32;
-        device const uchar *blk = wb + a.w_off + ((ulong)row * nb + k0 / 32) * 34;
-        float d = (float)*(device const half *)blk;
-        device const char *q = (device const char *)(blk + 2) + sub;
-        for (int j = 0; j < 8; j++) dst[j] = d * (float)q[j];
+    MM_BODY_TK64({
+        int nb = a.n_in >> 5;
+        device const uchar *blk0 = wb + a.w_off + ((ulong)row * nb + (k0 >> 5)) * 34;
+        float d0 = (float)*(device const half *)blk0;
+        device const packed_char4 *q0p = (device const packed_char4 *)(blk0 + 2 + sub);
+        *(threadgroup half4 *)(dst + 0) = half4(d0 * float4(q0p[0]));
+        *(threadgroup half4 *)(dst + 4) = half4(d0 * float4(q0p[1]));
+        if (k0 + 32 < a.n_in) {
+            device const uchar *blk1 = blk0 + 34;
+            float d1 = (float)*(device const half *)blk1;
+            device const packed_char4 *q1p = (device const packed_char4 *)(blk1 + 2 + sub);
+            *(threadgroup half4 *)(dst + 32) = half4(d1 * float4(q1p[0]));
+            *(threadgroup half4 *)(dst + 36) = half4(d1 * float4(q1p[1]));
+        } else {
+            *(threadgroup half4 *)(dst + 32) = half4(0.0h);
+            *(threadgroup half4 *)(dst + 36) = half4(0.0h);
+        }
     })
 }
 
@@ -2911,25 +3048,31 @@ kernel void k_mm_q4_K(MM_PARAMS) {
 // dq_q5_K / dq_q4_1 / dq_q5_0 / dq_q5_1); a chunk of 8 at k = k0 + sub stays
 // inside one 32-element (sub-)block and one nibble half.
 kernel void k_mm_q5_K(MM_PARAMS) {
-    MM_BODY({
-        int nsb = a.n_in / 256;
-        int sb  = k0 / 256;              /* superblock */
-        int j32 = (k0 % 256) / 32;       /* which 32-lane sub-block */
+    MM_BODY_TK64({
+        int nsb = a.n_in >> 8;
+        int sb  = k0 >> 8;               /* superblock */
+        int j64 = (k0 & 255) >> 6;       /* which 64-lane quarter-superblock */
         device const uchar *blk = wb + a.w_off + ((ulong)row * nsb + sb) * 176;
         float dall = (float)*(device const half *)blk;
         float dmin = (float)*(device const half *)(blk + 2);
-        uchar s1, m1;
-        get_scale_min_k4(j32, blk + 4, &s1, &m1);
-        float d = dall * s1, mm = dmin * m1;
-        device const uchar *q  = blk + 48 + (j32 / 2) * 32;
-        device const uchar *qh = blk + 16;
-        bool hi = (j32 & 1) != 0;
-        for (int j = 0; j < 8; j++) {
-            int lane = sub + j;
-            int v = (hi ? (int)(q[lane] >> 4) : (int)(q[lane] & 0xF)) +
-                    (((qh[lane] >> j32) & 1) ? 16 : 0);
-            dst[j] = d * (float)v - mm;
-        }
+        uchar s0, m0, s1, m1;
+        get_scale_min_k4(j64 * 2 + 0, blk + 4, &s0, &m0);
+        get_scale_min_k4(j64 * 2 + 1, blk + 4, &s1, &m1);
+        float d0 = dall * s0, mm0 = dmin * m0;
+        float d1 = dall * s1, mm1 = dmin * m1;
+        device const packed_uchar4 *q4  = (device const packed_uchar4 *)(blk + 48 + j64 * 32 + sub);
+        device const packed_uchar4 *qh4 = (device const packed_uchar4 *)(blk + 16 + sub);
+        uchar u0 = (uchar)(1u << (j64 * 2)), u1 = (uchar)(2u << (j64 * 2));
+        uchar4 q0 = q4[0], q1 = q4[1];
+        uchar4 h0 = qh4[0], h1 = qh4[1];
+        int4 vl0 = int4(q0 & 0xF) + select(int4(0), int4(16), (h0 & u0) != 0);
+        int4 vl1 = int4(q1 & 0xF) + select(int4(0), int4(16), (h1 & u0) != 0);
+        *(threadgroup half4 *)(dst + 0)  = half4(d0 * float4(vl0) - mm0);
+        *(threadgroup half4 *)(dst + 4)  = half4(d0 * float4(vl1) - mm0);
+        int4 vh0 = int4(q0 >> 4) + select(int4(0), int4(16), (h0 & u1) != 0);
+        int4 vh1 = int4(q1 >> 4) + select(int4(0), int4(16), (h1 & u1) != 0);
+        *(threadgroup half4 *)(dst + 32) = half4(d1 * float4(vh0) - mm1);
+        *(threadgroup half4 *)(dst + 36) = half4(d1 * float4(vh1) - mm1);
     })
 }
 
@@ -2984,29 +3127,41 @@ kernel void k_mm_q5_1(MM_PARAMS) {
 }
 
 kernel void k_mm_q6_K(MM_PARAMS) {
-    MM_BODY({
-        int nsb = a.n_in / 256;
-        int sb  = k0 / 256;
-        int off = k0 % 256;              /* 0,32,...,224 */
+    MM_BODY_TK64({
+        int nsb = a.n_in >> 8;
+        int sb  = k0 >> 8;
+        int rem = k0 & 255;              /* 0, 64, 128, 192 */
+        int half_i = rem >> 7;
+        int pair   = (rem & 127) >> 6;   /* 0: groups 0,1 (low nibs); 1: groups 2,3 (high nibs) */
         device const uchar *blk = wb + a.w_off + ((ulong)row * nsb + sb) * 210;
+        device const uchar *ql  = blk + half_i * 64;
+        device const uchar *qh  = blk + 128 + half_i * 32;
+        device const char  *sc  = (device const char *)(blk + 192) + half_i * 8;
         float dall = (float)*(device const half *)(blk + 208);
-        device const char *scs = (device const char *)(blk + 192);
-        /* q6_K packs 128 lanes per half: ql[0..63] low nibbles + qh 2 bits */
-        int half_i = off / 128, within = off % 128;
-        device const uchar *ql = blk + half_i * 64;
-        device const uchar *qh = blk + 128 + half_i * 32;
-        device const char  *sc = scs + half_i * 8;
-        for (int j = 0; j < 8; j++) {
-            int lane = within + sub + j;      /* 0..127 within this half */
-            int l = lane % 32, grp = lane / 32;
-            /* groups 0,1 take low nibbles and 2,3 high; the byte index cycles
-               l, l+32, l, l+32 — matching the reference's four q1..q4 lanes */
-            int qb = (int)ql[l + (grp & 1) * 32];
-            int qlv = (grp >= 2) ? (qb >> 4) : (qb & 0xF);
-            int qhv = ((int)(qh[l] >> (grp * 2)) & 3) << 4;
-            int is = (l / 16) & 1;
-            dst[j] = dall * (float)sc[grp * 2 + is] * (float)((qlv | qhv) - 32);
-        }
+        /* sub = (tid & 3) * 8 stays inside one 16-lane scale group */
+        int is = (sub >> 4) & 1;
+        int g0 = pair * 2, g1 = g0 + 1;
+        float dsc0 = dall * (float)sc[g0 * 2 + is];
+        float dsc1 = dall * (float)sc[g1 * 2 + is];
+        int sh0 = g0 * 2, sh1 = g1 * 2;
+        device const packed_uchar4 *qlA = (device const packed_uchar4 *)(ql + sub);
+        device const packed_uchar4 *qlB = (device const packed_uchar4 *)(ql + 32 + sub);
+        device const packed_uchar4 *qh4 = (device const packed_uchar4 *)(qh + sub);
+        uchar4 a0 = qlA[0], a1 = qlA[1];
+        uchar4 b0 = qlB[0], b1 = qlB[1];
+        uchar4 h0 = qh4[0], h1 = qh4[1];
+        uchar4 qloA0 = pair ? (a0 >> 4) : (a0 & 0xF);
+        uchar4 qloA1 = pair ? (a1 >> 4) : (a1 & 0xF);
+        uchar4 qloB0 = pair ? (b0 >> 4) : (b0 & 0xF);
+        uchar4 qloB1 = pair ? (b1 >> 4) : (b1 & 0xF);
+        int4 va0 = (int4(qloA0) | ((int4((h0 >> sh0) & 3)) << 4)) - 32;
+        int4 va1 = (int4(qloA1) | ((int4((h1 >> sh0) & 3)) << 4)) - 32;
+        *(threadgroup half4 *)(dst + 0)  = half4(dsc0 * float4(va0));
+        *(threadgroup half4 *)(dst + 4)  = half4(dsc0 * float4(va1));
+        int4 vb0 = (int4(qloB0) | ((int4((h0 >> sh1) & 3)) << 4)) - 32;
+        int4 vb1 = (int4(qloB1) | ((int4((h1 >> sh1) & 3)) << 4)) - 32;
+        *(threadgroup half4 *)(dst + 32) = half4(dsc1 * float4(vb0));
+        *(threadgroup half4 *)(dst + 36) = half4(dsc1 * float4(vb1));
     })
 }
 

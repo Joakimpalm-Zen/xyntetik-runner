@@ -1335,6 +1335,202 @@ static void test_handle_api(void) {
 }
 
 #ifdef RUNNER_GPU_METAL
+// The tiny Q8 fixture has 4 blocks, the 2 middle ones visited 3 times (8 applications),
+// and 2 active experts. At each application 2 gate_up + 2 down products need only 2 submissions.
+static void test_metal_groups(const char *file) {
+    model_t *m = load_route(file, true, false, 8, "fast");
+    CHECK(m && !strcmp(model_backend_name(m), "metal"), "group test is on Metal");
+    if (!m) return;
+    ink2_set_decode_fuse(0);
+    unsigned long p = gpu_metal_product_dispatches(), b = gpu_metal_product_buffers();
+    float *single = rows_steps(m);
+    unsigned long logical = gpu_metal_product_dispatches() - p;
+    CHECK(single && logical && gpu_metal_product_buffers() - b == logical,
+          "ungrouped: %lu logical products, one buffer each", logical);
+    ink2_set_decode_fuse(1);
+    p = gpu_metal_product_dispatches(); b = gpu_metal_product_buffers();
+    float *group = rows_steps(m);
+    unsigned long buffers = gpu_metal_product_buffers() - b;
+    // Per token: 8 pairs of expert groups save 16 waits. Four full and four sliding
+    // attention groups save 4*(7+5). Four message updates fuse dp->fp (QKV saves 8, MLP saves 2).
+    const int saved = 8 * 2 + 4 * (7 + 5) + 4 * (8 + 2);
+    CHECK(group && single && !memcmp(group, single, sizeof(float) * (size_t)N_TOK * m->n_vocab) &&
+          logical == gpu_metal_product_dispatches() - p && buffers + N_TOK * saved == logical,
+          "grouped: %lu products, %lu buffers, %d waits saved per token with identical logits", logical, buffers, saved);
+    free(single); free(group);
+    // Batched T > 1 prefill: ungrouped vs grouped (wave-batched experts + attention + message chain) must agree bit for bit.
+    ink2_set_decode_fuse(0);
+    p = gpu_metal_product_dispatches(); b = gpu_metal_product_buffers();
+    float *bsingle = rows(m);
+    unsigned long blogical = gpu_metal_product_dispatches() - p;
+    unsigned long bbuf_single = gpu_metal_product_buffers() - b;
+    ink2_set_decode_fuse(1);
+    p = gpu_metal_product_dispatches(); b = gpu_metal_product_buffers();
+    float *bgroup = rows(m);
+    unsigned long bbuf_group = gpu_metal_product_buffers() - b;
+    CHECK(bgroup && bsingle && !memcmp(bgroup, bsingle, sizeof(float) * (size_t)N_TOK * m->n_vocab) &&
+          blogical == gpu_metal_product_dispatches() - p && bbuf_group < bbuf_single,
+          "batched grouped T=%d: %lu products, %lu->%lu buffers with identical logits",
+          N_TOK, blogical, bbuf_single, bbuf_group);
+    free(bsingle); free(bgroup);
+    // Single chunk (T=8, last-row logits): pre-reserved K*T disjoint staging packs all active experts
+    // of every application into 1 gate_up CB and 1 down CB (no multi-wave expert splitting).
+    b = gpu_metal_product_buffers();
+    float *c8 = model_inkling2_forward(m, PROMPT, 8, 0, true, false);
+    unsigned long bbuf_c8 = gpu_metal_product_buffers() - b;
+    CHECK(c8 && bbuf_c8 <= buffers / N_TOK + 8 && bbuf_c8 < bbuf_single / 3,
+          "single T=8 chunk runs in %lu buffers (T=1 floor %lu, ungrouped/3 %lu)",
+          bbuf_c8, buffers / N_TOK, bbuf_single / 3);
+    plat_setenv("RUNNER_METAL_INJECT_FAILURE", "always");
+    float *row = model_inkling2_forward(m, PROMPT, 1, 0, true, true);
+    plat_setenv("RUNNER_METAL_INJECT_FAILURE", "");
+    CHECK(!row && !model_inkling2_last_ok(m) && !strcmp(model_backend_name(m), "metal") &&
+          !model_inkling2_forward(m, PROMPT, 1, 0, true, true), "failed submission poisons the device forward");
+    drop(m);
+    // Also verify injected failure during T > 1 batched forward latches refusal cleanly.
+    model_t *m2 = load_route(file, true, false, 8, "fast");
+    CHECK(m2 && !strcmp(model_backend_name(m2), "metal"), "batched failure fixture is on Metal");
+    if (m2) {
+        plat_setenv("RUNNER_METAL_INJECT_FAILURE", "always");
+        float *brow = model_inkling2_forward(m2, PROMPT, 4, 0, true, true);
+        plat_setenv("RUNNER_METAL_INJECT_FAILURE", "");
+        CHECK(!brow && !model_inkling2_last_ok(m2) && !model_inkling2_forward(m2, PROMPT, 4, 0, true, true),
+              "failed T>1 grouped submission poisons and latches refusal");
+        drop(m2);
+    }
+}
+
+// A single matrix on the two basis vectors. Exactly one input and output row fit at first.
+static void test_metal_group_scratch(gpu_ink2 *h, int i, const float x[6], const float want[4]) {
+    ink2_tensor w = { .dev = h, .dev_i = i, .qtype = T_F32, .q_row_bytes = 3 * sizeof(float) };
+    float y[4] = { 7, 7, 7, 7 };
+    ink2_lin_ctx parts[] = { { &w, 0, 2, 3, 1, x, 3, y, 2, 1 },
+                             { &w, 0, 2, 3, 1, x + 3, 3, y + 2, 2, 1 } };
+    unsigned long b = gpu_metal_product_buffers(), p = gpu_metal_product_dispatches();
+    CHECK(gpu_ink2_lin_group(h, parts, 2) == 1 && gpu_metal_product_buffers() == b &&
+          gpu_metal_product_dispatches() == p && y[0] == 7 && y[1] == 7 && y[2] == 7 && y[3] == 7,
+          "undersized staging refuses the whole group before submission");
+    CHECK(gpu_ink2_lin(h, i, T_F32, w.q_row_bytes, 0, 2, 3, 2, x, y, 1) &&
+          gpu_metal_product_buffers() == b + 2 && !memcmp(want, y, sizeof y),
+          "two single products still give the hand-calculated columns");
+    CHECK(gpu_ink2_reserve(h, 32, 32), "two aligned vector slots");
+    memset(y, 0, sizeof y);
+    // The slot number is valid on h, but belongs to another binder or to no device.
+    ink2_tensor other = w;
+    parts[1].W = &other;
+    for (int foreign = 0; foreign < 2; foreign++) {
+        other.dev = foreign ? &w : NULL;
+        CHECK(gpu_ink2_lin_group(h, parts, 2) == 1 && gpu_metal_product_buffers() == b + 2 &&
+              gpu_metal_product_dispatches() == p + 2 && !y[0] && !y[1] && !y[2] && !y[3],
+              "%s part declines the whole group before submission", foreign ? "foreign" : "host");
+    }
+    other.dev = w.dev;
+    plat_setenv("RUNNER_METAL_INJECT_FAILURE", "always");
+    int rc = gpu_ink2_lin_group(h, parts, 2);
+    plat_setenv("RUNNER_METAL_INJECT_FAILURE", "");
+    CHECK(rc < 0 && gpu_metal_product_buffers() == b + 3 && gpu_metal_product_dispatches() == p + 2 &&
+          !y[0] && !y[1] && !y[2] && !y[3], "submission failure publishes neither result");
+    CHECK(gpu_ink2_lin_group(h, parts, 2) == 0 && gpu_metal_product_buffers() == b + 4 &&
+          gpu_metal_product_dispatches() == p + 4 && !memcmp(want, y, sizeof y),
+          "one buffer holds both hand-calculated columns");
+    // T > 1 grouped calls, multi-wave splitting, single-part > scratch decline, and dp->fp chaining.
+    // Reserve exactly enough for 2 parts of T=2 (each x = 24B -> 32B aligned, y = 16B -> 16B aligned).
+    CHECK(gpu_ink2_reserve(h, 64, 32), "reserve staging for two T=2 parts");
+    const float xt[12] = { 1, 0, 0,  0, 1, 0,  0, 0, 1,  1, 1, 0 }; // 4 rows of 3
+    const float w_want[8] = { 2, 0,  -3, 7,  5, -11,  -1, 7 };      // W * xt rows
+    float yt[12] = {0};
+    // 1) Two T=2 parts fit in 1 wave (1 CB), with non-unit scale on part 1.
+    ink2_lin_ctx tparts[3] = {
+        { &w, 0, 2, 3, 2, xt, 3, yt, 2, 1.0f },
+        { &w, 0, 2, 3, 2, xt + 6, 3, yt + 4, 2, 0.5f },
+        { &w, 0, 2, 3, 2, xt, 3, yt + 8, 2, 1.0f },
+    };
+    b = gpu_metal_product_buffers(); p = gpu_metal_product_dispatches();
+    CHECK(gpu_ink2_lin_group(h, tparts, 2) == 0 && gpu_metal_product_buffers() == b + 1 &&
+          gpu_metal_product_dispatches() == p + 2 &&
+          !memcmp(w_want, yt, 4 * sizeof(float)) &&
+          yt[4] == w_want[4] * 0.5f && yt[5] == w_want[5] * 0.5f &&
+          yt[6] == w_want[6] * 0.5f && yt[7] == w_want[7] * 0.5f,
+          "T=2 grouped call runs in one buffer with exact scaled outputs");
+    // 2) Three T=2 parts exceed y scratch (3*16=48 > 32) -> splits cleanly into 2 waves (2 CBs).
+    memset(yt, 0, sizeof yt);
+    b = gpu_metal_product_buffers(); p = gpu_metal_product_dispatches();
+    CHECK(gpu_ink2_lin_group(h, tparts, 3) == 0 && gpu_metal_product_buffers() == b + 2 &&
+          gpu_metal_product_dispatches() == p + 3 &&
+          !memcmp(w_want, yt, 4 * sizeof(float)) &&
+          yt[4] == w_want[4] * 0.5f && yt[7] == w_want[7] * 0.5f &&
+          !memcmp(w_want, yt + 8, 4 * sizeof(float)),
+          "three T=2 parts split cleanly into two waves when sum exceeds scratch");
+    // 3) Single part exceeding y scratch (T=5 -> 40B > 32B) declines with rc=1 before submission.
+    float big_x[15] = {0}, big_y[10];
+    for (int k = 0; k < 10; k++) big_y[k] = 9.0f;
+    ink2_lin_ctx big_parts[2] = {
+        { &w, 0, 2, 3, 5, big_x, 3, big_y, 2, 1.0f },
+        { &w, 0, 2, 3, 1, xt, 3, yt, 2, 1.0f },
+    };
+    b = gpu_metal_product_buffers(); p = gpu_metal_product_dispatches();
+    CHECK(gpu_ink2_lin_group(h, big_parts, 2) == 1 && gpu_metal_product_buffers() == b &&
+          gpu_metal_product_dispatches() == p && big_y[0] == 9.0f && big_y[9] == 9.0f,
+          "single T>1 part exceeding scratch declines with rc=1 before submission");
+    // 4) Two-stage dependent chain: stage A (2x3) -> stage B (2x2 reading A's output) in 1 CB.
+    const float w2_data[4] = { 1, 2,  -1, 3 };
+    int i2 = gpu_ink2_put(h, w2_data, sizeof w2_data, NULL, 0);
+    CHECK(i2 >= 0, "put second F32 matrix for chain test");
+    if (i2 >= 0) {
+        ink2_tensor w2 = { .dev = h, .dev_i = i2, .qtype = T_F32, .q_row_bytes = 2 * sizeof(float) };
+        float mid[4] = {0}, z_chain[4] = {0}, z_ref[4] = {0}, mid_ref[4] = {0};
+        CHECK(gpu_ink2_lin(h, i, T_F32, w.q_row_bytes, 0, 2, 3, 2, xt, mid_ref, 1.0f) &&
+              gpu_ink2_lin(h, i2, T_F32, w2.q_row_bytes, 0, 2, 2, 2, mid_ref, z_ref, 1.0f),
+              "reference two-step chain products succeed");
+        ink2_lin_ctx ca[1] = { { &w, 0, 2, 3, 2, xt, 3, mid, 2, 1.0f } };
+        ink2_lin_ctx cb[1] = { { &w2, 0, 2, 2, 2, mid, 2, z_chain, 2, 1.0f } };
+        // Combined y = 16B (mid) + 16B (z) = 32B fits in reserved 32B.
+        b = gpu_metal_product_buffers(); p = gpu_metal_product_dispatches();
+        CHECK(gpu_ink2_lin_chain(h, ca, 1, cb, 1) == 0 && gpu_metal_product_buffers() == b + 1 &&
+              gpu_metal_product_dispatches() == p + 2 &&
+              !memcmp(mid_ref, mid, sizeof mid) && !memcmp(z_ref, z_chain, sizeof z_chain),
+              "two-stage dependent chain runs in one buffer with bit-identical outputs");
+        // Injected failure leaves outputs untouched and returns < 0.
+        memset(z_chain, 0, sizeof z_chain);
+        plat_setenv("RUNNER_METAL_INJECT_FAILURE", "always");
+        int crc = gpu_ink2_lin_chain(h, ca, 1, cb, 1);
+        plat_setenv("RUNNER_METAL_INJECT_FAILURE", "");
+        CHECK(crc < 0 && !z_chain[0] && !z_chain[1] && !z_chain[2] && !z_chain[3],
+              "chain submission failure publishes no result");
+        // Undersized chain declines with rc=1 before submission (3 outputs * 16B = 48B > 32B).
+        ink2_lin_ctx cb2[2] = { cb[0], { &w2, 0, 2, 2, 2, mid, 2, z_chain, 2, 1.0f } };
+        b = gpu_metal_product_buffers(); p = gpu_metal_product_dispatches();
+        CHECK(gpu_ink2_lin_chain(h, ca, 1, cb2, 2) == 1 && gpu_metal_product_buffers() == b &&
+              gpu_metal_product_dispatches() == p,
+              "undersized chain declines with rc=1 before submission");
+        // Non-unit producer scale or unmatched stage-B input must decline with rc=1 before encoding
+        // even when scratch has ample room (prevents stale host copy of a stage-A output).
+        CHECK(gpu_ink2_reserve(h, 128, 128), "reserve 128/128 staging for chain decline check");
+        memset(mid, 0, sizeof mid);
+        memset(z_chain, 0, sizeof z_chain);
+        ink2_lin_ctx ca_scaled[1] = { { &w, 0, 2, 3, 2, xt, 3, mid, 2, 2.0f } };
+        b = gpu_metal_product_buffers(); p = gpu_metal_product_dispatches();
+        CHECK(gpu_ink2_lin_chain(h, ca_scaled, 1, cb, 1) == 1 && gpu_metal_product_buffers() == b &&
+              gpu_metal_product_dispatches() == p &&
+              !mid[0] && !mid[3] && !z_chain[0] && !z_chain[3],
+              "non-unit producer scale declines with rc=1 without submission or writes");
+        // Serial fallback path produces exact scaled outputs: mid=[4,0,-6,14], z=[4,-4,22,48].
+        const float mid_want2[4] = { 4, 0, -6, 14 };
+        const float z_want2[4]   = { 4, -4, 22, 48 };
+        CHECK(gpu_ink2_lin_group(h, ca_scaled, 1) == 0 && gpu_ink2_lin_group(h, cb, 1) == 0 &&
+              !memcmp(mid_want2, mid, sizeof mid_want2) && !memcmp(z_want2, z_chain, sizeof z_want2),
+              "serial fallback after chain decline produces exact scaled output [4,-4,22,48]");
+        memset(mid, 0, sizeof mid);
+        memset(z_chain, 0, sizeof z_chain);
+        ink2_lin_ctx cb_unmatched[1] = { { &w2, 0, 2, 2, 2, xt, 2, z_chain, 2, 1.0f } };
+        b = gpu_metal_product_buffers(); p = gpu_metal_product_dispatches();
+        CHECK(gpu_ink2_lin_chain(h, ca, 1, cb_unmatched, 1) == 1 && gpu_metal_product_buffers() == b &&
+              gpu_metal_product_dispatches() == p &&
+              !mid[0] && !z_chain[0],
+              "unmatched stage-B input declines with rc=1 without submission or writes");
+    }
+}
+
 static void test_metal_extended_quants(gpu_ink2 *h) {
     unsigned char q2[18] = { 0x00, 0x3c, 0xe4 };  // fp16 1 and codes -1, 0, +1, +2
     float x[64] = { 1, 2, 4, 8 }, out = 0;
@@ -1350,6 +1546,185 @@ static void test_metal_extended_quants(gpu_ink2 *h) {
     i = gpu_ink2_put(h, nv, sizeof nv, NULL, 0);
     CHECK(i >= 0 && gpu_ink2_lin(h, i, T_NVFP4, sizeof nv, 0, 1, 64, 1, x, &out, 0.5f) && out == want,
           "Metal NVFP4 applies E2M1 extremes, UE4M3 scale extremes and the expert factor");
+}
+
+static float ref_nvfp4_ue4m3(unsigned char bits) {
+    int exp = (bits >> 3) & 15, mant = bits & 7;
+    if (bits == 127) return 0.0f;
+    return exp == 0 ? ldexpf((float)mant, -9) : ldexpf(1.0f + (float)mant / 8.0f, exp - 7);
+}
+
+static void test_metal_nvfp4_lut_and_cols(gpu_ink2 *h) {
+    static const float kv_e2m1[16] = {
+        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    // 1) All 256 UE4M3 scale bytes (64 rows x 4 sub-blocks = 256 bytes), 0-ULP bit-exact vs host reference.
+    unsigned char w256[64 * 36];
+    memset(w256, 0, sizeof w256);
+    for (int r = 0; r < 64; r++) {
+        unsigned char *blk = w256 + (size_t)r * 36;
+        for (int s = 0; s < 4; s++) {
+            blk[s] = (unsigned char)(r * 4 + s);
+            blk[4 + s * 8] = 0x02;  // element 0 of sub-block s = +1.0f
+        }
+    }
+    int idx256 = gpu_ink2_put(h, w256, sizeof w256, NULL, 0);
+    float x4[4 * 64] = {0}, y4[4 * 64] = {0};
+    for (int c = 0; c < 4; c++) x4[c * 64 + c * 16] = 1.0f;
+    bool ok256 = idx256 >= 0 && gpu_ink2_lin(h, idx256, T_NVFP4, 36, 0, 64, 64, 4, x4, y4, 1.0f);
+    int bad_lut = 0;
+    for (int r = 0; ok256 && r < 64; r++) {
+        for (int s = 0; s < 4; s++) {
+            float want = ref_nvfp4_ue4m3((unsigned char)(r * 4 + s));
+            float got = y4[s * 64 + r];
+            uint32_t uw, ug;
+            memcpy(&uw, &want, sizeof uw);
+            memcpy(&ug, &got, sizeof ug);
+            if (uw != ug) bad_lut++;
+        }
+    }
+    CHECK(ok256 && bad_lut == 0, "Metal NVFP4 matches all 256 UE4M3 scale byte values 0-ULP (%d bad)", bad_lut);
+
+    // 2) Multi-column T = 1, 3, 4, 7, 17: exact-dyadic 0-ULP vs host scalar reference AND arbitrary-x 0-ULP vs T=1.
+    enum { NO = 9, NI = 256, NB = NI / 64, TMAX = 17 };
+    unsigned char wmat[NO * NB * 36];
+    uint32_t st = 0x51a7c3u;
+    // Keep scales in [0x20..0x48] (2^-3..2^2) for exact-dyadic host comparison, plus include 0x00 and 0x7F.
+    for (int r = 0; r < NO; r++) {
+        for (int b = 0; b < NB; b++) {
+            unsigned char *blk = wmat + ((size_t)r * NB + (size_t)b) * 36;
+            for (int s = 0; s < 4; s++) {
+                st = st * 1664525u + 1013904223u;
+                unsigned char sc = (unsigned char)(0x20 + ((st >> 24) % 40));
+                if ((r + b + s) == 0) sc = 0x7F;
+                if ((r + b + s) == 1) sc = 0x00;
+                blk[s] = sc;
+            }
+            for (int k = 0; k < 32; k++) {
+                st = st * 1664525u + 1013904223u;
+                blk[4 + k] = (unsigned char)(st >> 24);
+            }
+        }
+    }
+    int idxm = gpu_ink2_put(h, wmat, sizeof wmat, NULL, 0);
+    float x_exact[TMAX * NI], x_frac[TMAX * NI];
+    for (int i = 0; i < TMAX * NI; i++) {
+        st = st * 1664525u + 1013904223u;
+        x_exact[i] = (float)(((int)((st >> 24) % 5)) - 2);  // integers in [-2, 2]: exact dyadic sums
+        st = st * 1664525u + 1013904223u;
+        x_frac[i] = ((float)((int)((st >> 16) % 2001) - 1000)) / 1000.0f;
+    }
+    float ref_exact[TMAX * NO] = {0}, ref_t1_frac[TMAX * NO] = {0};
+    double ref_f64_frac[TMAX * NO] = {0};
+    for (int c = 0; c < TMAX; c++) {
+        for (int r = 0; r < NO; r++) {
+            float acc_e = 0.0f;
+            double acc_d = 0.0;
+            for (int b = 0; b < NB; b++) {
+                const unsigned char *blk = wmat + ((size_t)r * NB + (size_t)b) * 36;
+                for (int j = 0; j < 64; j++) {
+                    int sub = j / 16, k = j % 16;
+                    float wv = ref_nvfp4_ue4m3(blk[sub]) * kv_e2m1[(blk[4 + sub * 8 + (k & 7)] >> (k >= 8 ? 4 : 0)) & 15];
+                    acc_e += wv * x_exact[c * NI + b * 64 + j];
+                    acc_d += (double)wv * (double)x_frac[c * NI + b * 64 + j];
+                }
+            }
+            ref_exact[c * NO + r] = acc_e;
+            ref_f64_frac[c * NO + r] = acc_d;
+        }
+    }
+    bool ok_t1 = idxm >= 0;
+    for (int c = 0; ok_t1 && c < TMAX; c++)
+        ok_t1 = gpu_ink2_lin(h, idxm, T_NVFP4, NB * 36, 0, NO, NI, 1, x_frac + c * NI, ref_t1_frac + c * NO, 1.0f);
+    static const int ts[5] = { 1, 3, 4, 7, 17 };
+    int bad_exact = 0, bad_frac_bits = 0, bad_f64 = 0;
+    bool ok_all = ok_t1;
+    for (int ti = 0; ok_all && ti < 5; ti++) {
+        const int T = ts[ti];
+        float ye[TMAX * NO] = {0}, yf[TMAX * NO] = {0};
+        ok_all = gpu_ink2_lin(h, idxm, T_NVFP4, NB * 36, 0, NO, NI, T, x_exact, ye, 1.0f) &&
+                 gpu_ink2_lin(h, idxm, T_NVFP4, NB * 36, 0, NO, NI, T, x_frac, yf, 1.0f);
+        for (int k = 0; ok_all && k < T * NO; k++) {
+            uint32_t ua, ub;
+            memcpy(&ua, ye + k, sizeof ua); memcpy(&ub, ref_exact + k, sizeof ub);
+            if (ua != ub) bad_exact++;
+            memcpy(&ua, yf + k, sizeof ua); memcpy(&ub, ref_t1_frac + k, sizeof ub);
+            if (ua != ub) bad_frac_bits++;
+            if (fabs((double)yf[k] - ref_f64_frac[k]) > 1e-4) bad_f64++;
+        }
+    }
+    CHECK(ok_all && bad_exact == 0 && bad_frac_bits == 0 && bad_f64 == 0,
+          "Metal NVFP4 T={1,3,4,7,17} 0-ULP vs host exact (%d) and T=1 (%d), f64 (%d)",
+          bad_exact, bad_frac_bits, bad_f64);
+}
+
+static void test_metal_moe_tiles(gpu_ink2 *h) {
+    // Verify cross-expert single-dispatch tile kernels (NVFP4, IQ3_XXS, IQ4_NL) against
+    // per-expert gpu_ink2_lin across mixed column counts {1, 2, 3, 4, 9} and non-unit scales.
+    enum { NE = 5, NI = 256, NO = 12, TMAX = 19 };
+    const int ts[NE] = { 1, 2, 3, 4, 9 };
+    const float sc[NE] = { 1.0f, 0.5f, 1.25f, 1.0f, -0.75f };
+    const int types[3] = { T_NVFP4, T_IQ3_XXS, T_IQ4_NL };
+    const char *tnames[3] = { "NVFP4", "IQ3_XXS", "IQ4_NL" };
+    float x[TMAX * NI];
+    uint32_t seed = 0x13579bdfu;
+    for (int i = 0; i < TMAX * NI; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        x[i] = ((float)(int32_t)(seed >> 8) / 8388608.0f) * 0.25f;
+    }
+    CHECK(gpu_ink2_reserve(h, sizeof x + 256, (size_t)TMAX * NO * sizeof(float) + 256), "Metal MoE tile scratch reserve");
+    for (int ti = 0; ti < 3; ti++) {
+        const int qt = types[ti];
+        const size_t qrb = ggml_row_size(qt, NI);
+        const size_t wbytes = (size_t)NE * NO * qrb;
+        uint8_t *wbuf = calloc(1, wbytes);
+        CHECK(wbuf != NULL, "alloc %s weights", tnames[ti]);
+        for (size_t i = 0; i < wbytes; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            wbuf[i] = (uint8_t)(seed >> 24);
+        }
+        if (qt == T_IQ3_XXS || qt == T_IQ4_NL) {
+            // Keep finite non-NaN f16 block scales (0x3800 = 0.5).
+            const size_t bsz = qt == T_IQ3_XXS ? 98 : 18;
+            for (size_t off = 0; off < wbytes; off += bsz) {
+                wbuf[off] = 0x00; wbuf[off + 1] = 0x38;
+            }
+        }
+        int dev_i = gpu_ink2_put(h, wbuf, wbytes, NULL, 0);
+        CHECK(dev_i >= 0, "upload %s expert stack", tnames[ti]);
+        ink2_tensor wt;
+        memset(&wt, 0, sizeof wt);
+        wt.qtype = qt; wt.q_row_bytes = qrb; wt.dev = h; wt.dev_i = dev_i;
+        float y_grp[TMAX * NO], y_ref[TMAX * NO];
+        memset(y_grp, 0, sizeof y_grp);
+        memset(y_ref, 0, sizeof y_ref);
+        ink2_lin_ctx parts[NE];
+        int off = 0;
+        bool ref_ok = true;
+        for (int e = 0; e < NE; e++) {
+            parts[e] = (ink2_lin_ctx){ &wt, (int64_t)e * NO, NO, NI, ts[e],
+                                       x + (size_t)off * NI, NI,
+                                       y_grp + (size_t)off * NO, NO, sc[e] };
+            ref_ok = ref_ok && gpu_ink2_lin(h, dev_i, qt, qrb, (size_t)e * NO, NO, NI, ts[e],
+                                            x + (size_t)off * NI, y_ref + (size_t)off * NO, sc[e]);
+            off += ts[e];
+        }
+        unsigned long b0 = gpu_metal_product_buffers();
+        int rc = gpu_ink2_lin_group(h, parts, NE);
+        unsigned long db = gpu_metal_product_buffers() - b0;
+        int bad_bits = 0;
+        for (int k = 0; k < TMAX * NO; k++) {
+            uint32_t ua, ub;
+            memcpy(&ua, y_grp + k, sizeof ua);
+            memcpy(&ub, y_ref + k, sizeof ub);
+            if (ua != ub) bad_bits++;
+        }
+        CHECK(ref_ok && rc == 0 && db == 1 && bad_bits == 0,
+              "Metal cross-expert %s tile dispatch T={1,2,3,4,9} 1 CB (%lu) 0-ULP (%d bad bits)",
+              tnames[ti], db, bad_bits);
+        free(wbuf);
+    }
 }
 
 static void test_metal_attention(gpu_ink2 *h) {
@@ -1434,11 +1809,15 @@ int main(int argc, char **argv) {
               gpu_ink2_lin(h, i, T_F32, 3 * sizeof(float), 0, 2, 3, 2, x, got, 1) &&
               !memcmp(want, got, sizeof got),
               "Metal maps each basis vector to the corresponding matrix column, even when scratch holds one column");
+        test_metal_group_scratch(h, i, x, want);
         test_metal_extended_quants(h);
+    test_metal_moe_tiles(h);
+        test_metal_nvfp4_lut_and_cols(h);
         test_metal_attention(h);
         gpu_ink2_free(h);
         unsetenv("RUNNER_INKLING2_METAL");  // portability: ok (Metal builds are macOS-only)
         unsetenv("RUNNER_INKLING2_CUDA");   // portability: ok (Metal builds are macOS-only)
+        if (argc > 3) test_metal_groups(argv[3]);
         for (int f = 1; f < argc; f++) {
             if (f == 5 || f == 6) continue;  // adapter-only and duplicate context fixture
             model_t *g = load_route(argv[f], true, false, 8, "fast");

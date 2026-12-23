@@ -46,6 +46,7 @@ gguf_tensor *model_nemochonk_slot_base(const model_t *m, int l, int s);
 bool         model_nemochonk_block_moe(const model_t *m, int l);
 // whether this load's device route applies an adapter itself (the Metal route; CUDA serves adapters on the host)
 bool         model_nemochonk_device_lora(const model_t *m);
+// Incremental device charge at load. Only the first server slot pays for shared weights.
 uint64_t     model_nemochonk_device_bytes(const model_t *m);
 // LoRA training on the CPU route: one window from position 0, the summed weighted cross-entropy over transitions t
 // -> t+1 (pos_w[t], NULL: all 1) into *loss_out and its gradient added into the adapter's dA/dB (model_lora_gradbuf)
@@ -80,6 +81,7 @@ void nc_test_mxfp4_matvec_q8(const void *w, const nc_q8_block *xq, float *y, int
 bool nc_test_mxfp4_expert_cuda(const void *w1_mxfp4, const void *w2_mxfp4,
                                const nc_q8_block *zq, float *out_lat,
                                int moe_latent, int n_ff_exp);
+int  nc_test_warm_last_workers(void);
 
 void nc_gdp_step_ref_cpu(const float *q, const float *k, const float *v,
                          const float *decay, const float *beta,
@@ -115,6 +117,7 @@ void model_nemochonk_mqa_tap(model_t *m, bool enable, int mqa_idx, int target_po
 // Milestone 5: 5-slot O(1) GDP recurrent rollback ring & Depth-3 MTP (W = 4 verify).
 bool         model_nemochonk_verify(model_t *m, const int32_t *tokens, int n, int pos);
 void         model_nemochonk_recurrent_reset(model_t *m);
+bool         model_nemochonk_recurrent_mark(model_t *m, int pos, bool restore);
 bool         model_nemochonk_recurrent_snapshot(model_t *m, int pos);
 bool         model_nemochonk_recurrent_restore(model_t *m, int pos);
 bool         model_nemochonk_recurrent_restore_row(model_t *m, int r);

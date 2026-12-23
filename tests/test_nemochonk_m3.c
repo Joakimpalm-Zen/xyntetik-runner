@@ -163,6 +163,46 @@ static void sb_free(st_bld *b) {
 // -----------------------------------------------------------------------------
 // 1. Full-dimension (768 -> 4096 -> 768) MXFP4 x Canonical-Q8 0-ULP parity test
 // -----------------------------------------------------------------------------
+// Cross both sides of the eight-block VNNI loop on both expert products.
+// MXFP4 0x7 and 0xf are +6 and -6 at E8M0 127. The zero Q8 vector
+// must give zero even with those extreme weights in every lane.
+static void test_mxfp4_host_tails(void) {
+    enum { max_dim = 9 * 32, max_bytes = max_dim * 9 * 17 };
+    uint8_t *up = malloc(max_bytes), *down = malloc(max_bytes);
+    assert(up && down);
+    float ref[max_dim], simd[max_dim];
+    nc_q8_block z[9] = {0};
+    for (int b = 0; b < max_dim * 9; ++b) {
+        uint8_t *u = up + b * 17, *d = down + b * 17;
+        u[0] = 127;
+        d[0] = b % 3 == 0 ? 127 : (uint8_t)(b % 2);
+        memset(u + 1, b % 2 ? 0x7f : 0xf7, 16);
+        memset(d + 1, b % 2 ? 0xff : 0x77, 16);
+    }
+    for (int nb = 7; nb <= 9; ++nb) {
+        const int in = nb * 32, mid = (16 - nb) * 32;
+        for (int mode = 0; mode < 3; ++mode) {
+            for (int b = 0; b < nb; ++b) {
+                z[b].d = mode ? 1.0f / 127.0f : 0.0f;
+                z[b].sum_q = 0;
+                for (int k = 0; k < 32; ++k) {
+                    int q = ((k < 16) != (b % 2)) ? 127 : -127;
+                    z[b].qs[k] = !mode || (mode == 2 && !k) ? 0 : q;
+                    z[b].sum_q += z[b].qs[k];
+                }
+            }
+            nc_mxfp4_expert_ref_cpu(up, down, z, ref, in, mid);
+            nc_mxfp4_expert_simd_cpu(up, down, z, simd, in, mid);
+            assert(memcmp(ref, simd, (size_t)in * sizeof(float)) == 0);
+            if (!mode) {
+                for (int i = 0; i < in; ++i) assert(simd[i] == 0.0f);
+            } else assert(simd[0] != 0.0f);
+        }
+    }
+    free(up);
+    free(down);
+}
+
 static void test_mxfp4_canonical_zero_ulp(void) {
     const int lat = 768;
     const int n_ff = 4096;
@@ -592,6 +632,8 @@ static void test_metal_buffer_lifetime(void) {
 }
 #endif
 
+enum { M3_VOCAB = 128, M3_EXPERTS = 16 };
+
 // Fit charges what the load takes (both from nemochonk_layout_compute). For each choice (the file's split, --draft
 // mtp, --pcie-frac, all-hot, the trunk alone, --gpu off with the drafter), --info fit's JSON (model_nemochonk_fit_print)
 // must plan the route the load took; its host runtime charge must equal the runtime's counted host allocations; on
@@ -650,6 +692,19 @@ static void test_fit_charges_match_load(const char *path) {
         }
         const uint64_t fit_dev = (uint64_t)jv_num(jv_get(det, "vram_total_bytes"), -1);
         const uint64_t fit_host = (uint64_t)jv_num(jv_get(det, "host_runtime_bytes"), -1);
+        const uint64_t shared = (uint64_t)jv_num(jv_get(det, "vram_dense_shared_bytes"), -1) +
+                                (uint64_t)jv_num(jv_get(det, "vram_exps_hot_bytes"), -1) +
+                                (uint64_t)jv_num(jv_get(det, "vram_mtp_bytes"), -1);
+        jv_free(j);
+        free(w.b.s);
+        fj_begin(&w, path);
+        (void)model_nemochonk_fit_print(&g, path, 64, &mp, 2, &w);
+        fj_finish(&w);
+        j = json_parse(w.b.s, w.b.n);
+        det = jv_get(jv_get(j, "detail"), "nemochonk");
+        assert(det);
+        const uint64_t two_dev = (uint64_t)jv_num(jv_get(det, "vram_total_bytes"), -1);
+        const uint64_t two_host = (uint64_t)jv_num(jv_get(det, "host_runtime_bytes"), -1);
         jv_free(j);
         free(w.b.s);
         gguf_close(&g);
@@ -669,7 +724,47 @@ static void test_fit_charges_match_load(const char *path) {
                     dev ? "device" : "host", fit_host, load_host, fit_dev, load_dev, live1 - live0);
             assert(0);
         }
-        model_free(&m);
+        // A sibling adds a full private runtime and no second weight allocation.
+        // Leave the first slot partway through a sequence and advance the other.
+        model_t *second = calloc(1, sizeof *second);
+        assert(second);
+        mp.vram_sibling_slot = true;
+        mp.nc_weights_from = &m;
+        // An unknown file identity cannot justify sharing even at the same path.
+        if (dev && i == 0) {
+            assert(m.file_id_ok);
+            m.file_id_ok = false;
+            assert(model_load(second, path, &mp));
+            assert(model_nemochonk_device_bytes(second) == load_dev);
+            if (live0 >= 0) assert(gpu_nc_live_bytes() - live1 == (long long)load_dev);
+            model_free(second);
+            memset(second, 0, sizeof *second);
+            m.file_id_ok = true;
+        }
+        assert(model_load(second, path, &mp));
+        assert(model_nemochonk_cuda(second) == dev);
+        const uint64_t extra = model_nemochonk_device_bytes(second);
+        if (dev) {
+            assert(shared > 0 && shared < load_dev);
+            assert(extra == load_dev - shared);
+            assert(two_dev == fit_dev + extra);
+            if (live0 >= 0) assert(gpu_nc_live_bytes() - live1 == (long long)extra);
+        }
+        assert(two_host == load_host + model_nemochonk_host_bytes(second));
+        model_t *first_free = i % 2 ? second : &m, *survivor = i % 2 ? &m : second;
+        assert(model_forward(survivor, 7, 0));
+        assert(model_forward(first_free, 7, 0));
+        float *row = model_forward(first_free, 11, 1);
+        float expected[M3_VOCAB];
+        assert(row);
+        memcpy(expected, row, sizeof expected);
+        assert(model_forward(first_free, 13, 2));
+        model_free(first_free);
+        if (dev && live0 >= 0) assert(gpu_nc_live_bytes() == live1);
+        float *actual = model_forward(survivor, 11, 1);
+        assert(actual && !memcmp(actual, expected, sizeof expected));
+        model_free(survivor);
+        free(second);
         assert(gpu_nc_live_bytes() == live0);
     }
     printf("ok: --info fit charges what each load takes (the file's split, --draft mtp, --pcie-frac, all-hot, the "
@@ -678,7 +773,6 @@ static void test_fit_charges_match_load(const char *path) {
 }
 
 // Synthetic GDP, MQA, dense FFN, shortcut MoE and MTP blocks shared with the adapter CLI tests.
-enum { M3_VOCAB = 128, M3_EXPERTS = 16 };
 static void nc_m3_synth(const char *dir, const char *out_path) {
     const int D = 64, FF = 128, V = M3_VOCAB;
     const int H_mqa = 4, HKV = 1, HD = 32;
@@ -1078,6 +1172,48 @@ static void test_end_to_end_hot_warm_invariance(void) {
     run_model_arm(out_path, M3_EXPERTS, true, true, toks, n_toks, lg_arm, V);
     assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
 
+    // Row-tiled warm-expert dispatch: when n_threads (12) exceeds active warm
+    // expert groups (4 at T=1 with E_USED=4, E_FF=64 -> 8 32-row W1 tiles),
+    // decode must fan out across > 4 pool workers instead of capping at
+    // n_groups (4), while keeping 0-ULP bit-identity solo and batched.
+    {
+        for (int solo = 0; solo <= 1; solo++) {
+            model_t mt;
+            memset(&mt, 0, sizeof mt);
+            model_params mpt;
+            memset(&mpt, 0, sizeof mpt);
+            mpt.n_ctx = 64;
+            mpt.n_batch = 16;
+            mpt.n_threads = 12;
+            mpt.gpu_mode = GPU_OFF;
+            assert(model_load(&mt, out_path, &mpt));
+            if (solo) {
+                for (int t = 0; t < n_toks; t++) {
+                    float *lg = model_forward(&mt, toks[t], t);
+                    assert(lg != NULL);
+                    if (t == 0) {
+                        int used_w = nc_test_warm_last_workers();
+                        if (used_w <= 4) {
+                            fprintf(stderr, "FAIL: T=1 warm experts capped at %d workers on 12-thread pool (expected > 4 via row tiling)\n", used_w);
+                            assert(used_w > 4);
+                        }
+                    }
+                    memcpy(lg_arm + (size_t)t * (size_t)V, lg, sizeof(float) * (size_t)V);
+                }
+            } else {
+                assert(model_forward_batch_keep(&mt, toks, n_toks, 0));
+                for (int t = 0; t < n_toks; t++) {
+                    float *lg = model_spec_row_logits(&mt, t);
+                    assert(lg != NULL);
+                    memcpy(lg_arm + (size_t)t * (size_t)V, lg, sizeof(float) * (size_t)V);
+                }
+            }
+            assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
+            model_free(&mt);
+        }
+        printf("ok: 12-thread row-tiled warm-expert dispatch wakes > n_groups workers at T=1 with 0-ULP bit-identity\n");
+    }
+
     long bufs_after = gpu_live_buffers();
     assert(bufs_before == bufs_after);
 
@@ -1223,6 +1359,7 @@ int main(int argc, char **argv) {
     }
 
     if (argc != 1) return 1;
+    test_mxfp4_host_tails();
     test_mxfp4_canonical_zero_ulp();
     test_gdp_recurrence_and_wy();
     test_end_to_end_hot_warm_invariance();

@@ -97,6 +97,11 @@ typedef struct {
     uint8_t scales[12], qh[32], qs[128];
 } wblock_q5_K;                                                             // 176 bytes
 typedef struct { f16_t d; uint8_t qs[16]; } wblock_iq4_nl;                 // 18 bytes
+typedef struct {
+    f16_t d;
+    uint16_t scales_h;
+    uint8_t scales_l[4], qs[128];
+} wblock_iq4_xs;                                                           // 136 bytes
 typedef struct { f16_t d; uint8_t qs[96]; } wblock_iq3_xxs;                // 98 bytes (3 * 256 / 8)
 typedef struct { uint8_t d[4]; uint8_t qs[32]; } wblock_nvfp4;             // 36 bytes (4 x 16 sub-blocks)
 
@@ -777,6 +782,100 @@ static void quantize_row_iq4_nl(const float *x, uint8_t *dst, int n, const float
         float id = scale ? 1 / scale : 0;
         for (int j = 0; j < 32; j++) L[j] = (uint8_t)iq4nl_best_index(id * x[j]);
         for (int j = 0; j < 16; j++) b->qs[j] = (uint8_t)(L[j] | (L[16 + j] << 4));
+    }
+}
+
+// Inverse of dq_iq4_xs in quants.c (ggml's quantize_row_iq4_xs_impl, 256-wide
+// superblock of eight 32-element sub-blocks sharing one f16 super-scale d and
+// 6-bit signed sub-block scales ls - 32 in [-32, 31], 136 bytes / 256 values).
+static void quantize_row_iq4_xs(const float *x, uint8_t *dst, int n, const float *qw) {
+    wblock_iq4_xs *b = (wblock_iq4_xs *)dst;
+    const int ntry = 7;
+    for (int ibl = 0; ibl < n / 256; ibl++, b++) {
+        const float *xbl = x + 256 * ibl;
+        b->d = f32_to_f16(0.0f);
+        b->scales_h = 0;
+        memset(b->scales_l, 0, sizeof b->scales_l);
+        memset(b->qs, 0, sizeof b->qs);
+
+        float sigma2 = 0.0f;
+        if (qw) {
+            for (int i = 0; i < 256; i++) sigma2 += xbl[i] * xbl[i];
+            sigma2 *= 2.0f / 256.0f;
+        }
+
+        float scales[8];
+        float max_scale = 0.0f;
+        for (int ib = 0; ib < 8; ib++) {
+            const float *xb = xbl + 32 * ib;
+            float weight[32];
+            if (qw) {
+                const float *qwb = qw + 256 * ibl + 32 * ib;
+                for (int j = 0; j < 32; j++) weight[j] = qwb[j] * sqrtf(sigma2 + xb[j] * xb[j]);
+            } else {
+                for (int j = 0; j < 32; j++) weight[j] = xb[j] * xb[j];
+            }
+            float amax = 0.0f, max = 0.0f;
+            for (int j = 0; j < 32; j++) {
+                float ax = fabsf(xb[j]);
+                if (ax > amax) { amax = ax; max = xb[j]; }
+            }
+            float sc = 0.0f;
+            if (amax >= 1e-15f) {
+                float d = -max / iq4nl_values[0];
+                float id = 1.0f / d;
+                float sumqx = 0.0f, sumq2 = 0.0f;
+                for (int j = 0; j < 32; j++) {
+                    float q = (float)iq4nl_values[iq4nl_best_index(id * xb[j])];
+                    sumqx += weight[j] * q * xb[j];
+                    sumq2 += weight[j] * q * q;
+                }
+                d = sumq2 > 0.0f ? sumqx / sumq2 : 0.0f;
+                float best = d * sumqx;
+                for (int itry = -ntry; itry <= ntry; itry++) {
+                    id = (itry + iq4nl_values[0]) / max;
+                    sumqx = sumq2 = 0.0f;
+                    for (int j = 0; j < 32; j++) {
+                        float q = (float)iq4nl_values[iq4nl_best_index(id * xb[j])];
+                        sumqx += weight[j] * q * xb[j];
+                        sumq2 += weight[j] * q * q;
+                    }
+                    if (sumq2 > 0.0f && sumqx * sumqx > best * sumq2) {
+                        d = sumqx / sumq2;
+                        best = d * sumqx;
+                    }
+                }
+                sc = d;
+            }
+            scales[ib] = sc;
+            if (fabsf(sc) > fabsf(max_scale)) max_scale = sc;
+        }
+        if (fabsf(max_scale) < 1e-15f) continue;
+
+        float d = -max_scale / 32.0f;
+        b->d = f32_to_f16(d);
+        float d_f16 = f16_to_f32(b->d);
+        if (d_f16 == 0.0f) continue;
+        float id = 1.0f / d_f16;
+
+        for (int ib = 0; ib < 8; ib++) {
+            float v = id * scales[ib];
+            int ls = (v <= -32.0f ? -32 : (v >= 31.0f ? 31 : nearest_int(v))) + 32;
+            if (ls < 0) ls = 0;
+            if (ls > 63) ls = 63;
+            b->scales_l[ib / 2] |= (uint8_t)((ls & 0xF) << (4 * (ib % 2)));
+            b->scales_h |= (uint16_t)(((ls >> 4) & 3) << (2 * ib));
+
+            float dl = d_f16 * (float)(ls - 32);
+            float idl = dl != 0.0f ? 1.0f / dl : 0.0f;
+            const float *xb = xbl + 32 * ib;
+            uint8_t L[32];
+            for (int j = 0; j < 32; j++)
+                L[j] = dl != 0.0f ? (uint8_t)iq4nl_best_index(idl * xb[j]) : 0;
+            uint8_t *qs = b->qs + 16 * ib;
+            for (int j = 0; j < 16; j++)
+                qs[j] = (uint8_t)(L[j] | (L[16 + j] << 4));
+        }
     }
 }
 
@@ -1537,6 +1636,7 @@ static void quantize_row_any(int type, const float *rowf, uint8_t *rowq, int n) 
         case T_Q5_K: quantize_row_q5_K(rowf, rowq, n); break;
         case T_Q6_K: quantize_row_q6_K(rowf, rowq, n, NULL); break;
         case T_IQ3_XXS: quantize_row_iq3_xxs(rowf, rowq, n, NULL); break;
+        case T_IQ4_XS: quantize_row_iq4_xs(rowf, rowq, n, NULL); break;
         case T_IQ4_NL: quantize_row_iq4_nl(rowf, rowq, n, NULL); break;
         case T_MXFP4: quantize_row_mxfp4(rowf, rowq, n); break;
         case T_NVFP4: quantize_row_nvfp4(rowf, rowq, n); break;
@@ -1558,7 +1658,8 @@ static bool quantize_row_writable(int type) {
     return type == T_F32 || type == T_F16 || type == T_BF16 ||
            type == T_Q8_0 || type == T_Q4_0 || type == T_Q5_0 || type == T_Q5_1 ||
            type == T_Q3_K || type == T_Q4_K || type == T_Q5_K || type == T_Q6_K ||
-           type == T_IQ3_XXS || type == T_IQ4_NL || type == T_MXFP4 || type == T_NVFP4;
+           type == T_IQ3_XXS || type == T_IQ4_XS || type == T_IQ4_NL ||
+           type == T_MXFP4 || type == T_NVFP4;
 }
 
 // The types an importance matrix shapes; every other type is written as
@@ -1566,7 +1667,7 @@ static bool quantize_row_writable(int type) {
 static bool imatrix_weighted_type(int type) {
     return type == T_Q3_K || type == T_Q4_0 || type == T_Q5_0 || type == T_Q5_1 ||
            type == T_Q4_K || type == T_Q5_K || type == T_Q6_K ||
-           type == T_IQ3_XXS || type == T_IQ4_NL;
+           type == T_IQ3_XXS || type == T_IQ4_XS || type == T_IQ4_NL;
 }
 
 // One row with its importance weights (NULL: the reference writer).
@@ -1580,6 +1681,7 @@ static void quantize_row_any_w(int type, const float *rowf, uint8_t *rowq, int n
     else if (qw && type == T_Q5_K) quantize_row_q5_K_w(rowf, rowq, n, qw);
     else if (qw && type == T_Q6_K) quantize_row_q6_K(rowf, rowq, n, qw);
     else if (qw && type == T_IQ3_XXS) quantize_row_iq3_xxs(rowf, rowq, n, qw);
+    else if (qw && type == T_IQ4_XS) quantize_row_iq4_xs(rowf, rowq, n, qw);
     else if (qw && type == T_IQ4_NL) quantize_row_iq4_nl(rowf, rowq, n, qw);
     else quantize_row_any(type, rowf, rowq, n);
 }
@@ -2087,6 +2189,7 @@ static int type_from_name(const char *s) {
     if (!strcmp(s, "q5_k")) return T_Q5_K;
     if (!strcmp(s, "q6_k")) return T_Q6_K;
     if (!strcmp(s, "iq3_xxs")) return T_IQ3_XXS;
+    if (!strcmp(s, "iq4_xs")) return T_IQ4_XS;
     if (!strcmp(s, "iq4_nl")) return T_IQ4_NL;
     if (!strcmp(s, "mxfp4")) return T_MXFP4;
     if (!strcmp(s, "nvfp4")) return T_NVFP4;

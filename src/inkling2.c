@@ -574,17 +574,6 @@ static void ink2_matvec(const float *W, int n_out, int n_in, const float *x, flo
 // x_stride and y_stride floats apart. On a tensor without a view (the reference route) it is ink2_matvec position by
 // position, the serial order of step 1; scale must be 1 there (the reference provider folds an expert's factor into
 // its decode). On a view (the fast route) see ink2_lin_range.
-enum { INK2_LIN_PARTS_MAX = 32 };
-typedef struct {
-    const ink2_tensor *W;
-    int64_t row0;
-    int n_out, n_in, T;
-    const float *x;
-    size_t xs;
-    float *y;
-    size_t ys;
-    float scale;
-} ink2_lin_ctx;
 static void ink2_lin(const ink2_tensor *W, int64_t row0, int n_out, int n_in, int T, const float *x, size_t x_stride,
                      float *y, size_t y_stride, float scale);
 static void ink2_lin_parts(const ink2_lin_ctx *parts, int np, int64_t work);
@@ -727,6 +716,32 @@ long ink2_host_dev_products(void) { return __atomic_load_n(&ink2_host_dev_lin_n,
 static ink2_sel_obs_fn ink2_sel_obs;
 static void *ink2_sel_obs_ctx;
 void ink2_set_sel_observer(ink2_sel_obs_fn fn, void *ctx) { ink2_sel_obs = fn; ink2_sel_obs_ctx = ctx; }
+typedef struct { const float *x; float *xe; const int *who; int H; } ink2_exp_gather_ctx;
+static void ink2_exp_gather_range(void *c, int64_t i0, int64_t i1) {
+    const ink2_exp_gather_ctx *g = c;
+    const size_t H = (size_t)g->H, row_b = sizeof(float) * H;
+    for (int64_t i = i0; i < i1; i++)
+        memcpy(g->xe + (size_t)i * H, g->x + (size_t)g->who[i] * H, row_b);
+}
+typedef struct {
+    const float *dn, *wt;
+    float *out;
+    const int *tok_off, *tok_slot, *tok_ek;
+    int H, E;
+} ink2_exp_scatter_ctx;
+static void ink2_exp_scatter_range(void *c, int64_t t0, int64_t t1) {
+    const ink2_exp_scatter_ctx *sc = c;
+    const int H = sc->H, E = sc->E;
+    for (int64_t t = t0; t < t1; t++) {
+        float *dst = sc->out + (size_t)t * H;
+        const int p0 = sc->tok_off[t], p1 = sc->tok_off[t + 1];
+        for (int p = p0; p < p1; p++) {
+            const float w = sc->wt[(size_t)t * E + sc->tok_ek[p]];
+            const float *d = sc->dn + (size_t)sc->tok_slot[p] * H;
+            for (int h = 0; h < H; h++) dst[h] += d[h] * w;
+        }
+    }
+}
 static ink2_status ink2_experts_fast_c(const ink2_shape *s, const ink2_moe_w *M, int T, const float *x,
                                        const unsigned char *chosen, const float *wt, float *out, ink2_cache *c) {
     const int H = s->hidden, E = s->n_expert, F = s->ff;
@@ -780,6 +795,123 @@ static ink2_status ink2_experts_fast_c(const ink2_shape *s, const ink2_moe_w *M,
     }
     // the positions that chose an expert ride at the end of the call's scratch (R4.48.20.4: nothing allocated a call)
     _Static_assert(sizeof(int) == sizeof(float), "the position list takes one float's room an entry");
+    if (ink2_decode_fuse_enabled() && M->t13 && M->t2 && !M->t13->q_act8 && !M->t2->q_act8) {
+        const int k_used = s->n_used > 2 ? s->n_used : 2;
+        const int cap_slots = T <= INT_MAX / k_used ? k_used * T : 2 * T;
+        // xe (gate_up input) and dn (down output) have disjoint lifetimes, so dn aliases xe.
+        // Trailing int tables: who[cap_slots], tok_off[T+1], tok_cur[T], tok_slot[cap_slots], tok_ek[cap_slots], ecnt[E].
+        const size_t nxe = (size_t)cap_slots * ((size_t)H + 2 * (size_t)F);
+        const size_t nmeta = 3 * (size_t)cap_slots + 2 * (size_t)T + 1 + (size_t)E;
+        int owned = 0;
+        float *xe = ink2_op_alloc(c, nxe + nmeta, &owned);
+        if (!xe) return INK2_BAD_INPUT;
+        float *act = xe + (size_t)cap_slots * H;
+        float *dn = xe;
+        int *who = (int *)(xe + nxe);
+        int *tok_off = who + cap_slots;
+        int *tok_cur = tok_off + (T + 1);
+        int *tok_slot = tok_cur + T;
+        int *tok_ek = tok_slot + cap_slots;
+        int *ecnt = tok_ek + cap_slots;
+        memset(ecnt, 0, sizeof(int) * (size_t)E);
+        for (int t = 0; t < T; t++) {
+            const unsigned char *ch = chosen + (size_t)t * E;
+            for (int e = 0; e < E; e++) if (ch[e]) ecnt[e]++;
+        }
+        const int nb = (F + 7) / 8;
+        int ex[INK2_LIN_PARTS_MAX], off[INK2_LIN_PARTS_MAX], cnt[INK2_LIN_PARTS_MAX], cur[INK2_LIN_PARTS_MAX];
+        ink2_lin_ctx gp[INK2_LIN_PARTS_MAX], dp[INK2_LIN_PARTS_MAX];
+        int e = 0;
+        while (e < E) {
+            const int e_start = e;
+            int np = 0, total = 0;
+            for (; e < E && np < INK2_LIN_PARTS_MAX; e++) {
+                const int n = ecnt[e];
+                if (!n) continue;
+                if (np > 0 && total + n > cap_slots) break;
+                ex[np] = e;
+                off[np] = total;
+                cur[np] = total;
+                cnt[np] = n;
+                total += n;
+                np++;
+            }
+            if (!np) break;
+            const int e_end = ex[np - 1] + 1;
+            int map_k[INK2_LIN_PARTS_MAX];
+            // Single row-major pass over chosen[t][e_start..e_end) fills who[] in ascending t order per expert
+            // and tok_slot/tok_ek in strict ascending expert order per token (0-ULP bit-identical scatter).
+            const int e_span = e_end - e_start;
+            int use_map = e_span <= INK2_LIN_PARTS_MAX;
+            if (use_map) {
+                for (int j = 0; j < e_span; j++) map_k[j] = -1;
+                for (int k = 0; k < np; k++) map_k[ex[k] - e_start] = k;
+            }
+            tok_off[0] = 0;
+            for (int t = 0; t < T; t++) {
+                const unsigned char *ch = chosen + (size_t)t * E;
+                int tn = 0;
+                if (use_map) {
+                    for (int ei = e_start; ei < e_end; ei++) {
+                        if (ch[ei]) {
+                            const int k = map_k[ei - e_start];
+                            if (k >= 0) tn++;
+                        }
+                    }
+                } else {
+                    for (int k = 0; k < np; k++) if (ch[ex[k]]) tn++;
+                }
+                tok_off[t + 1] = tok_off[t] + tn;
+                tok_cur[t] = tok_off[t];
+            }
+            for (int t = 0; t < T; t++) {
+                const unsigned char *ch = chosen + (size_t)t * E;
+                if (use_map) {
+                    for (int ei = e_start; ei < e_end; ei++) {
+                        if (!ch[ei]) continue;
+                        const int k = map_k[ei - e_start];
+                        if (k < 0) continue;
+                        const int slot = cur[k]++;
+                        who[slot] = t;
+                        const int tp = tok_cur[t]++;
+                        tok_slot[tp] = slot;
+                        tok_ek[tp] = ei;
+                    }
+                } else {
+                    for (int k = 0; k < np; k++) {
+                        const int ei = ex[k];
+                        if (!ch[ei]) continue;
+                        const int slot = cur[k]++;
+                        who[slot] = t;
+                        const int tp = tok_cur[t]++;
+                        tok_slot[tp] = slot;
+                        tok_ek[tp] = ei;
+                    }
+                }
+            }
+            ink2_exp_gather_ctx gc = { x, xe, who, H };
+            ink2_par(total, H, ink2_exp_gather_range, &gc);
+            for (int k = 0; k < np; k++) {
+                const int ek = ex[k], o = off[k], nk = cnt[k];
+                const float f13 = M->t13->q_scale ? M->t13->q_scale[ek] : 1.0f;
+                const float f2 = M->t2->q_scale ? M->t2->q_scale[ek] : 1.0f;
+                gp[k] = (ink2_lin_ctx){ M->t13, (int64_t)ek * 2 * F, 2 * F, H, nk,
+                                        xe + (size_t)o * H, (size_t)H,
+                                        act + (size_t)o * 2 * F, (size_t)2 * F, f13 };
+                dp[k] = (ink2_lin_ctx){ M->t2, (int64_t)ek * H, H, F, nk,
+                                        act + (size_t)o * 2 * F, (size_t)2 * F,
+                                        dn + (size_t)o * H, (size_t)H, f2 };
+            }
+            ink2_lin_parts(gp, np, (int64_t)H);
+            ink2_swiglu_ctx sw = { s, act, F, nb };
+            ink2_par((int64_t)total * nb, 256, ink2_swiglu_range, &sw);
+            ink2_lin_parts(dp, np, (int64_t)F);
+            ink2_exp_scatter_ctx sc = { dn, wt, out, tok_off, tok_slot, tok_ek, H, E };
+            ink2_par(T, H, ink2_exp_scatter_range, &sc);
+        }
+        ink2_op_free(xe, owned);
+        return INK2_OK;
+    }
     int owned = 0;
     const size_t nxe = (size_t)T * ((size_t)H + 2 * (size_t)F + (size_t)H);
     float *xe = ink2_op_alloc(c, nxe + (size_t)T, &owned);
@@ -1075,12 +1207,23 @@ static void ink2_lin_parts_range(void *c, int64_t i0, int64_t i1) {
         if (a < b) ink2_lin_range((void *)&mc->p[s], a - mc->start[s], b - mc->start[s]);
     }
 }
-// Dispatch np independent fast linear projections in one ink2_par barrier (bits match calling ink2_lin per part).
-// A part whose weight a device instance holds (R4.48.9: its ops' lin) is never fused: each part then goes through
-// ink2_lin, which hands it to the device, so the fusion never computes a device view's product on the host.
+// Keep each product on its original backend. A device can group independent decode
+// products on a single binder. A decline leaves them to the ordinary per-part path.
 static void ink2_lin_parts(const ink2_lin_ctx *parts, int np, int64_t work) {
     if (np <= 0) return;
     int can_fuse = (np > 1) && (np <= INK2_LIN_PARTS_MAX) && ink2_decode_fuse_enabled();
+    if (can_fuse && parts[0].T >= 1) {
+        const ink2_dev_ops *dev = ink2_ops_of(parts[0].W->dev);
+        if (dev && dev->lin_group) {
+            int rc = dev->lin_group(parts, np);
+            if (rc < 0)
+                for (int i = 0; i < np; i++)
+                    for (int t = 0; t < parts[i].T; t++)
+                        for (int j = 0; j < parts[i].n_out; j++)
+                            parts[i].y[(size_t)t * parts[i].ys + j] = NAN;
+            if (rc <= 0) return;
+        }
+    }
     for (int s = 0; s < np && can_fuse; s++) {
         const ink2_dev_ops *lo = ink2_ops_of(parts[s].W->dev);
         if (!parts[s].W->q || parts[s].W->q_act8 || (lo && lo->lin)) can_fuse = 0;
@@ -2081,8 +2224,26 @@ static ink2_status ink2_message_steps_c(const ink2_shape *s, const ink2_weights 
             fp[2 * r_i]     = (ink2_lin_ctx){ wf[r_i], 0, H, r, T, d_r, (size_t)r, fa + (size_t)r_i * t_fg, (size_t)H, 1.0f };
             fp[2 * r_i + 1] = (ink2_lin_ctx){ wg[r_i], 0, H, r, T, d_r, (size_t)r, ga + (size_t)r_i * t_fg, (size_t)H, 1.0f };
         }
-        ink2_lin_parts(dp, n_roles, (int64_t)2 * H * T);
-        ink2_lin_parts(fp, 2 * n_roles, (int64_t)r * T);
+        int chained = 0;
+        if (ink2_decode_fuse_enabled()) {
+            const ink2_dev_ops *dev = ink2_ops_of(dp[0].W->dev);
+            if (dev && dev->lin_chain) {
+                int rc = dev->lin_chain(dp, n_roles, fp, 2 * n_roles);
+                if (rc < 0) {
+                    for (int i = 0; i < 2 * n_roles; i++)
+                        for (int t = 0; t < fp[i].T; t++)
+                            for (int j = 0; j < fp[i].n_out; j++)
+                                fp[i].y[(size_t)t * fp[i].ys + j] = NAN;
+                    chained = 1;
+                } else if (rc == 0) {
+                    chained = 1;
+                }
+            }
+        }
+        if (!chained) {
+            ink2_lin_parts(dp, n_roles, (int64_t)2 * H * T);
+            ink2_lin_parts(fp, 2 * n_roles, (int64_t)r * T);
+        }
         ink2_msg_comb_multi_ctx cc;
         cc.np = n_roles;
         cc.start[0] = 0;

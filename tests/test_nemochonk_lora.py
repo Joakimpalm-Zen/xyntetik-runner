@@ -15,6 +15,7 @@ Metal load applies the adapter on the device.
 import json
 import os
 import pathlib
+import platform
 import re
 import subprocess
 import sys
@@ -502,3 +503,19 @@ def test_fit_charges_the_live_adapter_buffers(runner_bin, fx, tmp_path):
         assert routed["host"]["required_host_bytes"] == active["host"]["required_host_bytes"] + small_host
         assert routed["device"]["placement"]["device_bytes"] == after["placement"]["device_bytes"]
         assert routed["device"]["required_host_bytes"] == after["required_host_bytes"] + small_host
+
+
+def test_host_experts_report_the_cpu_kernel(runner_bin, fx):
+    """Host experts report the CPU kernel selected by the portable build."""
+    scores, detail = _score_route(runner_bin, fx, "--gpu", "off")
+    assert scores
+    kernel = re.search(r"host_mx=(avx512vnni|avx2|neon|neon_dot|scalar)\b", detail)
+    assert kernel, detail
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        assert kernel[1] in ("neon", "neon_dot")
+    if sys.platform == "linux" and pathlib.Path("/proc/cpuinfo").is_file():
+        flags = [set(line.split()) for line in pathlib.Path("/proc/cpuinfo").read_text().splitlines()
+                 if line.startswith("flags")]
+        required = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni"}
+        if flags and all(required <= f for f in flags):
+            assert kernel[1] == "avx512vnni"

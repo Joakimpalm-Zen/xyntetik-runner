@@ -876,8 +876,7 @@ def families(doc, tier):
 
 
 def listed_families(doc):
-    """The one list: every family with a validated row, whatever its dormant
-    `tier` field says (tiers were retired 2026-11-07), only Upcoming apart."""
+    """Keep the compatibility overview across tiers, apart from Upcoming."""
     return [(fam, [(_qualifiers(rs), model, rs) for model, rs in groups])
             for fam, groups in _family_groups(
                 [r for r in doc["rows"] if r["tier"] != "upcoming"])]
@@ -1027,16 +1026,11 @@ def _model_heading(quals, model, width):
     return f'<tr><td colspan="{width}"><b>{_esc(model)}</b>{_esc(label)}</td></tr>'
 
 
-ADMISSION_DECISION_RE = re.compile(r"^(Policy decision \d{4}-\d{2}-\d{2}: [^.]+\.)(?: |$)")
+ADMISSION_DECISION_RE = re.compile(r"^(Policy decision \d{4}-\d{2}-\d{2}: .+?\.)(?: |$)")
 
 
 def admission_decision(doc):
-    """The dated decision the roster's admission policy leads with, when it
-    leads with one (policy decision 2026-12-08: the owner names the Tier 1
-    roster for the next release). docs/model-support.md shows that sentence
-    once, at the head of its overview, so the page states it beside the Tier 2
-    rows' own "Tier 1 follows pull" notes. None when the admission text leads
-    with the standing rule. One sentence, ending in a full stop."""
+    """Show the first policy sentence, preserving decimal model versions."""
     m = ADMISSION_DECISION_RE.match((doc.get("policy") or {}).get("admission") or "")
     return m.group(1) if m else None
 
@@ -1212,6 +1206,10 @@ def render_doc(doc, borrowed=None):
     decision = admission_decision(doc)
     if decision:
         lines += [decision, ""]
+        active = [f"[{r['files'][0]['name']}](#{r['id']})"
+                  for _, _, rows in tier1_groups(doc) for r in rows]
+        if active:
+            lines += ["**Tier 1 files**", "", *["- " + link for link in active], ""]
     lines += [render_overview(doc, borrowed), ""]
     # the anchors old links name stay, on the one list
     lines += ['<a id="models"></a><a id="tier1"></a><a id="tier2"></a><a id="tier3"></a>',
@@ -1239,7 +1237,7 @@ def render_doc(doc, borrowed=None):
         path = f" (`{e['path']}`)" if e.get("path") else ""
         lines.append(f"- [{e['repo']}](https://huggingface.co/{e['repo']}){path}: {e['reason']}")
     lines += ["", '<a id="transition-log"></a>', "## Transition log", "",
-              "The record from when tiers applied (retired 2026-11-07), oldest first. Last validated release is "
+              "Changes in validation scope, oldest first. Last validated release is "
               "the Runner version of the newest passing gate the roster had recorded on "
               "the row when it moved; none recorded means the roster held no gate for it "
               "then, which is every row at the 2026-10-22 migration.", "",

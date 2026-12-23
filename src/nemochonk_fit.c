@@ -667,8 +667,8 @@ void nemochonk_compute_fit_plan_ex(const nemochonk_shape *s, int n_ctx, int n_ba
         p->vram_gdp_rings    = L.gdp * (uint64_t)slots;
         p->vram_ctx_arena    = p->vram_mqa_arena + p->vram_gdp_rings;
         p->cuda_kept         = unified ? 0ULL : (224ULL << 20);
-        p->device_runtime    = L.runtime;
-        p->vram_scratch_dma  = L.scratch + L.runtime + p->cuda_kept;
+        p->device_runtime    = L.runtime * (uint64_t)slots;
+        p->vram_scratch_dma  = (L.scratch + L.runtime) * (uint64_t)slots + p->cuda_kept;
         p->vram_total        = p->vram_dense_shared + p->vram_mtp + p->vram_ctx_arena + p->vram_exps_hot +
                                p->vram_scratch_dma;
     }
@@ -676,7 +676,7 @@ void nemochonk_compute_fit_plan_ex(const nemochonk_shape *s, int n_ctx, int n_ba
     // the host: the warm experts it locks (every weight on the CPU route), the worker pool's scratch, the runtime's
     // explicit allocations for the route
     const uint64_t mtp_bytes = mtp_on ? (s->mtp_nonexp_bytes + s->mtp_exp_bytes) : 0ULL;
-    p->host_runtime       = L.host_runtime;
+    p->host_runtime       = L.host_runtime * (uint64_t)slots;
     p->ram_worker_scratch = (uint64_t)n_threads * 1048576ULL;
     p->ram_exps_warm      = use_gpu ? s->exps_warm_bytes
                                     : (s->dense_shared_bytes + s->trunk_routed_bytes + mtp_bytes);
@@ -834,6 +834,10 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         NC_TXT("fit: %s\n  verdict       WILL NOT LOAD - %s\n", path, reason);
         return 1;
     }
+    // A selected adapter's device copy and workspace belong to each slot.
+    dev_pairs *= (uint64_t)slots;
+    dev_temp *= (uint64_t)slots;
+    if (mp->lora_path) host_adapter *= (uint64_t)slots;
     const uint64_t vram_dense_shared = plan.vram_dense_shared;
     const uint64_t vram_mtp          = plan.vram_mtp;
     const uint64_t vram_mqa_arena    = plan.vram_mqa_arena;

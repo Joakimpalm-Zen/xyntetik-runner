@@ -65,6 +65,24 @@ static bool identity(model_t *m, bool cpu, bool per_op) {
     for (int i = 0; i < WARM; i++) prefix[i] = (i * 37) % m->n_vocab;
     for (int i = 0; i < WIDTH + FOLLOW; i++)
         gold[i] = i == 0 ? 0 : i == 1 ? m->n_vocab - 1 : (i * 41 + 11) % m->n_vocab;
+    // A turn mark must survive a different reply while the prefix remains
+    // resident. Compare the next row with a fresh continuation.
+    if (!model_forward_batch(m, prefix, 4, 0, true) || !model_forward(m, gold[0], 4)) goto done;
+    memcpy(logits, m->logits, row);
+    if (!model_forward_batch(m, prefix, 4, 0, true) || !model_recurrent_mark(m, 4) ||
+        !model_forward_batch(m, gold + 1, 6, 4, true) || model_recurrent_mark_pos(m) != 4 ||
+        !model_recurrent_restore_mark(m) || !model_forward(m, gold[0], 4) ||
+        memcmp(logits, m->logits, row)) {
+        fprintf(stderr, "FAIL: Inkling turn mark did not resume the prefix exactly\n");
+        goto done;
+    }
+    // Row zero is needed to resume at four. Advancing past the fifteen
+    // resident rows evicts it on both a compacting buffer and a ring.
+    if (!model_forward_batch(m, gold, 12, 5, true) || model_recurrent_restore_mark(m) ||
+        model_recurrent_mark_pos(m) >= 0) {
+        fprintf(stderr, "FAIL: Inkling resumed an evicted turn boundary\n");
+        goto done;
+    }
     if (!model_forward_batch(m, prefix, WARM, 0, true) ||
         !model_inkling2_test_state(m, images, state, false)) goto done;
     const long step0 = model_inkling2_cuda_step_calls(m);

@@ -1,7 +1,7 @@
 """scripts/type-plan-size.py: what will this --type-plan actually produce?
 
-A --type-plan is written blind: the rules are substrings, first match wins,
-and the quantizer silently declines a rule whose target block width does not
+A --type-plan selects the first matching exact name or substring.
+The quantizer can decline a rule whose target block width does not
 divide the tensor's row (`type_fits_row`) or that would GROW the tensor. Both
 declines produce a successful build and a file that is not what the plan said.
 
@@ -10,6 +10,7 @@ equal the size `--quantize` actually writes, and the predicted per-type
 histogram must equal the one the quantizer prints.
 """
 import json
+import math
 import pathlib
 import re
 import struct
@@ -202,3 +203,59 @@ def test_an_alignment_that_is_not_a_power_of_two_is_refused_like_the_quantizer(r
                             "--type-plan", str(plan)], cwd=ROOT, capture_output=True, text=True)
     assert built.returncode != 0 and "general.alignment=48 is not a power of two" in built.stderr
 
+
+@pytest.mark.parametrize("target", ["q5_k", "q5_1", "iq3_xxs", "iq4_xs", "iq4_nl", "mxfp4", "nvfp4", "bf16"])
+def test_exact_name_rules_match_writer(runner_bin, tmp_path, target):
+    model = tmp_path / "source.gguf"
+    name = "blk.0.attn_output.weight"
+    _write_one_tensor(model, name, (256, 2), 0, 256 * 2 * 4)
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"default": "keep", "rules": [
+        {"name": "output.weight", "type": "keep"},
+        {"name": name, "type": target},
+        {"match": "output.weight", "type": "q8_0"},
+    ]}))
+    out = tmp_path / "out.gguf"
+    log = _build(runner_bin, model, plan, out)
+    pred = _predict(model, plan)
+    assert pred["histogram"] == _histogram_from_log(log)
+    assert pred["histogram"][target.upper()] == 1
+    assert pred["predicted_bytes"] == out.stat().st_size
+
+
+@pytest.mark.parametrize("arch,name,shape,prior,expected", [
+    ("inkling2_loop", "blk.0.ffn_gate_up_exps.weight", (256, 2, 5), True,
+     {"F32": 1, "NVFP4": 1}),
+    ("inkling2_loop", "output.weight", (256, 2), False, {"F32": 1}),
+    ("gemma4", "blk.0.ffn_down_exps.weight", (256, 2, 5), True, {"F32": 2}),
+])
+def test_nvfp4_scale_companions(runner_bin, tmp_path, arch, name, shape, prior, expected):
+    from gguf_fixture import ks, write_gguf
+    model = tmp_path / "source.gguf"
+    tensors = [(name, shape, bytes(4 * math.prod(shape)))]
+    if prior:
+        tensors.insert(0, (name[:-7] + ".scale", (5,), struct.pack("<5f", *([1.] * 5))))
+    write_gguf(model, tensors, [ks("general.architecture", arch)])
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"default": "keep", "rules": [
+        {"name": name, "type": "nvfp4"},
+    ]}))
+    out = tmp_path / "out.gguf"
+    log = _build(runner_bin, model, plan, out)
+    pred = _predict(model, plan)
+    assert pred["histogram"] == _histogram_from_log(log) == expected
+    assert pred["predicted_bytes"] == out.stat().st_size
+
+
+def test_nemochonk_indexer_keeps_eight_bits(runner_bin, tmp_path):
+    from gguf_fixture import ks
+    model = tmp_path / "source.gguf"
+    _write_one_tensor(model, "blk.0.indexer.q.weight", (256, 2), 0, 2048,
+                      [ks("general.architecture", "nemochonk")])
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"default": "q4_k"}))
+    out = tmp_path / "out.gguf"
+    log = _build(runner_bin, model, plan, out)
+    pred = _predict(model, plan)
+    assert pred["histogram"] == _histogram_from_log(log) == {"Q8_0": 1}
+    assert pred["predicted_bytes"] == out.stat().st_size

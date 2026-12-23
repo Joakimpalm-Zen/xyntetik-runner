@@ -599,38 +599,44 @@ def test_the_owner_decisions_of_2026_10_22_are_in_the_roster():
     # Tier 2 on 2026-12-08 while releases 1.22.0 to 1.24.0 refused the published
     # 4-part set (R23), and back to Tier 1 the same day once part 2 was
     # republished and the set loaded on 1.24.0
-    assert flash["tier"] == "tier1"
-    assert "published_exception" not in flash
-    assert [t["tier"] for t in flash["transitions"]] == ["tier1", "tier2", "tier1"]
+    # The 2026-12-21 change in validation scope retains that admission.
+    assert flash["tier"] == "tier2"
+    assert flash["published_exception"]
+    assert [t["tier"] for t in flash["transitions"]] == ["tier1", "tier2", "tier1", "tier2"]
     assert mt.first_word(flash["claim"]) == "Experimental"
     assert not [r for r in rows.values() if r["tier"] == "tier3"]
 
 
 def test_the_committed_families_are_the_owners_list():
-    """The Tier 1 roster the owner set on 2026-12-08 for the next release
-    (before it, since 2026-10-27, Tier 1 followed pull: families with 1,000
-    downloads in 30 days, plus Bolt E4B and Mellum2.1 named on 2026-10-29).
-    The two Inkling 2 selective files, Bolt E4B (Gemma 4), Mellum2.1, the
-    Qwen3-4B tool-use adapter with its base, SmolLM2-135M and OLMo-3-7B-Think
-    join or stay; the Kvist-14B files move to Tier 2; the Qwen3.8 rows stay
-    until the download count at release decides them. Listed in alphabetical
-    order."""
-    families = [f for f, _ in mt.tier1_families(committed())]
-    assert set(families) == {"Gemma 4", "Inkling 2", "Mellum2.1", "OLMo 2 / OLMo 3", "Qwen3", "Qwen3.8",
-                             "SmolLM"}
-    assert families == sorted(families, key=str.casefold)
+    """Active validation since 2026-12-21 is by file within four families."""
+    doc = committed()
+    families = [f for f, _ in mt.tier1_families(doc)]
+    assert families == ["Inkling 2", "Muse-Glimmer-1.5-30B", "NemoChonk Nano", "Qwen4"]
+    active = {r["id"] for r in doc["rows"] if r["tier"] == "tier1"}
+    assert {
+        "inkling-2-mini-selective-q6_k-expiq3_xxs-mix",
+        "inkling-2-mini-selective-q6_k-expnvfp4-mix",
+        "qwen4-35b-a3b-q2_k-bartowski", "qwen4-35b-a3b-iq3-640k-recovered",
+        "nemochonk-nano-95b-a7b-preview-q8_0-mxfp4",
+        "muse-glimmer-1.5-30b-ud-q5_k_xl",
+    } <= active
+
+
+def test_active_files_have_independent_cpu_cuda_and_metal_results():
+    """A single passing backend cannot stand in for the other two."""
+    for row in committed()["rows"]:
+        if row["tier"] == "tier1":
+            for backend in ("cpu", "cuda", "metal"):
+                cell = row["backends"][backend] or {}
+                assert (cell.get("kind"), cell.get("result")) == ("gate", "pass"), (row["id"], backend)
 
 
 def test_the_admission_decision_shows_once_at_the_head_of_the_overview():
-    """The admission policy leads with the owner's decision of 2026-12-08 for the
-    next release. The page shows that sentence once, at the head of its
-    overview, beside the Tier 2 rows' own "Tier 1 follows pull" notes. It is
-    rendered from the policy block, not typed into the page, and a leading
-    decision the page cannot show fails the check rather than vanishing."""
+    """Render the dated decision once, including the decimal in Glimmer 1.5."""
     doc = committed()
     decision = mt.admission_decision(doc)
-    assert decision and decision.startswith("Policy decision 2026-12-08: for the next release the owner names "
-                                            "the Tier 1 roster;"), decision
+    assert decision and decision.startswith("Policy decision 2026-12-21:")
+    assert "Muse Glimmer 1.5" in decision and decision.endswith(".")
     page = (ROOT / "docs" / "model-support.md").read_text(encoding="utf-8")
     assert page.count(decision) == 1
     head = page.split("## Validation runs at a glance", 1)[1].split("<details>", 1)[0]
@@ -640,7 +646,7 @@ def test_the_admission_decision_shows_once_at_the_head_of_the_overview():
     other["policy"]["admission"] = "Policy decision 2099-01-01: a sentence from the block. " + rule
     assert "Policy decision 2099-01-01: a sentence from the block." in mt.render_doc(other)
     other["policy"]["admission"] = rule   # the standing rule alone: nothing shown
-    assert "Policy decision 2026-12-08" not in mt.render_doc(other).split("<details>", 1)[0]
+    assert decision not in mt.render_doc(other).split("<details>", 1)[0]
     other["policy"]["admission"] = "Policy decision 2099-01-01 without its colon. " + rule
     devices = json.loads((ROOT / "docs" / "device-evidence.json").read_text(encoding="utf-8"))
     assert any("policy.admission leads with a decision" in e for e in mt.validate(other, devices))
@@ -968,12 +974,15 @@ def test_the_readme_links_to_the_overview_and_carries_no_render():
 def test_the_doc_block_opens_with_the_overview():
     """The rendered block of docs/model-support.md starts with the validation
     runs at a glance (its anchor, heading, the admission policy's leading
-    decision when it has one, and the legend), before the tiers."""
+    decision, active files and the legend)."""
     doc = committed()
     text = mt.render_doc(doc).lstrip("\n")
     decision = mt.admission_decision(doc)
     assert text.startswith('<a id="overview"></a>\n## Validation runs at a glance\n\n'
-                           + (decision + "\n\n" if decision else "") + mt.OVERVIEW_LEGEND)
+                           + decision + "\n\n**Tier 1 files**")
+    active = text.split(mt.OVERVIEW_LEGEND, 1)[0]
+    for row in doc["rows"]:
+        assert (f"](#{row['id']})" in active) == (row["tier"] == "tier1")
     assert text.index("</details>") < text.index('<a id="tier1"></a>')
 
 

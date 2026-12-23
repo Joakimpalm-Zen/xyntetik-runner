@@ -840,6 +840,7 @@ bool       gpu_batch_tiles_used(const gpu_batch *b);
 typedef struct gpu_ink2 gpu_ink2;
 #ifdef RUNNER_GPU_METAL
 unsigned long gpu_metal_product_dispatches(void);
+unsigned long gpu_metal_product_buffers(void);   // test: physical submissions, failed ones included
 unsigned long gpu_metal_qwen4_attn_dispatches(void);
 unsigned long gpu_metal_qwen4_dn_dispatches(void);
 unsigned long gpu_metal_mtp_runs(unsigned long *rows, unsigned long *failed);   // the device head's runs in this process
@@ -870,12 +871,28 @@ int        gpu_qwen4_metal_attn_exact(model_t *m, int layer, int pos, int n, int
 unsigned long gpu_metal_qwen4_attn_exact_tiles(void);
 int        gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
                              int ni, int no, const float *bias, int cols);
+typedef struct {
+    const gguf_tensor *w;
+    const float *x;
+    int xs;
+    float *y;
+    int ys;
+    int ni;
+    int no;
+    const float *bias;
+    int cols;
+} qwen4_metal_mm_part;
+int        gpu_qwen4_metal_mm_parts(model_t *m, const qwen4_metal_mm_part *parts, int np);
 // RUNNER_QWEN4_METAL_CPU_ORDER: the same product in the CPU's own order for the call (`batched`: mv_rows'
 // dequantize-then-f32 order, else the native dot). 1 computed, 0 declined as gpu_qwen4_metal_mm declines, -1 an
 // execution error, -2 no kernel holds that order for this type, -4 a row wider than its int32 row stride: never
 // computed another way.
 int        gpu_qwen4_metal_mm_ordered(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
                                      int ni, int no, const float *bias, int cols, bool batched);
+struct ink2_lin_ctx;
+int        gpu_ink2_lin_group(gpu_ink2 *h, const struct ink2_lin_ctx *parts, int n);
+int        gpu_ink2_lin_chain(gpu_ink2 *h, const struct ink2_lin_ctx *a, int na,
+                              const struct ink2_lin_ctx *b, int nb);
 struct gpu_ink2_lora_pair;
 // An adapter delta on the products route: y (T rows ys apart) += scale * B (A x) (x T rows xs apart) with the pair's
 // A and B, in lora_apply's chains output for output (k_ink2_lora_a / k_ink2_lora_b). False: nothing written.
@@ -1061,6 +1078,8 @@ void       gpu_ink2_kv_free(gpu_ink2_kv *kv);
 // convolution history. n == 0 reads/writes the complete state for the C gate.
 // The device post histories are the last span, for per-op T1 reconciliation.
 // All storage belongs to the caller on the host; no device allocation.
+// A turn mark needs just the device histories. It reuses the live KV rows.
+enum { GPU_INK2_HISTORY_ONLY = -1 };
 size_t     gpu_ink2_kv_journal_bytes(const gpu_ink2_kv *kv, int n);
 bool       gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool restore);
 
@@ -1239,6 +1258,9 @@ bool    gpu_nc_activate(gpu_nc *g);
 // the bytes of NemoChonk device memory live in this process, the Metal runtime's own buffers included (Metal tracks
 // them; -1 where not tracked), and the sizes of those runtime buffers, which fit charges with the arenas
 long long gpu_nc_live_bytes(void);
+// Startup and teardown only. The model's arena reference count owns both buffers.
+bool gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot);
+void gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot);
 #define GPU_NC_METAL_ZERO_BYTES 65536u   // the zeroed stand-in bound for a NULL nullable argument
 #define GPU_NC_METAL_ERR_BYTES  16u      // the error word kernels report out-of-range data in
 #else

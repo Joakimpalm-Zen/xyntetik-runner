@@ -1838,6 +1838,277 @@ void f32_tile_avx2(const float *const *w, const float *x, int x_stride, int nc,
             out[(size_t)r * out_stride + c] = s;
         }
 }
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__AVX512F__)
+// Runtime-dispatched AVX-512 dual-column-packed 8x6 / 4x6 register tile for
+// portable x86-64-v3 builds running on AVX-512 hosts (Zen 4/5, Ice Lake+):
+// each 512-bit ZMM accumulator packs two independent 8-lane __m256 column
+// accumulators (col 2*p in lanes 0..7, col 2*p+1 in lanes 8..15) and
+// broadcasts each 256-bit weight slice w[r][i..i+7] across both halves via
+// vbroadcastf32x8, fitting 8 rows x 6 columns = 48 __m256 accumulators in 24
+// ZMM registers (+ 3 activation ZMMs + 1 weight ZMM = 28 of 32 ZMMs, zero
+// spills) while preserving 0-ULP bit-for-bit identity with f32_tile_avx2 and
+// vec_dot_f32_multi at every length and column count.
+static _Atomic int g_f32_tile_avx512_cap = -1;
+
+static inline bool f32_tile_has_avx512(void) {
+    int cap = atomic_load_explicit(&g_f32_tile_avx512_cap, memory_order_relaxed);
+    if (__builtin_expect(cap < 0, 0)) {
+        cap = (__builtin_cpu_supports("avx512f") &&
+               __builtin_cpu_supports("avx512dq") &&
+               __builtin_cpu_supports("avx512vl") &&
+               __builtin_cpu_supports("fma")) ? 1 : 0;
+        atomic_store_explicit(&g_f32_tile_avx512_cap, cap, memory_order_relaxed);
+    }
+    return cap != 0;
+}
+
+#if defined(__clang__)
+#define F32_TILE_NOVECTOR _Pragma("clang loop vectorize(disable)")
+#elif defined(__GNUC__) && __GNUC__ >= 14
+#define F32_TILE_NOVECTOR _Pragma("GCC novector")
+#else
+#define F32_TILE_NOVECTOR
+#endif
+
+#define F32_TILE_ZMM_REDUCE_PAIR(zacc, wr0, xp0, xp1, idx_end, n_len, dst0, dst1) do { \
+    __m256 a0_ = _mm512_castps512_ps256(zacc);                                         \
+    __m256 a1_ = _mm512_extractf32x8_ps(zacc, 1);                                      \
+    __m128 l0_ = _mm_add_ps(_mm256_castps256_ps128(a0_), _mm256_extractf128_ps(a0_, 1));\
+    __m128 l1_ = _mm_add_ps(_mm256_castps256_ps128(a1_), _mm256_extractf128_ps(a1_, 1));\
+    l0_ = _mm_add_ps(l0_, _mm_movehl_ps(l0_, l0_));                                    \
+    l1_ = _mm_add_ps(l1_, _mm_movehl_ps(l1_, l1_));                                    \
+    l0_ = _mm_add_ss(l0_, _mm_shuffle_ps(l0_, l0_, 1));                                \
+    l1_ = _mm_add_ss(l1_, _mm_shuffle_ps(l1_, l1_, 1));                                \
+    float s0_ = _mm_cvtss_f32(l0_), s1_ = _mm_cvtss_f32(l1_);                          \
+    F32_TILE_NOVECTOR                                                                  \
+    for (int k_ = (idx_end); k_ < (n_len); k_++) {                                     \
+        float wk_ = (wr0)[k_];                                                         \
+        s0_ = fmaf(wk_, (xp0)[k_], s0_);                                               \
+        s1_ = fmaf(wk_, (xp1)[k_], s1_);                                               \
+    }                                                                                  \
+    *(dst0) = s0_;                                                                     \
+    *(dst1) = s1_;                                                                     \
+} while (0)
+
+#define F32_LOAD_XPAIR(p0, p1, idx) \
+    _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_loadu_ps((p0) + (idx))), _mm256_loadu_ps((p1) + (idx)), 1)
+
+__attribute__((target("avx512f,avx512dq,avx512vl,fma"), noinline))
+static void f32_tile_avx512_r8_p3(const float *const *w, const float *x, int x_stride,
+                                  int n, float *out, int out_stride) {
+    const size_t xs = (size_t)x_stride;
+    const float *xp0 = x, *xp1 = x + xs, *xp2 = x + 2 * xs;
+    const float *xp3 = x + 3 * xs, *xp4 = xp3 + xs, *xp5 = xp3 + 2 * xs;
+    const float *w0 = w[0], *w1 = w[1], *w2 = w[2], *w3 = w[3];
+    const float *w4 = w[4], *w5 = w[5], *w6 = w[6], *w7 = w[7];
+    __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps();
+    __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps();
+    __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps(), a22 = _mm512_setzero_ps();
+    __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps(), a32 = _mm512_setzero_ps();
+    __m512 a40 = _mm512_setzero_ps(), a41 = _mm512_setzero_ps(), a42 = _mm512_setzero_ps();
+    __m512 a50 = _mm512_setzero_ps(), a51 = _mm512_setzero_ps(), a52 = _mm512_setzero_ps();
+    __m512 a60 = _mm512_setzero_ps(), a61 = _mm512_setzero_ps(), a62 = _mm512_setzero_ps();
+    __m512 a70 = _mm512_setzero_ps(), a71 = _mm512_setzero_ps(), a72 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512 xv0 = F32_LOAD_XPAIR(xp0, xp1, i);
+        __m512 xv1 = F32_LOAD_XPAIR(xp2, xp3, i);
+        __m512 xv2 = F32_LOAD_XPAIR(xp4, xp5, i);
+        __m512 wv;
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w0 + i)); a00 = _mm512_fmadd_ps(wv, xv0, a00); a01 = _mm512_fmadd_ps(wv, xv1, a01); a02 = _mm512_fmadd_ps(wv, xv2, a02);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w1 + i)); a10 = _mm512_fmadd_ps(wv, xv0, a10); a11 = _mm512_fmadd_ps(wv, xv1, a11); a12 = _mm512_fmadd_ps(wv, xv2, a12);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w2 + i)); a20 = _mm512_fmadd_ps(wv, xv0, a20); a21 = _mm512_fmadd_ps(wv, xv1, a21); a22 = _mm512_fmadd_ps(wv, xv2, a22);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w3 + i)); a30 = _mm512_fmadd_ps(wv, xv0, a30); a31 = _mm512_fmadd_ps(wv, xv1, a31); a32 = _mm512_fmadd_ps(wv, xv2, a32);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w4 + i)); a40 = _mm512_fmadd_ps(wv, xv0, a40); a41 = _mm512_fmadd_ps(wv, xv1, a41); a42 = _mm512_fmadd_ps(wv, xv2, a42);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w5 + i)); a50 = _mm512_fmadd_ps(wv, xv0, a50); a51 = _mm512_fmadd_ps(wv, xv1, a51); a52 = _mm512_fmadd_ps(wv, xv2, a52);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w6 + i)); a60 = _mm512_fmadd_ps(wv, xv0, a60); a61 = _mm512_fmadd_ps(wv, xv1, a61); a62 = _mm512_fmadd_ps(wv, xv2, a62);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w7 + i)); a70 = _mm512_fmadd_ps(wv, xv0, a70); a71 = _mm512_fmadd_ps(wv, xv1, a71); a72 = _mm512_fmadd_ps(wv, xv2, a72);
+    }
+    const size_t os = (size_t)out_stride;
+    F32_TILE_ZMM_REDUCE_PAIR(a00, w0, xp0, xp1, i, n, out + 0 * os + 0, out + 0 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a01, w0, xp2, xp3, i, n, out + 0 * os + 2, out + 0 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a02, w0, xp4, xp5, i, n, out + 0 * os + 4, out + 0 * os + 5);
+    F32_TILE_ZMM_REDUCE_PAIR(a10, w1, xp0, xp1, i, n, out + 1 * os + 0, out + 1 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a11, w1, xp2, xp3, i, n, out + 1 * os + 2, out + 1 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a12, w1, xp4, xp5, i, n, out + 1 * os + 4, out + 1 * os + 5);
+    F32_TILE_ZMM_REDUCE_PAIR(a20, w2, xp0, xp1, i, n, out + 2 * os + 0, out + 2 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a21, w2, xp2, xp3, i, n, out + 2 * os + 2, out + 2 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a22, w2, xp4, xp5, i, n, out + 2 * os + 4, out + 2 * os + 5);
+    F32_TILE_ZMM_REDUCE_PAIR(a30, w3, xp0, xp1, i, n, out + 3 * os + 0, out + 3 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a31, w3, xp2, xp3, i, n, out + 3 * os + 2, out + 3 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a32, w3, xp4, xp5, i, n, out + 3 * os + 4, out + 3 * os + 5);
+    F32_TILE_ZMM_REDUCE_PAIR(a40, w4, xp0, xp1, i, n, out + 4 * os + 0, out + 4 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a41, w4, xp2, xp3, i, n, out + 4 * os + 2, out + 4 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a42, w4, xp4, xp5, i, n, out + 4 * os + 4, out + 4 * os + 5);
+    F32_TILE_ZMM_REDUCE_PAIR(a50, w5, xp0, xp1, i, n, out + 5 * os + 0, out + 5 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a51, w5, xp2, xp3, i, n, out + 5 * os + 2, out + 5 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a52, w5, xp4, xp5, i, n, out + 5 * os + 4, out + 5 * os + 5);
+    F32_TILE_ZMM_REDUCE_PAIR(a60, w6, xp0, xp1, i, n, out + 6 * os + 0, out + 6 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a61, w6, xp2, xp3, i, n, out + 6 * os + 2, out + 6 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a62, w6, xp4, xp5, i, n, out + 6 * os + 4, out + 6 * os + 5);
+    F32_TILE_ZMM_REDUCE_PAIR(a70, w7, xp0, xp1, i, n, out + 7 * os + 0, out + 7 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a71, w7, xp2, xp3, i, n, out + 7 * os + 2, out + 7 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a72, w7, xp4, xp5, i, n, out + 7 * os + 4, out + 7 * os + 5);
+}
+
+__attribute__((target("avx512f,avx512dq,avx512vl,fma"), noinline))
+static void f32_tile_avx512_r8_p2(const float *const *w, const float *x, int x_stride,
+                                  int n, float *out, int out_stride) {
+    const size_t xs = (size_t)x_stride;
+    const float *xp0 = x, *xp1 = x + xs, *xp2 = x + 2 * xs, *xp3 = x + 3 * xs;
+    const float *w0 = w[0], *w1 = w[1], *w2 = w[2], *w3 = w[3];
+    const float *w4 = w[4], *w5 = w[5], *w6 = w[6], *w7 = w[7];
+    __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps();
+    __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
+    __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps();
+    __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps();
+    __m512 a40 = _mm512_setzero_ps(), a41 = _mm512_setzero_ps();
+    __m512 a50 = _mm512_setzero_ps(), a51 = _mm512_setzero_ps();
+    __m512 a60 = _mm512_setzero_ps(), a61 = _mm512_setzero_ps();
+    __m512 a70 = _mm512_setzero_ps(), a71 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512 xv0 = F32_LOAD_XPAIR(xp0, xp1, i);
+        __m512 xv1 = F32_LOAD_XPAIR(xp2, xp3, i);
+        __m512 wv;
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w0 + i)); a00 = _mm512_fmadd_ps(wv, xv0, a00); a01 = _mm512_fmadd_ps(wv, xv1, a01);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w1 + i)); a10 = _mm512_fmadd_ps(wv, xv0, a10); a11 = _mm512_fmadd_ps(wv, xv1, a11);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w2 + i)); a20 = _mm512_fmadd_ps(wv, xv0, a20); a21 = _mm512_fmadd_ps(wv, xv1, a21);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w3 + i)); a30 = _mm512_fmadd_ps(wv, xv0, a30); a31 = _mm512_fmadd_ps(wv, xv1, a31);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w4 + i)); a40 = _mm512_fmadd_ps(wv, xv0, a40); a41 = _mm512_fmadd_ps(wv, xv1, a41);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w5 + i)); a50 = _mm512_fmadd_ps(wv, xv0, a50); a51 = _mm512_fmadd_ps(wv, xv1, a51);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w6 + i)); a60 = _mm512_fmadd_ps(wv, xv0, a60); a61 = _mm512_fmadd_ps(wv, xv1, a61);
+        wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w7 + i)); a70 = _mm512_fmadd_ps(wv, xv0, a70); a71 = _mm512_fmadd_ps(wv, xv1, a71);
+    }
+    const size_t os = (size_t)out_stride;
+    F32_TILE_ZMM_REDUCE_PAIR(a00, w0, xp0, xp1, i, n, out + 0 * os + 0, out + 0 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a01, w0, xp2, xp3, i, n, out + 0 * os + 2, out + 0 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a10, w1, xp0, xp1, i, n, out + 1 * os + 0, out + 1 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a11, w1, xp2, xp3, i, n, out + 1 * os + 2, out + 1 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a20, w2, xp0, xp1, i, n, out + 2 * os + 0, out + 2 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a21, w2, xp2, xp3, i, n, out + 2 * os + 2, out + 2 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a30, w3, xp0, xp1, i, n, out + 3 * os + 0, out + 3 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a31, w3, xp2, xp3, i, n, out + 3 * os + 2, out + 3 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a40, w4, xp0, xp1, i, n, out + 4 * os + 0, out + 4 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a41, w4, xp2, xp3, i, n, out + 4 * os + 2, out + 4 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a50, w5, xp0, xp1, i, n, out + 5 * os + 0, out + 5 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a51, w5, xp2, xp3, i, n, out + 5 * os + 2, out + 5 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a60, w6, xp0, xp1, i, n, out + 6 * os + 0, out + 6 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a61, w6, xp2, xp3, i, n, out + 6 * os + 2, out + 6 * os + 3);
+    F32_TILE_ZMM_REDUCE_PAIR(a70, w7, xp0, xp1, i, n, out + 7 * os + 0, out + 7 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a71, w7, xp2, xp3, i, n, out + 7 * os + 2, out + 7 * os + 3);
+}
+
+__attribute__((target("avx512f,avx512dq,avx512vl,fma"), noinline))
+static void f32_tile_avx512_r8_p1(const float *const *w, const float *x, int x_stride,
+                                  int n, float *out, int out_stride) {
+    const float *xp0 = x, *xp1 = x + x_stride;
+    const float *w0 = w[0], *w1 = w[1], *w2 = w[2], *w3 = w[3];
+    const float *w4 = w[4], *w5 = w[5], *w6 = w[6], *w7 = w[7];
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps(), a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512 xv0 = F32_LOAD_XPAIR(xp0, xp1, i);
+        a0 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w0 + i)), xv0, a0);
+        a1 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w1 + i)), xv0, a1);
+        a2 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w2 + i)), xv0, a2);
+        a3 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w3 + i)), xv0, a3);
+        a4 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w4 + i)), xv0, a4);
+        a5 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w5 + i)), xv0, a5);
+        a6 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w6 + i)), xv0, a6);
+        a7 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w7 + i)), xv0, a7);
+    }
+    const size_t os = (size_t)out_stride;
+    F32_TILE_ZMM_REDUCE_PAIR(a0, w0, xp0, xp1, i, n, out + 0 * os + 0, out + 0 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a1, w1, xp0, xp1, i, n, out + 1 * os + 0, out + 1 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a2, w2, xp0, xp1, i, n, out + 2 * os + 0, out + 2 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a3, w3, xp0, xp1, i, n, out + 3 * os + 0, out + 3 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a4, w4, xp0, xp1, i, n, out + 4 * os + 0, out + 4 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a5, w5, xp0, xp1, i, n, out + 5 * os + 0, out + 5 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a6, w6, xp0, xp1, i, n, out + 6 * os + 0, out + 6 * os + 1);
+    F32_TILE_ZMM_REDUCE_PAIR(a7, w7, xp0, xp1, i, n, out + 7 * os + 0, out + 7 * os + 1);
+}
+
+__attribute__((target("avx512f,avx512dq,avx512vl,fma"), noinline))
+static void f32_tile_avx512_r4_pairs(const float *const *w, const float *x, int x_stride,
+                                     int np, int n, float *out, int out_stride) {
+    const size_t xs = (size_t)x_stride, os = (size_t)out_stride;
+    const float *w0 = w[0], *w1 = w[1], *w2 = w[2], *w3 = w[3];
+    if (np == 3) {
+        const float *xp0 = x, *xp1 = x + xs, *xp2 = x + 2 * xs;
+        const float *xp3 = x + 3 * xs, *xp4 = xp3 + xs, *xp5 = xp3 + 2 * xs;
+        __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps();
+        __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps();
+        __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps(), a22 = _mm512_setzero_ps();
+        __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps(), a32 = _mm512_setzero_ps();
+        int i = 0;
+        for (; i + 8 <= n; i += 8) {
+            __m512 xv0 = F32_LOAD_XPAIR(xp0, xp1, i);
+            __m512 xv1 = F32_LOAD_XPAIR(xp2, xp3, i);
+            __m512 xv2 = F32_LOAD_XPAIR(xp4, xp5, i);
+            __m512 wv;
+            wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w0 + i)); a00 = _mm512_fmadd_ps(wv, xv0, a00); a01 = _mm512_fmadd_ps(wv, xv1, a01); a02 = _mm512_fmadd_ps(wv, xv2, a02);
+            wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w1 + i)); a10 = _mm512_fmadd_ps(wv, xv0, a10); a11 = _mm512_fmadd_ps(wv, xv1, a11); a12 = _mm512_fmadd_ps(wv, xv2, a12);
+            wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w2 + i)); a20 = _mm512_fmadd_ps(wv, xv0, a20); a21 = _mm512_fmadd_ps(wv, xv1, a21); a22 = _mm512_fmadd_ps(wv, xv2, a22);
+            wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w3 + i)); a30 = _mm512_fmadd_ps(wv, xv0, a30); a31 = _mm512_fmadd_ps(wv, xv1, a31); a32 = _mm512_fmadd_ps(wv, xv2, a32);
+        }
+        F32_TILE_ZMM_REDUCE_PAIR(a00, w0, xp0, xp1, i, n, out + 0 * os + 0, out + 0 * os + 1);
+        F32_TILE_ZMM_REDUCE_PAIR(a01, w0, xp2, xp3, i, n, out + 0 * os + 2, out + 0 * os + 3);
+        F32_TILE_ZMM_REDUCE_PAIR(a02, w0, xp4, xp5, i, n, out + 0 * os + 4, out + 0 * os + 5);
+        F32_TILE_ZMM_REDUCE_PAIR(a10, w1, xp0, xp1, i, n, out + 1 * os + 0, out + 1 * os + 1);
+        F32_TILE_ZMM_REDUCE_PAIR(a11, w1, xp2, xp3, i, n, out + 1 * os + 2, out + 1 * os + 3);
+        F32_TILE_ZMM_REDUCE_PAIR(a12, w1, xp4, xp5, i, n, out + 1 * os + 4, out + 1 * os + 5);
+        F32_TILE_ZMM_REDUCE_PAIR(a20, w2, xp0, xp1, i, n, out + 2 * os + 0, out + 2 * os + 1);
+        F32_TILE_ZMM_REDUCE_PAIR(a21, w2, xp2, xp3, i, n, out + 2 * os + 2, out + 2 * os + 3);
+        F32_TILE_ZMM_REDUCE_PAIR(a22, w2, xp4, xp5, i, n, out + 2 * os + 4, out + 2 * os + 5);
+        F32_TILE_ZMM_REDUCE_PAIR(a30, w3, xp0, xp1, i, n, out + 3 * os + 0, out + 3 * os + 1);
+        F32_TILE_ZMM_REDUCE_PAIR(a31, w3, xp2, xp3, i, n, out + 3 * os + 2, out + 3 * os + 3);
+        F32_TILE_ZMM_REDUCE_PAIR(a32, w3, xp4, xp5, i, n, out + 3 * os + 4, out + 3 * os + 5);
+    } else if (np == 2) {
+        const float *xp0 = x, *xp1 = x + xs, *xp2 = x + 2 * xs, *xp3 = x + 3 * xs;
+        __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps();
+        __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
+        __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps();
+        __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps();
+        int i = 0;
+        for (; i + 8 <= n; i += 8) {
+            __m512 xv0 = F32_LOAD_XPAIR(xp0, xp1, i);
+            __m512 xv1 = F32_LOAD_XPAIR(xp2, xp3, i);
+            __m512 wv;
+            wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w0 + i)); a00 = _mm512_fmadd_ps(wv, xv0, a00); a01 = _mm512_fmadd_ps(wv, xv1, a01);
+            wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w1 + i)); a10 = _mm512_fmadd_ps(wv, xv0, a10); a11 = _mm512_fmadd_ps(wv, xv1, a11);
+            wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w2 + i)); a20 = _mm512_fmadd_ps(wv, xv0, a20); a21 = _mm512_fmadd_ps(wv, xv1, a21);
+            wv = _mm512_broadcast_f32x8(_mm256_loadu_ps(w3 + i)); a30 = _mm512_fmadd_ps(wv, xv0, a30); a31 = _mm512_fmadd_ps(wv, xv1, a31);
+        }
+        F32_TILE_ZMM_REDUCE_PAIR(a00, w0, xp0, xp1, i, n, out + 0 * os + 0, out + 0 * os + 1);
+        F32_TILE_ZMM_REDUCE_PAIR(a01, w0, xp2, xp3, i, n, out + 0 * os + 2, out + 0 * os + 3);
+        F32_TILE_ZMM_REDUCE_PAIR(a10, w1, xp0, xp1, i, n, out + 1 * os + 0, out + 1 * os + 1);
+        F32_TILE_ZMM_REDUCE_PAIR(a11, w1, xp2, xp3, i, n, out + 1 * os + 2, out + 1 * os + 3);
+        F32_TILE_ZMM_REDUCE_PAIR(a20, w2, xp0, xp1, i, n, out + 2 * os + 0, out + 2 * os + 1);
+        F32_TILE_ZMM_REDUCE_PAIR(a21, w2, xp2, xp3, i, n, out + 2 * os + 2, out + 2 * os + 3);
+        F32_TILE_ZMM_REDUCE_PAIR(a30, w3, xp0, xp1, i, n, out + 3 * os + 0, out + 3 * os + 1);
+        F32_TILE_ZMM_REDUCE_PAIR(a31, w3, xp2, xp3, i, n, out + 3 * os + 2, out + 3 * os + 3);
+    } else {
+        const float *xp0 = x, *xp1 = x + xs;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        int i = 0;
+        for (; i + 8 <= n; i += 8) {
+            __m512 xv0 = F32_LOAD_XPAIR(xp0, xp1, i);
+            a0 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w0 + i)), xv0, a0);
+            a1 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w1 + i)), xv0, a1);
+            a2 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w2 + i)), xv0, a2);
+            a3 = _mm512_fmadd_ps(_mm512_broadcast_f32x8(_mm256_loadu_ps(w3 + i)), xv0, a3);
+        }
+        F32_TILE_ZMM_REDUCE_PAIR(a0, w0, xp0, xp1, i, n, out + 0 * os + 0, out + 0 * os + 1);
+        F32_TILE_ZMM_REDUCE_PAIR(a1, w1, xp0, xp1, i, n, out + 1 * os + 0, out + 1 * os + 1);
+        F32_TILE_ZMM_REDUCE_PAIR(a2, w2, xp0, xp1, i, n, out + 2 * os + 0, out + 2 * os + 1);
+        F32_TILE_ZMM_REDUCE_PAIR(a3, w3, xp0, xp1, i, n, out + 3 * os + 0, out + 3 * os + 1);
+    }
+}
+#undef F32_TILE_NOVECTOR
+#endif
 #endif
 
 #if defined(__aarch64__) && defined(__ARM_NEON) && \
@@ -1879,6 +2150,35 @@ void vec_dot_f32_tile(const float *const *w, int nrow, const float *x,
                       int x_stride, int nb, int n, float *out, int out_stride) {
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
     if (nrow % F32_TILE_ROWS == 0 && nrow <= VEC_DOT_F32_TILE_ROWS) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__AVX512F__)
+        if (f32_tile_has_avx512() && nb >= 2) {
+            int b = 0;
+            while (b + 2 <= nb) {
+                int left = nb - b;
+                int nc = left >= 6 ? 6 : left >= 4 ? 4 : 2;
+                int np = nc >> 1;
+                const float *xb = x + (size_t)b * x_stride;
+                int r = 0;
+                for (; r + 8 <= nrow; r += 8) {
+                    float *ob = out + (size_t)r * out_stride + b;
+                    if (np == 3)      f32_tile_avx512_r8_p3(w + r, xb, x_stride, n, ob, out_stride);
+                    else if (np == 2) f32_tile_avx512_r8_p2(w + r, xb, x_stride, n, ob, out_stride);
+                    else              f32_tile_avx512_r8_p1(w + r, xb, x_stride, n, ob, out_stride);
+                }
+                for (; r + 4 <= nrow; r += 4) {
+                    float *ob = out + (size_t)r * out_stride + b;
+                    f32_tile_avx512_r4_pairs(w + r, xb, x_stride, np, n, ob, out_stride);
+                }
+                b += nc;
+            }
+            if (b < nb) {
+                const float *xb = x + (size_t)b * x_stride;
+                for (int r = 0; r < nrow; r += F32_TILE_ROWS)
+                    f32_tile_avx2(w + r, xb, x_stride, 1, n, out + (size_t)r * out_stride + b, out_stride);
+            }
+            return;
+        }
+#endif
         // threes, with a remainder of four taken as two twos (8 accumulator
         // chains each, enough to keep both FMA ports busy): a sixteen-column
         // chunk runs 3,3,3,3,2,2 (4,4,4,4 with AVX-512VL's registers) and

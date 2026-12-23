@@ -31,6 +31,7 @@ last position a rewritten history still replays. A raw completion has no
 message boundary and keeps the mark one token short of its prompt.
 """
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -233,3 +234,49 @@ def test_the_responses_and_messages_surfaces_resume_at_the_message_boundary(orni
         d2 = ask(second)
         n2 = d2["usage"]["input_tokens"]
         assert _reuse(d2) == ("turn_anchor", a1, n2 - a1), (_reuse(d2), a1, n2)
+
+
+def test_inkling_turn_mark_survives_only_while_attention_rows_are_live(tmp_path):
+    """Prove the mark and eviction on CPU and on any available device."""
+    from inkling2_tiny import _kvs, _tensors, _write
+
+    fixture = _write(tmp_path / "ink.gguf", _kvs(), _tensors())
+    exe = find_runner(ROOT)
+    caps = json.loads(subprocess.check_output([exe, "--caps"], timeout=60))
+    device = {"cuda": "CUDA", "metal": "Metal"}.get((caps.get("gpu") or {}).get("backend"))
+    _inkling_turns(exe, fixture, tmp_path / "cpu.log", None)
+    if device:
+        _inkling_turns(exe, fixture, tmp_path / "device.log", device)
+
+
+def _inkling_turns(exe, fixture, log, device):
+    prefix = list(b"An earlier prompt.")
+    path = "/v1/completions"
+    env = os.environ.copy()
+    if device:
+        env["RUNNER_INKLING2_" + device.upper()] = "1"
+        env["RUNNER_GPU_FALLBACK"] = "fail"
+    with RunnerServer(exe, str(fixture), ctx=96, parallel=1, log_path=log, env=env,
+                      extra_args=["-b", "8", "-t", "2", "--gpu", "auto" if device else "off"]) as srv:
+        placement = b"inkling2_loop: the weights on "
+        startup = log.read_bytes()
+        if device:
+            assert placement + device.encode() in startup, startup
+        else:
+            assert placement not in startup, startup
+
+        def complete(ids, count, cache=True):
+            return _post(srv, {"prompt": ids, "temperature": 0, "max_tokens": count,
+                               "cache_prompt": cache, "ignore_eos": True, "logprobs": 8}, path)
+
+        # The eight-token attention window gets eight extra batch rows.
+        # A short reply leaves the mark intact. The long one evicts it.
+        for reply, reason, kept in [(3, "turn_mark", len(prefix) - 1), (24, "recurrent_reset", 0)]:
+            first = complete(prefix, reply)
+            assert first["usage"]["completion_tokens"] == reply
+            branch = prefix + list(b" New turn")
+            warm = complete(branch, 4)
+            assert _reuse(warm) == (reason, kept, len(branch) - kept)
+            cold = complete(branch, 4, cache=False)
+            assert _reuse(cold)[1] == 0
+            assert warm["choices"][0]["logprobs"] == cold["choices"][0]["logprobs"]

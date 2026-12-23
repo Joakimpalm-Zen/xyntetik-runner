@@ -1872,7 +1872,7 @@ int model_default_spec_batch(void) {
 
 bool model_moe_twin_type_ok(int type) {
     switch (type) {
-    case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S:
+    case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S: case T_Q2_K:
     case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_MXFP4: case T_Q4_0:
         return true;
     default:
@@ -1883,7 +1883,7 @@ bool model_moe_twin_type_ok(int type) {
 static bool moe_twin_plan_bank_ok(const gguf_tensor *bank, bool iq) {
     if (!bank || !model_moe_twin_type_ok(bank->type)) return false;
     switch (bank->type) {
-    case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S:
+    case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S: case T_Q2_K:
         return iq && !bank->has_scale_companion && bank->scale == 1.0f;
     default:
         return true;
@@ -1918,7 +1918,10 @@ bool model_moe_twin_eligible_plan(const model_t *m, bool host_experts) {
 }
 
 static bool moe_twin_default_bank(const gguf_tensor *bank) {
-    return bank && bank->type == T_IQ3_XXS && moe_twin_plan_bank_ok(bank, true);
+    return bank &&
+           (bank->type == T_IQ3_XXS || bank->type == T_IQ3_S ||
+            bank->type == T_Q2_K || bank->type == T_Q4_K || bank->type == T_Q5_K) &&
+           moe_twin_plan_bank_ok(bank, true);
 }
 
 uint64_t model_gpu_qwen4_twin_fit(const model_t *m, model_gpu_inst_shape *shape,
@@ -2249,6 +2252,63 @@ int model_gpu_window(uint64_t spare, uint64_t per_col, int instances,
          w -= GPU_WINDOW_MIN)
         if ((uint64_t)(w - GPU_WINDOW_MIN) * per_col * inst <= spare) return w;
     return GPU_WINDOW_MIN;
+}
+
+static inline int gpu_tile_padded_cols(int t) {
+    if (t <= 1)  return t;
+    if (t <= 64) return 64;
+    return ((t + 127) / 128) * 128;
+}
+
+int model_gpu_tile_step(int win, int rem, bool wide_tc) {
+    if (rem <= 0) return 0;
+    if (win < 1)  return rem;
+    if (rem <= win || !wide_tc || win <= 128)
+        return rem <= win ? rem : win;
+
+    int k = (rem + win - 1) / win;
+    int lo = rem - (k - 1) * win;
+    int avg = (rem + k - 1) / k;
+    int cands[2] = { (avg + 127) & ~127, win & ~127 };
+
+    int qg = rem / win, rg = rem % win;
+    int best_cols = qg * gpu_tile_padded_cols(win) + (rg ? gpu_tile_padded_cols(rg) : 0);
+    int best_imb = rg ? (win - rg) : 0;
+    int best_t = win;
+
+    for (int ci = 0; ci < 2; ci++) {
+        int t = cands[ci];
+        if (ci == 1 && t == cands[0]) continue;
+        if (t < lo || t >= win) continue;
+
+        int cols = gpu_tile_padded_cols(t);
+        int tmax = t, tmin = t;
+        int r_left = rem - t;
+        int s_left = k - 1;
+        while (s_left > 1) {
+            int lo_s = r_left - (s_left - 1) * win;
+            int avg_s = (r_left + s_left - 1) / s_left;
+            int ts = (avg_s + 127) & ~127;
+            if (ts < lo_s || ts > win) ts = win & ~127;
+            if (ts < lo_s || ts > win) ts = win;
+            cols += gpu_tile_padded_cols(ts);
+            if (ts > tmax) tmax = ts;
+            if (ts < tmin) tmin = ts;
+            r_left -= ts;
+            s_left--;
+        }
+        if (r_left < 1 || r_left > win) continue;
+        cols += gpu_tile_padded_cols(r_left);
+        if (r_left > tmax) tmax = r_left;
+        if (r_left < tmin) tmin = r_left;
+        int imb = tmax - tmin;
+        if (cols < best_cols || (cols == best_cols && imb < best_imb)) {
+            best_cols = cols;
+            best_imb = imb;
+            best_t = t;
+        }
+    }
+    return best_t;
 }
 
 // The leading-layer split a CUDA load makes (cuda.c shared_build), from the
@@ -10126,8 +10186,35 @@ static bool mv_fuse_enabled(void) {
     return on;
 }
 
+#ifdef RUNNER_GPU_METAL
+static inline bool q4m_fuse_enabled(void) {
+    return t_mv_metal && !q4co_mode() && !t_mtp_scope && mv_fuse_enabled();
+}
+#endif
+
 static void matvec_b_parts(tpool *tp, const mv_part *p, int np, const float *x,
                            int x_stride, int n_in, int n_batch) {
+#ifdef RUNNER_GPU_METAL
+    if (q4m_fuse_enabled() && np > 1 && np <= 512) {
+        if (t_mv_failed) {
+            for (int i = 0; i < np; i++) mv_zero(p[i].y, p[i].y_stride, n_batch, 0, p[i].n_out);
+            return;
+        }
+        qwen4_metal_mm_part gp[512];
+        for (int i = 0; i < np; i++)
+            gp[i] = (qwen4_metal_mm_part){ p[i].w, x, x_stride, p[i].y, p[i].y_stride,
+                                           n_in, p[i].n_out, p[i].bias, n_batch };
+        int rc = gpu_qwen4_metal_mm_parts(t_mv_metal, gp, np);
+        if (rc > 0) return;
+        if (rc < 0) {
+            if (!t_mv_failed)
+                fprintf(stderr, "error: Qwen4 Metal grouped projections of %s failed\n", p[0].w->name);
+            t_mv_failed = true;
+            for (int i = 0; i < np; i++) mv_zero(p[i].y, p[i].y_stride, n_batch, 0, p[i].n_out);
+            return;
+        }
+    }
+#endif
     if (t_mv_metal) {
         for (int i = 0; i < np; i++)
             matvec_b(tp, p[i].y, p[i].y_stride, p[i].w, x, x_stride, n_in,
@@ -10248,6 +10335,27 @@ prepare_failed:
 // is done per part. Falls back to one dispatch per part under RUNNER_MV_FUSE=0.
 static void matvec_b_parts_x(tpool *tp, const mv_part *p, const float *const *xs,
                              int np, int n_in) {
+#ifdef RUNNER_GPU_METAL
+    if (q4m_fuse_enabled() && np > 1 && np <= 512) {
+        if (t_mv_failed) {
+            for (int i = 0; i < np; i++) mv_zero(p[i].y, p[i].y_stride, 1, 0, p[i].n_out);
+            return;
+        }
+        qwen4_metal_mm_part gp[512];
+        for (int i = 0; i < np; i++)
+            gp[i] = (qwen4_metal_mm_part){ p[i].w, xs[i], n_in, p[i].y, p[i].y_stride,
+                                           n_in, p[i].n_out, p[i].bias, 1 };
+        int rc = gpu_qwen4_metal_mm_parts(t_mv_metal, gp, np);
+        if (rc > 0) return;
+        if (rc < 0) {
+            if (!t_mv_failed)
+                fprintf(stderr, "error: Qwen4 Metal grouped projections of %s failed\n", p[0].w->name);
+            t_mv_failed = true;
+            for (int i = 0; i < np; i++) mv_zero(p[i].y, p[i].y_stride, 1, 0, p[i].n_out);
+            return;
+        }
+    }
+#endif
     if (np == 1 || !mv_fuse_enabled() || t_mv_dev || t_mv_metal) {
         for (int s = 0; s < np; s++)
             matvec_b(tp, p[s].y, p[s].y_stride, p[s].w, xs[s], n_in, n_in,
@@ -12855,20 +12963,18 @@ static void qwen35_linear(model_t *m, layer_t *ly, int layer, int n, int xdim) {
     // each projection, then its adapter delta on its own output (the dense
     // sites' order); the deltas land before the conv and the recurrence
     // read any of them
-    matvec_b(m->tp, m->ssm_qkv, convdim, ly->wqkv,
-             m->xb, xdim, m->n_embd, convdim, NULL, n);
-    lora_hook(m, layer, LW_QKV, m->ssm_qkv, convdim, m->xb, xdim, m->n_embd, convdim, n);
-    matvec_b(m->tp, m->ssm_z, inner, ly->wq_gate,
-             m->xb, xdim, m->n_embd, inner, NULL, n);
-    lora_hook(m, layer, LW_ZGATE, m->ssm_z, inner, m->xb, xdim, m->n_embd, inner, n);
-    // beta and alpha are small per-head projections.
-    matvec_b(m->tp, m->q_gate, nh, ly->ssm_beta,
-             m->xb, xdim, m->n_embd, nh, NULL, n);
-    lora_hook(m, layer, LW_BETA, m->q_gate, nh, m->xb, xdim, m->n_embd, nh, n);
     float *alphas = m->ssm_aux + (size_t)n * convdim;
-    matvec_b(m->tp, alphas, nh, ly->ssm_alpha,
-             m->xb, xdim, m->n_embd, nh, NULL, n);
-    lora_hook(m, layer, LW_ALPHA, alphas, nh, m->xb, xdim, m->n_embd, nh, n);
+    const mv_part ssm_p[4] = {
+        { m->ssm_qkv, convdim, ly->wqkv,      convdim, NULL },
+        { m->ssm_z,   inner,   ly->wq_gate,   inner,   NULL },
+        { m->q_gate,  nh,      ly->ssm_beta,  nh,      NULL },
+        { alphas,     nh,      ly->ssm_alpha, nh,      NULL },
+    };
+    matvec_b_parts(m->tp, ssm_p, 4, m->xb, xdim, m->n_embd, n);
+    lora_hook(m, layer, LW_QKV,   m->ssm_qkv, convdim, m->xb, xdim, m->n_embd, convdim, n);
+    lora_hook(m, layer, LW_ZGATE, m->ssm_z,   inner,   m->xb, xdim, m->n_embd, inner,   n);
+    lora_hook(m, layer, LW_BETA,  m->q_gate,  nh,      m->xb, xdim, m->n_embd, nh,      n);
+    lora_hook(m, layer, LW_ALPHA, alphas,     nh,      m->xb, xdim, m->n_embd, nh,      n);
 
     float *hist = m->ssm_conv_state + model_rec_slot(m, layer) * histn * convdim;
     float *states = m->ssm_state_mem + model_rec_slot(m, layer) * nh * hv * hv;
@@ -12999,11 +13105,10 @@ gguf_tensor moe_expert_weight(const layer_t *ly, int which, int e,
 // Route one token: router matvec -> softmax over ALL experts -> top-k select
 // (largest probs; ties to the lowest index) -> renormalize the selected weights
 // to sum to 1 (Mixtral / Qwen3 convention). Writes sel[used]/selw[used].
-static void moe_route(model_t *m, const layer_t *ly, const float *xin,
-                      int n_embd, int ne, int used, int *sel, float *selw,
-                      bool dbg_dump, const int *forced) {
+static void moe_route_from_logits(model_t *m, const layer_t *ly,
+                                  int ne, int used, int *sel, float *selw,
+                                  bool dbg_dump, const int *forced) {
     float *probs = m->moe_logits;
-    matvec_b(m->tp, probs, ne, ly->ffn_gate_inp, xin, n_embd, n_embd, ne, NULL, 1);
     if (dbg_dump && dbg_act_now())
         dbg_stat("moe-logits-raw", (int)(ly - m->layers), probs, ne);
     // Router bias (gpt-oss) applies to the LOGITS, before gating.
@@ -13107,6 +13212,13 @@ static void moe_route(model_t *m, const layer_t *ly, const float *xin,
     }
     if (m->expert_w_scale != 0.0f && m->expert_w_scale != 1.0f)
         for (int t = 0; t < used; t++) selw[t] *= m->expert_w_scale;
+}
+
+static void moe_route(model_t *m, const layer_t *ly, const float *xin,
+                      int n_embd, int ne, int used, int *sel, float *selw,
+                      bool dbg_dump, const int *forced) {
+    matvec_b(m->tp, m->moe_logits, ne, ly->ffn_gate_inp, xin, n_embd, n_embd, ne, NULL, 1);
+    moe_route_from_logits(m, ly, ne, used, sel, selw, dbg_dump, forced);
 }
 
 // A token's routing at sequence position `pos`: moe_route, pinned to
@@ -13236,22 +13348,64 @@ static inline void gated_act_arr(int act, float *dst, const float *g, const floa
 //
 // `in` is the normed input the routed path consumed, kept aside because
 // moe_ffn overwrites m->xb with its own output.
-static inline void shexp_project(model_t *m, const layer_t *ly, const float *in,
-                                 int n, float *raw_gate) {
+static inline void shexp_project_body(model_t *m, const layer_t *ly, const float *in,
+                                      int n, float *raw_gate, bool with_gate_inp,
+                                      bool *gate_inp_done) {
     int ne = m->n_embd, nf = m->n_ff_shexp;
-    matvec_b(m->tp, m->shexp_u, nf, ly->w_up_shexp,   in, ne, ne, nf, NULL, n);
     if (m->ffn_relu2 && !ly->w_gate_shexp) {
         // gate-less squared-ReLU shared expert (nemotron_h_moe): relu(up)^2, no
         // gate projection and no per-branch router (always-on, unscaled).
+        matvec_b(m->tp, m->shexp_u, nf, ly->w_up_shexp, in, ne, ne, nf, NULL, n);
         for (size_t i = 0; i < (size_t)n * nf; i++) {
             float r = m->shexp_u[i] > 0.0f ? m->shexp_u[i] : 0.0f;
             m->shexp_g[i] = r * r;
         }
     } else {
-        matvec_b(m->tp, raw_gate, nf, ly->w_gate_shexp, in, ne, ne, nf, NULL, n);
+        const mv_part sh_p[2] = {
+            { m->shexp_u, nf, ly->w_up_shexp,   nf, NULL },
+            { raw_gate,   nf, ly->w_gate_shexp, nf, NULL },
+        };
+        matvec_b_parts(m->tp, sh_p, 2, in, ne, ne, n);
         gated_act_arr(m->ffn_act, m->shexp_g, raw_gate, m->shexp_u, (size_t)n * nf);
     }
-    matvec_b(m->tp, m->shexp_o, ne, ly->w_down_shexp, m->shexp_g, nf, nf, ne, NULL, n);
+    bool down_done = false;
+#ifdef RUNNER_GPU_METAL
+    if (with_gate_inp && q4m_fuse_enabled() && ly->ffn_gate_inp_shexp) {
+        if (t_mv_failed) {
+            mv_zero(m->shexp_o, ne, n, 0, ne);
+            mv_zero(m->shexp_u, 1, n, 0, 1);
+            down_done = true;
+            if (gate_inp_done) *gate_inp_done = true;
+        } else {
+            const qwen4_metal_mm_part dp[2] = {
+                { ly->w_down_shexp,       m->shexp_g, nf, m->shexp_o, ne, nf, ne, NULL, n },
+                { ly->ffn_gate_inp_shexp, in,         ne, m->shexp_u, 1,  ne, 1,  NULL, n },
+            };
+            int rc = gpu_qwen4_metal_mm_parts(t_mv_metal, dp, 2);
+            if (rc > 0) {
+                down_done = true;
+                if (gate_inp_done) *gate_inp_done = true;
+            } else if (rc < 0) {
+                if (!t_mv_failed)
+                    fprintf(stderr, "error: Qwen4 Metal grouped shared-expert down failed\n");
+                t_mv_failed = true;
+                mv_zero(m->shexp_o, ne, n, 0, ne);
+                mv_zero(m->shexp_u, 1, n, 0, 1);
+                down_done = true;
+                if (gate_inp_done) *gate_inp_done = true;
+            }
+        }
+    }
+#else
+    (void)with_gate_inp; (void)gate_inp_done;
+#endif
+    if (!down_done)
+        matvec_b(m->tp, m->shexp_o, ne, ly->w_down_shexp, m->shexp_g, nf, nf, ne, NULL, n);
+}
+
+static inline void shexp_project(model_t *m, const layer_t *ly, const float *in,
+                                 int n, float *raw_gate) {
+    shexp_project_body(m, ly, in, n, raw_gate, false, NULL);
 }
 
 static inline float shexp_weight(model_t *m, const layer_t *ly, const float *x) {
@@ -13266,9 +13420,11 @@ static void shexp_add(model_t *m, const layer_t *ly, const float *in,
                       int n, int xdim) {
     if (!ly->w_up_shexp) return;
     int ne = m->n_embd;
-    shexp_project(m, ly, in, n, m->shexp_g);
+    bool gate_inp_done = false;
+    shexp_project_body(m, ly, in, n, m->shexp_g, true, &gate_inp_done);
     for (int b = 0; b < n; b++) {
-        float gate = shexp_weight(m, ly, in + (size_t)b * ne);
+        float gate = gate_inp_done ? sigmoid_f(m->shexp_u[b])
+                                   : shexp_weight(m, ly, in + (size_t)b * ne);
         float *out = m->xb + (size_t)b * xdim;
         const float *sh = m->shexp_o + (size_t)b * ne;
         for (int i = 0; i < ne; i++) out[i] += gate * sh[i];
@@ -13448,6 +13604,38 @@ static void moe_ffn_token(model_t *m, const layer_t *ly, float *xin) {
 NUM_STAGE void moe_grouped_route(model_t *m, const layer_t *ly, int n, int xdim,
                                  bool probe) {
     int n_embd = m->n_embd, used = m->n_expert_used;
+#ifdef RUNNER_GPU_METAL
+    if (q4m_fuse_enabled() && !probe && !dbg_act_now() && m->moe_dall &&
+        (size_t)ly->n_expert <= (size_t)used * (size_t)moe_expert_dim(m, ly)) {
+        if (t_mv_failed) return;
+        int ne = ly->n_expert;
+        int rc = gpu_qwen4_metal_mm(t_mv_metal, ly->ffn_gate_inp, m->xb, xdim,
+                                    m->moe_dall, ne, n_embd, ne, NULL, n);
+        if (rc < 0) {
+            if (!t_mv_failed)
+                fprintf(stderr, "error: Qwen4 Metal batched router %s failed\n", ly->ffn_gate_inp->name);
+            t_mv_failed = true;
+            return;
+        }
+        if (rc > 0) {
+            int ed = moe_expert_dim(m, ly);
+            for (int b = 0; b < n; b++) {
+                memcpy(m->moe_logits, m->moe_dall + (size_t)b * ne, sizeof(float) * (size_t)ne);
+                moe_route_from_logits(m, ly, ne, used,
+                                      m->moe_sel + (size_t)b * used,
+                                      m->moe_selw + (size_t)b * used,
+                                      true, route_replay_ids(m->fwd_pos + b, (int)(ly - m->layers), used));
+                route_pin_note(m->fwd_pos + b, (int)(ly - m->layers), m->moe_sel + (size_t)b * used, used);
+                float *out = m->moe_out_b + (size_t)b * ed;
+                for (int i = 0; i < ed; i++) out[i] = 0.0f;
+            }
+            if (ly->ffn_latent_down)
+                matvec_b(m->tp, m->moe_lat, m->moe_latent, ly->ffn_latent_down, m->xb,
+                         xdim, n_embd, m->moe_latent, NULL, n);
+            return;
+        }
+    }
+#endif
     for (int b = 0; b < n; b++) {
         float *xin = m->xb + (size_t)b * xdim;
         moe_route_at(m, ly, xin, m->fwd_pos + b, m->moe_sel + (size_t)b * used,
@@ -13611,6 +13799,138 @@ static void moe_ffn_grouped(model_t *m, const layer_t *ly, int n, int xdim) {
     moe_grouped_route(m, ly, n, xdim, probe);
     if (t_mv_failed) return;
     moe_grouped_prefetch(m, ly, n);
+#ifdef RUNNER_GPU_METAL
+    if (q4m_fuse_enabled()) {
+        int n_embd = moe_expert_dim(m, ly), used = m->n_expert_used;
+        int nff = moe_expert_ff(m, ly);
+        const float *src = ly->ffn_latent_down ? m->moe_lat : m->xb;
+        int sdim = ly->ffn_latent_down ? n_embd : xdim;
+        int ecnt[MOE_EXPERTS_MAX], emap[MOE_EXPERTS_MAX];
+        for (int e = 0; e < ly->n_expert; e++) { ecnt[e] = 0; emap[e] = -1; }
+        for (int b = 0; b < n; b++) {
+            const int *sel = m->moe_sel + (size_t)b * used;
+            for (int t = 0; t < used; t++) ecnt[sel[t]]++;
+        }
+        int e = 0;
+        while (e < ly->n_expert && !t_mv_failed) {
+            int ce[256], coff[256], ccnt[256], nce = 0, total = 0;
+            for (; e < ly->n_expert && nce < 256; e++) {
+                if (ecnt[e] == 0) continue;
+                if (nce > 0 && total + ecnt[e] > n) break;
+                ce[nce] = e;
+                coff[nce] = total;
+                ccnt[nce] = ecnt[e];
+                total += ecnt[e];
+                nce++;
+            }
+            if (!nce) break;
+            if (nce == 1) {
+                moe_grouped_expert(m, ly, ce[0], n, xdim, trace);
+                continue;
+            }
+            int fill[256];
+            for (int k = 0; k < nce; k++) { emap[ce[k]] = k; fill[k] = coff[k]; }
+            for (int b = 0; b < n; b++) {
+                const int *sel = m->moe_sel + (size_t)b * used;
+                const float *selw = m->moe_selw + (size_t)b * used;
+                for (int t = 0; t < used; t++) {
+                    int k = emap[sel[t]];
+                    if (k < 0) continue;
+                    int pos_idx = fill[k]++;
+                    m->moe_gidx[pos_idx] = b;
+                    m->moe_gw[pos_idx]   = selw[t];
+                    memcpy(m->moe_gath + (size_t)pos_idx * n_embd,
+                           src + (size_t)b * sdim, (size_t)n_embd * sizeof(float));
+                }
+            }
+            for (int k = 0; k < nce; k++) emap[ce[k]] = -1;
+
+            gguf_tensor uv[256], gv[256], dv[256];
+            qwen4_metal_mm_part ug_p[512], dn_p[256];
+            int n_ug = 0;
+            for (int k = 0; k < nce; k++) {
+                int ek = ce[k], o = coff[k], cnt = ccnt[k];
+                uv[k] = moe_expert_weight(ly, 1, ek, n_embd, nff);
+                dv[k] = moe_expert_weight(ly, 2, ek, n_embd, nff);
+                ug_p[n_ug++] = (qwen4_metal_mm_part){
+                    &uv[k], m->moe_gath + (size_t)o * n_embd, n_embd,
+                    m->moe_up_b + (size_t)o * nff, nff, n_embd, nff, NULL, cnt
+                };
+                if (!m->ffn_relu2) {
+                    gv[k] = moe_expert_weight(ly, 0, ek, n_embd, nff);
+                    ug_p[n_ug++] = (qwen4_metal_mm_part){
+                        &gv[k], m->moe_gath + (size_t)o * n_embd, n_embd,
+                        m->moe_gate_b + (size_t)o * nff, nff, n_embd, nff, NULL, cnt
+                    };
+                }
+                dn_p[k] = (qwen4_metal_mm_part){
+                    &dv[k], m->moe_gate_b + (size_t)o * nff, nff,
+                    m->moe_dexp_b + (size_t)o * n_embd, n_embd, nff, n_embd, NULL, cnt
+                };
+            }
+            int rc = gpu_qwen4_metal_mm_parts(t_mv_metal, ug_p, n_ug);
+            if (rc < 0) {
+                if (!t_mv_failed)
+                    fprintf(stderr, "error: Qwen4 Metal grouped experts up/gate failed\n");
+                t_mv_failed = true;
+                return;
+            }
+            if (rc == 0) {
+                for (int k = 0; k < nce && !t_mv_failed; k++)
+                    moe_grouped_expert(m, ly, ce[k], n, xdim, trace);
+                continue;
+            }
+            for (int k = 0; k < nce; k++) {
+                int ek = ce[k], o = coff[k], cnt = ccnt[k];
+                for (int c = 0; c < cnt; c++)
+                    moe_expert_act_row(m, ly, ek, m->moe_gate_b + (size_t)(o + c) * nff,
+                                       m->moe_up_b + (size_t)(o + c) * nff);
+            }
+            int rc2 = gpu_qwen4_metal_mm_parts(t_mv_metal, dn_p, nce);
+            if (rc2 < 0) {
+                if (!t_mv_failed)
+                    fprintf(stderr, "error: Qwen4 Metal grouped experts down failed\n");
+                t_mv_failed = true;
+                return;
+            }
+            if (rc2 == 0) {
+                for (int k = 0; k < nce && !t_mv_failed; k++) {
+                    int old_expert = t_mv_expert;
+                    t_mv_expert = ce[k];
+                    matvec_b(m->tp, m->moe_dexp_b + (size_t)coff[k] * n_embd, n_embd, &dv[k],
+                             m->moe_gate_b + (size_t)coff[k] * nff, nff, nff, n_embd, NULL, ccnt[k]);
+                    t_mv_expert = old_expert;
+                }
+                if (t_mv_failed) return;
+            }
+            for (int k = 0; k < nce; k++) {
+                int ek = ce[k], o = coff[k], cnt = ccnt[k];
+                const float *db = ly->ffn_down_exps_b
+                                    ? ly->ffn_down_exps_b + (size_t)ek * n_embd : NULL;
+                for (int c = 0; c < cnt; c++) {
+                    int b = m->moe_gidx[o + c];
+                    const float *dx = m->moe_dexp_b + (size_t)(o + c) * n_embd;
+                    const int *sel = m->moe_sel + (size_t)b * used;
+                    if (trace) {
+                        float ss = 0.0f;
+                        if (db) for (int i = 0; i < n_embd; i++) { float v = dx[i] + db[i]; ss += v * v; }
+                        else    for (int i = 0; i < n_embd; i++) ss += dx[i] * dx[i];
+                        for (int t = 0; t < used; t++)
+                            if (sel[t] == ek) { m->moe_trace_norms[(size_t)b * used + t] = sqrtf(ss); break; }
+                    }
+                    int t = 0;
+                    while (t < used - 1 && sel[t] != ek) t++;
+                    float *slot = m->moe_dall + ((size_t)b * used + t) * n_embd;
+                    if (db) for (int i = 0; i < n_embd; i++) slot[i] = dx[i] + db[i];
+                    else    memcpy(slot, dx, sizeof(float) * (size_t)n_embd);
+                }
+            }
+        }
+        if (t_mv_failed) return;
+        moe_grouped_sum(m, ly, n, xdim, trace);
+        return;
+    }
+#endif
     for (int e = 0; e < ly->n_expert && !t_mv_failed; e++)
         moe_grouped_expert(m, ly, e, n, xdim, trace);
     if (t_mv_failed) return;
@@ -13823,8 +14143,7 @@ int model_experts_on_host(const model_t *m, int *total) {
 }
 
 bool model_has_recurrent(const model_t *m) {
-    // inkling2_loop's short-convolution histories are a fold too; it declines every snapshot below, so a rewind
-    // re-prefills from position 0
+    // The two dedicated engines manage their own recurrent state and turn marks.
     if (m && (m->ink2 || m->nemochonk)) return true;
     return m && (m->qwen35 || m->granite_hybrid || m->nemotron_h || m->lfm2) &&
            m->ssm_conv_state && m->ssm_state_mem;
@@ -13846,8 +14165,9 @@ bool model_state_resumable(const model_t *m) {
 bool model_qsa_state_live(const model_t *m) { return m && m->qsa_kraw; }
 
 void model_recurrent_reset(model_t *m) {
+    if (m && m->ink2) { m->ssm_mark_pos = -1; return; }
     if (m && m->nemochonk) { model_nemochonk_recurrent_reset(m); return; }
-    if (!rec_fold(m)) return;   // inkling2: the next forward at 0 starts over
+    if (!rec_fold(m)) return;
     memset(m->ssm_conv_state, 0, recurrent_conv_bytes(m));
     memset(m->ssm_state_mem, 0, recurrent_state_bytes(m));
     if (m->train_gpu) gpu_train_dn_reset(m);   // the states a step keeps there
@@ -13982,6 +14302,8 @@ bool model_recurrent_blob_load(model_t *m, const uint8_t *src,
 // buffers on both edges. Layers past gpu_layers already fold on the host and
 // their buffer rows are live; the backend copies only its own layers.
 bool model_recurrent_mark(model_t *m, int pos) {
+    if (m && m->ink2) return model_inkling2_recurrent_mark(m, pos, false);
+    if (m && m->nemochonk) return model_nemochonk_recurrent_mark(m, pos, false);
     if (!rec_fold(m) || pos < 0) return false;
     if (!m->ssm_conv_mark || !m->ssm_state_mark) {
         free(m->ssm_conv_mark); free(m->ssm_state_mark);
@@ -14006,6 +14328,7 @@ bool model_recurrent_mark(model_t *m, int pos) {
 }
 
 int model_recurrent_mark_pos(const model_t *m) {
+    if (m && (m->ink2 || m->nemochonk)) return m->ssm_mark_pos;
     if (!rec_fold(m) || !m->ssm_conv_mark || !m->ssm_state_mark)
         return -1;
     return m->ssm_mark_pos;
@@ -14013,6 +14336,8 @@ int model_recurrent_mark_pos(const model_t *m) {
 
 bool model_recurrent_restore_mark(model_t *m) {
     if (model_recurrent_mark_pos(m) < 0) return false;
+    if (m->ink2) return model_inkling2_recurrent_mark(m, m->ssm_mark_pos, true);
+    if (m->nemochonk) return model_nemochonk_recurrent_mark(m, m->ssm_mark_pos, true);
     memcpy(m->ssm_conv_state, m->ssm_conv_mark, recurrent_conv_bytes(m));
     memcpy(m->ssm_state_mem, m->ssm_state_mark, recurrent_state_bytes(m));
     if (recurrent_ple_bytes(m) && m->ple4_hist_mark)
@@ -20714,9 +21039,21 @@ static void hc_mix(model_t *m, const model_hc_weights *w, const float *x,
             rmsnorm(xn + (size_t)b * hcd + (size_t)c * E,
                     x + (size_t)b * hcd + (size_t)c * E,
                     w->norm + (size_t)c * E, E, m->rms_eps);
-    matvec_b(m->tp, lo, lr, w->down, xn, hcd, hcd, lr, NULL, n);
     const float inv_hc = 1.0f / (float)hc;
     const bool dbg = dbg_act_now();
+    bool hc_injected = false;
+#ifdef RUNNER_GPU_METAL
+    if (q4m_fuse_enabled() && out && w->inject && !lo_pre && !dbg) {
+        const mv_part hc_p[2] = {
+            { lo,           lr, w->down,   lr, NULL },
+            { m->hc_inject, hc, w->inject, hc, NULL },
+        };
+        matvec_b_parts(m->tp, hc_p, 2, xn, hcd, hcd, n);
+        hc_injected = true;
+    }
+#endif
+    if (!hc_injected)
+        matvec_b(m->tp, lo, lr, w->down, xn, hcd, hcd, lr, NULL, n);
     if (dbg) {
         dbg_stat("hc-streams", -1, x + (size_t)(n - 1) * hcd, hcd);
         dbg_stat("hc-xn", -1, xn + (size_t)(n - 1) * hcd, hcd);
@@ -20738,7 +21075,7 @@ static void hc_mix(model_t *m, const model_hc_weights *w, const float *x,
             o[i] = acc * inv_hc;
         }
     }
-    if (out && w->inject) {
+    if (out && w->inject && !hc_injected) {
         matvec_b(m->tp, m->hc_inject, hc, w->inject, xn, hcd, hcd, hc, NULL, n);
         if (dbg) dbg_stat("hc-inject", -1, m->hc_inject + (size_t)(n - 1) * hc, hc);
     }
@@ -20895,8 +21232,11 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
     float *value = gated + (size_t)n * hcd;              // [n][E]
     float *gate  = value + (size_t)n * E;                // [n][hc]
     // 2. projections and grouped norms
-    matvec_b(m->tp, key, hcd, ly->ple4_key, m->ple4_emb, ed, ed, hcd, NULL, n);
-    matvec_b(m->tp, value, E, ly->ple4_value, m->ple4_emb, ed, ed, E, NULL, n);
+    const mv_part ple_p[2] = {
+        { key,   hcd, ly->ple4_key,   hcd, NULL },
+        { value, E,   ly->ple4_value, E,   NULL },
+    };
+    matvec_b_parts(m->tp, ple_p, 2, m->ple4_emb, ed, ed, n);
     if (trace) {
         memcpy(trace + PLE4_RAW_KEY * hcd, key, sizeof(float) * hcd);
         for (int c = 0; c < hc; c++)

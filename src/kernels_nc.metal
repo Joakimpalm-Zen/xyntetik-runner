@@ -425,6 +425,35 @@ kernel void k_nc_f64_ops(device const ulong *a [[buffer(0)]], device const ulong
 // are the CUDA kernel's, in order, one buffer index each (metal.m's gpu_nc_launch binds them).
 // ---------------------------------------------------------------------------------------------------------------------
 
+static __attribute__((noinline)) float nc_fadd_slow(float a, float b) {
+    return nc_f64_to_f32(nc_f64_add(nc_f64_from_f32(a), nc_f64_from_f32(b)));
+}
+static __attribute__((noinline)) float nc_fmul_slow(float a, float b) {
+    return nc_f64_to_f32(nc_f64_mul(nc_f64_from_f32(a), nc_f64_from_f32(b)));
+}
+static inline float nc_fadd_mv(float a, float b) {
+    const uint ua = as_type<uint>(a), ub = as_type<uint>(b);
+    const float r = a + b;
+    if (nc_f32_subn(ua) || nc_f32_subn(ub) || (nc_f32_tiny(as_type<uint>(r)) && nc_f32_nz(ua) && nc_f32_nz(ub)))
+        return nc_fadd_slow(a, b);
+    return r;
+}
+static inline float nc_fsub_mv(float a, float b) { return nc_fadd_mv(a, nc_fneg(b)); }
+static inline float nc_fmul_mv(float a, float b) {
+    const uint ua = as_type<uint>(a), ub = as_type<uint>(b);
+    const float r = a * b;
+    if (nc_f32_subn(ua) || nc_f32_subn(ub) || (nc_f32_tiny(as_type<uint>(r)) && nc_f32_nz(ua) && nc_f32_nz(ub)))
+        return nc_fmul_slow(a, b);
+    return r;
+}
+static inline float nc_fmul_q8(float q, float x) {
+    const uint ux = as_type<uint>(x);
+    const float r = q * x;
+    if (nc_f32_subn(ux) || (nc_f32_tiny(as_type<uint>(r)) && q != 0.0f && nc_f32_nz(ux)))
+        return nc_fmul_slow(q, x);
+    return r;
+}
+
 constant constexpr nc_f64 NC_D_LN2_HI = 0x3FE62E42FEE00000ul;
 constant constexpr nc_f64 NC_D_LN2_LO = 0x3DEA39EF35793C76ul;
 constant constexpr nc_f64 NC_D_INV_LN2 = 0x3FF71547652B82FEul;
@@ -734,28 +763,171 @@ kernel void nc_matvec_q8_0(device const uchar *W [[buffer(0)]], device const flo
                            constant int &n_out [[buffer(4)]], constant int &T [[buffer(5)]], NC_IDS) {
     const int lane8 = int(tpt.x & 7u), row = int(tgp.x) * 32 + int(tpt.x >> 3), t0 = int(tgp.y) * 8;
     if (row >= n_out || t0 >= T) return;
-    const int nc = min(T - t0, 8), n_blocks = n_in >> 5;
+    const int n_blocks = n_in >> 5;
     device const uchar *wrow = W + ulong(row) * ulong(n_blocks) * 34ul;
-    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    if (T == 1) {
+        float acc0 = 0.0f;
+        for (int b = lane8; b < n_blocks; b += 8) {
+            device const uchar *blk = wrow + ulong(b) * 34ul;
+            const float wd = nc_f16_to_f32(ushort(blk[0]) | ushort(ushort(blk[1]) << 8));
+            device const uchar *qp = blk + 2;
+            device const float *xp = X + ulong(b) * 32ul;
+            float s = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const packed_char4 q4 = *(device const packed_char4 *)(qp + k * 4);
+                const packed_float4 x4 = *(device const packed_float4 *)(xp + k * 4);
+                s = nc_fadd_mv(s, nc_fmul_q8(float(q4.x), x4.x));
+                s = nc_fadd_mv(s, nc_fmul_q8(float(q4.y), x4.y));
+                s = nc_fadd_mv(s, nc_fmul_q8(float(q4.z), x4.z));
+                s = nc_fadd_mv(s, nc_fmul_q8(float(q4.w), x4.w));
+            }
+            acc0 = nc_fadd_mv(acc0, nc_fmul_mv(wd, s));
+        }
+        acc0 = nc_fadd_mv(acc0, nc_shfl_down_f(acc0, 4));
+        acc0 = nc_fadd_mv(acc0, nc_shfl_down_f(acc0, 2));
+        acc0 = nc_fadd_mv(acc0, nc_shfl_down_f(acc0, 1));
+        if (lane8 == 0) Y[ulong(row)] = acc0;
+        return;
+    }
+    const int nc = min(T - t0, 8);
+    const ulong in_s = ulong(n_in);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
     for (int b = lane8; b < n_blocks; b += 8) {
         device const uchar *blk = wrow + ulong(b) * 34ul;
         const float wd = nc_f16_to_f32(ushort(blk[0]) | ushort(ushort(blk[1]) << 8));
-        float qf[32];
-        for (int j = 0; j < 32; j++) qf[j] = float(as_type<char>(blk[2 + j]));
-        device const float *x_base = X + ulong(t0) * ulong(n_in) + ulong(b * 32);
-        for (int c = 0; c < nc; c++) {
-            device const float *xc = x_base + ulong(c) * ulong(n_in);
-            float s = 0.0f;
-            for (int j = 0; j < 32; j++) s = nc_fadd(s, nc_fmul(qf[j], xc[j]));
-            acc[c] = nc_fadd(acc[c], nc_fmul(wd, s));
+        device const uchar *qp = blk + 2;
+        device const float *x_base = X + ulong(t0) * in_s + ulong(b) * 32ul;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const packed_char4 q4 = *(device const packed_char4 *)(qp + k * 4);
+            const float w0 = float(q4.x), w1 = float(q4.y), w2 = float(q4.z), w3 = float(q4.w);
+            const ulong ko = ulong(k * 4);
+            {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + ko);
+                s0 = nc_fadd_mv(s0, nc_fmul_q8(w0, x4.x));
+                s0 = nc_fadd_mv(s0, nc_fmul_q8(w1, x4.y));
+                s0 = nc_fadd_mv(s0, nc_fmul_q8(w2, x4.z));
+                s0 = nc_fadd_mv(s0, nc_fmul_q8(w3, x4.w));
+            }
+            if (nc > 1) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + in_s + ko);
+                s1 = nc_fadd_mv(s1, nc_fmul_q8(w0, x4.x));
+                s1 = nc_fadd_mv(s1, nc_fmul_q8(w1, x4.y));
+                s1 = nc_fadd_mv(s1, nc_fmul_q8(w2, x4.z));
+                s1 = nc_fadd_mv(s1, nc_fmul_q8(w3, x4.w));
+            }
+            if (nc > 2) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 2ul * in_s + ko);
+                s2 = nc_fadd_mv(s2, nc_fmul_q8(w0, x4.x));
+                s2 = nc_fadd_mv(s2, nc_fmul_q8(w1, x4.y));
+                s2 = nc_fadd_mv(s2, nc_fmul_q8(w2, x4.z));
+                s2 = nc_fadd_mv(s2, nc_fmul_q8(w3, x4.w));
+            }
+            if (nc > 3) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 3ul * in_s + ko);
+                s3 = nc_fadd_mv(s3, nc_fmul_q8(w0, x4.x));
+                s3 = nc_fadd_mv(s3, nc_fmul_q8(w1, x4.y));
+                s3 = nc_fadd_mv(s3, nc_fmul_q8(w2, x4.z));
+                s3 = nc_fadd_mv(s3, nc_fmul_q8(w3, x4.w));
+            }
+            if (nc > 4) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 4ul * in_s + ko);
+                s4 = nc_fadd_mv(s4, nc_fmul_q8(w0, x4.x));
+                s4 = nc_fadd_mv(s4, nc_fmul_q8(w1, x4.y));
+                s4 = nc_fadd_mv(s4, nc_fmul_q8(w2, x4.z));
+                s4 = nc_fadd_mv(s4, nc_fmul_q8(w3, x4.w));
+            }
+            if (nc > 5) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 5ul * in_s + ko);
+                s5 = nc_fadd_mv(s5, nc_fmul_q8(w0, x4.x));
+                s5 = nc_fadd_mv(s5, nc_fmul_q8(w1, x4.y));
+                s5 = nc_fadd_mv(s5, nc_fmul_q8(w2, x4.z));
+                s5 = nc_fadd_mv(s5, nc_fmul_q8(w3, x4.w));
+            }
+            if (nc > 6) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 6ul * in_s + ko);
+                s6 = nc_fadd_mv(s6, nc_fmul_q8(w0, x4.x));
+                s6 = nc_fadd_mv(s6, nc_fmul_q8(w1, x4.y));
+                s6 = nc_fadd_mv(s6, nc_fmul_q8(w2, x4.z));
+                s6 = nc_fadd_mv(s6, nc_fmul_q8(w3, x4.w));
+            }
+            if (nc > 7) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 7ul * in_s + ko);
+                s7 = nc_fadd_mv(s7, nc_fmul_q8(w0, x4.x));
+                s7 = nc_fadd_mv(s7, nc_fmul_q8(w1, x4.y));
+                s7 = nc_fadd_mv(s7, nc_fmul_q8(w2, x4.z));
+                s7 = nc_fadd_mv(s7, nc_fmul_q8(w3, x4.w));
+            }
         }
+        acc0 = nc_fadd_mv(acc0, nc_fmul_mv(wd, s0));
+        if (nc > 1) acc1 = nc_fadd_mv(acc1, nc_fmul_mv(wd, s1));
+        if (nc > 2) acc2 = nc_fadd_mv(acc2, nc_fmul_mv(wd, s2));
+        if (nc > 3) acc3 = nc_fadd_mv(acc3, nc_fmul_mv(wd, s3));
+        if (nc > 4) acc4 = nc_fadd_mv(acc4, nc_fmul_mv(wd, s4));
+        if (nc > 5) acc5 = nc_fadd_mv(acc5, nc_fmul_mv(wd, s5));
+        if (nc > 6) acc6 = nc_fadd_mv(acc6, nc_fmul_mv(wd, s6));
+        if (nc > 7) acc7 = nc_fadd_mv(acc7, nc_fmul_mv(wd, s7));
     }
-    for (int c = 0; c < nc; c++) {
-        float a = acc[c];
-        a = nc_fadd(a, nc_shfl_down_f(a, 4));
-        a = nc_fadd(a, nc_shfl_down_f(a, 2));
-        a = nc_fadd(a, nc_shfl_down_f(a, 1));
-        if (lane8 == 0) Y[ulong(t0 + c) * ulong(n_out) + ulong(row)] = a;
+    const ulong out_s = ulong(n_out);
+    {
+        float a = acc0;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0) * out_s + ulong(row)] = a;
+    }
+    if (nc > 1) {
+        float a = acc1;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 1) * out_s + ulong(row)] = a;
+    }
+    if (nc > 2) {
+        float a = acc2;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 2) * out_s + ulong(row)] = a;
+    }
+    if (nc > 3) {
+        float a = acc3;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 3) * out_s + ulong(row)] = a;
+    }
+    if (nc > 4) {
+        float a = acc4;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 4) * out_s + ulong(row)] = a;
+    }
+    if (nc > 5) {
+        float a = acc5;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 5) * out_s + ulong(row)] = a;
+    }
+    if (nc > 6) {
+        float a = acc6;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 6) * out_s + ulong(row)] = a;
+    }
+    if (nc > 7) {
+        float a = acc7;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 7) * out_s + ulong(row)] = a;
     }
 }
 
@@ -764,27 +936,168 @@ kernel void nc_matvec_bf16(device const ushort *W [[buffer(0)]], device const fl
                            constant int &n_out [[buffer(4)]], constant int &T [[buffer(5)]], NC_IDS) {
     const int lane8 = int(tpt.x & 7u), row = int(tgp.x) * 32 + int(tpt.x >> 3), t0 = int(tgp.y) * 8;
     if (row >= n_out || t0 >= T) return;
-    const int nc = min(T - t0, 8), n_blocks = n_in >> 5;
+    const int n_blocks = n_in >> 5;
     device const ushort *wrow = W + ulong(row) * ulong(n_in);
-    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    for (int b = lane8; b < n_blocks; b += 8) {
-        device const ushort *wb = wrow + b * 32;
-        float wf[32];
-        for (int j = 0; j < 32; j++) wf[j] = nc_bf16_to_f32(wb[j]);
-        device const float *x_base = X + ulong(t0) * ulong(n_in) + ulong(b * 32);
-        for (int c = 0; c < nc; c++) {
-            device const float *xc = x_base + ulong(c) * ulong(n_in);
+    if (T == 1) {
+        float acc0 = 0.0f;
+        for (int b = lane8; b < n_blocks; b += 8) {
+            device const ushort *wb = wrow + ulong(b) * 32ul;
+            device const float *xp = X + ulong(b) * 32ul;
             float s = 0.0f;
-            for (int j = 0; j < 32; j++) s = nc_fadd(s, nc_fmul(wf[j], xc[j]));
-            acc[c] = nc_fadd(acc[c], s);
+            #pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const packed_ushort4 w4 = *(device const packed_ushort4 *)(wb + k * 4);
+                const packed_float4 x4 = *(device const packed_float4 *)(xp + k * 4);
+                s = nc_fadd_mv(s, nc_fmul_mv(nc_bf16_to_f32(w4.x), x4.x));
+                s = nc_fadd_mv(s, nc_fmul_mv(nc_bf16_to_f32(w4.y), x4.y));
+                s = nc_fadd_mv(s, nc_fmul_mv(nc_bf16_to_f32(w4.z), x4.z));
+                s = nc_fadd_mv(s, nc_fmul_mv(nc_bf16_to_f32(w4.w), x4.w));
+            }
+            acc0 = nc_fadd_mv(acc0, s);
         }
+        acc0 = nc_fadd_mv(acc0, nc_shfl_down_f(acc0, 4));
+        acc0 = nc_fadd_mv(acc0, nc_shfl_down_f(acc0, 2));
+        acc0 = nc_fadd_mv(acc0, nc_shfl_down_f(acc0, 1));
+        if (lane8 == 0) Y[ulong(row)] = acc0;
+        return;
     }
-    for (int c = 0; c < nc; c++) {
-        float a = acc[c];
-        a = nc_fadd(a, nc_shfl_down_f(a, 4));
-        a = nc_fadd(a, nc_shfl_down_f(a, 2));
-        a = nc_fadd(a, nc_shfl_down_f(a, 1));
-        if (lane8 == 0) Y[ulong(t0 + c) * ulong(n_out) + ulong(row)] = a;
+    const int nc = min(T - t0, 8);
+    const ulong in_s = ulong(n_in);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        device const ushort *wb = wrow + ulong(b) * 32ul;
+        device const float *x_base = X + ulong(t0) * in_s + ulong(b) * 32ul;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const packed_ushort4 w4 = *(device const packed_ushort4 *)(wb + k * 4);
+            const float w0 = nc_bf16_to_f32(w4.x), w1 = nc_bf16_to_f32(w4.y),
+                        w2 = nc_bf16_to_f32(w4.z), w3 = nc_bf16_to_f32(w4.w);
+            const ulong ko = ulong(k * 4);
+            {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + ko);
+                s0 = nc_fadd_mv(s0, nc_fmul_mv(w0, x4.x));
+                s0 = nc_fadd_mv(s0, nc_fmul_mv(w1, x4.y));
+                s0 = nc_fadd_mv(s0, nc_fmul_mv(w2, x4.z));
+                s0 = nc_fadd_mv(s0, nc_fmul_mv(w3, x4.w));
+            }
+            if (nc > 1) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + in_s + ko);
+                s1 = nc_fadd_mv(s1, nc_fmul_mv(w0, x4.x));
+                s1 = nc_fadd_mv(s1, nc_fmul_mv(w1, x4.y));
+                s1 = nc_fadd_mv(s1, nc_fmul_mv(w2, x4.z));
+                s1 = nc_fadd_mv(s1, nc_fmul_mv(w3, x4.w));
+            }
+            if (nc > 2) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 2ul * in_s + ko);
+                s2 = nc_fadd_mv(s2, nc_fmul_mv(w0, x4.x));
+                s2 = nc_fadd_mv(s2, nc_fmul_mv(w1, x4.y));
+                s2 = nc_fadd_mv(s2, nc_fmul_mv(w2, x4.z));
+                s2 = nc_fadd_mv(s2, nc_fmul_mv(w3, x4.w));
+            }
+            if (nc > 3) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 3ul * in_s + ko);
+                s3 = nc_fadd_mv(s3, nc_fmul_mv(w0, x4.x));
+                s3 = nc_fadd_mv(s3, nc_fmul_mv(w1, x4.y));
+                s3 = nc_fadd_mv(s3, nc_fmul_mv(w2, x4.z));
+                s3 = nc_fadd_mv(s3, nc_fmul_mv(w3, x4.w));
+            }
+            if (nc > 4) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 4ul * in_s + ko);
+                s4 = nc_fadd_mv(s4, nc_fmul_mv(w0, x4.x));
+                s4 = nc_fadd_mv(s4, nc_fmul_mv(w1, x4.y));
+                s4 = nc_fadd_mv(s4, nc_fmul_mv(w2, x4.z));
+                s4 = nc_fadd_mv(s4, nc_fmul_mv(w3, x4.w));
+            }
+            if (nc > 5) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 5ul * in_s + ko);
+                s5 = nc_fadd_mv(s5, nc_fmul_mv(w0, x4.x));
+                s5 = nc_fadd_mv(s5, nc_fmul_mv(w1, x4.y));
+                s5 = nc_fadd_mv(s5, nc_fmul_mv(w2, x4.z));
+                s5 = nc_fadd_mv(s5, nc_fmul_mv(w3, x4.w));
+            }
+            if (nc > 6) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 6ul * in_s + ko);
+                s6 = nc_fadd_mv(s6, nc_fmul_mv(w0, x4.x));
+                s6 = nc_fadd_mv(s6, nc_fmul_mv(w1, x4.y));
+                s6 = nc_fadd_mv(s6, nc_fmul_mv(w2, x4.z));
+                s6 = nc_fadd_mv(s6, nc_fmul_mv(w3, x4.w));
+            }
+            if (nc > 7) {
+                const packed_float4 x4 = *(device const packed_float4 *)(x_base + 7ul * in_s + ko);
+                s7 = nc_fadd_mv(s7, nc_fmul_mv(w0, x4.x));
+                s7 = nc_fadd_mv(s7, nc_fmul_mv(w1, x4.y));
+                s7 = nc_fadd_mv(s7, nc_fmul_mv(w2, x4.z));
+                s7 = nc_fadd_mv(s7, nc_fmul_mv(w3, x4.w));
+            }
+        }
+        acc0 = nc_fadd_mv(acc0, s0);
+        if (nc > 1) acc1 = nc_fadd_mv(acc1, s1);
+        if (nc > 2) acc2 = nc_fadd_mv(acc2, s2);
+        if (nc > 3) acc3 = nc_fadd_mv(acc3, s3);
+        if (nc > 4) acc4 = nc_fadd_mv(acc4, s4);
+        if (nc > 5) acc5 = nc_fadd_mv(acc5, s5);
+        if (nc > 6) acc6 = nc_fadd_mv(acc6, s6);
+        if (nc > 7) acc7 = nc_fadd_mv(acc7, s7);
+    }
+    const ulong out_s = ulong(n_out);
+    {
+        float a = acc0;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0) * out_s + ulong(row)] = a;
+    }
+    if (nc > 1) {
+        float a = acc1;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 1) * out_s + ulong(row)] = a;
+    }
+    if (nc > 2) {
+        float a = acc2;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 2) * out_s + ulong(row)] = a;
+    }
+    if (nc > 3) {
+        float a = acc3;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 3) * out_s + ulong(row)] = a;
+    }
+    if (nc > 4) {
+        float a = acc4;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 4) * out_s + ulong(row)] = a;
+    }
+    if (nc > 5) {
+        float a = acc5;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 5) * out_s + ulong(row)] = a;
+    }
+    if (nc > 6) {
+        float a = acc6;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 6) * out_s + ulong(row)] = a;
+    }
+    if (nc > 7) {
+        float a = acc7;
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + 7) * out_s + ulong(row)] = a;
     }
 }
 
@@ -899,8 +1212,10 @@ kernel void nc_gdp_recur_fused(device const float *q [[buffer(0)]], device const
     const ulong head_off = ulong(h) * ulong(V_dim) * ulong(K_qk);
     device float *Sh_in = (device float *)(S_ring_base + ulong(slot_in) * slot_stride_bytes) + head_off;
     float s[8][4];
+    #pragma unroll
     for (int r = 0; r < 8; r++) {
         const int uv = w * 8 + r;
+        #pragma unroll
         for (int c = 0; c < 4; c++) {
             const int col = c * 32 + l;
             s[r][c] = (!reset_state && uv < V_dim && c < ck) ? Sh_in[uv * K_qk + col] : 0.0f;
@@ -908,52 +1223,59 @@ kernel void nc_gdp_recur_fused(device const float *q [[buffer(0)]], device const
     }
     for (int t = 0; t < T; t++) {
         const float dec = decay[ulong(t) * ulong(H) + ulong(h)];
-        for (int r = 0; r < 8; r++)
-            for (int c = 0; c < 4; c++) s[r][c] = nc_fmul(s[r][c], dec);
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            #pragma unroll
+            for (int c = 0; c < 4; c++) s[r][c] = nc_fmul_mv(s[r][c], dec);
+        }
         for (int u = 0; u < 3; u++) {
             device const float *ku = k + ((ulong(t) * 3ul + ulong(u)) * ulong(H) + ulong(h)) * ulong(K_qk);
             device const float *vu = v + ((ulong(t) * 3ul + ulong(u)) * ulong(H) + ulong(h)) * ulong(V_dim);
             const float bet = beta[(ulong(t) * 3ul + ulong(u)) * ulong(H) + ulong(h)];
             float kj[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            #pragma unroll
             for (int c = 0; c < 4; c++) if (c < ck) kj[c] = ku[c * 32 + l];
+            #pragma unroll
             for (int r = 0; r < 8; r++) {
                 const int uv = w * 8 + r;
                 if (uv < V_dim) {
-                    float p = nc_fmul(s[r][0], kj[0]);
-                    if (ck > 1) p = nc_fadd(p, nc_fmul(s[r][1], kj[1]));
-                    if (ck > 2) p = nc_fadd(p, nc_fmul(s[r][2], kj[2]));
-                    if (ck > 3) p = nc_fadd(p, nc_fmul(s[r][3], kj[3]));
-                    p = nc_fadd(p, nc_shfl_down_f(p, 16));
-                    p = nc_fadd(p, nc_shfl_down_f(p, 8));
-                    p = nc_fadd(p, nc_shfl_down_f(p, 4));
-                    p = nc_fadd(p, nc_shfl_down_f(p, 2));
-                    p = nc_fadd(p, nc_shfl_down_f(p, 1));
+                    float p = nc_fmul_mv(s[r][0], kj[0]);
+                    if (ck > 1) p = nc_fadd_mv(p, nc_fmul_mv(s[r][1], kj[1]));
+                    if (ck > 2) p = nc_fadd_mv(p, nc_fmul_mv(s[r][2], kj[2]));
+                    if (ck > 3) p = nc_fadd_mv(p, nc_fmul_mv(s[r][3], kj[3]));
+                    p = nc_fadd_mv(p, nc_shfl_down_f(p, 16));
+                    p = nc_fadd_mv(p, nc_shfl_down_f(p, 8));
+                    p = nc_fadd_mv(p, nc_shfl_down_f(p, 4));
+                    p = nc_fadd_mv(p, nc_shfl_down_f(p, 2));
+                    p = nc_fadd_mv(p, nc_shfl_down_f(p, 1));
                     p = nc_bcast_f(p, 0);
-                    const float err = nc_fmul(nc_fsub(vu[uv], p), bet);
-                    s[r][0] = nc_fadd(s[r][0], nc_fmul(err, kj[0]));
-                    if (ck > 1) s[r][1] = nc_fadd(s[r][1], nc_fmul(err, kj[1]));
-                    if (ck > 2) s[r][2] = nc_fadd(s[r][2], nc_fmul(err, kj[2]));
-                    if (ck > 3) s[r][3] = nc_fadd(s[r][3], nc_fmul(err, kj[3]));
+                    const float err = nc_fmul_mv(nc_fsub_mv(vu[uv], p), bet);
+                    s[r][0] = nc_fadd_mv(s[r][0], nc_fmul_mv(err, kj[0]));
+                    if (ck > 1) s[r][1] = nc_fadd_mv(s[r][1], nc_fmul_mv(err, kj[1]));
+                    if (ck > 2) s[r][2] = nc_fadd_mv(s[r][2], nc_fmul_mv(err, kj[2]));
+                    if (ck > 3) s[r][3] = nc_fadd_mv(s[r][3], nc_fmul_mv(err, kj[3]));
                 }
             }
         }
         device const float *qh = q + (ulong(t) * ulong(H) + ulong(h)) * ulong(K_qk);
         device const float *gh = gate_raw + (ulong(t) * ulong(H) + ulong(h)) * ulong(V_dim);
         float qj[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        #pragma unroll
         for (int c = 0; c < 4; c++) if (c < ck) qj[c] = qh[c * 32 + l];
+        #pragma unroll
         for (int r = 0; r < 8; r++) {
             const int uv = w * 8 + r;
             if (uv < V_dim) {
-                float op = nc_fmul(s[r][0], qj[0]);
-                if (ck > 1) op = nc_fadd(op, nc_fmul(s[r][1], qj[1]));
-                if (ck > 2) op = nc_fadd(op, nc_fmul(s[r][2], qj[2]));
-                if (ck > 3) op = nc_fadd(op, nc_fmul(s[r][3], qj[3]));
-                op = nc_fadd(op, nc_shfl_down_f(op, 16));
-                op = nc_fadd(op, nc_shfl_down_f(op, 8));
-                op = nc_fadd(op, nc_shfl_down_f(op, 4));
-                op = nc_fadd(op, nc_shfl_down_f(op, 2));
-                op = nc_fadd(op, nc_shfl_down_f(op, 1));
-                if (l == 0) sm_oz[uv] = nc_fmul(op, nc_silu_f32(gh[uv]));
+                float op = nc_fmul_mv(s[r][0], qj[0]);
+                if (ck > 1) op = nc_fadd_mv(op, nc_fmul_mv(s[r][1], qj[1]));
+                if (ck > 2) op = nc_fadd_mv(op, nc_fmul_mv(s[r][2], qj[2]));
+                if (ck > 3) op = nc_fadd_mv(op, nc_fmul_mv(s[r][3], qj[3]));
+                op = nc_fadd_mv(op, nc_shfl_down_f(op, 16));
+                op = nc_fadd_mv(op, nc_shfl_down_f(op, 8));
+                op = nc_fadd_mv(op, nc_shfl_down_f(op, 4));
+                op = nc_fadd_mv(op, nc_shfl_down_f(op, 2));
+                op = nc_fadd_mv(op, nc_shfl_down_f(op, 1));
+                if (l == 0) sm_oz[uv] = nc_fmul_mv(op, nc_silu_f32(gh[uv]));
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -964,31 +1286,37 @@ kernel void nc_gdp_recur_fused(device const float *q [[buffer(0)]], device const
                 ss = nc_f64_add(ss, nc_f64_mul(vd, vd));
             }
             const float mean_sq = nc_f64_to_f32(nc_f64_div(ss, nc_f64_from_i32(V_dim)));
-            sm_inv = nc_fdiv(1.0f, nc_fsqrt(nc_fadd(mean_sq, rms_eps)));
+            sm_inv = nc_fdiv(1.0f, nc_fsqrt(nc_fadd_mv(mean_sq, rms_eps)));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (w == 0) {
             const float inv = sm_inv;
             device float *odst = gdp_out + (ulong(t) * ulong(H) + ulong(h)) * ulong(V_dim);
             device const ushort *nw = ssm_norm_bf16 + h * V_dim;
-            for (int uv = l; uv < V_dim; uv += 32) odst[uv] = nc_fmul(nc_fmul(sm_oz[uv], inv), nc_bf16_to_f32(nw[uv]));
+            for (int uv = l; uv < V_dim; uv += 32) odst[uv] = nc_fmul_mv(nc_fmul_mv(sm_oz[uv], inv), nc_bf16_to_f32(nw[uv]));
         }
         if (verify_ring) {
             const int dst_slot = (slot_in + 1 + t) % 5;
             device float *Sh_dst = (device float *)(S_ring_base + ulong(dst_slot) * slot_stride_bytes) + head_off;
+            #pragma unroll
             for (int r = 0; r < 8; r++) {
                 const int uv = w * 8 + r;
-                if (uv < V_dim)
+                if (uv < V_dim) {
+                    #pragma unroll
                     for (int c = 0; c < 4; c++) if (c < ck) Sh_dst[uv * K_qk + c * 32 + l] = s[r][c];
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
     if (!verify_ring) {
+        #pragma unroll
         for (int r = 0; r < 8; r++) {
             const int uv = w * 8 + r;
-            if (uv < V_dim)
+            if (uv < V_dim) {
+                #pragma unroll
                 for (int c = 0; c < 4; c++) if (c < ck) Sh_in[uv * K_qk + c * 32 + l] = s[r][c];
+            }
         }
     }
 }
@@ -1461,9 +1789,15 @@ static inline float nc_e8m0_half_to_f32(uchar e) {
 }
 static inline int nc_mxfp4_block_dot_i32(device const uchar *qs16, device const nc_q8_block *xb) {
     int acc = 0;
-    for (int j = 0; j < 16; j++) {
-        acc += int(nc_e2m1_u8(uint(qs16[j]) & 0xFu)) * int(xb->qs[j]);
-        acc += int(nc_e2m1_u8(uint(qs16[j]) >> 4)) * int(xb->qs[j + 16]);
+    #pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const packed_uchar4 q4 = *(device const packed_uchar4 *)(qs16 + k * 4);
+        const packed_char4 xlo = *(device const packed_char4 *)(xb->qs + k * 4);
+        const packed_char4 xhi = *(device const packed_char4 *)(xb->qs + 16 + k * 4);
+        acc += int(nc_e2m1_u8(uint(q4.x) & 0xFu)) * int(xlo.x) + int(nc_e2m1_u8(uint(q4.x) >> 4)) * int(xhi.x);
+        acc += int(nc_e2m1_u8(uint(q4.y) & 0xFu)) * int(xlo.y) + int(nc_e2m1_u8(uint(q4.y) >> 4)) * int(xhi.y);
+        acc += int(nc_e2m1_u8(uint(q4.z) & 0xFu)) * int(xlo.z) + int(nc_e2m1_u8(uint(q4.z) >> 4)) * int(xhi.z);
+        acc += int(nc_e2m1_u8(uint(q4.w) & 0xFu)) * int(xlo.w) + int(nc_e2m1_u8(uint(q4.w) >> 4)) * int(xhi.w);
     }
     return acc - 12 * xb->sum_q;
 }
@@ -1483,12 +1817,12 @@ kernel void nc_mxfp4_hot_w1_act(device const uchar *w1_hot [[buffer(0)]], device
     for (int b = lane8; b < n_blocks; b += 8) {
         device const uchar *wb = wrow + ulong(b) * 17ul;
         const int ib = nc_mxfp4_block_dot_i32(wb + 1, &xb_row[b]);
-        const float sc = nc_fmul(nc_e8m0_half_to_f32(wb[0]), xb_row[b].d);
-        acc = nc_fadd(acc, nc_fmul(float(ib), sc));
+        const float sc = nc_fmul_mv(nc_e8m0_half_to_f32(wb[0]), xb_row[b].d);
+        acc = nc_fadd_mv(acc, nc_fmul_mv(float(ib), sc));
     }
-    acc = nc_fadd(acc, nc_shfl_down_f(acc, 4));
-    acc = nc_fadd(acc, nc_shfl_down_f(acc, 2));
-    acc = nc_fadd(acc, nc_shfl_down_f(acc, 1));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 4));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 2));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 1));
     if (lane8 == 0) hot_h_out[ulong(task_id) * ulong(n_ff_exp) + ulong(row)] = nc_clamped_relu2_val(acc);
 }
 
@@ -1507,12 +1841,12 @@ kernel void nc_mxfp4_hot_w2(device const uchar *w2_hot [[buffer(0)]], device con
     for (int b = lane8; b < n_blocks; b += 8) {
         device const uchar *wb = wrow + ulong(b) * 17ul;
         const int ib = nc_mxfp4_block_dot_i32(wb + 1, &xb_row[b]);
-        const float sc = nc_fmul(nc_e8m0_half_to_f32(wb[0]), xb_row[b].d);
-        acc = nc_fadd(acc, nc_fmul(float(ib), sc));
+        const float sc = nc_fmul_mv(nc_e8m0_half_to_f32(wb[0]), xb_row[b].d);
+        acc = nc_fadd_mv(acc, nc_fmul_mv(float(ib), sc));
     }
-    acc = nc_fadd(acc, nc_shfl_down_f(acc, 4));
-    acc = nc_fadd(acc, nc_shfl_down_f(acc, 2));
-    acc = nc_fadd(acc, nc_shfl_down_f(acc, 1));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 4));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 2));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 1));
     if (lane8 == 0)
         exp_out[(ulong(tk.tok_idx) * ulong(K_used) + ulong(tk.pick_k)) * ulong(moe_latent) + ulong(row)] = acc;
 }

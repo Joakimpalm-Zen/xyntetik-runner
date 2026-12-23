@@ -3712,7 +3712,8 @@ test-cuda-keepn: runner $(TEST_GPU_ID)
 	  RUNNER_MOE_GROUPED=1 ./$(TEST_GPU_ID) test-keepn-$$k-q8_0.gguf; \
 	done
 
-test-cuda-moe-twin: runner $(TEST_GPU_ID)
+test-cuda-moe-twin: runner $(TEST_GPU_ID) $(TEST_CUDA_MOE_TWIN_IQ)
+	./$(TEST_CUDA_MOE_TWIN_IQ)
 	@set -e; \
 	$(PYTHON) scripts/make-test-moe.py test-moe-twin > /dev/null; \
 	./$(RUNNER_EXE) -m test-moe-twin.moe4.gguf --quantize test-moe-twin-q8.gguf --quant q8_0 > /dev/null 2>&1; \
@@ -3939,6 +3940,7 @@ endif
 test-cuda-qwen4exp: runner $(TEST_GPU_ID) $(TEST_CUDA_TEARDOWN) test.gguf
 	@set -e; \
 	if ./$(RUNNER_EXE) --caps | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get('gpu') or {}).get('backend') == 'cuda' else 1)"; then \
+		$(PYTHON) tests/cuda_qwen4_q2.py ./$(RUNNER_EXE); \
 		$(PYTHON) scripts/make-test-qwen4exp.py test-qwen4exp.gguf > /dev/null; \
 		QWEN4EXP_TEST_EXPERTS=512 $(PYTHON) scripts/make-test-qwen4exp.py test-qwen4exp-512.gguf > /dev/null; \
 		for f in test-qwen4exp.gguf test-qwen4exp-512.gguf; do \

@@ -1372,6 +1372,91 @@ static void check_device_writers(void) {
         remove(fin); remove(fout);
         printf("ok: IQ3_XXS round-trips through Runner's decoder (rel_rmse=%.4f)\n", rel_rmse);
     }
+
+    // 3. IQ4_XS exact on-grid boundary codes (ls in {0,1,16,31,32,33,47,63} x all 16 kvalues_iq4nl),
+    //    all-zero row, random rows round-trip + MOSTLY_IQ4_XS (30), and --imatrix WLS shaping.
+    {
+        const char *fin = "q_iq4xs_in.gguf", *fout0 = "q_iq4xs_0.gguf",
+                   *fout1 = "q_iq4xs_1.gguf", *fdat = "q_iq4xs.dat",
+                   *tname = "blk.0.ffn_gate.weight";
+        enum { COLS = 256, ROWS = 8, N = COLS * ROWS };
+        static const int8_t kv[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        static const int ls_grid[8] = { 0, 1, 16, 31, 32, 33, 47, 63 };
+        static float w[N], norm[COLS], imx[COLS];
+        for (int i = 0; i < COLS; i++) {
+            norm[i] = 1.0f;
+            imx[i] = (i % 32 < 2) ? 64.0f : 1.0f;
+        }
+        // Row 0: exact on-grid with super-scale d = -0.125f (f16-exact) and all 8 boundary ls codes
+        for (int ib = 0; ib < 8; ib++) {
+            float dl = -0.125f * (float)(ls_grid[ib] - 32);
+            for (int j = 0; j < 16; j++) {
+                w[32 * ib + j]      = dl * (float)kv[j];
+                w[32 * ib + 16 + j] = dl * (float)kv[15 - j];
+            }
+        }
+        // Row 1: all zeros
+        for (int c = 0; c < COLS; c++) w[COLS + c] = 0.0f;
+        // Rows 2..7: deterministic pseudo-random with heavy outliers on imatrix-weighted columns
+        uint64_t rng = 0x20261223ULL;
+        for (int i = 2 * COLS; i < N; i++) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            float u = (float)((int32_t)(rng >> 33)) / 1073741824.0f - 1.0f;
+            w[i] = ((i % 32) < 2 ? 1.8f : 0.35f) * u;
+        }
+        tdesc ts[2] = {
+            { "output_norm.weight", {COLS, 1},    1, norm, COLS, T_F32 },
+            { tname,                {COLS, ROWS}, 2, w,    N,    T_F32 },
+        };
+        write_gguf(fin, ts, 2, 0);
+        write_imatrix_dat(fdat, tname, imx, COLS, 1.0f);
+        assert(quantize_set_imatrix(NULL));
+        assert(quantize_gguf(fin, fout0, T_IQ4_XS, NULL) == 0);
+        check_file_type(fout0, 30);
+        assert(quantize_set_imatrix(fdat));
+        assert(quantize_gguf(fin, fout1, T_IQ4_XS, NULL) == 0);
+        assert(quantize_set_imatrix(NULL));
+
+        size_t nb0 = 0, nb1 = 0;
+        unsigned char *b0 = slurp_tensor(fout0, tname, &nb0);
+        unsigned char *b1 = slurp_tensor(fout1, tname, &nb1);
+        assert(nb0 == (size_t)ROWS * 136 && nb1 == (size_t)ROWS * 136);
+        assert(memcmp(b0, b1, nb0) != 0);
+
+        float dec[COLS];
+        // Row 0 on-grid exactness (unweighted) & Row 1 all-zero exactness
+        dequant_row(T_IQ4_XS, b0, dec, COLS);
+        for (int c = 0; c < COLS; c++) assert(dec[c] == w[c]);
+        dequant_row(T_IQ4_XS, b0 + 136, dec, COLS);
+        for (int c = 0; c < COLS; c++) assert(dec[c] == 0.0f);
+        dequant_row(T_IQ4_XS, b1 + 136, dec, COLS);
+        for (int c = 0; c < COLS; c++) assert(dec[c] == 0.0f);
+
+        double sq_err = 0.0, sq_ref = 0.0, werr0 = 0.0, werr1 = 0.0;
+        for (int r = 2; r < ROWS; r++) {
+            float dec1[COLS];
+            dequant_row(T_IQ4_XS, b0 + (size_t)r * 136, dec, COLS);
+            dequant_row(T_IQ4_XS, b1 + (size_t)r * 136, dec1, COLS);
+            for (int c = 0; c < COLS; c++) {
+                double ref = (double)w[r * COLS + c];
+                double d0 = (double)dec[c] - ref;
+                double d1 = (double)dec1[c] - ref;
+                sq_err += d0 * d0;
+                sq_ref += ref * ref;
+                werr0 += (double)imx[c] * d0 * d0;
+                werr1 += (double)imx[c] * d1 * d1;
+            }
+        }
+        double rel_rmse = sqrt(sq_err / sq_ref);
+        assert(rel_rmse < 0.12);
+        assert(werr1 < werr0);
+        free(b0); free(b1);
+        remove(fin); remove(fout0); remove(fout1); remove(fdat);
+        printf("ok: IQ4_XS exact on-grid (8 boundary ls codes x 16 levels), round-trip (rel_rmse=%.4f), and --imatrix WLS (%.4f < %.4f)\n",
+               rel_rmse, werr1, werr0);
+    }
 }
 
 #include "test_stdout.h"

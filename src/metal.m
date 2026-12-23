@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 
 #include "runner.h"
+#include "inkling2.h"
 #include "fpclass.h"
 #include "metal_library.h"
 #include "compat.h"   // plat_ram_available_bytes: the residency guard below
@@ -7039,6 +7040,8 @@ struct gpu_ink2 {
     id<MTLBuffer> x, y;
     gpu_t *wraps;                 // Qwen4's shared-memory views of the GGUF mappings
     id<MTLComputePipelineState> attn_logits, attn_values;
+    id<MTLComputePipelineState> moe_iq3_xxs, moe_nvfp4, moe_iq4_nl;
+    id<MTLBuffer> moe_tiles;
     id<MTLBuffer> attn_relative, attn_sink, attn_scores;
     id<MTLComputePipelineState> qwen_attn;
     id<MTLComputePipelineState> qa_scores, qa_values;   // the exact attention's (gpu_qwen4_metal_attn_exact)
@@ -7088,6 +7091,10 @@ gpu_ink2 *gpu_ink2_bind(void) {
     h->mv[T_Q2_0] = mk_pipeline(h->dev, h->lib, @"k_mv_q2_0");
     h->attn_logits = mk_pipeline(h->dev, h->lib, @"k_ink2_logits");
     h->attn_values = mk_pipeline(h->dev, h->lib, @"k_ink2_weighted_values");
+    h->moe_iq3_xxs = mk_pipeline(h->dev, h->lib, @"k_ink2_moe_iq3_xxs");
+    h->moe_nvfp4   = mk_pipeline(h->dev, h->lib, @"k_ink2_moe_nvfp4");
+    h->moe_iq4_nl  = mk_pipeline(h->dev, h->lib, @"k_ink2_moe_iq4_nl");
+    h->moe_tiles   = [h->dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
     return h;
     }
 }
@@ -7223,6 +7230,10 @@ void gpu_ink2_free(gpu_ink2 *h) {
     [h->y release];
     [h->attn_logits release];
     [h->attn_values release];
+    [h->moe_iq3_xxs release];
+    [h->moe_nvfp4 release];
+    [h->moe_iq4_nl release];
+    [h->moe_tiles release];
     [h->lora_a release]; [h->lora_b release];
     [h->lora_x release]; [h->lora_y release]; [h->lora_t release];
     [h->attn_relative release];
@@ -7242,6 +7253,9 @@ void gpu_ink2_free(gpu_ink2 *h) {
     if (getenv("RUNNER_TEST_METAL_HELD_AFTER_FREE"))
         fprintf(stderr, "test: hybrid Metal device %s holds %llu bytes after release\n",
                 h->dev.name.UTF8String, (unsigned long long)h->dev.currentAllocatedSize);
+    if (getenv("RUNNER_TEST_METAL_PRODUCT_BUFFERS"))
+        fprintf(stderr, "test: metal product dispatches=%lu buffers=%lu\n",
+                gpu_metal_product_dispatches(), gpu_metal_product_buffers());
     [h->dev release];
     free(h);
     }
@@ -7251,7 +7265,335 @@ void gpu_ink2_free(gpu_ink2 *h) {
 static _Atomic unsigned long metal_product_dispatches, metal_qwen_attn_dispatches;
 
 unsigned long gpu_metal_product_dispatches(void) { return metal_product_dispatches; }
+static _Atomic unsigned long metal_product_buffers;
+unsigned long gpu_metal_product_buffers(void) { return metal_product_buffers; }
 unsigned long gpu_metal_qwen4_attn_dispatches(void) { return metal_qwen_attn_dispatches; }
+
+static void metal_product_encode_bufs(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce, id<MTLBuffer> weights,
+                                      size_t off, int type, int ni, int no, int n,
+                                      id<MTLBuffer> xbuf, size_t xo, id<MTLBuffer> ybuf, size_t yo) {
+    const int tile = n < 4 ? n : 4;
+    const mv_args args = { ni, no, off, 0, n, ni, no, tile };
+    [ce setComputePipelineState:h->mv[type]];
+    [ce setBuffer:weights offset:0 atIndex:0];
+    [ce setBuffer:xbuf offset:xo atIndex:1];
+    [ce setBuffer:ybuf offset:yo atIndex:2];
+    [ce setBytes:&args length:sizeof args atIndex:3];
+    [ce setBuffer:xbuf offset:xo atIndex:4];
+    [ce dispatchThreadgroups:MTLSizeMake(((size_t)no + 3) / 4, ((size_t)n + tile - 1) / tile, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void metal_product_encode(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce, id<MTLBuffer> weights,
+                                 size_t off, int type, int ni, int no, int n, size_t xo, size_t yo) {
+    metal_product_encode_bufs(h, ce, weights, off, type, ni, no, n, h->x, xo, h->y, yo);
+}
+
+static bool metal_group_part_ok(const gpu_ink2 *h, const ink2_lin_ctx *p, size_t *xb_out, size_t *yb_out) {
+    const ink2_tensor *w = p->W;
+    if (!w || !p->x || !p->y || p->T <= 0 || p->n_in <= 0 || p->n_out <= 0 || p->row0 < 0 ||
+        p->xs < (size_t)p->n_in || p->ys < (size_t)p->n_out ||
+        !gpu_ink2_runs(h, w->qtype) || h->mv[w->qtype].threadExecutionWidth != 32 ||
+        w->dev_i < 0 || w->dev_i >= h->n || !w->q_row_bytes ||
+        p->n_in % ggml_block_size(w->qtype) || w->q_row_bytes != ggml_row_size(w->qtype, p->n_in))
+        return false;
+    size_t rows = h->t[w->dev_i].bytes / w->q_row_bytes;
+    if ((uint64_t)p->row0 > rows || (size_t)p->n_out > rows - (size_t)p->row0) return false;
+    if ((size_t)p->T > SIZE_MAX / (sizeof(float) * (size_t)p->n_in) ||
+        (size_t)p->T > SIZE_MAX / (sizeof(float) * (size_t)p->n_out))
+        return false;
+    *xb_out = sizeof(float) * (size_t)p->T * (size_t)p->n_in;
+    *yb_out = sizeof(float) * (size_t)p->T * (size_t)p->n_out;
+    return true;
+}
+
+static void metal_group_copy_in(id<MTLBuffer> xbuf, size_t xo, const ink2_lin_ctx *p, size_t xb) {
+    float *dst = (float *)((char *)xbuf.contents + xo);
+    if (p->xs == (size_t)p->n_in) {
+        memcpy(dst, p->x, xb);
+    } else {
+        const size_t row_b = sizeof(float) * (size_t)p->n_in;
+        for (int r = 0; r < p->T; r++)
+            memcpy(dst + (size_t)r * p->n_in, p->x + (size_t)r * p->xs, row_b);
+    }
+}
+
+static void metal_group_copy_out(id<MTLBuffer> ybuf, size_t yo, const ink2_lin_ctx *p, size_t yb) {
+    const float *src = (const float *)((const char *)ybuf.contents + yo);
+    if (p->ys == (size_t)p->n_out && p->scale == 1.0f) {
+        memcpy(p->y, src, yb);
+    } else {
+        const size_t row_b = sizeof(float) * (size_t)p->n_out;
+        for (int r = 0; r < p->T; r++) {
+            const float *sr = src + (size_t)r * p->n_out;
+            float *dr = p->y + (size_t)r * p->ys;
+            if (p->scale == 1.0f) memcpy(dr, sr, row_b);
+            else for (int j = 0; j < p->n_out; j++) dr[j] = sr[j] * p->scale;
+        }
+    }
+}
+
+typedef struct {
+    uint64_t w_off;
+    uint32_t x_off;
+    uint32_t y_off;
+    uint32_t n_col;
+    uint32_t pad;
+} ink2_moe_tile;
+_Static_assert(sizeof(ink2_moe_tile) == 24, "ink2_moe_tile layout");
+
+typedef struct {
+    int n_in;
+    int n_out;
+    int n_tiles;
+    int pad;
+} ink2_moe_args;
+
+static id<MTLComputePipelineState> metal_ink2_moe_ps(const gpu_ink2 *h, int qtype) {
+    if (qtype == T_IQ3_XXS) return h->moe_iq3_xxs;
+    if (qtype == T_NVFP4)   return h->moe_nvfp4;
+    if (qtype == T_IQ4_NL)  return h->moe_iq4_nl;
+    return nil;
+}
+
+static bool metal_group_encode_moe(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
+                                   const ink2_lin_ctx *parts, int i0, int i1,
+                                   const size_t *xo, const size_t *yo) {
+    if (i1 - i0 < 2 || !h->moe_tiles) return false;
+    const ink2_lin_ctx *p0 = &parts[i0];
+    const ink2_tensor *w0 = p0->W;
+    id<MTLComputePipelineState> ps = metal_ink2_moe_ps(h, w0->qtype);
+    if (!ps || ps.threadExecutionWidth != 32) return false;
+    const int dev_i = w0->dev_i, ni = p0->n_in, no = p0->n_out, qtype = w0->qtype;
+    const size_t qrb = w0->q_row_bytes;
+    int n_tiles = 0;
+    const int max_tiles = (int)(h->moe_tiles.length / sizeof(ink2_moe_tile));
+    for (int i = i0; i < i1; i++) {
+        const ink2_lin_ctx *p = &parts[i];
+        if (p->W->dev_i != dev_i || p->W->qtype != qtype || p->W->q_row_bytes != qrb ||
+            p->n_in != ni || p->n_out != no)
+            return false;
+        if ((xo[i] & 3) || (yo[i] & 3)) return false;
+        const size_t x_end = (xo[i] >> 2) + (size_t)p->T * (size_t)ni;
+        const size_t y_end = (yo[i] >> 2) + (size_t)p->T * (size_t)no;
+        if (x_end > UINT32_MAX || y_end > UINT32_MAX) return false;
+        n_tiles += (p->T + 3) / 4;
+        if (n_tiles > max_tiles) return false;
+    }
+    const ink2_mtl_tensor *t = &h->t[dev_i];
+    ink2_moe_tile *td = (ink2_moe_tile *)h->moe_tiles.contents;
+    int ti = 0;
+    for (int i = i0; i < i1; i++) {
+        const ink2_lin_ctx *p = &parts[i];
+        const uint64_t w_off = (uint64_t)(t->off + (size_t)p->row0 * qrb);
+        for (int c0 = 0; c0 < p->T; c0 += 4) {
+            const int ncol = p->T - c0 < 4 ? p->T - c0 : 4;
+            td[ti++] = (ink2_moe_tile){
+                w_off,
+                (uint32_t)((xo[i] >> 2) + (size_t)c0 * (size_t)ni),
+                (uint32_t)((yo[i] >> 2) + (size_t)c0 * (size_t)no),
+                (uint32_t)ncol,
+                0u,
+            };
+        }
+    }
+    const ink2_moe_args args = { ni, no, ti, 0 };
+    [ce setComputePipelineState:ps];
+    [ce setBuffer:t->rows offset:0 atIndex:0];
+    [ce setBuffer:h->x offset:0 atIndex:1];
+    [ce setBuffer:h->y offset:0 atIndex:2];
+    [ce setBuffer:h->moe_tiles offset:0 atIndex:3];
+    [ce setBytes:&args length:sizeof args atIndex:4];
+    [ce dispatchThreadgroups:MTLSizeMake(((size_t)no + 3) / 4, (size_t)ti, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return true;
+}
+
+// The handle's staging buffers are shared by slots. Check the complete group under the same lock
+// as metal_product, then pack consecutive parts into waves using disjoint ranges until outputs are
+// copied back. Never grow scratch for a group or retry an unsuccessful submission.
+int gpu_ink2_lin_group(gpu_ink2 *h, const ink2_lin_ctx *parts, int n) {
+    @autoreleasepool {
+    if (!h || !parts || n < 1) return -1;
+    if (n > INK2_LIN_PARTS_MAX) return 1;
+    // A tensor index is local to its binder. Check the entire group before using any index.
+    const void *binder = parts[0].W ? parts[0].W->dev : NULL;
+    if (!binder) return 1;
+    for (int i = 1; i < n; i++)
+        if (!parts[i].W || parts[i].W->dev != binder) return 1;
+
+    size_t xb[INK2_LIN_PARTS_MAX], yb[INK2_LIN_PARTS_MAX];
+    size_t xo[INK2_LIN_PARTS_MAX], yo[INK2_LIN_PARTS_MAX];
+    bool x_copy[INK2_LIN_PARTS_MAX];
+    int wave_end[INK2_LIN_PARTS_MAX], n_waves = 0;
+    int rc = -1;
+    pthread_mutex_lock(&h->lock);
+    const size_t xlen = h->x.length, ylen = h->y.length;
+    for (int i = 0; i < n; i++) {
+        if (!metal_group_part_ok(h, &parts[i], &xb[i], &yb[i])) goto done;
+        if (xb[i] > xlen || yb[i] > ylen) { rc = 1; goto done; }
+    }
+    for (int i0 = 0; i0 < n;) {
+        size_t nx = 0, ny = 0;
+        int i1 = i0;
+        while (i1 < n) {
+            const ink2_lin_ctx *p = &parts[i1];
+            bool reuse = false;
+            size_t pxo = nx;
+            for (int k = i0; k < i1; k++) {
+                if (parts[k].x == p->x && parts[k].xs == p->xs &&
+                    parts[k].n_in == p->n_in && parts[k].T == p->T) {
+                    reuse = true;
+                    pxo = xo[k];
+                    break;
+                }
+            }
+            if ((!reuse && (nx > xlen || xb[i1] > xlen - nx)) || ny > ylen || yb[i1] > ylen - ny) break;
+            xo[i1] = pxo;
+            yo[i1] = ny;
+            x_copy[i1] = !reuse;
+            if (!reuse) nx = (nx + xb[i1] + 15) & ~(size_t)15;
+            ny = (ny + yb[i1] + 15) & ~(size_t)15;
+            i1++;
+        }
+        if (i1 == i0) { rc = 1; goto done; }
+        wave_end[n_waves++] = i1;
+        i0 = i1;
+    }
+    if (n > 1 && n_waves >= n) { rc = 1; goto done; }
+
+    for (int w = 0, i0 = 0; w < n_waves; w++) {
+        const int i1 = wave_end[w];
+        id<MTLCommandBuffer> cb = [h->q commandBuffer];
+        const bool conc = (parts[i0].T == 1 && i1 - i0 >= 2);
+        id<MTLComputeCommandEncoder> ce = conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
+        if (!ce) goto done;
+        for (int i = i0; i < i1; i++) {
+            if (x_copy[i]) metal_group_copy_in(h->x, xo[i], &parts[i], xb[i]);
+        }
+        if (!metal_group_encode_moe(h, ce, parts, i0, i1, xo, yo)) {
+            for (int i = i0; i < i1; i++) {
+                const ink2_lin_ctx *p = &parts[i];
+                const ink2_tensor *wt = p->W;
+                const ink2_mtl_tensor *t = &h->t[wt->dev_i];
+                metal_product_encode(h, ce, t->rows, t->off + (size_t)p->row0 * wt->q_row_bytes,
+                                     wt->qtype, p->n_in, p->n_out, p->T, xo[i], yo[i]);
+            }
+        }
+        [ce endEncoding];
+        metal_product_buffers++;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || metal_command_failed(cb)) goto done;
+        for (int i = i0; i < i1; i++) metal_group_copy_out(h->y, yo[i], &parts[i], yb[i]);
+        metal_product_dispatches += (unsigned long)(i1 - i0);
+        i0 = i1;
+    }
+    rc = 0;
+done:
+    pthread_mutex_unlock(&h->lock);
+    return rc;
+    }
+}
+
+// Two-stage dependent projection chain on one binder in a single command buffer: stage a[0..na-1]
+// followed by a buffer barrier and stage b[0..nb-1]. Every b[i] MUST match a packed, unscaled a[j]
+// output (x == a[j].y, scale == 1.0f, matching T, contiguous n_in == a[j].n_out) and reads directly
+// from a[j]'s device output offset in h->y without a host round-trip. Never grows scratch; returns 1
+// cleanly before encoding if any b[i] lacks an exact stage-A match or the combined stages do not fit,
+// or -1 on error (no retry).
+int gpu_ink2_lin_chain(gpu_ink2 *h, const ink2_lin_ctx *a, int na, const ink2_lin_ctx *b, int nb) {
+    @autoreleasepool {
+    if (!h || !a || !b || na < 1 || nb < 1) return -1;
+    if (na > INK2_LIN_PARTS_MAX || nb > INK2_LIN_PARTS_MAX) return 1;
+    const void *binder = a[0].W ? a[0].W->dev : NULL;
+    if (!binder) return 1;
+    for (int i = 1; i < na; i++)
+        if (!a[i].W || a[i].W->dev != binder) return 1;
+    for (int i = 0; i < nb; i++)
+        if (!b[i].W || b[i].W->dev != binder) return 1;
+
+    size_t ax_b[INK2_LIN_PARTS_MAX], ay_b[INK2_LIN_PARTS_MAX];
+    size_t bx_b[INK2_LIN_PARTS_MAX], by_b[INK2_LIN_PARTS_MAX];
+    size_t ax_o[INK2_LIN_PARTS_MAX], ay_o[INK2_LIN_PARTS_MAX];
+    size_t bx_o[INK2_LIN_PARTS_MAX], by_o[INK2_LIN_PARTS_MAX];
+    bool ax_copy[INK2_LIN_PARTS_MAX];
+    int rc = -1;
+    pthread_mutex_lock(&h->lock);
+    const size_t xlen = h->x.length, ylen = h->y.length;
+    size_t nx = 0, ny = 0;
+    for (int i = 0; i < na; i++) {
+        if (!metal_group_part_ok(h, &a[i], &ax_b[i], &ay_b[i])) goto done;
+        bool reuse = false;
+        size_t pxo = nx;
+        for (int k = 0; k < i; k++) {
+            if (a[k].y == a[i].y) { rc = 1; goto done; }
+            if (a[k].x == a[i].x && a[k].xs == a[i].xs &&
+                a[k].n_in == a[i].n_in && a[k].T == a[i].T) {
+                reuse = true;
+                pxo = ax_o[k];
+            }
+        }
+        if ((!reuse && (nx > xlen || ax_b[i] > xlen - nx)) || ny > ylen || ay_b[i] > ylen - ny) {
+            rc = 1;
+            goto done;
+        }
+        ax_o[i] = pxo;
+        ay_o[i] = ny;
+        ax_copy[i] = !reuse;
+        if (!reuse) nx = (nx + ax_b[i] + 15) & ~(size_t)15;
+        ny = (ny + ay_b[i] + 15) & ~(size_t)15;
+    }
+    for (int i = 0; i < nb; i++) {
+        if (!metal_group_part_ok(h, &b[i], &bx_b[i], &by_b[i])) goto done;
+        int src_a = -1;
+        for (int j = 0; j < na; j++) {
+            if (b[i].x == a[j].y && a[j].scale == 1.0f &&
+                a[j].T == b[i].T && a[j].n_out == b[i].n_in &&
+                a[j].ys == (size_t)a[j].n_out && b[i].xs == (size_t)b[i].n_in) {
+                src_a = j;
+                break;
+            }
+        }
+        if (src_a < 0) { rc = 1; goto done; }
+        bx_o[i] = ay_o[src_a];
+        if (ny > ylen || by_b[i] > ylen - ny) { rc = 1; goto done; }
+        by_o[i] = ny;
+        ny = (ny + by_b[i] + 15) & ~(size_t)15;
+    }
+    id<MTLCommandBuffer> cb = [h->q commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (!ce) goto done;
+    for (int i = 0; i < na; i++) {
+        const ink2_lin_ctx *p = &a[i];
+        const ink2_tensor *wt = p->W;
+        const ink2_mtl_tensor *t = &h->t[wt->dev_i];
+        if (ax_copy[i]) metal_group_copy_in(h->x, ax_o[i], p, ax_b[i]);
+        metal_product_encode_bufs(h, ce, t->rows, t->off + (size_t)p->row0 * wt->q_row_bytes,
+                                  wt->qtype, p->n_in, p->n_out, p->T, h->x, ax_o[i], h->y, ay_o[i]);
+    }
+    [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    for (int i = 0; i < nb; i++) {
+        const ink2_lin_ctx *p = &b[i];
+        const ink2_tensor *wt = p->W;
+        const ink2_mtl_tensor *t = &h->t[wt->dev_i];
+        metal_product_encode_bufs(h, ce, t->rows, t->off + (size_t)p->row0 * wt->q_row_bytes,
+                                  wt->qtype, p->n_in, p->n_out, p->T, h->y, bx_o[i], h->y, by_o[i]);
+    }
+    [ce endEncoding];
+    metal_product_buffers++;
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted || metal_command_failed(cb)) goto done;
+    for (int i = 0; i < na; i++) metal_group_copy_out(h->y, ay_o[i], &a[i], ay_b[i]);
+    for (int i = 0; i < nb; i++) metal_group_copy_out(h->y, by_o[i], &b[i], by_b[i]);
+    metal_product_dispatches += (unsigned long)(na + nb);
+    rc = 0;
+done:
+    pthread_mutex_unlock(&h->lock);
+    return rc;
+    }
+}
 
 static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int type,
                           const float *x, int xs, float *y, int ys,
@@ -7273,20 +7615,12 @@ static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int ty
         id<MTLCommandBuffer> cb = [h->q commandBuffer];
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
         if (!ce) { ok = false; break; }
-        const int tile = n < 4 ? n : 4;
-        const mv_args args = { ni, no, off, 0, n, ni, no, tile };
-        [ce setComputePipelineState:h->mv[type]];
-        [ce setBuffer:weights offset:0 atIndex:0];
-        [ce setBuffer:h->x offset:0 atIndex:1];
-        [ce setBuffer:h->y offset:0 atIndex:2];
-        [ce setBytes:&args length:sizeof args atIndex:3];
-        [ce setBuffer:h->x offset:0 atIndex:4];
-        [ce dispatchThreadgroups:MTLSizeMake(((size_t)no + 3) / 4, ((size_t)n + tile - 1) / tile, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        metal_product_encode(h, ce, weights, off, type, ni, no, n, 0, 0);
         [ce endEncoding];
+        metal_product_buffers++;
         [cb commit];
         [cb waitUntilCompleted];
-        ok = cb.status == MTLCommandBufferStatusCompleted;
+        ok = cb.status == MTLCommandBufferStatusCompleted && !metal_command_failed(cb);
         if (ok) {
             const float *yb = h->y.contents;
             for (int t = 0; t < n; t++) {
@@ -7680,6 +8014,139 @@ int gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs,
     if (h->x.length < sizeof(float) * (size_t)ni || h->y.length < sizeof(float) * (size_t)no)
         return -1;  // the admitted private workspace is fixed for this slot
     return metal_product(h, weights, off, w->type, x, xs, y, ys, ni, no, cols, bias, w->scale) ? 1 : -1;
+}
+
+int gpu_qwen4_metal_mm_parts(model_t *m, const qwen4_metal_mm_part *parts, int np) {
+    @autoreleasepool {
+    if (!m || !parts || np < 2 || np > 512) return 0;
+    gpu_ink2 *h = m->metal_products;
+    if (!h) return 0;
+
+    id<MTLBuffer> wbufs[512];
+    uint64_t woffs[512];
+    size_t xb[512], yb[512];
+    size_t xo[512], yo[512];
+    bool x_copy[512];
+    int wave_end[512], n_waves = 0;
+    int rc = 0;
+
+    pthread_mutex_lock(&h->lock);
+    const size_t xlen = h->x.length, ylen = h->y.length;
+    for (int i = 0; i < np; i++) {
+        const qwen4_metal_mm_part *p = &parts[i];
+        const gguf_tensor *w = p->w;
+        if (!w || !w->data || !p->x || !p->y || p->ni <= 0 || p->no <= 0 || p->cols <= 0 ||
+            p->xs < p->ni || p->ys < p->no ||
+            !gpu_ink2_runs(h, w->type) || h->mv[w->type].threadExecutionWidth != 32 ||
+            p->ni % ggml_block_size(w->type) != 0 || w->ne[0] != (uint64_t)p->ni ||
+            qwen4_metal_host_expert(m, w) || metal_inject_no_kernel(w->type)) {
+            rc = 0;
+            goto done;
+        }
+        const size_t rb = ggml_row_size(w->type, p->ni);
+        if (!rb || (size_t)p->no > w->nbytes / rb) { rc = 0; goto done; }
+        uint64_t off = 0;
+        id<MTLBuffer> weights = metal_wbuf_for(h->wraps, (uint64_t)(uintptr_t)w->data, rb * (size_t)p->no, &off);
+        if (!weights) { rc = 0; goto done; }
+        if (xlen < sizeof(float) * (size_t)p->ni || ylen < sizeof(float) * (size_t)p->no) {
+            rc = -1;
+            goto done;
+        }
+        if ((size_t)p->cols > SIZE_MAX / (sizeof(float) * (size_t)p->ni) ||
+            (size_t)p->cols > SIZE_MAX / (sizeof(float) * (size_t)p->no)) {
+            rc = 0;
+            goto done;
+        }
+        xb[i] = sizeof(float) * (size_t)p->cols * (size_t)p->ni;
+        yb[i] = sizeof(float) * (size_t)p->cols * (size_t)p->no;
+        if (xb[i] > xlen || yb[i] > ylen) { rc = 0; goto done; }
+        wbufs[i] = weights;
+        woffs[i] = off;
+    }
+
+    for (int i0 = 0; i0 < np;) {
+        size_t nx = 0, ny = 0;
+        int i1 = i0;
+        while (i1 < np) {
+            const qwen4_metal_mm_part *p = &parts[i1];
+            bool reuse = false;
+            size_t pxo = nx;
+            for (int k = i0; k < i1; k++) {
+                if (parts[k].x == p->x && parts[k].xs == p->xs &&
+                    parts[k].ni == p->ni && parts[k].cols == p->cols) {
+                    reuse = true;
+                    pxo = xo[k];
+                    break;
+                }
+            }
+            if ((!reuse && (nx > xlen || xb[i1] > xlen - nx)) || ny > ylen || yb[i1] > ylen - ny) break;
+            xo[i1] = pxo;
+            yo[i1] = ny;
+            x_copy[i1] = !reuse;
+            if (!reuse) nx = (nx + xb[i1] + 15) & ~(size_t)15;
+            ny = (ny + yb[i1] + 15) & ~(size_t)15;
+            i1++;
+        }
+        if (i1 == i0) { rc = 0; goto done; }
+        wave_end[n_waves++] = i1;
+        i0 = i1;
+    }
+    if (n_waves >= np) { rc = 0; goto done; }
+
+    for (int wv = 0, i0 = 0; wv < n_waves; wv++) {
+        const int i1 = wave_end[wv];
+        id<MTLCommandBuffer> cb = [h->q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (!ce) { rc = -1; goto done; }
+        for (int i = i0; i < i1; i++) {
+            const qwen4_metal_mm_part *p = &parts[i];
+            if (x_copy[i]) {
+                float *dst = (float *)((char *)h->x.contents + xo[i]);
+                if (p->xs == p->ni) {
+                    memcpy(dst, p->x, xb[i]);
+                } else {
+                    const size_t row_b = sizeof(float) * (size_t)p->ni;
+                    for (int t = 0; t < p->cols; t++)
+                        memcpy(dst + (size_t)t * p->ni, p->x + (size_t)t * p->xs, row_b);
+                }
+            }
+            metal_product_encode(h, ce, wbufs[i], (size_t)woffs[i], p->w->type,
+                                 p->ni, p->no, p->cols, xo[i], yo[i]);
+        }
+        [ce endEncoding];
+        metal_product_buffers++;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || metal_command_failed(cb)) {
+            rc = -1;
+            goto done;
+        }
+        for (int i = i0; i < i1; i++) {
+            const qwen4_metal_mm_part *p = &parts[i];
+            const float *yb_src = (const float *)((const char *)h->y.contents + yo[i]);
+            const float scale = p->w->scale;
+            const float *bias = p->bias;
+            const size_t yi = sizeof(float) * (size_t)p->no;
+            for (int t = 0; t < p->cols; t++) {
+                float *dst = p->y + (size_t)t * p->ys;
+                if (!bias && scale == 1.0f) {
+                    memcpy(dst, yb_src + (size_t)t * p->no, yi);
+                } else {
+                    for (int o = 0; o < p->no; o++) {
+                        const float v = yb_src[(size_t)t * p->no + o] * scale;
+                        dst[o] = bias ? v + bias[o] : v;
+                    }
+                }
+            }
+        }
+        metal_product_dispatches += (unsigned long)(i1 - i0);
+        i0 = i1;
+    }
+    rc = 1;
+done:
+    pthread_mutex_unlock(&h->lock);
+    return rc;
+    }
 }
 
 // ---------------------------------------------------------------- --train-gpu on Metal
@@ -9004,7 +9471,9 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
 }
 void gpu_ink2_test_step_stats(gpu_ink2 *h, long out[3]) { (void)h; if (out) out[0] = out[1] = out[2] = -1; }
 bool gpu_ink2_attn_ok(const gpu_ink2 *h) {
-    return h && h->attn_logits && h->attn_values && h->attn_values.threadExecutionWidth == 32;
+    return h && h->attn_logits && h->attn_values &&
+           h->attn_values.threadExecutionWidth == 32 &&
+           h->attn_values.maxTotalThreadsPerThreadgroup >= 128;
 }
 bool gpu_ink2_kvq8_ok(const gpu_ink2 *h) { return gpu_ink2_attn_ok(h); }
 int gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max) {
@@ -9307,7 +9776,7 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
         [ce setBuffer:h->attn_sink offset:(size_t)t * skrow atIndex:1];
         [ce setBuffer:h->attn_scores offset:0 atIndex:2];
         [ce setBuffer:h->y offset:(size_t)t * qrow atIndex:3];
-        [ce dispatchThreadgroups:MTLSizeMake(nh, n, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [ce dispatchThreadgroups:MTLSizeMake(nh, n, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         t += n;
         if (t < T) [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
@@ -9966,6 +10435,41 @@ bool gpu_nc_activate(gpu_nc *g) {
     bool ok = !g->failed;
     pthread_mutex_unlock(&g->mu);
     return ok;
+}
+
+// A fresh slot needs the same handles in its private table. Storage and
+// live-byte charges stay with the shared arenas until their last slot closes.
+bool gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot) {
+    @autoreleasepool {
+    if (!dst || !src || !dense || dst->bufs || dst->dev != src->dev) return false;
+    nc_mbuf *views = calloc(2, sizeof *views);
+    if (!views) return false;
+    pthread_mutex_lock(&src->mu);
+    for (int i = 0; i < src->n_bufs; i++) {
+        if (src->bufs[i].base == dense) views[0] = src->bufs[i];
+        if (hot && src->bufs[i].base == hot) views[1] = src->bufs[i];
+    }
+    bool ok = !src->failed && views[0].buf && (!hot || views[1].buf);
+    pthread_mutex_unlock(&src->mu);
+    if (!ok) { free(views); return false; }
+    dst->bufs = views;
+    dst->cap_bufs = 2;
+    dst->n_bufs = hot ? 2 : 1;
+    return true;
+    }
+}
+
+// Non-last slots relinquish their views without releasing the shared buffers.
+void gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot) {
+    @autoreleasepool {
+    pthread_mutex_lock(&g->mu);
+    nc_flush(g);
+    for (int i = g->n_bufs - 1; i >= 0; i--) {
+        if (g->bufs[i].base == dense || g->bufs[i].base == hot)
+            g->bufs[i] = g->bufs[--g->n_bufs];
+    }
+    pthread_mutex_unlock(&g->mu);
+    }
 }
 
 bool gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) {

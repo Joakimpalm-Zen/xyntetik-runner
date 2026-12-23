@@ -1154,7 +1154,7 @@ curl -L -o model.gguf \
 ### Requantization and expert pruning
 
 Repack weight matrices to `q8_0`, `q4_0`, `q5_1`, `q3_k`, `q4_k`, `q5_k`, `q6_k`,
-`iq3_xxs`, `iq4_nl`, `mxfp4`, `nvfp4`, `f16`, or `bf16`:
+`iq3_xxs`, `iq4_xs`, `iq4_nl`, `mxfp4`, `nvfp4`, `f16`, or `bf16`:
 
 ```sh
 ./runner -m model-f16.gguf --rewrite model-q4.gguf --quant q4_0
@@ -1162,7 +1162,7 @@ Repack weight matrices to `q8_0`, `q4_0`, `q5_1`, `q3_k`, `q4_k`, `q5_k`, `q6_k`
 
 Norms, biases, and rope factors stay f32; tensors already smaller than the
 target are retained. A row a 256-wide K-quant or i-quant cannot describe
-(`q3_k`, `q4_k`, `q5_k`, `q6_k` need a row width divisible by 256) is written in the
+(`q3_k`, `q4_k`, `q5_k`, `q6_k`, `iq3_xxs`, `iq4_xs` need a row width divisible by 256) is written in the
 32-block type of the nearest bit budget instead, reported per tensor on
 stderr (`q2_k`/`q3_k` and the 1- to 3-bit i-quants to `q4_0`, `q4_k`/`iq4_xs`
 to `q5_0`, `q5_k` to `q5_1`, `q6_k` to `q8_0`, the same map llama.cpp uses),
@@ -2244,6 +2244,20 @@ attention-temperature fixtures - in both f16 and q8 KV cache formats, for a
 measured +3.0–4.3 % decode across 2.3k–8.1k token spans. So Metal decode at
 long context is a tolerance-gated route, not a byte-identical one.
 
+For Qwen4 on CUDA, `moe=eager+slots` in the route means the CPU still
+chooses and weights the experts. In layers with Q2_K and optionally Q4_K
+expert tensors, CUDA processes the selected experts together and adds
+their outputs in selection order. Other layers keep the individual
+launches. `RUNNER_MOE_EAGER=1` selects individual launches throughout
+for comparison.
+
+On Qwen4, prompt batches can use tensor cores even when the CPU selects
+the experts. Rounding in earlier products can tip a close routing choice
+and change later tokens. To investigate a difference between a batch and
+single steps, compare the same prompt with `RUNNER_CUDA_TC=0` and check
+the route for `tc=off`. This can slow prefill. It does not guarantee
+identical results across devices.
+
 `RUNNER_CUDA_TC=0`, `RUNNER_METAL_MM=0`, `RUNNER_METAL_ATTN_COOP=0`,
 `RUNNER_METAL_MV=0` and `RUNNER_METAL_MOE_MM=0` pin the
 byte-identical scalar paths for identity investigations, and `RUNNER_MOE_EAGER=1`
@@ -3008,7 +3022,7 @@ instance instead.
 | `--kv-ring auto\|on\|off` | Give sliding-window layers only their window of KV rows, output-identical to the flat cache. `auto` (default) turns it on only when the weights and the flat cache do not fit; `-v` says why it is on or off. [Details](#cli-kv-ring). |
 | `--mlock` | Ask the OS to wire mapped weights into RAM; failure is non-fatal. A Gemma 4 E-series per-layer token table stays pageable. Runner maps its weights, so a one-shot CLI run of a mapped 4B file on an 8 GB Mac pays about 3 GB of page-in inside its first prompt (Qwen3-4B Q4_K_M: 28 against 85 tok/s of 512-token prefill, 2026-11-04); `--mlock` or a resident server holds the weights. |
 | `--moe-prefetch on\|off\|auto` | Prefetch routed expert blocks. Auto enables it only for measured oversubscribed Apple Silicon cases. |
-| `--hot-experts N` | For NemoChonk, place N routed experts per trunk MoE layer in CUDA VRAM or Metal buffers. The remaining experts stay in host memory. The default comes from the file, 60 of 512 for the published 95B model. Use `--hot-experts 512` for all experts on the device. The load message reports both counts. On Metal, `--info fit` counts device buffers against both the GPU working set and available system RAM. |
+| `--hot-experts N` | For NemoChonk, place N routed experts per trunk MoE layer in CUDA VRAM or Metal buffers. The remaining experts stay in host memory. The default comes from the file, 60 of 512 for the published 95B model. Use `--hot-experts 512` for all experts on the device. The load message reports both counts. The score route field `backend_detail` includes `host_mx`, the CPU kernel for host experts. On x86-64, builds with GCC 9+ or Clang 12+ select AVX-512 VNNI at runtime when supported, retaining the baseline path elsewhere. On AArch64 the host expert kernel uses NEON. It reports `neon_dot` when compiled with dot product instructions and `neon` for widening multiply and add. On Metal, `--info fit` counts device buffers against both the GPU working set and available system RAM. |
 | `--pcie-frac F` | On NemoChonk with a device (CUDA or Metal), stream a fraction of the expert groups held in host memory to the GPU while CPU workers handle the rest. The fraction ranges from 0 (default, off) to 1 (all), rounded up to whole groups per layer. |
 | `--mtp-vocab N` | Limit the NemoChonk draft head to the first N token IDs. Zero (default) or a value at least as large as the vocabulary uses the full set. A smaller value reduces draft computation and can lower acceptance. Verification always uses the full vocabulary. |
 | `--no-mtp` | Leave the NemoChonk drafter disabled. The fit estimate includes its weights and buffers only when `--draft mtp` or `--mtp` activates it. |
@@ -3298,10 +3312,10 @@ whether the draft is `active` there.
 | Option | Purpose |
 |---|---|
 | `--rewrite OUT` | The one tensor-rewrite pass: write a rewritten model to `OUT` and exit, with a provenance record beside it. Without a trigger it is a requantization (see `--quant`); `--merge-lora` and `--context-surgery` are its triggers, one per pass. Each kind of pass keeps its own record (`OUT.quant.json`, `OUT.merge.json`, `OUT.context.json`), so a lineage walk reads the same records it always read. Plain rewrites and kept rows in pruned rank-3 expert banks quantize on `-t N` threads (every CPU when `-t` is omitted). The writer preserves row order and produces identical GGUF bytes at every thread count. Applying merge deltas uses one thread. |
-| `--quant q8_0\|q4_0\|q5_1\|q3_k\|q4_k\|q5_k\|q6_k\|iq3_xxs\|iq4_nl\|mxfp4\|nvfp4\|f16\|bf16\|keep` | Requantization target (`mxfp4`: OCP microscaling FP4, one power-of-two scale per 32 values, ggml's reference format and rounding, so gpt-oss's expert format can be written as well as read; `nvfp4`: two-level NVIDIA FP4 with 16-element UE4M3 sub-block scales covering all 127 finite codes `0x00..0x7E` and synthesized F32 `.scale` companions per expert on `inkling2_loop` stacks or per tensor otherwise, declined on `inkling2_loop` dense tensors; `iq3_xxs`, `q5_1`, `q5_k` and `iq4_nl` port ggml's algorithms with or without an importance matrix, checked against pinned ggml on fixed inputs; Runner keeps its own evaluation order, so at a float32 near tie in the K-quant scale search it can keep a different candidate than llama.cpp); default `q4_0`, or keep per-tensor types when pruning, removing or merging alone. Requires `--rewrite`; without it the flag is refused rather than ignored. |
+| `--quant q8_0\|q4_0\|q5_1\|q3_k\|q4_k\|q5_k\|q6_k\|iq3_xxs\|iq4_xs\|iq4_nl\|mxfp4\|nvfp4\|f16\|bf16\|keep` | Requantization target (`mxfp4`: OCP microscaling FP4, one power-of-two scale per 32 values, ggml's reference format and rounding, so gpt-oss's expert format can be written as well as read; `nvfp4`: two-level NVIDIA FP4 with 16-element UE4M3 sub-block scales covering all 127 finite codes `0x00..0x7E` and synthesized F32 `.scale` companions per expert on `inkling2_loop` stacks or per tensor otherwise, declined on `inkling2_loop` dense tensors; `iq3_xxs`, `iq4_xs`, `q5_1`, `q5_k` and `iq4_nl` port ggml's algorithms with or without an importance matrix, checked against pinned ggml on fixed inputs; Runner keeps its own evaluation order, so at a float32 near tie in the K-quant scale search it can keep a different candidate than llama.cpp); default `q4_0`, or keep per-tensor types when pruning, removing or merging alone. Requires `--rewrite`; without it the flag is refused rather than ignored. |
 | `--type-plan PLAN.json` | Apply a per-tensor rewrite plan: a `match` rule is a substring, a `name` rule an exact name; the first rule that applies wins. `--type-plan-show` lists what each tensor would get, writing nothing. [Details](#cli-type-plan). |
 | `--type-plan-strict` | With `--type-plan`: fail before writing anything when a rule would be declined (block width, never-grow) or fall back to a 32-block type, instead of reporting it and building the file. Off by default. |
-| `--imatrix FILE` | With `--rewrite`: an importance matrix, in llama.cpp's GGUF or legacy `.dat` imatrix format, so a published one serves as it is. It weights rounding for `q3_k`, `q4_0`, `q4_k`, `q5_k`, `q6_k`, `q5_1`, `iq3_xxs` and `iq4_nl` toward the input columns a calibration text drives hardest, using ggml's type-specific weighted quantizers. Q6_K uses raw importance weights; the other types shape them by their row or block variance. The added writers agree with pinned ggml on the [real slice and boundary fixtures](tests/fixtures/quant-golden/README.md), a check of the ports rather than a promise of identical bytes on every input. Other output types are written as without it, a matrix the calibration never reached (an expert no token was routed to) is written unweighted, and an entry whose size does not fit its tensor fails the rewrite. The summary line counts what it shaped; the `.quant.json` record names the file by sha256. Without it every writer emits the reference bytes it always has. |
+| `--imatrix FILE` | With `--rewrite`: an importance matrix, in llama.cpp's GGUF or legacy `.dat` imatrix format, so a published one serves as it is. It weights rounding for `q3_k`, `q4_0`, `q4_k`, `q5_k`, `q6_k`, `q5_1`, `iq3_xxs`, `iq4_xs` and `iq4_nl` toward the input columns a calibration text drives hardest, using ggml's type-specific weighted quantizers. Q6_K uses raw importance weights; the other types shape them by their row or block variance. The added writers agree with pinned ggml on the [real slice and boundary fixtures](tests/fixtures/quant-golden/README.md), a check of the ports rather than a promise of identical bytes on every input. Other output types are written as without it, a matrix the calibration never reached (an expert no token was routed to) is written unweighted, and an entry whose size does not fit its tensor fails the rewrite. The summary line counts what it shaped; the `.quant.json` record names the file by sha256. Without it every writer emits the reference bytes it always has. |
 | `--quant-error OUT.jsonl` | Write no model: for every tensor a rewrite would quantize and every `--quant` type (a comma list, e.g. `q4_0,q3_k`), one JSON line with the type's bytes and the squared round-trip error the rewrite's own writer leaves, summed over rows and weighted per input column by `--imatrix` when given (1 without one), so it reads as the expected squared output perturbation the type adds to that matrix. A type whose block cannot describe the row is costed as the 32-block type the rewrite writes in its place (the width fallback, `q4_k` to `q5_0`), with `"written_as"` naming it, so a plan built from the report predicts the file; a type with no fallback reads `null`. `scripts/type-plan-by-sensitivity.py` turns the report into a `--type-plan` that demotes whole blocks (or single tensors) to a lower type in order of the error they add per byte they save. The ranking is a proxy: measure the plan's file against the reference before trusting it. A tensor's rows are costed on `-t N` threads (every CPU when `-t` is not given), and the report's bytes do not depend on the count; progress is printed every 15 seconds. |
 | `--merge-lora` | Trigger: `--rewrite OUT` folds `--lora` into the base weights and writes a standalone GGUF. Quantized merges round the delta; a merge that keeps under 50% of it is refused. [Details](#cli-merge-lora). |
 | `--merge-allow-erased` | With `--merge-lora`: write the merge even when the output grid rounded the delta away. [Details](#cli-merge-lora). |
@@ -3435,7 +3449,10 @@ Types are `keep`, `q8_0`, `q4_0`,
 a rule that would not make the tensor smaller leaves that tensor at its source type and
 is reported the same way, so the built file can differ from the plan as written.
 `scripts/type-plan-size.py` predicts the exact size and per-type histogram, including
-fallbacks and declines, before you build.
+fallbacks and declines, before you build. For example, use
+`{"name":"output.weight","type":"q5_k"}` to select just the output head.
+The estimate includes generated NVFP4 scale tensors and respects the
+precision floor for NemoChonk indexer weights.
 
 <a id="cli-merge-lora"></a>
 #### `--rewrite OUT --merge-lora`
@@ -4521,6 +4538,28 @@ changes, and the resumed decode is gated bit-identical to a cold one
 `scripts/turn-mark-check.py` runs the agent-turn shape against a live server
 and records what the second turn kept.
 
+Inkling 2 keeps the convolution histories at one prompt boundary per
+server slot. A repeated prompt or a follow-up that shares that boundary
+can reuse the resident attention rows. If the sliding window has evicted
+a required row, the slot processes the prompt from the beginning. An
+adapter disables this optimization.
+
+With `--parallel`, NemoChonk Nano slots share the dense weights and hot
+experts on CUDA and Metal when the file identity and placement match.
+Each slot has its own attention cache, GDP ring, adapter buffers and
+workspace. `--info fit` charges these per slot. If file identity cannot
+be verified, each slot needs a separate upload and the server may need
+more memory than the shared plan predicts.
+
+NemoChonk Nano keeps its prompt boundary in a spare slot of the existing
+five-slot GDP ring. The attention rows stay in place. A matching request
+on the same server slot can resume at that boundary, even if a chat
+client omits the previous reasoning. The mark stays on the device when
+the trunk runs there. Speculative verification needs the ring and drops
+the mark. With the MTP predictor loaded the slot still recomputes on
+rewind. This optimization does not enable named contexts or snapshots
+on disk.
+
 Prefix reuse lives in this process only. The cache is host RAM bounded by
 `RUNNER_PREFIX_CACHE_MB`. Unset, that is 512 MB raised to what one
 full-context entry of the served model needs (an entry over half the budget is
@@ -4780,7 +4819,7 @@ a training record.
 | `RUNNER_INKLING2_CUDA_UPLOAD_MERGE` | unset (on) | Inkling 2 Mini on CUDA only: a decode step's uploads merged where they share a buffer, every output bit kept. `0` turns it off and says so once at load; unset, empty or `1` leaves it on. [Kernel routes](docs/kernel-routes.md). |
 | `RUNNER_INKLING2_ROUTE` | `fast` | Inkling 2 Mini (`inkling2_loop`) only: `fast` keeps every weight in its file format, decoded at use, with float32 activations and the CPU kernels' vectorized sums (the file plus the cache in RAM); `reference` selects the serial float32 engine of the admission, bit for bit the publisher-checked order, for fidelity work (the matrices decoded to float32 once, an expert cache). Anything else refuses the load. A training load (`--train`, `--train-dpo`, a training record's replay) takes the reference route whatever this says, since the LoRA backward reads float32 matrices, and says so. `--info fit` names the route. |
 | `RUNNER_INKLING2_EXPERT_CACHE` | `4G` | Inkling 2 Mini (`inkling2_loop`) on the reference route (`RUNNER_INKLING2_ROUTE=reference`) only: the bytes of decoded float32 experts its engine keeps between tokens (suffix `K`, `M` or `G`, powers of 1024; `0` decodes every expert on use). The cache changes speed, never a logit: every Nth hit is compared with a fresh decode. `--info fit` counts it. |
-| `RUNNER_INK2_DECODE_FUSE` | on | Inkling 2 Mini (`inkling2_loop`) on the fast CPU route (`RUNNER_INKLING2_ROUTE=fast`) only: decode barrier fusion (merges independent linear projections such as attention front and multi-role projections into one thread-pool barrier) and batched `T=1` decode experts across one barrier instead of one per expert. Byte-identical to the unfused fast route (gated in `tests/test_inkling2_fast.c`). `0` disables both and restores the separate barriers (kill switch). Read once, at the engine's first use. |
+| `RUNNER_INK2_DECODE_FUSE` | on | Inkling 2 Mini fast route. On CPU, independent projections and selected experts share thread-pool barriers. During single-token decode on Metal, independent projections share a command buffer within each attention, message or expert stage. Each product keeps its own kernel and output range. Products run separately on their original backends if any weight in a group is on the host, the weights belong to different device instances or the group exceeds staging space. A failed submission fails the forward. Set `0` to restore separate barriers and submissions. Read once at first use. Tested in `tests/test_inkling2_fast.c` and `tests/test_inkling2_cuda.c`. |
 | `RUNNER_INKLING2_ACT8` | unset | Test-only, the fast route's control: `1` quantizes every activation row to 8 bits before each product, as llama.cpp's CPU kernels do, so the gate can show the fidelity bar detects that loss. Never for use. |
 | `RUNNER_INKLING2_ROWS` | unset | Test-only: append every Inkling 2 Mini forward's full float32 logits rows to this file, for the bit-for-bit comparison against the engine's read harness, and one line a chunk to `FILE.threads`: the thread count and what the engine's pool did (loops split over more than one thread, the threads the last one ran on). |
 | `RUNNER_METAL_FUSE` | on | Decode-path kernel fusion, up to the attention-front megakernel: norm + Q/K/V (Q8_0/Q4_0/Q4_K/Q6_K rosters) + qk-norm + rope + KV-store as ONE dispatch, whole heads per threadgroup, the normed row staged in threadgroup memory; plus rope+store, residual-add+rmsnorm and MoE gate+up+activation fusions on the paths the megakernel does not cover. −52% dispatches per token; +5–6% decode on the 120B and 30B, byte-identical. The post-FFN residual add rides the MoE expert sum on layers where it isn't already deferred into the next norm. The megakernel admits MoE models only — it recovers dispatch-chain latency, and a fast dense model is matvec-bound and measured slower under it (`RUNNER_METAL_FRONT=all` lifts that for tests; `RUNNER_METAL_FRONT=0` disables just the megakernel while keeping the other fusions, the isolation lever the q4_0 contraction hunt was run with). Every fused kernel reproduces the unfused arithmetic element for element — **byte-identical**, gated across a six-architecture roster in `make test` (`test-metal-fuse`). q8 KV, NoPE layers, sandwich norms and the gemma dual branch keep the unfused path automatically; `0` restores it everywhere. |

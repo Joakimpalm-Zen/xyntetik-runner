@@ -4605,6 +4605,7 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
         // sibling slots and per-slot drafts load synchronously on the startup
         // thread while slots 0..i-1 are already held; never self-wait on them
         slot_mp.vram_sibling_slot = true;
+        if (base->nemochonk) slot_mp.nc_weights_from = base;
         // each slot gets its share of the CPU-forced fallback cap too
         slot_mp.cpu_fallback_threads = 0;   // the shared pool below is sized once, from the server's count
         tpool *shared_pool = NULL;

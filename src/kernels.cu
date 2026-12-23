@@ -614,40 +614,95 @@ extern "C" __global__ void k_mv_bf16_b(MV_PARAMS) {
     const uchar *q2scales = blk; \
     const uchar *qbase = blk + 16;
 
-extern "C" __global__ void k_mv_q2_K(MV_PARAMS) {
-    LANE_DENSE_HEAD(256)
-    int nb = a.n_in / 256;
-    const uchar *rw = wb + a.w_off + (ulong64)(live ? row : 0) * nb * 84;
+static __device__ __forceinline__ uint pack4_u8(const uchar *p) {
+    return (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24);
+}
+
+static __device__ __forceinline__ uint ld4_q2k(const uchar *p) {
+    if (((ulong64)p & 3u) == 0u) return *(const uint *)p;
+    return pack4_u8(p);
+}
+
+static __device__ __forceinline__ void q2k_load_half(const uchar *blk, int nh, bool w4,
+                                                     uint &sc0, uint &sc1,
+                                                     uint &qw0, uint &qw1, uint &qw2, uint &qw3,
+                                                     uint &qw4, uint &qw5, uint &qw6, uint &qw7) {
+    const uchar *sp = blk + nh * 8;
+    const uchar *qp = blk + 16 + nh * 32;
+    if (w4) {
+        const uint *sp4 = (const uint *)sp;
+        const uint *qp4 = (const uint *)qp;
+        sc0 = sp4[0]; sc1 = sp4[1];
+        qw0 = qp4[0]; qw1 = qp4[1]; qw2 = qp4[2]; qw3 = qp4[3];
+        qw4 = qp4[4]; qw5 = qp4[5]; qw6 = qp4[6]; qw7 = qp4[7];
+    } else {
+        sc0 = pack4_u8(sp + 0); sc1 = pack4_u8(sp + 4);
+        qw0 = pack4_u8(qp +  0); qw1 = pack4_u8(qp +  4);
+        qw2 = pack4_u8(qp +  8); qw3 = pack4_u8(qp + 12);
+        qw4 = pack4_u8(qp + 16); qw5 = pack4_u8(qp + 20);
+        qw6 = pack4_u8(qp + 24); qw7 = pack4_u8(qp + 28);
+    }
+}
+
+static __device__ __forceinline__ float q2k_fma4(float s, const float *xp, uint qw,
+                                                 int shift, float dl, float ml) {
+    uint qv = qw >> shift;
+    s = __fmaf_rn(xp[0], __fsub_rn(__fmul_rn(dl, (float)(qv & 3u)), ml), s);
+    s = __fmaf_rn(xp[1], __fsub_rn(__fmul_rn(dl, (float)((qv >> 8) & 3u)), ml), s);
+    s = __fmaf_rn(xp[2], __fsub_rn(__fmul_rn(dl, (float)((qv >> 16) & 3u)), ml), s);
+    s = __fmaf_rn(xp[3], __fsub_rn(__fmul_rn(dl, (float)((qv >> 24) & 3u)), ml), s);
+    return s;
+}
+
+// Keep the eager and device-selected products on the same reduction tree.
+// Inactive rows still participate in both barriers for every tile.
+static __device__ __forceinline__ float q2k_row(const uchar *rw, const float *x,
+        float *xsm, int nb, unsigned lane, bool live) {
     float s = 0;
+    bool w4 = (((ulong64)rw & 3u) == 0u);
     for (int b0 = 0; b0 < nb; b0 += 32) {
         int nblk = nb - b0 < 32 ? nb - b0 : 32;
         LANE_STAGE_XN(xsm, x, b0, nblk, 256)
         __syncthreads();
         if (live && (int)lane < nblk) {
             int b = b0 + (int)lane;
-            const float *xs_ = xsm + lane * (256 + 1);
+            const float *xp = xsm + lane * (256 + 1);
             const uchar *blk = rw + (ulong64)b * 84;
-            Q2K_SETUP;
-            const float *xp = xs_;
-            int pos = 0, is = 0; const uchar *q = qbase;
-            for (int n = 0; n < 256; n += 128) {
-                int shift = 0;
+            float d = f16f(blk + 80), dmin = f16f(blk + 82);
+            int pos = 0;
+            for (int nh = 0; nh < 2; nh++) {
+                uint sc0, sc1, qw0, qw1, qw2, qw3, qw4, qw5, qw6, qw7;
+                q2k_load_half(blk, nh, w4, sc0, sc1, qw0, qw1, qw2, qw3, qw4, qw5, qw6, qw7);
+                #pragma unroll
                 for (int j = 0; j < 4; j++) {
-                    uchar scb = q2scales[is++];
-                    float dl = d * (scb & 0xF), ml = dmin * (scb >> 4);
-                    for (int l = 0; l < 16; l++)
-                        s += (dl * (float)((q[l] >> shift) & 3) - ml) * xp[pos++];
-                    scb = q2scales[is++];
-                    dl = d * (scb & 0xF); ml = dmin * (scb >> 4);
-                    for (int l = 0; l < 16; l++)
-                        s += (dl * (float)((q[l+16] >> shift) & 3) - ml) * xp[pos++];
-                    shift += 2;
+                    int shift = j * 2;
+                    uint spair = ((j < 2) ? sc0 : sc1) >> (16 * (j & 1));
+                    float dl0 = __fmul_rn(d, (float)(spair & 0xFu));
+                    float ml0 = __fmul_rn(dmin, (float)((spair >> 4) & 0xFu));
+                    float dl1 = __fmul_rn(d, (float)((spair >> 8) & 0xFu));
+                    float ml1 = __fmul_rn(dmin, (float)((spair >> 12) & 0xFu));
+                    s = q2k_fma4(s, xp + pos +  0, qw0, shift, dl0, ml0);
+                    s = q2k_fma4(s, xp + pos +  4, qw1, shift, dl0, ml0);
+                    s = q2k_fma4(s, xp + pos +  8, qw2, shift, dl0, ml0);
+                    s = q2k_fma4(s, xp + pos + 12, qw3, shift, dl0, ml0);
+                    s = q2k_fma4(s, xp + pos + 16, qw4, shift, dl1, ml1);
+                    s = q2k_fma4(s, xp + pos + 20, qw5, shift, dl1, ml1);
+                    s = q2k_fma4(s, xp + pos + 24, qw6, shift, dl1, ml1);
+                    s = q2k_fma4(s, xp + pos + 28, qw7, shift, dl1, ml1);
+                    pos += 32;
                 }
-                q += 32;
             }
         }
         __syncthreads();
     }
+    return s;
+}
+
+extern "C" __global__ void k_mv_q2_K(MV_PARAMS) {
+    LANE_DENSE_HEAD(256)
+    int nb = a.n_in / 256;
+    const uchar *rw = wb + a.w_off + (ulong64)(live ? row : 0) * nb * 84;
+    float s = q2k_row(rw, x, xsm, nb, lane, live);
     if (live) {
         s = warp_sum(s);
         if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
@@ -1280,10 +1335,14 @@ static __device__ __forceinline__ void k_gemv_q5_K_row(MV_PARAMS) {
     float s = 0;
     for (int b = 0; b < nb; b++) {
         const uchar *blk = rw + (ulong64)b * 176;
-        float dd   = f16f(blk);
-        float dmin = f16f(blk + 2);
-        uchar sg, mg;
-        get_scale_min_k4(g, blk + 4, &sg, &mg);
+        uint2 h01 = *(const uint2 *)blk, h23 = *(const uint2 *)(blk + 8);
+        unsigned short hd = (unsigned short)(h01.x & 0xFFFFu), hm = (unsigned short)(h01.x >> 16);
+        float dd = __half2float(*(const __half *)&hd), dmin = __half2float(*(const __half *)&hm);
+        int i4 = 8 * (g & 3);
+        uint sg = (g < 4) ? ((h01.y >> i4) & 63u)
+                          : (((h23.y >> i4) & 0xFu) | ((((h01.y >> i4) >> 6) & 3u) << 4));
+        uint mg = (g < 4) ? ((h23.x >> i4) & 63u)
+                          : ((((h23.y >> i4) >> 4) & 0xFu) | ((((h23.x >> i4) >> 6) & 3u) << 4));
         float dg = dd * (float)sg, mmg = dmin * (float)mg;
         uint2 qv = *(const uint2 *)(blk + 48 + ji * 32 + bbase);
         uint2 hv = *(const uint2 *)(blk + 16 + bbase);
@@ -1938,23 +1997,25 @@ extern "C" __global__ void k_gemv_iq4_xs(MV_PARAMS) {
     float s = 0;
     for (int b = 0; b < nb; b++) {
         const uchar *blk = rw + (ulong64)b * 136;
-        float d = f16f(blk);
-        unsigned sh = (unsigned)blk[2] | ((unsigned)blk[3] << 8);
-        int ls = ((blk[4 + ib / 2] >> 4 * (ib % 2)) & 0xF) | (((sh >> 2 * ib) & 3) << 4);
+        uint2 hdr = *(const uint2 *)blk;
+        unsigned short hd = (unsigned short)(hdr.x & 0xFFFFu);
+        float d = __half2float(*(const __half *)&hd);
+        int ls = (int)(((hdr.y >> (4 * ib)) & 0xFu) | (((hdr.x >> (16 + 2 * ib)) & 3u) << 4));
         float dl = d * (float)(ls - 32);
         uint2 qv = *(const uint2 *)(blk + 8 + boff);
         uint v0 = hi ? (qv.x >> 4) & 0x0F0F0F0Fu : qv.x & 0x0F0F0F0Fu;
         uint v1 = hi ? (qv.y >> 4) & 0x0F0F0F0Fu : qv.y & 0x0F0F0F0Fu;
+        uint k0 = iq4_lut4(v0), k1 = iq4_lut4(v1);
         const float *xp = x + (ulong64)b * 256 + (int)lane * 8;
         float4 x0 = *(const float4 *)xp, x1 = *(const float4 *)(xp + 4);
-        float t = (float)kv_iq4[v0 & 0xFF]         * x0.x
-                + (float)kv_iq4[(v0 >>  8) & 0xFF] * x0.y
-                + (float)kv_iq4[(v0 >> 16) & 0xFF] * x0.z
-                + (float)kv_iq4[(v0 >> 24)       ] * x0.w
-                + (float)kv_iq4[v1 & 0xFF]         * x1.x
-                + (float)kv_iq4[(v1 >>  8) & 0xFF] * x1.y
-                + (float)kv_iq4[(v1 >> 16) & 0xFF] * x1.z
-                + (float)kv_iq4[(v1 >> 24)       ] * x1.w;
+        float t = (float)(signed char)(k0 & 0xFFu)         * x0.x
+                + (float)(signed char)((k0 >>  8) & 0xFFu) * x0.y
+                + (float)(signed char)((k0 >> 16) & 0xFFu) * x0.z
+                + (float)((int)k0 >> 24)                   * x0.w
+                + (float)(signed char)(k1 & 0xFFu)         * x1.x
+                + (float)(signed char)((k1 >>  8) & 0xFFu) * x1.y
+                + (float)(signed char)((k1 >> 16) & 0xFFu) * x1.z
+                + (float)((int)k1 >> 24)                   * x1.w;
         s += dl * t;
     }
     MV_TAIL;
@@ -4021,22 +4082,24 @@ extern "C" __global__ void NAME(MV_PARAMS) {                                   \
             const uchar *blk = wb + a.w_off +                                  \
                 (ulong64)(row < (unsigned)a.n_out ? row : 0) * nb * 136 +      \
                 (ulong64)b * 136;                                              \
-            float d = f16f(blk);                                               \
-            unsigned sh = (unsigned)blk[2] | ((unsigned)blk[3] << 8);          \
-            int ls = ((blk[4 + ib / 2] >> 4 * (ib % 2)) & 0xF) |               \
-                     (((sh >> 2 * ib) & 3) << 4);                              \
+            uint2 hdr = *(const uint2 *)blk;                                   \
+            unsigned short hd = (unsigned short)(hdr.x & 0xFFFFu);             \
+            float d = __half2float(*(const __half *)&hd);                      \
+            int ls = (int)(((hdr.y >> (4 * ib)) & 0xFu) |                      \
+                     (((hdr.x >> (16 + 2 * ib)) & 3u) << 4));                  \
             dl[r] = d * (float)(ls - 32);                                      \
             uint2 qv = *(const uint2 *)(blk + 8 + boff);                       \
             uint v0 = hi ? (qv.x >> 4) & 0x0F0F0F0Fu : qv.x & 0x0F0F0F0Fu;     \
             uint v1 = hi ? (qv.y >> 4) & 0x0F0F0F0Fu : qv.y & 0x0F0F0F0Fu;     \
-            w[r][0] = (float)kv_iq4[v0 & 0xFF];                                \
-            w[r][1] = (float)kv_iq4[(v0 >>  8) & 0xFF];                        \
-            w[r][2] = (float)kv_iq4[(v0 >> 16) & 0xFF];                        \
-            w[r][3] = (float)kv_iq4[(v0 >> 24)       ];                        \
-            w[r][4] = (float)kv_iq4[v1 & 0xFF];                                \
-            w[r][5] = (float)kv_iq4[(v1 >>  8) & 0xFF];                        \
-            w[r][6] = (float)kv_iq4[(v1 >> 16) & 0xFF];                        \
-            w[r][7] = (float)kv_iq4[(v1 >> 24)       ];                        \
+            uint k0 = iq4_lut4(v0), k1 = iq4_lut4(v1);                         \
+            w[r][0] = (float)(signed char)(k0 & 0xFFu);                        \
+            w[r][1] = (float)(signed char)((k0 >>  8) & 0xFFu);                \
+            w[r][2] = (float)(signed char)((k0 >> 16) & 0xFFu);                \
+            w[r][3] = (float)((int)k0 >> 24);                                  \
+            w[r][4] = (float)(signed char)(k1 & 0xFFu);                        \
+            w[r][5] = (float)(signed char)((k1 >>  8) & 0xFFu);                \
+            w[r][6] = (float)(signed char)((k1 >> 16) & 0xFFu);                \
+            w[r][7] = (float)((int)k1 >> 24);                                  \
         }                                                                      \
         _Pragma("unroll")                                                      \
         for (int t = 0; t < NC; t++) {                                         \
@@ -4429,6 +4492,95 @@ GEMVB_Q6_K(k_gemvb_q6_K_x16, 16)
 // take it under RUNNER_INKLING2_CUDA_DENSE_RB=1 (default off; off keeps the 16-column twin).
 GEMVB_Q6_DB(k_gemvb_q6_K_rb4, 16, 4, 8, 1)
 GEMVB_Q3K(k_gemvb_q3_K_x16, 16)
+
+// ---- Q2_K: width-classed twins of k_mv_q2_K / k_moe_mv_q2_K (8 warps / 8 rows
+// per CTA, one 256-weight block per lane). Zero shared memory and zero
+// barriers: each active lane decodes its 84-byte weight block once in scalar
+// registers and reads each column's activations from L1/L2 (float4 when 16-byte
+// aligned) with the exact __fmul_rn / __fsub_rn / __fmaf_rn rounding sequence
+// of q2k_row so every column matches batch-1 bit for bit at full SM occupancy.
+template <int NC>
+static __device__ __forceinline__ void q2k_fma4_cols(float (&s)[NC], const float *xb_pos,
+                                                     int xs, int nc, bool x16,
+                                                     uint qw, int shift, float dl, float ml) {
+    uint qv = qw >> shift;
+    float w0 = __fsub_rn(__fmul_rn(dl, (float)(qv & 3u)), ml);
+    float w1 = __fsub_rn(__fmul_rn(dl, (float)((qv >> 8) & 3u)), ml);
+    float w2 = __fsub_rn(__fmul_rn(dl, (float)((qv >> 16) & 3u)), ml);
+    float w3 = __fsub_rn(__fmul_rn(dl, (float)((qv >> 24) & 3u)), ml);
+    #pragma unroll
+    for (int c = 0; c < NC; c++) {
+        if (c < nc) {
+            const float *xp = xb_pos + (ulong64)c * xs;
+            float x0, x1, x2, x3;
+            if (x16) {
+                float4 xv = *(const float4 *)xp;
+                x0 = xv.x; x1 = xv.y; x2 = xv.z; x3 = xv.w;
+            } else {
+                x0 = xp[0]; x1 = xp[1]; x2 = xp[2]; x3 = xp[3];
+            }
+            float acc = s[c];
+            acc = __fmaf_rn(x0, w0, acc);
+            acc = __fmaf_rn(x1, w1, acc);
+            acc = __fmaf_rn(x2, w2, acc);
+            acc = __fmaf_rn(x3, w3, acc);
+            s[c] = acc;
+        }
+    }
+}
+
+#define GEMVB_Q2K(NAME, NC)                                                    \
+extern "C" __global__ void NAME(MV_PARAMS) {                                   \
+    unsigned warp = threadIdx.x >> 5;                                          \
+    unsigned lane = threadIdx.x & 31;                                          \
+    unsigned row  = blockIdx.x * GEMM_WARPS + warp;                            \
+    if (row >= (unsigned)a.n_out) return;                                      \
+    int nb = a.n_in / 256;                                                     \
+    int nc = a.batch < (NC) ? a.batch : (NC);                                  \
+    bool x16 = (((ulong64)x & 15u) == 0u) && ((a.xs & 3) == 0);                \
+    const uchar *rw = wb + a.w_off + (ulong64)row * nb * 84;                   \
+    float s[NC] = {0};                                                         \
+    for (int b = (int)lane; b < nb; b += 32) {                                 \
+        const uchar *blk = rw + (ulong64)b * 84;                               \
+        const float *xb = x + (ulong64)b * 256;                                \
+        float d = f16f(blk + 80), dmin = f16f(blk + 82);                       \
+        int pos = 0;                                                           \
+        for (int nh = 0; nh < 2; nh++) {                                       \
+            uint sc0 = ld4_q2k(blk + nh * 8);                                  \
+            uint sc1 = ld4_q2k(blk + nh * 8 + 4);                              \
+            const uchar *qp = blk + 16 + nh * 32;                              \
+            uint qw0 = ld4_q2k(qp +  0), qw1 = ld4_q2k(qp +  4);               \
+            uint qw2 = ld4_q2k(qp +  8), qw3 = ld4_q2k(qp + 12);               \
+            uint qw4 = ld4_q2k(qp + 16), qw5 = ld4_q2k(qp + 20);               \
+            uint qw6 = ld4_q2k(qp + 24), qw7 = ld4_q2k(qp + 28);               \
+            for (int j = 0; j < 4; j++) {                                      \
+                int shift = j * 2;                                             \
+                uint spair = ((j < 2) ? sc0 : sc1) >> (16 * (j & 1));          \
+                float dl0 = __fmul_rn(d, (float)(spair & 0xFu));               \
+                float ml0 = __fmul_rn(dmin, (float)((spair >> 4) & 0xFu));     \
+                float dl1 = __fmul_rn(d, (float)((spair >> 8) & 0xFu));       \
+                float ml1 = __fmul_rn(dmin, (float)((spair >> 12) & 0xFu));    \
+                q2k_fma4_cols<NC>(s, xb + pos +  0, a.xs, nc, x16, qw0, shift, dl0, ml0); \
+                q2k_fma4_cols<NC>(s, xb + pos +  4, a.xs, nc, x16, qw1, shift, dl0, ml0); \
+                q2k_fma4_cols<NC>(s, xb + pos +  8, a.xs, nc, x16, qw2, shift, dl0, ml0); \
+                q2k_fma4_cols<NC>(s, xb + pos + 12, a.xs, nc, x16, qw3, shift, dl0, ml0); \
+                q2k_fma4_cols<NC>(s, xb + pos + 16, a.xs, nc, x16, qw4, shift, dl1, ml1); \
+                q2k_fma4_cols<NC>(s, xb + pos + 20, a.xs, nc, x16, qw5, shift, dl1, ml1); \
+                q2k_fma4_cols<NC>(s, xb + pos + 24, a.xs, nc, x16, qw6, shift, dl1, ml1); \
+                q2k_fma4_cols<NC>(s, xb + pos + 28, a.xs, nc, x16, qw7, shift, dl1, ml1); \
+                pos += 32;                                                     \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    for (int c = 0; c < nc; c++) {                                             \
+        float r = warp_sum(s[c]);                                              \
+        if (lane == 0) y[(ulong64)c * a.ys + row] =                            \
+            a.has_bias ? r + bias[row] : r;                                    \
+    }                                                                          \
+}
+GEMVB_Q2K(k_gemvb_q2_K_x4, 4)
+GEMVB_Q2K(k_gemvb_q2_K_x8, 8)
+GEMVB_Q2K(k_gemvb_q2_K_x16, 16)
 
 // ---- MXFP4: k_mv_mxfp4's twin (gpt-oss experts; the by-expert MoE prefill
 // runs their columns through it). The batch-1 kernel gives each lane whole
@@ -5369,10 +5521,14 @@ extern "C" __global__ void k_moe_mv_q5_K(MOE_MV_PARAMS) {
     int hshift = g;
     for (int b = 0; b < nb; b++) {
         const uchar *blk = rw + (ulong64)b * 176;
-        float dd   = f16f(blk);
-        float dmin = f16f(blk + 2);
-        uchar sg, mg;
-        get_scale_min_k4(g, blk + 4, &sg, &mg);
+        uint2 h01 = *(const uint2 *)blk, h23 = *(const uint2 *)(blk + 8);
+        unsigned short hd = (unsigned short)(h01.x & 0xFFFFu), hm = (unsigned short)(h01.x >> 16);
+        float dd = __half2float(*(const __half *)&hd), dmin = __half2float(*(const __half *)&hm);
+        int i4 = 8 * (g & 3);
+        uint sg = (g < 4) ? ((h01.y >> i4) & 63u)
+                          : (((h23.y >> i4) & 0xFu) | ((((h01.y >> i4) >> 6) & 3u) << 4));
+        uint mg = (g < 4) ? ((h23.x >> i4) & 63u)
+                          : ((((h23.y >> i4) >> 4) & 0xFu) | ((((h23.x >> i4) >> 6) & 3u) << 4));
         float dg = dd * (float)sg, mmg = dmin * (float)mg;
         uint2 qv = *(const uint2 *)(blk + 48 + ji * 32 + bbase);
         uint2 hv = *(const uint2 *)(blk + 16 + bbase);
@@ -5596,17 +5752,82 @@ extern "C" __global__ void k_mvseg_q8_0(MVSEG_PARAMS) {
     }
     MV_TAIL;
 }
+static __device__ __forceinline__ uint ink2_iq4_lut4(uint v) {
+    uint m = v & 0x07070707u;
+    uint s4 = __byte_perm(m | (m >> 4), 0u, 0x4420u);
+    uint lo4 = __byte_perm(0xbfad9881u, 0xf6eaddcfu, s4);
+    uint hi4 = __byte_perm(0x26190d01u, 0x71594535u, s4);
+    uint hmask = ((v & 0x08080808u) >> 3) * 0xFFu;
+    return (lo4 & ~hmask) | (hi4 & hmask);
+}
+static __device__ __forceinline__ uint ink2_e2m1_lut4(uint v) {
+    uint m = v & 0x07070707u;
+    uint s4 = __byte_perm(m | (m >> 4), 0u, 0x4420u);
+    uint lo4 = __byte_perm(0x03020100u, 0x0c080604u, s4);
+    uint hi4 = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, s4);
+    uint hmask = ((v & 0x08080808u) >> 3) * 0xFFu;
+    return (lo4 & ~hmask) | (hi4 & hmask);
+}
+static __device__ __forceinline__ float ink2_ue4m3f(uint b) {
+    b &= 0xFFu;
+    if (b == 0x7Fu) return 0.0f;
+    uint em = b & 0x7Fu;
+    if (em < 8u) return (float)em * (1.0f / 512.0f);
+    return __uint_as_float((em + (120u << 3)) << 20);
+}
+static __device__ __forceinline__ void ink2_iq3xxs_lane_1(const uchar *blk, const float *xb, int lane,
+                                                          const unsigned *s_grid, float *acc) {
+    int ib = lane >> 2, l = lane & 3;
+    float d = f16f(blk);
+    const uchar *qs = blk + 2 + ib * 8, *ss = blk + 66;
+    unsigned aux = iq_ld32a2(ss + 4 * ib);
+    float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+    unsigned short q12 = *(const unsigned short *)(qs + 2 * l);
+    unsigned g1 = s_grid[q12 & 0xFFu];
+    unsigned g2 = s_grid[q12 >> 8];
+    unsigned signs = iq_signs7((aux >> (7 * l)) & 127);
+    const float *xp = xb + ib * 32 + l * 8;
+    float t = 0.0f;
+    _Pragma("unroll")
+    for (int j = 0; j < 4; j++) {
+        t = __fmaf_rn(iq_w4(g1, j, signs), xp[j], t);
+        t = __fmaf_rn(iq_w4(g2, j, signs >> 4), xp[j + 4], t);
+    }
+    *acc = __fmaf_rn(db, t, *acc);
+}
+#define INK2_IQ3XXS_MV1_BODY(SC)                                                                       \
+    __shared__ unsigned s_grid[256];                                                                   \
+    for (unsigned gi = threadIdx.x; gi < 256; gi += blockDim.x) s_grid[gi] = kiq3xxs_grid[gi];         \
+    __syncthreads();                                                                                   \
+    unsigned row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * IQ_ROWS;                   \
+    unsigned lane = threadIdx.x & 31;                                                                  \
+    if (row0 >= (unsigned)a.n_out) return;                                                             \
+    int nb = a.n_in / 256;                                                                             \
+    float acc[IQ_ROWS] = {0};                                                                          \
+    _Pragma("unroll 4")                                                                                \
+    for (int b = 0; b < nb; b++) {                                                                     \
+        _Pragma("unroll")                                                                              \
+        for (int r = 0; r < IQ_ROWS; r++)                                                              \
+            if (row0 + r < (unsigned)a.n_out)                                                          \
+                ink2_iq3xxs_lane_1(wb + a.w_off + ((ulong64)(row0 + r) * nb + b) * 98, x + b * 256,    \
+                                   (int)lane, s_grid, acc + r);                                        \
+    }                                                                                                  \
+    _Pragma("unroll")                                                                                  \
+    for (int r = 0; r < IQ_ROWS; r++) {                                                                \
+        float s = warp_sum(acc[r]) SC;                                                                 \
+        unsigned row = row0 + r;                                                                       \
+        if (lane == 0 && row < (unsigned)a.n_out) y[row] = a.has_bias ? s + bias[row] : s;             \
+    }
 extern "C" __global__ void k_mvseg_iq3_xxs(MVSEG_PARAMS) {
     MVSEG_HEAD;
-    IQ_LANE_MV1(iq3xxs_lane_n, 98)
+    INK2_IQ3XXS_MV1_BODY()
 }
 // R4.48.39 stage 2, experts (1): k_mvseg_iq3_xxs for a SCALED stack (a per-expert .scale): each row's warp sum times
-// its expert's factor esc[ex[j]], after the dot as the host route applies it and as k_mvseg_nvfp4 does. The unscaled
-// stacks keep k_mvseg_iq3_xxs, whose PTX does not move
+// its expert's factor esc[ex[j]], after the dot as the host route applies it and as k_mvseg_nvfp4 does.
 extern "C" __global__ void k_mvseg_iq3_xxs_s(MVSEG_PARAMS, const float *esc) {
     const float sc_ = esc[ex[j0 + (int)blockIdx.y]];
     MVSEG_HEAD;
-    IQ_LANE_MV1_X(iq3xxs_lane_n, 98, * sc_)
+    INK2_IQ3XXS_MV1_BODY(* sc_)
 }
 // R4.48.39 stage 2, experts (1): IQ3_S stacks. The segmented twin of k_mv_iq3_s (the house's IQ3_S decode body,
 // IQ_LANE_MV1 over iq3s_lane_n), and its scaled twin with each row's warp sum times its expert's factor, as IQ3_XXS's
@@ -5622,6 +5843,24 @@ extern "C" __global__ void k_mvseg_iq3_s_s(MVSEG_PARAMS, const float *esc) {
 // R4.48.39 stage 2, experts (2): IQ4_NL stacks. The segmented twin of k_mv_iq4_nl (the house's IQ4_NL decode body, a
 // lane a 32-value block with the column staged), VERBATIM after MVSEG_HEAD; and its scaled twin, each row's warp sum
 // times its expert's factor, as k_mvseg_nvfp4
+#define INK2_IQ4NL_BLK_DOT(blk_ptr, xp_ptr, s_acc) do {                                                \
+    const unsigned short *bs_ = (const unsigned short *)(blk_ptr);                                     \
+    const float d_ = __half2float(*(const __half *)bs_);                                               \
+    const float *xp_ = (xp_ptr);                                                                       \
+    float t_ = 0.0f;                                                                                   \
+    _Pragma("unroll")                                                                                  \
+    for (int u_ = 0; u_ < 4; u_++) {                                                                   \
+        const uint qw_ = (uint)bs_[1 + 2 * u_] | ((uint)bs_[2 + 2 * u_] << 16);                        \
+        const uint kl_ = ink2_iq4_lut4(qw_ & 0x0F0F0F0Fu);                                             \
+        const uint kh_ = ink2_iq4_lut4((qw_ >> 4) & 0x0F0F0F0Fu);                                      \
+        _Pragma("unroll")                                                                              \
+        for (int j_ = 0; j_ < 4; j_++) {                                                               \
+            t_ = __fmaf_rn((float)(signed char)((kl_ >> (8 * j_)) & 0xFFu), xp_[4 * u_ + j_], t_);     \
+            t_ = __fmaf_rn((float)(signed char)((kh_ >> (8 * j_)) & 0xFFu), xp_[16 + 4 * u_ + j_], t_);\
+        }                                                                                              \
+    }                                                                                                  \
+    (s_acc) = __fmaf_rn(d_, t_, (s_acc));                                                              \
+} while (0)
 extern "C" __global__ void k_mvseg_iq4_nl(MVSEG_PARAMS) {
     MVSEG_HEAD;
     LANE_DENSE_HEAD(32)
@@ -5634,17 +5873,7 @@ extern "C" __global__ void k_mvseg_iq4_nl(MVSEG_PARAMS) {
         __syncthreads();
         if (live && (int)lane < nblk) {
             int b = b0 + (int)lane;
-            const float *xs_ = xsm + lane * (32 + 1);
-            const uchar *blk = rw + (ulong64)b * 18;
-            float d = f16f(blk);
-            const uchar *q = blk + 2;
-            const float *xp = xs_;
-            float t = 0;
-            for (int j = 0; j < 16; j++) {
-                t += (float)kv_iq4[q[j] & 0xF] * xp[j];
-                t += (float)kv_iq4[q[j] >> 4]  * xp[j + 16];
-            }
-            s += d * t;
+            INK2_IQ4NL_BLK_DOT(rw + (ulong64)b * 18, xsm + lane * (32 + 1), s);
         }
         __syncthreads();
     }
@@ -5666,17 +5895,7 @@ extern "C" __global__ void k_mvseg_iq4_nl_s(MVSEG_PARAMS, const float *esc) {
         __syncthreads();
         if (live && (int)lane < nblk) {
             int b = b0 + (int)lane;
-            const float *xs_ = xsm + lane * (32 + 1);
-            const uchar *blk = rw + (ulong64)b * 18;
-            float d = f16f(blk);
-            const uchar *q = blk + 2;
-            const float *xp = xs_;
-            float t = 0;
-            for (int j = 0; j < 16; j++) {
-                t += (float)kv_iq4[q[j] & 0xF] * xp[j];
-                t += (float)kv_iq4[q[j] >> 4]  * xp[j + 16];
-            }
-            s += d * t;
+            INK2_IQ4NL_BLK_DOT(rw + (ulong64)b * 18, xsm + lane * (32 + 1), s);
         }
         __syncthreads();
     }
@@ -5699,23 +5918,25 @@ extern "C" __global__ void k_mvseg_iq4_xs(MVSEG_PARAMS) {
     float s = 0;
     for (int b = 0; b < nb; b++) {
         const uchar *blk = rw + (ulong64)b * 136;
-        float d = f16f(blk);
-        unsigned sh = (unsigned)blk[2] | ((unsigned)blk[3] << 8);
-        int ls = ((blk[4 + ib / 2] >> 4 * (ib % 2)) & 0xF) | (((sh >> 2 * ib) & 3) << 4);
+        uint2 hdr = *(const uint2 *)blk;
+        unsigned short hd = (unsigned short)(hdr.x & 0xFFFFu);
+        float d = __half2float(*(const __half *)&hd);
+        int ls = (int)(((hdr.y >> (4 * ib)) & 0xFu) | (((hdr.x >> (16 + 2 * ib)) & 3u) << 4));
         float dl = d * (float)(ls - 32);
         uint2 qv = *(const uint2 *)(blk + 8 + boff);
         uint v0 = hi ? (qv.x >> 4) & 0x0F0F0F0Fu : qv.x & 0x0F0F0F0Fu;
         uint v1 = hi ? (qv.y >> 4) & 0x0F0F0F0Fu : qv.y & 0x0F0F0F0Fu;
+        uint k0 = iq4_lut4(v0), k1 = iq4_lut4(v1);
         const float *xp = x + (ulong64)b * 256 + (int)lane * 8;
         float4 x0 = *(const float4 *)xp, x1 = *(const float4 *)(xp + 4);
-        float t = (float)kv_iq4[v0 & 0xFF]         * x0.x
-                + (float)kv_iq4[(v0 >>  8) & 0xFF] * x0.y
-                + (float)kv_iq4[(v0 >> 16) & 0xFF] * x0.z
-                + (float)kv_iq4[(v0 >> 24)       ] * x0.w
-                + (float)kv_iq4[v1 & 0xFF]         * x1.x
-                + (float)kv_iq4[(v1 >>  8) & 0xFF] * x1.y
-                + (float)kv_iq4[(v1 >> 16) & 0xFF] * x1.z
-                + (float)kv_iq4[(v1 >> 24)       ] * x1.w;
+        float t = (float)(signed char)(k0 & 0xFFu)         * x0.x
+                + (float)(signed char)((k0 >>  8) & 0xFFu) * x0.y
+                + (float)(signed char)((k0 >> 16) & 0xFFu) * x0.z
+                + (float)((int)k0 >> 24)                   * x0.w
+                + (float)(signed char)(k1 & 0xFFu)         * x1.x
+                + (float)(signed char)((k1 >>  8) & 0xFFu) * x1.y
+                + (float)(signed char)((k1 >> 16) & 0xFFu) * x1.z
+                + (float)((int)k1 >> 24)                   * x1.w;
         s += dl * t;
     }
     MV_TAIL;
@@ -5732,23 +5953,25 @@ extern "C" __global__ void k_mvseg_iq4_xs_s(MVSEG_PARAMS, const float *esc) {
     float s = 0;
     for (int b = 0; b < nb; b++) {
         const uchar *blk = rw + (ulong64)b * 136;
-        float d = f16f(blk);
-        unsigned sh = (unsigned)blk[2] | ((unsigned)blk[3] << 8);
-        int ls = ((blk[4 + ib / 2] >> 4 * (ib % 2)) & 0xF) | (((sh >> 2 * ib) & 3) << 4);
+        uint2 hdr = *(const uint2 *)blk;
+        unsigned short hd = (unsigned short)(hdr.x & 0xFFFFu);
+        float d = __half2float(*(const __half *)&hd);
+        int ls = (int)(((hdr.y >> (4 * ib)) & 0xFu) | (((hdr.x >> (16 + 2 * ib)) & 3u) << 4));
         float dl = d * (float)(ls - 32);
         uint2 qv = *(const uint2 *)(blk + 8 + boff);
         uint v0 = hi ? (qv.x >> 4) & 0x0F0F0F0Fu : qv.x & 0x0F0F0F0Fu;
         uint v1 = hi ? (qv.y >> 4) & 0x0F0F0F0Fu : qv.y & 0x0F0F0F0Fu;
+        uint k0 = iq4_lut4(v0), k1 = iq4_lut4(v1);
         const float *xp = x + (ulong64)b * 256 + (int)lane * 8;
         float4 x0 = *(const float4 *)xp, x1 = *(const float4 *)(xp + 4);
-        float t = (float)kv_iq4[v0 & 0xFF]         * x0.x
-                + (float)kv_iq4[(v0 >>  8) & 0xFF] * x0.y
-                + (float)kv_iq4[(v0 >> 16) & 0xFF] * x0.z
-                + (float)kv_iq4[(v0 >> 24)       ] * x0.w
-                + (float)kv_iq4[v1 & 0xFF]         * x1.x
-                + (float)kv_iq4[(v1 >>  8) & 0xFF] * x1.y
-                + (float)kv_iq4[(v1 >> 16) & 0xFF] * x1.z
-                + (float)kv_iq4[(v1 >> 24)       ] * x1.w;
+        float t = (float)(signed char)(k0 & 0xFFu)         * x0.x
+                + (float)(signed char)((k0 >>  8) & 0xFFu) * x0.y
+                + (float)(signed char)((k0 >> 16) & 0xFFu) * x0.z
+                + (float)((int)k0 >> 24)                   * x0.w
+                + (float)(signed char)(k1 & 0xFFu)         * x1.x
+                + (float)(signed char)((k1 >>  8) & 0xFFu) * x1.y
+                + (float)(signed char)((k1 >> 16) & 0xFFu) * x1.z
+                + (float)((int)k1 >> 24)                   * x1.w;
         s += dl * t;
     }
     s = warp_sum(s) * sc_;
@@ -5868,8 +6091,6 @@ extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
 extern "C" __global__ void k_mvseg_nvfp4_w(MVSEG_PARAMS, const float *esc) {
     MVSEG_HEAD;
     const float scale = esc ? esc[ex[j0 + (int)blockIdx.y]] : 1.0f;
-    __shared__ float kv[16];
-    if (threadIdx.x < 16) kv[threadIdx.x] = kv_mxfp4[threadIdx.x];
     LANE_DENSE_HEAD(64)
     int nb = a.n_in / 64;
     const uchar *rw = wb + a.w_off + (ulong64)(live ? row : 0) * nb * 36;
@@ -5886,17 +6107,25 @@ extern "C" __global__ void k_mvseg_nvfp4_w(MVSEG_PARAMS, const float *esc) {
             unsigned wq[9];
 #pragma unroll
             for (int k = 0; k < 9; k++) wq[k] = bw[k];
+#pragma unroll
             for (int sub = 0; sub < 4; sub++) {
-                float d = ue4m3f((uchar)(wq[0] >> (8 * sub)));
+                float d = ink2_ue4m3f(wq[0] >> (8 * sub));
                 const unsigned q0 = wq[1 + 2 * sub], q1 = wq[2 + 2 * sub];
+                const uint kl0 = ink2_e2m1_lut4(q0 & 0x0F0F0F0Fu), kh0 = ink2_e2m1_lut4((q0 >> 4) & 0x0F0F0F0Fu);
+                const uint kl1 = ink2_e2m1_lut4(q1 & 0x0F0F0F0Fu), kh1 = ink2_e2m1_lut4((q1 >> 4) & 0x0F0F0F0Fu);
                 const float *xp = xs_ + sub * 16;
-                float t = 0;
-                for (int j = 0; j < 8; j++) {
-                    const unsigned qj = ((j < 4 ? q0 : q1) >> (8 * (j & 3))) & 0xFFu;
-                    t += kv[qj & 0xF] * xp[j];
-                    t += kv[qj >> 4]  * xp[j + 8];
+                float t = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    t = __fmaf_rn((float)(signed char)((kl0 >> (8 * j)) & 0xFFu) * 0.5f, xp[j], t);
+                    t = __fmaf_rn((float)(signed char)((kh0 >> (8 * j)) & 0xFFu) * 0.5f, xp[j + 8], t);
                 }
-                s += d * t;
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    t = __fmaf_rn((float)(signed char)((kl1 >> (8 * j)) & 0xFFu) * 0.5f, xp[4 + j], t);
+                    t = __fmaf_rn((float)(signed char)((kh1 >> (8 * j)) & 0xFFu) * 0.5f, xp[12 + j], t);
+                }
+                s = __fmaf_rn(d, t, s);
             }
         }
         __syncthreads();
@@ -5992,10 +6221,7 @@ extern "C" __global__ void k_ink2_swiglu_n(float *act, int F, int cs, float gc, 
 // traffic and uncoalesced: 2.3x SLOWER than per-column launches; this staging is the fix.)
 #define NVFP4_B_CG 4
 #define NVFP4_B_BODY(x_, xs_, cnt_, y_, ys_, scale_)                                                                \
-    __shared__ float kv[16];                                                                                        \
     __shared__ float xsm[NVFP4_B_CG * 32 * 65];                                                                     \
-    if (threadIdx.x < 16) kv[threadIdx.x] = kv_mxfp4[threadIdx.x];                                                  \
-    __syncthreads();                                                                                                \
     const unsigned row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;              \
     const bool live = row < (unsigned)a.n_out;                                                                      \
     const int nb = a.n_in / 64;                                                                                     \
@@ -6011,10 +6237,19 @@ extern "C" __global__ void k_ink2_swiglu_n(float *act, int F, int cs, float gc, 
             const uchar *blk = rw + (ulong64)(b0 + (int)lane) * 36;                                                 \
             _Pragma("unroll")                                                                                       \
             for (int sub = 0; sub < 4; sub++) {                                                                     \
-                d[sub] = ue4m3f(blk[sub]);                                                                          \
+                d[sub] = ink2_ue4m3f(blk[sub]);                                                                     \
                 const uchar *q = blk + 4 + sub * 8;                                                                 \
+                const uint q0_ = (uint)q[0] | ((uint)q[1] << 8) | ((uint)q[2] << 16) | ((uint)q[3] << 24);          \
+                const uint q1_ = (uint)q[4] | ((uint)q[5] << 8) | ((uint)q[6] << 16) | ((uint)q[7] << 24);          \
+                const uint kl0_ = ink2_e2m1_lut4(q0_ & 0x0F0F0F0Fu), kh0_ = ink2_e2m1_lut4((q0_ >> 4) & 0x0F0F0F0Fu);\
+                const uint kl1_ = ink2_e2m1_lut4(q1_ & 0x0F0F0F0Fu), kh1_ = ink2_e2m1_lut4((q1_ >> 4) & 0x0F0F0F0Fu);\
                 _Pragma("unroll")                                                                                   \
-                for (int j = 0; j < 8; j++) { w[sub * 16 + j] = kv[q[j] & 0xF]; w[sub * 16 + 8 + j] = kv[q[j] >> 4]; }\
+                for (int j = 0; j < 4; j++) {                                                                       \
+                    w[sub * 16 + j]      = (float)(signed char)((kl0_ >> (8 * j)) & 0xFFu) * 0.5f;                  \
+                    w[sub * 16 + 8 + j]  = (float)(signed char)((kh0_ >> (8 * j)) & 0xFFu) * 0.5f;                  \
+                    w[sub * 16 + 4 + j]  = (float)(signed char)((kl1_ >> (8 * j)) & 0xFFu) * 0.5f;                  \
+                    w[sub * 16 + 12 + j] = (float)(signed char)((kh1_ >> (8 * j)) & 0xFFu) * 0.5f;                  \
+                }                                                                                                   \
             }                                                                                                       \
         }                                                                                                           \
         _Pragma("unroll")                                                                                           \
@@ -6069,24 +6304,13 @@ extern "C" __global__ void k_mvsegb_nvfp4(const uchar *wb, const float *x, float
     const float scale = esc ? esc[tl[2]] : 1.0f;
     NVFP4_B_BODY(xt, xcs, cnt, yt, ycs, scale)
 }
-// R4.48.47 stage B (X1): the NVFP4 expert tile re-blocked, its rows the decode body's (k_mvseg_nvfp4) bit for bit. The
-// tile above keeps the decode body's lane map, a warp a row and a lane a 64-value block, so at Inkling's down width
-// (1152: 18 blocks) 14 of 32 lanes idle; it re-stages x for every 8 rows and does one shared load per FMA (0.69 TFLOPS
-// on the 16 GB card). Here a THREAD computes all 32 lane partials of its outputs (nvfp4_segt.h): each partial as that
-// lane's chain (nvt_sub over its blocks l, l + 32, ... in order, from the same decoded weights and activations), the
-// partials walked in warp_sum's post-order (nvt_leaf) and added as its shuffles add them (nvt_fold), a lane with no
-// block the literal +0.0; then the factor's one multiply. No lane idles at any width. Each 64-value block's x (the
-// tile's 16 columns) and weights (64 rows' 36 bytes) are staged once for the block's 64 rows and 16 columns; the x a
-// warp reads is one address for all its threads (a broadcast). 128 threads: warp w the rows 32 (w & 1) .. + 31, a
-// thread one row, and the tile's columns 8 (w >> 1) .. + 7. Tiles: ink2_mvsegb's table, {first column, count <= 16,
-// expert} at tile k0 + blockIdx.y; 64 rows a block (blockIdx.x).
+// R4.48.47 stage B (X1): the NVFP4 expert tile re-blocked, its rows the decode body's (k_mvseg_nvfp4) bit for bit.
 #include "nvfp4_segt.h"
 #define NVT_ROWS 64
 #define NVT_COLS 16
 extern "C" __global__ void __launch_bounds__(128) k_mvsegt_nvfp4(const uchar *wb, const float *x, float *y, mv_args a,
                                                                  const float *bias, const int *tiles, ka_u64 w_es,
                                                                  int xcs, int ycs, int k0, const float *esc) {
-    __shared__ float kv[16];
     __shared__ __align__(16) float xs[NVT_COLS][64];
     __shared__ uint ws[NVT_ROWS][9];
     const int *tl = tiles + 3 * (k0 + (int)blockIdx.y);
@@ -6097,7 +6321,7 @@ extern "C" __global__ void __launch_bounds__(128) k_mvsegt_nvfp4(const uchar *wb
     const int row0 = (int)blockIdx.x * NVT_ROWS, rl = (warp & 1) * 32 + (tid & 31), row = row0 + rl;
     const int cb = (warp >> 1) * 8, nc = cnt - cb <= 0 ? 0 : (cnt - cb < 8 ? cnt - cb : 8);   // warp-uniform
     const bool live = row < a.n_out && nc > 0;
-    if (tid < 16) kv[tid] = kv_mxfp4[tid];
+    const int wr_grp = tid >> 3, wr_m = tid & 7;
     nvt_tree tr[8];
     _Pragma("unroll")
     for (int c = 0; c < 8; c++) tr[c].n0 = tr[c].n1 = tr[c].n2 = tr[c].n3 = tr[c].n4 = tr[c].root = 0.0f;
@@ -6107,31 +6331,42 @@ extern "C" __global__ void __launch_bounds__(128) k_mvsegt_nvfp4(const uchar *wb
         _Pragma("unroll")
         for (int c = 0; c < 8; c++) s[c] = 0.0f;
         for (int b = l; b < nb; b += 32) {
-            __syncthreads();   // the last block's staging is read (and kv written, before the first)
-            for (int i = tid; i < NVT_COLS * 16; i += 128) {
+            __syncthreads();
+            _Pragma("unroll")
+            for (int u = 0; u < 2; u++) {
+                const int i = tid + 128 * u;
                 const int c = i >> 4, q = i & 15;
                 float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 if (c < cnt) v = *(const float4 *)(x + (ulong64)(c0 + c) * xcs + (ulong64)b * 64 + 4 * q);
                 *(float4 *)&xs[c][4 * q] = v;
             }
-            for (int i = tid; i < NVT_ROWS * 9; i += 128) {
-                const int r = i / 9, m = i - 9 * r;
-                ws[r][m] = row0 + r < a.n_out ? *(const uint *)(we + ((ulong64)(row0 + r) * nb + b) * 36 + 4 * m) : 0u;
+            _Pragma("unroll")
+            for (int g = 0; g < 4; g++) {
+                const int r = g * 16 + wr_grp;
+                ws[r][wr_m] = row0 + r < a.n_out
+                    ? *(const uint *)(we + ((ulong64)(row0 + r) * nb + b) * 36 + 4 * wr_m) : 0u;
+            }
+            if (tid < NVT_ROWS) {
+                ws[tid][8] = row0 + tid < a.n_out
+                    ? *(const uint *)(we + ((ulong64)(row0 + tid) * nb + b) * 36 + 32) : 0u;
             }
             __syncthreads();
             if (live) {
                 const uint *wr = ws[rl];
-                const uint sc4 = wr[0];   // the block's four scale bytes, sub-block 0 lowest
+                const uint sc4 = wr[0];
                 _Pragma("unroll")
                 for (int sub = 0; sub < 4; sub++) {
-                    const float d = ue4m3f((uchar)(sc4 >> (8 * sub)));
-                    const uint q0 = wr[1 + 2 * sub], q1 = wr[2 + 2 * sub];   // bytes 4 + 8 sub .. + 7
+                    const float d = ink2_ue4m3f(sc4 >> (8 * sub));
+                    const uint q0 = wr[1 + 2 * sub], q1 = wr[2 + 2 * sub];
+                    const uint kl0 = ink2_e2m1_lut4(q0 & 0x0F0F0F0Fu), kh0 = ink2_e2m1_lut4((q0 >> 4) & 0x0F0F0F0Fu);
+                    const uint kl1 = ink2_e2m1_lut4(q1 & 0x0F0F0F0Fu), kh1 = ink2_e2m1_lut4((q1 >> 4) & 0x0F0F0F0Fu);
                     float w[16];
                     _Pragma("unroll")
-                    for (int k2 = 0; k2 < 8; k2++) {
-                        const uint by = ((k2 < 4 ? q0 : q1) >> (8 * (k2 & 3))) & 0xFFu;
-                        w[k2] = kv[by & 0xFu];
-                        w[8 + k2] = kv[by >> 4];
+                    for (int k2 = 0; k2 < 4; k2++) {
+                        w[k2]      = (float)(signed char)((kl0 >> (8 * k2)) & 0xFFu) * 0.5f;
+                        w[8 + k2]  = (float)(signed char)((kh0 >> (8 * k2)) & 0xFFu) * 0.5f;
+                        w[4 + k2]  = (float)(signed char)((kl1 >> (8 * k2)) & 0xFFu) * 0.5f;
+                        w[12 + k2] = (float)(signed char)((kh1 >> (8 * k2)) & 0xFFu) * 0.5f;
                     }
                     _Pragma("unroll")
                     for (int c = 0; c < 8; c++) {
@@ -6158,22 +6393,12 @@ extern "C" __global__ void __launch_bounds__(128) k_mvsegt_nvfp4(const uchar *wb
             }
     }
 }
-// R4.48.47.4: the IQ4_NL expert tile, its rows the decode body's (k_mvseg_iq4_nl) bit for bit. The decode body gives
-// lane l of a warp the 32-value blocks l, l + 32, ... of a row: per block t = fma over j = 0 .. 15 of the low nibble's
-// value times x[j], then the high nibble's times x[j + 16], then s = fma(d, t, s) with the block's f16 scale; then
-// warp_sum, and the bias's one add. Here a THREAD computes all 32 lane partials of its outputs in that order and adds
-// them as the shuffles do (nvt_leaf / nvt_fold, nvfp4_segt.h), a lane with no block the literal +0.0. At Inkling's
-// down width (1152: 36 blocks) the decode body's second pass leaves 28 lanes idle; here no thread idles. Each block's
-// x (the tile's 16 columns) and weights (64 rows' 18 bytes) are staged once for its 64 rows and 16 columns. 128
-// threads: warp w the rows 32 (w & 1) .. + 31, a thread one row, and the tile's columns 8 (w >> 1) .. + 7. No factor:
-// a scaled IQ4_NL stack keeps the per-column body (k_mvseg_iq4_nl_s). Tiles: ink2_mvsegb's table, {first column,
-// count <= 16, expert} at tile k0 + blockIdx.y; 64 rows a block (blockIdx.x).
+// R4.48.47.4: the IQ4_NL expert tile, its rows the decode body's (k_mvseg_iq4_nl) bit for bit.
 extern "C" __global__ void __launch_bounds__(128) k_mvsegt_iq4_nl(const uchar *wb, const float *x, float *y, mv_args a,
                                                                   const float *bias, const int *tiles, ka_u64 w_es,
                                                                   int xcs, int ycs, int k0, const float *esc) {
-    __shared__ float kv[16];
     __shared__ __align__(16) float xs[NVT_COLS][32];
-    __shared__ unsigned short ws[NVT_ROWS][9];
+    __shared__ __align__(4) unsigned short ws[NVT_ROWS][10];
     (void)esc;
     const int *tl = tiles + 3 * (k0 + (int)blockIdx.y);
     const int c0 = tl[0], cnt = tl[1], ex = tl[2];
@@ -6182,7 +6407,7 @@ extern "C" __global__ void __launch_bounds__(128) k_mvsegt_iq4_nl(const uchar *w
     const int row0 = (int)blockIdx.x * NVT_ROWS, rl = (warp & 1) * 32 + (tid & 31), row = row0 + rl;
     const int cb = (warp >> 1) * 8, nc = cnt - cb <= 0 ? 0 : (cnt - cb < 8 ? cnt - cb : 8);   // warp-uniform
     const bool live = row < a.n_out && nc > 0;
-    if (tid < 16) kv[tid] = (float)kv_iq4[tid];
+    const int wr_grp = tid >> 3, wr_m = tid & 7;
     nvt_tree tr[8];
     _Pragma("unroll")
     for (int c = 0; c < 8; c++) tr[c].n0 = tr[c].n1 = tr[c].n2 = tr[c].n3 = tr[c].n4 = tr[c].root = 0.0f;
@@ -6192,28 +6417,39 @@ extern "C" __global__ void __launch_bounds__(128) k_mvsegt_iq4_nl(const uchar *w
         _Pragma("unroll")
         for (int c = 0; c < 8; c++) s[c] = 0.0f;
         for (int b = l; b < nb; b += 32) {
-            __syncthreads();   // the last block's staging is read (and kv written, before the first)
+            __syncthreads();
             {   // the block's x: 16 columns of 32 values, one float4 a thread
                 const int c = tid >> 3, q = tid & 7;
                 float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 if (c < cnt) v = *(const float4 *)(x + (ulong64)(c0 + c) * xcs + (ulong64)b * 32 + 4 * q);
                 *(float4 *)&xs[c][4 * q] = v;
             }
-            for (int i = tid; i < NVT_ROWS * 9; i += 128) {
-                const int r = i / 9, m = i - 9 * r;
-                ws[r][m] = row0 + r < a.n_out
-                    ? *(const unsigned short *)(we + ((ulong64)(row0 + r) * nb + b) * 18 + 2 * m) : (unsigned short)0;
+            if (tid < NVT_ROWS) {
+                ws[tid][1] = row0 + tid < a.n_out
+                    ? *(const unsigned short *)(we + ((ulong64)(row0 + tid) * nb + b) * 18) : (unsigned short)0;
+            }
+            _Pragma("unroll")
+            for (int g = 0; g < 4; g++) {
+                const int r = g * 16 + wr_grp;
+                ws[r][2 + wr_m] = row0 + r < a.n_out
+                    ? *(const unsigned short *)(we + ((ulong64)(row0 + r) * nb + b) * 18 + 2 + 2 * wr_m)
+                    : (unsigned short)0;
             }
             __syncthreads();
             if (live) {
-                const uchar *blk = (const uchar *)ws[rl];   // the block's 18 bytes: the f16 scale, then 16 of nibbles
-                const float d = f16f(blk);
+                const float d = __half2float(*(const __half *)&ws[rl][1]);
+                const uint *wq = (const uint *)&ws[rl][2];
                 float w[32];
                 _Pragma("unroll")
-                for (int k2 = 0; k2 < 16; k2++) {
-                    const uchar by = blk[2 + k2];
-                    w[k2] = kv[by & 0xF];
-                    w[16 + k2] = kv[by >> 4];
+                for (int u = 0; u < 4; u++) {
+                    const uint qv = wq[u];
+                    const uint kl = ink2_iq4_lut4(qv & 0x0F0F0F0Fu);
+                    const uint kh = ink2_iq4_lut4((qv >> 4) & 0x0F0F0F0Fu);
+                    _Pragma("unroll")
+                    for (int k2 = 0; k2 < 4; k2++) {
+                        w[4 * u + k2]      = (float)(signed char)((kl >> (8 * k2)) & 0xFFu);
+                        w[16 + 4 * u + k2] = (float)(signed char)((kh >> (8 * k2)) & 0xFFu);
+                    }
                 }
                 _Pragma("unroll")
                 for (int c = 0; c < 8; c++) {
@@ -6239,17 +6475,38 @@ extern "C" __global__ void __launch_bounds__(128) k_mvsegt_iq4_nl(const uchar *w
             if (c < nc) y[(ulong64)(c0 + cb + c) * ycs + row] = a.has_bias ? __fadd_rn(tr[c].root, bias[row]) : tr[c].root;
     }
 }
-// R4.48.47 stage C (X2): the IQ3_XXS expert tile, its rows the decode body's (k_mvseg_iq3_xxs) bit for bit. IQ3_XXS's
-// decode lanes each take 8 values of every 256-value superblock (iq3xxs_lane_n), so every lane works at any width and
-// the in-warp form is exact by construction: the house's IQ twins' body (IQ_LANE_BODY, k_gemvb_iq3_xxs_x16's), here
-// written out with the lane function for the tile's LIVE columns (iq3xxs_lane_live; the twins' body computes all NC
-// and at the real mix about a quarter were padding). Every live (row, column) runs the decode body's lane arithmetic
-// superblock by superblock and its warp_sum (the PTX: 9 fma.rn.f32 a row, column and superblock). One decode serves
-// the tile's columns, x is staged two superblocks at a time, and 512 threads (16 warps of IQ_TWR rows) share each
-// staged copy. Tiles: ink2_mvsegb's table, tile k0 + blockIdx.y = {first column, count <= 16, expert}; 32 rows a
-// block. work (TEST-ONLY, else NULL): each tile adds the columns it computes.
+// R4.48.47 stage C (X2): the IQ3_XXS expert tile, its rows the decode body's (k_mvseg_iq3_xxs) bit for bit.
 #define NVT_IQ_NC 16
 #define NVT_IQ_CH 2
+static __device__ __forceinline__ void ink2_iq3xxs_lane_live(const uchar *blk, const float *xb, ulong64 xs, int lane,
+                                                             int nc, int nl, const unsigned *s_grid, float *acc) {
+    int ib = lane >> 2, l = lane & 3;
+    float d = f16f(blk);
+    const uchar *qs = blk + 2 + ib * 8, *ss = blk + 66;
+    unsigned aux = iq_ld32a2(ss + 4 * ib);
+    float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+    unsigned short q12 = *(const unsigned short *)(qs + 2 * l);
+    unsigned g1 = s_grid[q12 & 0xFFu];
+    unsigned g2 = s_grid[q12 >> 8];
+    unsigned signs = iq_signs7((aux >> (7 * l)) & 127);
+    const float *xp0 = xb + ib * 32 + l * 8;
+    float w1[4], w2[4];
+    _Pragma("unroll")
+    for (int j = 0; j < 4; j++) { w1[j] = iq_w4(g1, j, signs); w2[j] = iq_w4(g2, j, signs >> 4); }
+    _Pragma("unroll")
+    for (int c = 0; c < nc; c++) {
+        if (c < nl) {
+            const float *xp = xp0 + (ulong64)c * xs;
+            const float4 x0 = *(const float4 *)xp, x1 = *(const float4 *)(xp + 4);
+            float t = 0.0f;
+            t = __fmaf_rn(w1[0], x0.x, t); t = __fmaf_rn(w2[0], x1.x, t);
+            t = __fmaf_rn(w1[1], x0.y, t); t = __fmaf_rn(w2[1], x1.y, t);
+            t = __fmaf_rn(w1[2], x0.z, t); t = __fmaf_rn(w2[2], x1.z, t);
+            t = __fmaf_rn(w1[3], x0.w, t); t = __fmaf_rn(w2[3], x1.w, t);
+            acc[c] = __fmaf_rn(db, t, acc[c]);
+        }
+    }
+}
 extern "C" __global__ void __launch_bounds__(512) k_mvsegt_iq3_xxs(const uchar *wb, const float *x, float *y, mv_args a,
                                                                   const float *bias, const int *tiles, ka_u64 w_es,
                                                                   int xcs, int ycs, int k0, int *work) {
@@ -6259,25 +6516,39 @@ extern "C" __global__ void __launch_bounds__(512) k_mvsegt_iq3_xxs(const uchar *
     y += (ulong64)tl[0] * ycs;
     const int nl = tl[1] < NVT_IQ_NC ? tl[1] : NVT_IQ_NC;   // the tile's live columns
     if (work && blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(work, nl);
-    __shared__ float xsm[NVT_IQ_NC * NVT_IQ_CH * 256];
+    __shared__ __align__(16) float xsm[NVT_IQ_NC * NVT_IQ_CH * 256];
+    __shared__ unsigned s_grid[256];
+    if (threadIdx.x < 256) s_grid[threadIdx.x] = kiq3xxs_grid[threadIdx.x];
     const unsigned row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * IQ_TWR, lane = threadIdx.x & 31;
     const int nb = a.n_in / 256;
+    (void)iq3xxs_lane_live;
+    const bool vec4_ok = ((ulong64)x & 15u) == 0u && (xcs & 3) == 0;
     float acc[IQ_TWR][NVT_IQ_NC];
     _Pragma("unroll")
     for (int r = 0; r < IQ_TWR; r++) _Pragma("unroll") for (int c = 0; c < NVT_IQ_NC; c++) acc[r][c] = 0.0f;
     for (int cs = 0; cs < nb; cs += NVT_IQ_CH) {
         const int cb = nb - cs < NVT_IQ_CH ? nb - cs : NVT_IQ_CH, ce = cb * 256;
-        for (int t = 0; t < nl; t++) {   // the live columns only: the lane function reads no other
-            const float *xg = x + (ulong64)t * xcs + (ulong64)cs * 256;
-            for (int e = threadIdx.x; e < ce; e += blockDim.x) xsm[t * NVT_IQ_CH * 256 + e] = xg[e];
+        if (vec4_ok) {
+            const int qpe = ce >> 2, tot_q = nl * qpe;
+            for (int qi = (int)threadIdx.x; qi < tot_q; qi += (int)blockDim.x) {
+                const int t = cb == 2 ? (qi >> 7) : (qi >> 6);
+                const int q = cb == 2 ? (qi & 127) : (qi & 63);
+                *(float4 *)(xsm + t * NVT_IQ_CH * 256 + 4 * q) =
+                    *(const float4 *)(x + (ulong64)t * xcs + (ulong64)cs * 256 + 4 * q);
+            }
+        } else {
+            for (int t = 0; t < nl; t++) {
+                const float *xg = x + (ulong64)t * xcs + (ulong64)cs * 256;
+                for (int e = threadIdx.x; e < ce; e += blockDim.x) xsm[t * NVT_IQ_CH * 256 + e] = xg[e];
+            }
         }
         __syncthreads();
         for (int bi = 0; bi < cb; bi++) {
             _Pragma("unroll")
             for (int r = 0; r < IQ_TWR; r++)
                 if (row0 + r < (unsigned)a.n_out)
-                    iq3xxs_lane_live(wb + a.w_off + ((ulong64)(row0 + r) * nb + cs + bi) * 98, xsm + bi * 256,
-                                     (ulong64)NVT_IQ_CH * 256, lane, NVT_IQ_NC, nl, acc[r]);
+                    ink2_iq3xxs_lane_live(wb + a.w_off + ((ulong64)(row0 + r) * nb + cs + bi) * 98, xsm + bi * 256,
+                                          (ulong64)NVT_IQ_CH * 256, lane, NVT_IQ_NC, nl, s_grid, acc[r]);
         }
         __syncthreads();
     }
@@ -6286,7 +6557,7 @@ extern "C" __global__ void __launch_bounds__(512) k_mvsegt_iq3_xxs(const uchar *
         const unsigned row = row0 + r;
         if (row < (unsigned)a.n_out) {
             _Pragma("unroll")
-            for (int t = 0; t < NVT_IQ_NC; t++)   // a constant bound and a guard: acc stays in registers
+            for (int t = 0; t < NVT_IQ_NC; t++)
                 if (t < nl) {
                     const float s_ = warp_sum(acc[r][t]);
                     if (lane == 0) y[(ulong64)t * ycs + row] = a.has_bias ? s_ + bias[row] : s_;
@@ -11047,4 +11318,13 @@ extern "C" __global__ void k_qsa_stage_scatter(unsigned char *k, unsigned char *
         const unsigned char *pv = pk + (ulong64)rows * k_bytes;
         qsa_scatter_row(v + (ulong64)dst * v_bytes, pv + (ulong64)i * v_bytes, v_bytes, lane);
     }
+}
+
+// Indirect Q2_K expert product, eight warps per CTA as in k_mv_q2_K.
+extern "C" __global__ void k_moe_mv_q2_K(MOE_MV_PARAMS) {
+    MOE_LANE_HEAD_N(256)
+    int nb = a.n_in / 256;
+    const uchar *rw = wbase + (ulong64)(live ? row : 0) * nb * 84;
+    s = q2k_row(rw, x, xsm, nb, lane, live);
+    MOE_LANE_TAIL;
 }
