@@ -1008,6 +1008,18 @@ static void test_qwen4_iq_twin(void) {
        "IQ twin default: one byte short keeps the original full shape");
     ck(model_gpu_qwen4_twin_fit(m, &shape, 2, 2 * delta) == 2 * delta && shape.twin,
        "IQ twin default: two slots charge the whole measured workspace");
+    // v9A (IQ3_XXS + IQ3_S) and Q2_K (Q2_K + Q4_K + Q5_K) default twin fit & opt-in plan
+    shape.twin = false;
+    bank[0].type = T_IQ3_XXS; bank[1].type = T_IQ3_XXS; bank[2].type = T_IQ3_S;
+    ck(model_gpu_qwen4_twin_fit(m, &shape, 1, delta) == delta && shape.twin,
+       "IQ twin default: IQ3_XXS + IQ3_S (v9A) takes default twin fit");
+    shape.twin = false;
+    bank[0].type = T_Q2_K; bank[1].type = T_Q4_K; bank[2].type = T_Q5_K;
+    ck(model_gpu_qwen4_twin_fit(m, &shape, 1, delta) == delta && shape.twin,
+       "Qwen4 Q2_K default: Q2_K + Q4_K + Q5_K takes default twin fit");
+    plat_setenv("RUNNER_MOE_TWIN", "1");
+    ck(model_moe_twin_eligible_plan(m, false),
+       "Qwen4 Q2_K opt-in: T_Q2_K admitted by model_moe_twin_eligible_plan");
     plat_setenv("RUNNER_MOE_TWIN", "0");
     free(m);
 }

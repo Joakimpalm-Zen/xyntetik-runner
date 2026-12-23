@@ -1396,13 +1396,33 @@ static bool moe_bank_device_ok(const model_t *m, int l) {
 static bool qwen4_q2_slots(const layer_t *ly) {
     if (!ly->is_moe || ly->moe_split || ly->moe_gemma) return false;
     const gguf_tensor *w[] = {ly->ffn_gate_exps, ly->ffn_up_exps, ly->ffn_down_exps};
-    bool q2 = false;
     for (int j = 0; j < 3; j++) {
-        if (!w[j] || w[j]->scale != 1.0f) return false;
-        if (w[j]->type == T_Q2_K) q2 = true;
-        else if (w[j]->type != T_Q4_K) return false;
+        if (!w[j] || w[j]->scale != 1.0f || w[j]->has_scale_companion) return false;
+        int t = w[j]->type;
+        if (t != T_Q2_K && t != T_Q4_K && t != T_Q5_K && t != T_Q6_K && t != T_Q8_0)
+            return false;
     }
-    return q2;
+    return true;
+}
+
+static bool qwen4_q2_slots_has_q2(const layer_t *ly) {
+    return qwen4_q2_slots(ly) &&
+           (ly->ffn_gate_exps->type == T_Q2_K ||
+            ly->ffn_up_exps->type == T_Q2_K ||
+            ly->ffn_down_exps->type == T_Q2_K);
+}
+
+static bool moe_q2_slots_eligible(const model_t *m) {
+    if (!m || m->ad->id != ARCH_QWEN4EXP || m->n_expert <= 0 || m->n_expert > MOE_ROUTE_MAX)
+        return false;
+    bool any_q2 = false;
+    for (int l = 0; l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        if (!ly->is_moe || moe_on_host(m, l)) continue;
+        if (!qwen4_q2_slots(ly)) return false;
+        if (qwen4_q2_slots_has_q2(ly)) any_q2 = true;
+    }
+    return any_q2;
 }
 
 // The fused device-routing MoE path needs the fused-3D expert layout (a
@@ -1593,7 +1613,7 @@ static bool moe_twin_type_ok(const gpu_weights *w, int type) {
         for (int cols = 2; cols <= 8; cols++)
             if (!w->f_gemvx[cols][type]) return false;
         return true;
-    case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_MXFP4:
+    case T_Q2_K: case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_MXFP4:
         return w->f_gemvb[BW_4][type] && w->f_gemvb[BW_8][type] && w->f_moe_mv[type] &&
                (w->f_gemv[type] || w->f_mv[type]);
     case T_Q4_0:
@@ -2527,7 +2547,8 @@ static bool shared_plan_budget(gpu_weights *w, model_t *m, shared_plan *P) {
     P->kvg_on = gpu_kv_gather_on();
     int eager_f = g_moe_eager_force;
     P->eager = eager_f >= 0 ? (eager_f != 0) : (getenv("RUNNER_MOE_EAGER") != NULL);
-    P->twin_on = m->n_expert > 0 && !P->eager && moe_fused_eligible(m) &&
+    P->twin_on = m->n_expert > 0 && !P->eager &&
+                 (moe_fused_eligible(m) || moe_q2_slots_eligible(m)) &&
                  model_moe_twin_eligible_plan(m, false);
     P->shexp_on = m->n_ff_shexp > 0 &&
                   (moe_any_on_device(m) || (m->cpu_moe && m->cpu_moe_layers == CPU_MOE_AUTO));
@@ -2766,7 +2787,8 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
     // Re-evaluate final route flags for the chosen split G (e.g. CPU_MOE_AUTO
     // may have placed or withheld banks, and limb depends on G).
     P->shexp_on = m->n_ff_shexp > 0 && moe_any_on_device(m);
-    P->twin_on = m->n_expert > 0 && !P->eager && moe_fused_eligible(m) &&
+    P->twin_on = m->n_expert > 0 && !P->eager &&
+                 (moe_fused_eligible(m) || moe_q2_slots_eligible(m)) &&
                  model_moe_twin_eligible_plan(m, false);
     bool limb_chosen = !P->eager && moe_limb_plan_takes(m, full ? m->n_layer : G);
     cuda_plan_shape_at(m, P, full ? m->n_layer : G, GPU_WINDOW_MIN,
@@ -2774,7 +2796,8 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
     if (full && final_used < vram_budget)
         final_used += model_gpu_ple4_fit(m, &P->shape_min, P->instances,
                                          vram_budget - final_used, &P->ple4_weights);
-    if (full && !P->eager && !P->shape_min.twin && moe_fused_eligible(m) && final_used <= vram_budget) {
+    if (full && !P->eager && !P->shape_min.twin &&
+        (moe_fused_eligible(m) || moe_q2_slots_eligible(m)) && final_used <= vram_budget) {
         final_used += model_gpu_qwen4_twin_fit(m, &P->shape_min, P->instances, vram_budget - final_used);
         w->qwen4_twin_default = P->shape_min.twin;
     }
@@ -3173,6 +3196,8 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_gemvb[BW_8][T_Q4_K], "k_gemvb_q4_K_x8" },
         { &w->f_gemvb[BW_8][T_Q5_K], "k_gemvb_q5_K_x8" },
         { &w->f_gemvb[BW_8][T_Q6_K], "k_gemvb_q6_K_x8" },
+        { &w->f_gemvb[BW_4][T_Q2_K], "k_gemvb_q2_K_x4" },
+        { &w->f_gemvb[BW_8][T_Q2_K], "k_gemvb_q2_K_x8" },
         { &w->f_gemvb[BW_4][T_Q3_K], "k_gemvb_q3_K_x4" },
         { &w->f_gemvb[BW_8][T_Q3_K], "k_gemvb_q3_K_x8" },
         { &w->f_gemvb[BW_4][T_MXFP4], "k_gemvb_mxfp4_x4" },
@@ -3183,6 +3208,7 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_gemvb[BW_16][T_Q4_K], "k_gemvb_q4_K_x16" },
         { &w->f_gemvb[BW_16][T_Q5_K], "k_gemvb_q5_K_x16" },
         { &w->f_gemvb[BW_16][T_Q6_K], "k_gemvb_q6_K_x16" },
+        { &w->f_gemvb[BW_16][T_Q2_K], "k_gemvb_q2_K_x16" },
         { &w->f_gemvb[BW_16][T_Q3_K], "k_gemvb_q3_K_x16" },
         { &w->f_gemvb[BW_16][T_MXFP4], "k_gemvb_mxfp4_x16" },
         { &w->f_gemvb[BW_16][T_IQ2_XXS], "k_gemvb_iq2_xxs_x16" },
@@ -4359,11 +4385,11 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
         if (!g->moe_fused_ok && eager < 0 && !getenv("RUNNER_MOE_EAGER") &&
             m->ad->id == ARCH_QWEN4EXP) {
             for (int l = 0; l < m->n_layer; l++)
-                if (qwen4_q2_slots(&m->layers[l]) && !moe_on_host(m, l))
+                if (qwen4_q2_slots_has_q2(&m->layers[l]) && !moe_on_host(m, l))
                     g->moe_q2_slots = true;
         }
         g->moe_grouped_ok = moe_grouped_eligible(m);
-        g->moe_twin_ok = g->moe_fused_ok && moe_twin_eligible(m, g->sw);
+        g->moe_twin_ok = (g->moe_fused_ok || g->moe_q2_slots) && moe_twin_eligible(m, g->sw);
         twin_on = g->moe_twin_ok;
         char lwhy[192];
         const char *lno = moe_limb_decline(m, g, lwhy, sizeof lwhy);
@@ -4686,8 +4712,12 @@ static bool cuda_alloc_host_staging(model_t *m, gpu_t *g) {
     }
     g->h_x      = malloc(sizeof(float) * (size_t)g->win * m->n_embd);
     g->h_logits = malloc(sizeof(float) * (size_t)(m->spec_batch > 0 ? m->spec_batch : 1) * m->n_vocab);
-    if (m->n_expert > 0)
-        g->h_moe_logits = malloc(sizeof(float) * (size_t)m->n_expert * (size_t)(GPU_SMALL_BATCH > 1 ? GPU_SMALL_BATCH : 1));
+    if (m->n_expert > 0) {
+        size_t r_rows = g->moe_q2_slots && g->win > GPU_SMALL_BATCH
+                      ? (size_t)g->win
+                      : (size_t)(GPU_SMALL_BATCH > 1 ? GPU_SMALL_BATCH : 1);
+        g->h_moe_logits = malloc(sizeof(float) * (size_t)m->n_expert * r_rows);
+    }
     if (!g->h_x || !g->h_logits ||
         (m->n_expert > 0 && !g->h_moe_logits)) {
         fprintf(stderr, "gpu: CUDA host activation staging allocation "
@@ -7601,6 +7631,10 @@ static bool gpu_gemma_moe_ffn_grouped(gpu_t *g, model_t *m, const layer_t *ly,
         && enc_add(g, g->xb, g->moe_eout, n_embd, tn, xdim, n_embd);
 }
 
+static bool moe_twin_on(const gpu_t *g, const model_t *m);
+static bool moe_host_routed_twin(gpu_t *g, model_t *m, const layer_t *ly,
+                                 int tn, int xdim, int used);
+
 // Eager fallback (legacy split expert layout, or an expert tensor type the
 // indirect kernels do not cover). Routing — softmax over ALL experts, top-k,
 // renormalize (Mixtral/Qwen3; not under expert_weights_norm false) — runs
@@ -7621,12 +7655,20 @@ static bool gpu_moe_ffn_eager(gpu_t *g, model_t *m, const layer_t *ly, int tn, i
     // A small tile (a speculative verify) routes all its rows in one launch
     // and reads the logits back once, not one sync and copy per row. Only with
     // a width-classed twin of the router's batch-1 kernel, so each row's
-    // logits are the bits the per-row launch produces; wider tiles keep the
-    // per-row route.
-    bool batched_router = tn > 1 && tn <= GPU_SMALL_BATCH &&
+    // logits are the bits the per-row launch produces; on Qwen4 slot-parallel
+    // layers, enc_router batches the entire tile with batch-1 bits in one sync.
+    bool slots_routed = slots && tn > 1 && tn <= g->win;
+    bool batched_router = !slots_routed && tn > 1 && tn <= GPU_SMALL_BATCH &&
                           batch_mv_twin_ok(g, ly->ffn_gate_inp) &&
                           g->sw->f_gemvb[batch_width_class(tn)][ly->ffn_gate_inp->type];
-    if (batched_router) {
+    if (slots_routed) {
+        if (!enc_router(g, m, ly->ffn_gate_inp, g->xb, xdim, g->moe_logits, n_embd, ne,
+                        g->sw->gib[l], tn) ||
+            cu.StreamSynchronize(g->stream) != 0 ||
+            cu.MemcpyDtoH(g->h_moe_logits, g->moe_logits,
+                          sizeof(float) * (size_t)tn * ne) != 0)
+            return false;
+    } else if (batched_router) {
         if (!enc_mv(g, m, ly->ffn_gate_inp, g->xb, g->moe_logits, n_embd, ne,
                     g->sw->gib[l], tn, xdim, ne))
             return false;
@@ -7638,11 +7680,10 @@ static bool gpu_moe_ffn_eager(gpu_t *g, model_t *m, const layer_t *ly, int tn, i
     for (int t = 0; t < tn; t++) {
         CUdeviceptr xin  = g->xb  + (size_t)t * xdim * sizeof(float);
         CUdeviceptr aout = g->xb2 + (size_t)t * xdim * sizeof(float);
-        // A wide tile still uses the original single-column router products.
-        // Read several back together using the existing host staging buffer.
-        int col = batched_router ? t : slots ? t % GPU_SMALL_BATCH : 0;
+        // A wide tile without slots_routed still uses single-column router products.
+        int col = (slots_routed || batched_router) ? t : slots ? t % GPU_SMALL_BATCH : 0;
         float *lg = g->h_moe_logits + (size_t)col * ne;
-        if (!batched_router && col == 0) {
+        if (!slots_routed && !batched_router && col == 0) {
             int count = slots ? (tn - t < GPU_SMALL_BATCH ? tn - t : GPU_SMALL_BATCH) : 1;
             for (int i = 0; i < count; i++)
                 if (!enc_mv(g, m, ly->ffn_gate_inp, xin + (size_t)i * xdim * sizeof(float),
@@ -7744,9 +7785,14 @@ static bool gpu_moe_ffn_eager(gpu_t *g, model_t *m, const layer_t *ly, int tn, i
     }
     if (slots) {
         size_t n = (size_t)tn * used;
-        return cu.MemcpyHtoD(g->moe_sel, g->h_moe_sel, n * sizeof(int)) == 0 &&
-               cu.MemcpyHtoD(g->moe_selw, g->h_moe_selw, n * sizeof(float)) == 0 &&
-               moe_slot_products(g, m, ly, tn, xdim, used);
+        if (cu.MemcpyHtoD(g->moe_sel, g->h_moe_sel, n * sizeof(int)) != 0 ||
+            cu.MemcpyHtoD(g->moe_selw, g->h_moe_selw, n * sizeof(float)) != 0)
+            return false;
+        if (tn > 8 && g->moe_twin_ok && moe_twin_on(g, m) && !gpu_q8x_on() &&
+            g->h_moe_gpos && g->h_moe_gsel && g->moe_slots &&
+            (long)tn * used >= 8L * ne)
+            return moe_host_routed_twin(g, m, ly, tn, xdim, used);
+        return moe_slot_products(g, m, ly, tn, xdim, used);
     }
     // move the accumulated per-token outputs (in xb2) back into xb for the
     // residual add; sync first so the expert kernels have completed
@@ -7849,15 +7895,8 @@ static bool moe_twin_gemm(gpu_t *g, model_t *m, gguf_tensor *w, bool expert,
     return true;
 }
 
-// The same grouped (token, slot) order for ordinary sparse MoE and
-// Gemma's fused gate/up experts. Every group writes back to its original
-// slot so the final sum retains the solo order.
-static bool moe_twin_groups(gpu_t *g, int tn, int used, int ne,
-                             int *e_start, int *e_cnt) {
-    if (cu.StreamSynchronize(g->stream) != 0 ||
-        cu.MemcpyDtoH(g->h_moe_sel, g->moe_sel, sizeof(int) * (size_t)tn * used) != 0 ||
-        cu.MemcpyDtoH(g->h_moe_selw, g->moe_selw, sizeof(float) * (size_t)tn * used) != 0)
-        return false;
+static bool moe_twin_pack_host(gpu_t *g, int tn, int used, int ne,
+                               int *e_start, int *e_cnt) {
     int total = 0;
     for (int e = 0; e < ne; e++) {
         e_start[e] = total;
@@ -7881,27 +7920,24 @@ static bool moe_twin_groups(gpu_t *g, int tn, int used, int ne,
     return true;
 }
 
-static bool gpu_moe_ffn_twin(gpu_t *g, model_t *m, const layer_t *ly, int tn,
-                             int xdim, bool micro) {
-    int n_embd = m->n_embd, ne = ly->n_expert, used = m->n_expert_used;
-    int nff = m->n_ff_exp;
-    int l = (int)(ly - m->layers);
-    if (used > MOE_MAX_USED) used = MOE_MAX_USED;
-    if (ne  > MOE_ROUTE_MAX) ne  = MOE_ROUTE_MAX;
-    // routing as the fused path does it: the router with each column's
-    // batch-1 bits (the gpt-oss router bias riding it), then the routing
-    // kernel for the tile
-    bool routed = micro
-        ? enc_mv_batch(g, m, ly->ffn_gate_inp, g->xb, g->moe_logits, n_embd, ne,
-                       g->sw->gib[l], tn, xdim, ne)
-        : enc_router(g, m, ly->ffn_gate_inp, g->xb, xdim, g->moe_logits, n_embd, ne,
-                     g->sw->gib[l], tn);
-    if (!routed) return false;
-    if (!enc_moe_route(g, g->moe_logits, g->moe_sel, g->moe_selw, ne, used,
-                       tn, ne, l, 0))
+// The same grouped (token, slot) order for ordinary sparse MoE and
+// Gemma's fused gate/up experts. Every group writes back to its original
+// slot so the final sum retains the solo order.
+static bool moe_twin_groups(gpu_t *g, int tn, int used, int ne,
+                             int *e_start, int *e_cnt) {
+    if (cu.StreamSynchronize(g->stream) != 0 ||
+        cu.MemcpyDtoH(g->h_moe_sel, g->moe_sel, sizeof(int) * (size_t)tn * used) != 0 ||
+        cu.MemcpyDtoH(g->h_moe_selw, g->moe_selw, sizeof(float) * (size_t)tn * used) != 0)
         return false;
-    int e_start[MOE_ROUTE_MAX], e_cnt[MOE_ROUTE_MAX];
-    if (!moe_twin_groups(g, tn, used, ne, e_start, e_cnt)) return false;
+    return moe_twin_pack_host(g, tn, used, ne, e_start, e_cnt);
+}
+
+static bool moe_twin_run_experts(gpu_t *g, model_t *m, const layer_t *ly,
+                                 int tn, int xdim, int used,
+                                 const int *e_start, const int *e_cnt) {
+    int n_embd = m->n_embd, ne = ly->n_expert, nff = m->n_ff_exp;
+    int l = (int)(ly - m->layers);
+    if (ne > MOE_ROUTE_MAX) ne = MOE_ROUTE_MAX;
     for (int e = 0; e < ne; e++) {
         int cnt = e_cnt[e];
         if (cnt == 0) continue;
@@ -7923,7 +7959,6 @@ static bool gpu_moe_ffn_twin(gpu_t *g, model_t *m, const layer_t *ly, int tn,
                && launch(g, g->sw->f_moe_place, (n_embd + 255) / 256, cnt, 1, 256, pp);
         if (!ok) return false;
     }
-    // every token's slots summed in slot order into its column of xb
     if (!moe_trace_norms_slots(g, ly, g->moe_slots, 0, tn, n_embd, n_embd, NULL))
         return false;
     void *ps[] = { &g->xb, &g->moe_slots, &n_embd, &used, &n_embd, &g->sw->deb[l],
@@ -7931,6 +7966,38 @@ static bool gpu_moe_ffn_twin(gpu_t *g, model_t *m, const layer_t *ly, int tn,
     KPARAMS_CHECK(k_moe_sum_tile, ps);
     g_moe_twin_tiles++;
     return launch(g, g->sw->f_moe_sum_tile, (n_embd + 255) / 256, tn, 1, 256, ps);
+}
+
+static bool moe_host_routed_twin(gpu_t *g, model_t *m, const layer_t *ly,
+                                 int tn, int xdim, int used) {
+    int ne = ly->n_expert;
+    if (ne > MOE_ROUTE_MAX) ne = MOE_ROUTE_MAX;
+    int e_start[MOE_ROUTE_MAX], e_cnt[MOE_ROUTE_MAX];
+    return moe_twin_pack_host(g, tn, used, ne, e_start, e_cnt) &&
+           moe_twin_run_experts(g, m, ly, tn, xdim, used, e_start, e_cnt);
+}
+
+static bool gpu_moe_ffn_twin(gpu_t *g, model_t *m, const layer_t *ly, int tn,
+                             int xdim, bool micro) {
+    int n_embd = m->n_embd, ne = ly->n_expert, used = m->n_expert_used;
+    int l = (int)(ly - m->layers);
+    if (used > MOE_MAX_USED) used = MOE_MAX_USED;
+    if (ne  > MOE_ROUTE_MAX) ne  = MOE_ROUTE_MAX;
+    // routing as the fused path does it: the router with each column's
+    // batch-1 bits (the gpt-oss router bias riding it), then the routing
+    // kernel for the tile
+    bool routed = micro
+        ? enc_mv_batch(g, m, ly->ffn_gate_inp, g->xb, g->moe_logits, n_embd, ne,
+                       g->sw->gib[l], tn, xdim, ne)
+        : enc_router(g, m, ly->ffn_gate_inp, g->xb, xdim, g->moe_logits, n_embd, ne,
+                     g->sw->gib[l], tn);
+    if (!routed) return false;
+    if (!enc_moe_route(g, g->moe_logits, g->moe_sel, g->moe_selw, ne, used,
+                       tn, ne, l, 0))
+        return false;
+    int e_start[MOE_ROUTE_MAX], e_cnt[MOE_ROUTE_MAX];
+    if (!moe_twin_groups(g, tn, used, ne, e_start, e_cnt)) return false;
+    return moe_twin_run_experts(g, m, ly, tn, xdim, used, e_start, e_cnt);
 }
 
 static bool gpu_moe_ffn_path(gpu_t *g, model_t *m, const layer_t *ly, int tn,

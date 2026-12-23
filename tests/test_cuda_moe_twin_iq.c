@@ -256,7 +256,90 @@ static int exercise_q2k(CUmodule mod) {
         }
     }
     CK(cu.MemFree(ds)); CK(cu.MemFree(dy)); CK(cu.MemFree(dx)); CK(cu.MemFree(dw));
-    puts("CUDA Q2_K indirect: 14 grids match eager and the constant-row oracle");
+
+    // Also verify k_gemvb_q2_K_x4, _x8, _x16 bit-for-bit against single-column k_mv_q2_K
+    // across block counts, padded column widths 2..16, bias on/off, and sentinel tails.
+    CUfunction q2_x4, q2_x8, q2_x16;
+    CK(cu.ModuleGetFunction(&q2_x4, mod, "k_gemvb_q2_K_x4"));
+    CK(cu.ModuleGetFunction(&q2_x8, mod, "k_gemvb_q2_K_x8"));
+    CK(cu.ModuleGetFunction(&q2_x16, mod, "k_gemvb_q2_K_x16"));
+    enum { Q2C = 16, Q2R = 17, Q2NB = 33, Q2X = Q2NB * 256 + 7, Q2Y = Q2R + 3, Q2OFF = 32 };
+    size_t q2wb = Q2OFF + (size_t)Q2R * Q2NB * 84;
+    uint8_t *q2w = calloc(1, q2wb);
+    float *q2x = malloc((size_t)Q2C * Q2X * sizeof(float));
+    uint32_t *q2ref = malloc((size_t)Q2C * Q2Y * sizeof(uint32_t));
+    uint32_t *q2got = malloc((size_t)Q2C * Q2Y * sizeof(uint32_t));
+    float q2bias[Q2R];
+    if (!q2w || !q2x || !q2ref || !q2got) return 1;
+    for (int r = 0; r < Q2R; r++) q2bias[r] = (r - 8) * 0.125f;
+    uint32_t rng = 0x20261223u;
+    for (size_t i = 0; i < (size_t)Q2C * Q2X; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        q2x[i] = ((int32_t)(rng >> 9) - (1 << 22)) / (float)(1 << 20);
+    }
+    CUdeviceptr dbias = 0;
+    CK(cu.MemAlloc(&dw, q2wb));
+    CK(cu.MemAlloc(&dx, (size_t)Q2C * Q2X * sizeof(float)));
+    CK(cu.MemAlloc(&dy, (size_t)Q2C * Q2Y * sizeof(uint32_t)));
+    CK(cu.MemAlloc(&dbias, sizeof q2bias));
+    CK(cu.MemcpyHtoD(dx, q2x, (size_t)Q2C * Q2X * sizeof(float)));
+    CK(cu.MemcpyHtoD(dbias, q2bias, sizeof q2bias));
+    for (size_t t = 0; t < sizeof blocks / sizeof *blocks; t++) {
+        int nb = blocks[t], n = nb * 256;
+        for (int b = 0; b < Q2R * nb; b++) {
+            uint8_t *p = q2w + Q2OFF + (size_t)b * 84;
+            for (int j = 0; j < 80; j++) {
+                rng = rng * 1664525u + 1013904223u;
+                p[j] = (uint8_t)(rng >> 24);
+            }
+            uint16_t hd = (b % 5 == 0) ? 0 : 0x3500u + (uint16_t)((b * 13) & 0x3ff);
+            uint16_t hm = (b % 7 == 0) ? 0 : 0x3300u + (uint16_t)((b * 29) & 0x3ff);
+            memcpy(p + 80, &hd, 2);
+            memcpy(p + 82, &hm, 2);
+        }
+        CK(cu.MemcpyHtoD(dw, q2w, q2wb));
+        for (int hb = 0; hb <= 1; hb++) {
+            CUdeviceptr bp = hb ? dbias : 0;
+            for (size_t i = 0; i < (size_t)Q2C * Q2Y; i++) q2ref[i] = sentinel;
+            CK(cu.MemcpyHtoD(dy, q2ref, (size_t)Q2C * Q2Y * sizeof(uint32_t)));
+            unsigned grid = (Q2R + 7) / 8;
+            for (int c = 0; c < Q2C; c++) {
+                mv_args a = {n, Q2R, Q2OFF, hb, 1, Q2X, Q2Y};
+                CUdeviceptr in = dx + (size_t)c * Q2X * sizeof(float);
+                CUdeviceptr out = dy + (size_t)c * Q2Y * sizeof(uint32_t);
+                void *p[] = {&dw, &in, &out, &a, &bp};
+                CK(cu.LaunchKernel(eager, grid, 1, 1, 256, 1, 1, 0, NULL, p, NULL));
+            }
+            CK(cu.CtxSynchronize());
+            CK(cu.MemcpyDtoH(q2ref, dy, (size_t)Q2C * Q2Y * sizeof(uint32_t)));
+            const int widths[] = {2, 3, 4, 5, 7, 8, 9, 15, 16};
+            for (size_t wi = 0; wi < sizeof widths / sizeof *widths; wi++) {
+                int cols = widths[wi];
+                CUfunction fn = cols <= 4 ? q2_x4 : cols <= 8 ? q2_x8 : q2_x16;
+                for (size_t i = 0; i < (size_t)Q2C * Q2Y; i++) q2got[i] = sentinel;
+                CK(cu.MemcpyHtoD(dy, q2got, (size_t)Q2C * Q2Y * sizeof(uint32_t)));
+                mv_args a = {n, Q2R, Q2OFF, hb, cols, Q2X, Q2Y};
+                void *p[] = {&dw, &dx, &dy, &a, &bp};
+                CK(cu.LaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, NULL, p, NULL));
+                CK(cu.CtxSynchronize());
+                CK(cu.MemcpyDtoH(q2got, dy, (size_t)Q2C * Q2Y * sizeof(uint32_t)));
+                for (int c = 0; c < Q2C; c++) {
+                    for (int r = 0; r < Q2Y; r++) {
+                        uint32_t exp = (c < cols && r < Q2R) ? q2ref[(size_t)c * Q2Y + r] : sentinel;
+                        if (q2got[(size_t)c * Q2Y + r] != exp) {
+                            fprintf(stderr, "FAIL Q2_K gemvb nb=%d hb=%d cols=%d [%d,%d]: %08x != %08x\n",
+                                    nb, hb, cols, c, r, q2got[(size_t)c * Q2Y + r], exp);
+                            return 1;
+                        }
+                    }
+                }
+                passed++;
+            }
+        }
+    }
+    free(q2w); free(q2x); free(q2ref); free(q2got);
+    CK(cu.MemFree(dbias)); CK(cu.MemFree(dy)); CK(cu.MemFree(dx)); CK(cu.MemFree(dw));
+    puts("CUDA Q2_K indirect + gemvb x4/x8/x16: all grids match eager bit for bit");
     return 0;
 }
 

@@ -155,6 +155,9 @@
 #define KPARAMS_k_gemvb_mxfp4_x16       5
 #define KPARAMS_k_gemvb_mxfp4_x4        5
 #define KPARAMS_k_gemvb_mxfp4_x8        5
+#define KPARAMS_k_gemvb_q2_K_x16        5
+#define KPARAMS_k_gemvb_q2_K_x4         5
+#define KPARAMS_k_gemvb_q2_K_x8         5
 #define KPARAMS_k_gemvb_q3_K_x16        5
 #define KPARAMS_k_gemvb_q3_K_x4         5
 #define KPARAMS_k_gemvb_q3_K_x8         5

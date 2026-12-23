@@ -614,36 +614,83 @@ extern "C" __global__ void k_mv_bf16_b(MV_PARAMS) {
     const uchar *q2scales = blk; \
     const uchar *qbase = blk + 16;
 
+static __device__ __forceinline__ uint pack4_u8(const uchar *p) {
+    return (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24);
+}
+
+static __device__ __forceinline__ uint ld4_q2k(const uchar *p) {
+    if (((ulong64)p & 3u) == 0u) return *(const uint *)p;
+    return pack4_u8(p);
+}
+
+static __device__ __forceinline__ void q2k_load_half(const uchar *blk, int nh, bool w4,
+                                                     uint &sc0, uint &sc1,
+                                                     uint &qw0, uint &qw1, uint &qw2, uint &qw3,
+                                                     uint &qw4, uint &qw5, uint &qw6, uint &qw7) {
+    const uchar *sp = blk + nh * 8;
+    const uchar *qp = blk + 16 + nh * 32;
+    if (w4) {
+        const uint *sp4 = (const uint *)sp;
+        const uint *qp4 = (const uint *)qp;
+        sc0 = sp4[0]; sc1 = sp4[1];
+        qw0 = qp4[0]; qw1 = qp4[1]; qw2 = qp4[2]; qw3 = qp4[3];
+        qw4 = qp4[4]; qw5 = qp4[5]; qw6 = qp4[6]; qw7 = qp4[7];
+    } else {
+        sc0 = pack4_u8(sp + 0); sc1 = pack4_u8(sp + 4);
+        qw0 = pack4_u8(qp +  0); qw1 = pack4_u8(qp +  4);
+        qw2 = pack4_u8(qp +  8); qw3 = pack4_u8(qp + 12);
+        qw4 = pack4_u8(qp + 16); qw5 = pack4_u8(qp + 20);
+        qw6 = pack4_u8(qp + 24); qw7 = pack4_u8(qp + 28);
+    }
+}
+
+static __device__ __forceinline__ float q2k_fma4(float s, const float *xp, uint qw,
+                                                 int shift, float dl, float ml) {
+    uint qv = qw >> shift;
+    s = __fmaf_rn(xp[0], __fsub_rn(__fmul_rn(dl, (float)(qv & 3u)), ml), s);
+    s = __fmaf_rn(xp[1], __fsub_rn(__fmul_rn(dl, (float)((qv >> 8) & 3u)), ml), s);
+    s = __fmaf_rn(xp[2], __fsub_rn(__fmul_rn(dl, (float)((qv >> 16) & 3u)), ml), s);
+    s = __fmaf_rn(xp[3], __fsub_rn(__fmul_rn(dl, (float)((qv >> 24) & 3u)), ml), s);
+    return s;
+}
+
 // Keep the eager and device-selected products on the same reduction tree.
 // Inactive rows still participate in both barriers for every tile.
 static __device__ __forceinline__ float q2k_row(const uchar *rw, const float *x,
         float *xsm, int nb, unsigned lane, bool live) {
     float s = 0;
+    bool w4 = (((ulong64)rw & 3u) == 0u);
     for (int b0 = 0; b0 < nb; b0 += 32) {
         int nblk = nb - b0 < 32 ? nb - b0 : 32;
         LANE_STAGE_XN(xsm, x, b0, nblk, 256)
         __syncthreads();
         if (live && (int)lane < nblk) {
             int b = b0 + (int)lane;
-            const float *xs_ = xsm + lane * (256 + 1);
+            const float *xp = xsm + lane * (256 + 1);
             const uchar *blk = rw + (ulong64)b * 84;
-            Q2K_SETUP;
-            const float *xp = xs_;
-            int pos = 0, is = 0; const uchar *q = qbase;
-            for (int n = 0; n < 256; n += 128) {
-                int shift = 0;
+            float d = f16f(blk + 80), dmin = f16f(blk + 82);
+            int pos = 0;
+            for (int nh = 0; nh < 2; nh++) {
+                uint sc0, sc1, qw0, qw1, qw2, qw3, qw4, qw5, qw6, qw7;
+                q2k_load_half(blk, nh, w4, sc0, sc1, qw0, qw1, qw2, qw3, qw4, qw5, qw6, qw7);
+                #pragma unroll
                 for (int j = 0; j < 4; j++) {
-                    uchar scb = q2scales[is++];
-                    float dl = d * (scb & 0xF), ml = dmin * (scb >> 4);
-                    for (int l = 0; l < 16; l++)
-                        s += (dl * (float)((q[l] >> shift) & 3) - ml) * xp[pos++];
-                    scb = q2scales[is++];
-                    dl = d * (scb & 0xF); ml = dmin * (scb >> 4);
-                    for (int l = 0; l < 16; l++)
-                        s += (dl * (float)((q[l+16] >> shift) & 3) - ml) * xp[pos++];
-                    shift += 2;
+                    int shift = j * 2;
+                    uint spair = ((j < 2) ? sc0 : sc1) >> (16 * (j & 1));
+                    float dl0 = __fmul_rn(d, (float)(spair & 0xFu));
+                    float ml0 = __fmul_rn(dmin, (float)((spair >> 4) & 0xFu));
+                    float dl1 = __fmul_rn(d, (float)((spair >> 8) & 0xFu));
+                    float ml1 = __fmul_rn(dmin, (float)((spair >> 12) & 0xFu));
+                    s = q2k_fma4(s, xp + pos +  0, qw0, shift, dl0, ml0);
+                    s = q2k_fma4(s, xp + pos +  4, qw1, shift, dl0, ml0);
+                    s = q2k_fma4(s, xp + pos +  8, qw2, shift, dl0, ml0);
+                    s = q2k_fma4(s, xp + pos + 12, qw3, shift, dl0, ml0);
+                    s = q2k_fma4(s, xp + pos + 16, qw4, shift, dl1, ml1);
+                    s = q2k_fma4(s, xp + pos + 20, qw5, shift, dl1, ml1);
+                    s = q2k_fma4(s, xp + pos + 24, qw6, shift, dl1, ml1);
+                    s = q2k_fma4(s, xp + pos + 28, qw7, shift, dl1, ml1);
+                    pos += 32;
                 }
-                q += 32;
             }
         }
         __syncthreads();
@@ -4445,6 +4492,95 @@ GEMVB_Q6_K(k_gemvb_q6_K_x16, 16)
 // take it under RUNNER_INKLING2_CUDA_DENSE_RB=1 (default off; off keeps the 16-column twin).
 GEMVB_Q6_DB(k_gemvb_q6_K_rb4, 16, 4, 8, 1)
 GEMVB_Q3K(k_gemvb_q3_K_x16, 16)
+
+// ---- Q2_K: width-classed twins of k_mv_q2_K / k_moe_mv_q2_K (8 warps / 8 rows
+// per CTA, one 256-weight block per lane). Zero shared memory and zero
+// barriers: each active lane decodes its 84-byte weight block once in scalar
+// registers and reads each column's activations from L1/L2 (float4 when 16-byte
+// aligned) with the exact __fmul_rn / __fsub_rn / __fmaf_rn rounding sequence
+// of q2k_row so every column matches batch-1 bit for bit at full SM occupancy.
+template <int NC>
+static __device__ __forceinline__ void q2k_fma4_cols(float (&s)[NC], const float *xb_pos,
+                                                     int xs, int nc, bool x16,
+                                                     uint qw, int shift, float dl, float ml) {
+    uint qv = qw >> shift;
+    float w0 = __fsub_rn(__fmul_rn(dl, (float)(qv & 3u)), ml);
+    float w1 = __fsub_rn(__fmul_rn(dl, (float)((qv >> 8) & 3u)), ml);
+    float w2 = __fsub_rn(__fmul_rn(dl, (float)((qv >> 16) & 3u)), ml);
+    float w3 = __fsub_rn(__fmul_rn(dl, (float)((qv >> 24) & 3u)), ml);
+    #pragma unroll
+    for (int c = 0; c < NC; c++) {
+        if (c < nc) {
+            const float *xp = xb_pos + (ulong64)c * xs;
+            float x0, x1, x2, x3;
+            if (x16) {
+                float4 xv = *(const float4 *)xp;
+                x0 = xv.x; x1 = xv.y; x2 = xv.z; x3 = xv.w;
+            } else {
+                x0 = xp[0]; x1 = xp[1]; x2 = xp[2]; x3 = xp[3];
+            }
+            float acc = s[c];
+            acc = __fmaf_rn(x0, w0, acc);
+            acc = __fmaf_rn(x1, w1, acc);
+            acc = __fmaf_rn(x2, w2, acc);
+            acc = __fmaf_rn(x3, w3, acc);
+            s[c] = acc;
+        }
+    }
+}
+
+#define GEMVB_Q2K(NAME, NC)                                                    \
+extern "C" __global__ void NAME(MV_PARAMS) {                                   \
+    unsigned warp = threadIdx.x >> 5;                                          \
+    unsigned lane = threadIdx.x & 31;                                          \
+    unsigned row  = blockIdx.x * GEMM_WARPS + warp;                            \
+    if (row >= (unsigned)a.n_out) return;                                      \
+    int nb = a.n_in / 256;                                                     \
+    int nc = a.batch < (NC) ? a.batch : (NC);                                  \
+    bool x16 = (((ulong64)x & 15u) == 0u) && ((a.xs & 3) == 0);                \
+    const uchar *rw = wb + a.w_off + (ulong64)row * nb * 84;                   \
+    float s[NC] = {0};                                                         \
+    for (int b = (int)lane; b < nb; b += 32) {                                 \
+        const uchar *blk = rw + (ulong64)b * 84;                               \
+        const float *xb = x + (ulong64)b * 256;                                \
+        float d = f16f(blk + 80), dmin = f16f(blk + 82);                       \
+        int pos = 0;                                                           \
+        for (int nh = 0; nh < 2; nh++) {                                       \
+            uint sc0 = ld4_q2k(blk + nh * 8);                                  \
+            uint sc1 = ld4_q2k(blk + nh * 8 + 4);                              \
+            const uchar *qp = blk + 16 + nh * 32;                              \
+            uint qw0 = ld4_q2k(qp +  0), qw1 = ld4_q2k(qp +  4);               \
+            uint qw2 = ld4_q2k(qp +  8), qw3 = ld4_q2k(qp + 12);               \
+            uint qw4 = ld4_q2k(qp + 16), qw5 = ld4_q2k(qp + 20);               \
+            uint qw6 = ld4_q2k(qp + 24), qw7 = ld4_q2k(qp + 28);               \
+            for (int j = 0; j < 4; j++) {                                      \
+                int shift = j * 2;                                             \
+                uint spair = ((j < 2) ? sc0 : sc1) >> (16 * (j & 1));          \
+                float dl0 = __fmul_rn(d, (float)(spair & 0xFu));               \
+                float ml0 = __fmul_rn(dmin, (float)((spair >> 4) & 0xFu));     \
+                float dl1 = __fmul_rn(d, (float)((spair >> 8) & 0xFu));       \
+                float ml1 = __fmul_rn(dmin, (float)((spair >> 12) & 0xFu));    \
+                q2k_fma4_cols<NC>(s, xb + pos +  0, a.xs, nc, x16, qw0, shift, dl0, ml0); \
+                q2k_fma4_cols<NC>(s, xb + pos +  4, a.xs, nc, x16, qw1, shift, dl0, ml0); \
+                q2k_fma4_cols<NC>(s, xb + pos +  8, a.xs, nc, x16, qw2, shift, dl0, ml0); \
+                q2k_fma4_cols<NC>(s, xb + pos + 12, a.xs, nc, x16, qw3, shift, dl0, ml0); \
+                q2k_fma4_cols<NC>(s, xb + pos + 16, a.xs, nc, x16, qw4, shift, dl1, ml1); \
+                q2k_fma4_cols<NC>(s, xb + pos + 20, a.xs, nc, x16, qw5, shift, dl1, ml1); \
+                q2k_fma4_cols<NC>(s, xb + pos + 24, a.xs, nc, x16, qw6, shift, dl1, ml1); \
+                q2k_fma4_cols<NC>(s, xb + pos + 28, a.xs, nc, x16, qw7, shift, dl1, ml1); \
+                pos += 32;                                                     \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    for (int c = 0; c < nc; c++) {                                             \
+        float r = warp_sum(s[c]);                                              \
+        if (lane == 0) y[(ulong64)c * a.ys + row] =                            \
+            a.has_bias ? r + bias[row] : r;                                    \
+    }                                                                          \
+}
+GEMVB_Q2K(k_gemvb_q2_K_x4, 4)
+GEMVB_Q2K(k_gemvb_q2_K_x8, 8)
+GEMVB_Q2K(k_gemvb_q2_K_x16, 16)
 
 // ---- MXFP4: k_mv_mxfp4's twin (gpt-oss experts; the by-expert MoE prefill
 // runs their columns through it). The batch-1 kernel gives each lane whole

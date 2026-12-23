@@ -1872,7 +1872,7 @@ int model_default_spec_batch(void) {
 
 bool model_moe_twin_type_ok(int type) {
     switch (type) {
-    case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S:
+    case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S: case T_Q2_K:
     case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_MXFP4: case T_Q4_0:
         return true;
     default:
@@ -1883,7 +1883,7 @@ bool model_moe_twin_type_ok(int type) {
 static bool moe_twin_plan_bank_ok(const gguf_tensor *bank, bool iq) {
     if (!bank || !model_moe_twin_type_ok(bank->type)) return false;
     switch (bank->type) {
-    case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S:
+    case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S: case T_Q2_K:
         return iq && !bank->has_scale_companion && bank->scale == 1.0f;
     default:
         return true;
@@ -1918,7 +1918,10 @@ bool model_moe_twin_eligible_plan(const model_t *m, bool host_experts) {
 }
 
 static bool moe_twin_default_bank(const gguf_tensor *bank) {
-    return bank && bank->type == T_IQ3_XXS && moe_twin_plan_bank_ok(bank, true);
+    return bank &&
+           (bank->type == T_IQ3_XXS || bank->type == T_IQ3_S ||
+            bank->type == T_Q2_K || bank->type == T_Q4_K || bank->type == T_Q5_K) &&
+           moe_twin_plan_bank_ok(bank, true);
 }
 
 uint64_t model_gpu_qwen4_twin_fit(const model_t *m, model_gpu_inst_shape *shape,
