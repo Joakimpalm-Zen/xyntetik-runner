@@ -1713,6 +1713,44 @@ int main(void) {
         free(w); free(x); free(y);
     }
 
+    // vec_dot_f32_tile bit-identity against vec_dot_f32_multi across nrow = {4,8,12,16},
+    // nb = 1..19 (exercising 6,6,4, 6,4, 6,2,1, odd tails), and all K mod 32 tails:
+    {
+        enum { NR = 16, NB = 19, MAXK = 512 + 32 };
+        float *w = malloc(sizeof(float) * NR * MAXK);
+        float *x = malloc(sizeof(float) * NB * MAXK);
+        float *yt = malloc(sizeof(float) * NR * NB);
+        float *yr = malloc(sizeof(float) * NR * NB);
+        const float *wptrs[NR];
+        for (int r = 0; r < NR; r++) {
+            wptrs[r] = w + (size_t)r * MAXK;
+            for (int i = 0; i < MAXK; i++) w[(size_t)r * MAXK + i] = frnd();
+        }
+        for (int i = 0; i < NB * MAXK; i++) x[i] = frnd();
+        long diff = 0, checked = 0;
+        const int nrows[] = { 4, 8, 12, 16 };
+        const int ks[] = { 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 519 };
+        for (size_t ni = 0; ni < sizeof(nrows) / sizeof(nrows[0]); ni++) {
+            int nr = nrows[ni];
+            if (nr > VEC_DOT_F32_TILE_ROWS) continue;
+            for (size_t ki = 0; ki < sizeof(ks) / sizeof(ks[0]); ki++) {
+                int n = ks[ki];
+                for (int nb = 1; nb <= NB; nb++) {
+                    vec_dot_f32_tile(wptrs, nr, x, MAXK, nb, n, yt, NB);
+                    for (int r = 0; r < nr; r++) {
+                        vec_dot_f32_multi(wptrs[r], x, MAXK, nb, n, yr + (size_t)r * NB);
+                        for (int c = 0; c < nb; c++) {
+                            diff += memcmp(&yt[(size_t)r * NB + c], &yr[(size_t)r * NB + c], 4) != 0;
+                            checked++;
+                        }
+                    }
+                }
+            }
+        }
+        CHECK(diff == 0, "vec_dot_f32_tile equals vec_dot_f32_multi bit-for-bit across all tile rows, col counts 1..19, and tails: %ld of %ld differ", diff, checked);
+        free(w); free(x); free(yt); free(yr);
+    }
+
     if (g_fail) { fprintf(stderr, "test_quants_simd: %d FAILURES\n", g_fail); return 1; }
     printf("test_quants_simd: OK\n");
     return 0;
