@@ -740,7 +740,7 @@ Policy decision 2026-12-21: only selected files from Inkling 2, Qwen4, NemoChonk
 <tr><td colspan="5"><b>Qwen4-35B-A3B</b></td></tr>
 <tr><td><a href="#qwen4-35b-a3b-gsq-rco-q2_k_xl"><code>Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-gsq-rco-q2_k_xl.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-iq2_s-iq3-mix-recovered"><code>Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-iq2_s-iq3-mix-recovered.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
-<tr><td><a href="#qwen4-35b-a3b-iq3-640k-recovered"><code>Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/qwen4-35b-a3b-iq3-640k-recovered.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
+<tr><td><a href="#qwen4-35b-a3b-iq3-640k-recovered"><code>Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-23</td><td nowrap>✅ 1.27.0<br>2026-12-23<br><a href="compat-reports/metal-training/qwen4-35b-a3b-iq3-640k-recovered.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-q2_k-bartowski"><code>Qwen4-35B-A3B-Q2_K.gguf</code></a></td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21</td><td nowrap>✅ 1.27.0<br>2026-12-21<br><a href="compat-reports/metal-training/qwen4-35b-a3b-q2_k-bartowski.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-ud-iq2_s"><code>Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-ud-iq2_s.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-ud-q8_k_xl"><code>Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-ud-q8_k_xl.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
@@ -3093,9 +3093,9 @@ v9A uses recovered scales with IQ3_XXS and IQ3_S routed experts. Runner placed 4
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.27.0 on 2026-12-21.
 - **CPU:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `4adabaca0163deaf`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.27.0 2026-12-21 on linux-x86_64-cuda at commit `25d3cd8f1c0b`, output sha256 `4adabaca0163deaf`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `d3d23a7a0fa7`, output sha256 `4adabaca0163deaf`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.macos-arm64-metal.metal.txt)
-- **LoRA training:** supported (runner 1.27.0, 2026-12-21).
-- **LoRA adapter serving:** supported (runner 1.27.0, 2026-12-21).
+- **Metal:** ✅ v1.27.0 2026-12-23 on macos-arm64-metal at commit `54ac40c4b9ba`, output sha256 `4adabaca0163deaf`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.27.0, 2026-12-23).
+- **LoRA adapter serving:** supported (runner 1.27.0, 2026-12-23).
 
 <a id="qwen4-35b-a3b-q2_k-bartowski"></a>
 ##### `Qwen4-35B-A3B-Q2_K.gguf`
