@@ -43,8 +43,8 @@ BY_NAME = {v[2]: k for k, v in BLOCK.items()}
 FILE_TYPE_KEY = "general.file_type"
 PLAN_TYPE = {"q8_0": "Q8_0", "q4_0": "Q4_0", "q3_k": "Q3_K", "q4_k": "Q4_K",
              "q5_k": "Q5_K", "q5_1": "Q5_1", "q6_k": "Q6_K", "f16": "F16",
-             "bf16": "BF16", "iq3_xxs": "IQ3_XXS", "iq4_nl": "IQ4_NL",
-             "mxfp4": "MXFP4", "nvfp4": "NVFP4"}
+             "bf16": "BF16", "iq3_xxs": "IQ3_XXS", "iq4_xs": "IQ4_XS",
+             "iq4_nl": "IQ4_NL", "mxfp4": "MXFP4", "nvfp4": "NVFP4"}
 
 
 def _read(f):

@@ -170,7 +170,7 @@ int   quantize_type_from_name(const char *s);
 // the names quantize_type_from_name takes, for --help and refusal messages
 // (type_from_name in quantize.c is the list; test_type_plan.py holds the two
 // and --help in step)
-#define QUANT_TYPE_NAMES "keep|q8_0|q4_0|q5_1|q3_k|q4_k|q5_k|q6_k|iq3_xxs|iq4_nl|mxfp4|nvfp4|f16|bf16"
+#define QUANT_TYPE_NAMES "keep|q8_0|q4_0|q5_1|q3_k|q4_k|q5_k|q6_k|iq3_xxs|iq4_xs|iq4_nl|mxfp4|nvfp4|f16|bf16"
 // Comma-separated list of CLI type names from QUANT_TYPE_NAMES shaped by
 // --imatrix (derived live from imatrix_weighted_type in quantize.c).
 const char *quantize_imatrix_type_names(void);

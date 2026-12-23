@@ -204,7 +204,7 @@ def test_an_alignment_that_is_not_a_power_of_two_is_refused_like_the_quantizer(r
     assert built.returncode != 0 and "general.alignment=48 is not a power of two" in built.stderr
 
 
-@pytest.mark.parametrize("target", ["q5_k", "q5_1", "iq3_xxs", "iq4_nl", "mxfp4", "nvfp4", "bf16"])
+@pytest.mark.parametrize("target", ["q5_k", "q5_1", "iq3_xxs", "iq4_xs", "iq4_nl", "mxfp4", "nvfp4", "bf16"])
 def test_exact_name_rules_match_writer(runner_bin, tmp_path, target):
     model = tmp_path / "source.gguf"
     name = "blk.0.attn_output.weight"
