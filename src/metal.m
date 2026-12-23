@@ -7243,6 +7243,9 @@ void gpu_ink2_free(gpu_ink2 *h) {
     if (getenv("RUNNER_TEST_METAL_HELD_AFTER_FREE"))
         fprintf(stderr, "test: hybrid Metal device %s holds %llu bytes after release\n",
                 h->dev.name.UTF8String, (unsigned long long)h->dev.currentAllocatedSize);
+    if (getenv("RUNNER_TEST_METAL_PRODUCT_BUFFERS"))
+        fprintf(stderr, "test: metal product dispatches=%lu buffers=%lu\n",
+                gpu_metal_product_dispatches(), gpu_metal_product_buffers());
     [h->dev release];
     free(h);
     }
@@ -7357,7 +7360,7 @@ static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int ty
         metal_product_buffers++;
         [cb commit];
         [cb waitUntilCompleted];
-        ok = cb.status == MTLCommandBufferStatusCompleted;
+        ok = cb.status == MTLCommandBufferStatusCompleted && !metal_command_failed(cb);
         if (ok) {
             const float *yb = h->y.contents;
             for (int t = 0; t < n; t++) {
@@ -7751,6 +7754,139 @@ int gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs,
     if (h->x.length < sizeof(float) * (size_t)ni || h->y.length < sizeof(float) * (size_t)no)
         return -1;  // the admitted private workspace is fixed for this slot
     return metal_product(h, weights, off, w->type, x, xs, y, ys, ni, no, cols, bias, w->scale) ? 1 : -1;
+}
+
+int gpu_qwen4_metal_mm_parts(model_t *m, const qwen4_metal_mm_part *parts, int np) {
+    @autoreleasepool {
+    if (!m || !parts || np < 2 || np > 512) return 0;
+    gpu_ink2 *h = m->metal_products;
+    if (!h) return 0;
+
+    id<MTLBuffer> wbufs[512];
+    uint64_t woffs[512];
+    size_t xb[512], yb[512];
+    size_t xo[512], yo[512];
+    bool x_copy[512];
+    int wave_end[512], n_waves = 0;
+    int rc = 0;
+
+    pthread_mutex_lock(&h->lock);
+    const size_t xlen = h->x.length, ylen = h->y.length;
+    for (int i = 0; i < np; i++) {
+        const qwen4_metal_mm_part *p = &parts[i];
+        const gguf_tensor *w = p->w;
+        if (!w || !w->data || !p->x || !p->y || p->ni <= 0 || p->no <= 0 || p->cols <= 0 ||
+            p->xs < p->ni || p->ys < p->no ||
+            !gpu_ink2_runs(h, w->type) || h->mv[w->type].threadExecutionWidth != 32 ||
+            p->ni % ggml_block_size(w->type) != 0 || w->ne[0] != (uint64_t)p->ni ||
+            qwen4_metal_host_expert(m, w) || metal_inject_no_kernel(w->type)) {
+            rc = 0;
+            goto done;
+        }
+        const size_t rb = ggml_row_size(w->type, p->ni);
+        if (!rb || (size_t)p->no > w->nbytes / rb) { rc = 0; goto done; }
+        uint64_t off = 0;
+        id<MTLBuffer> weights = metal_wbuf_for(h->wraps, (uint64_t)(uintptr_t)w->data, rb * (size_t)p->no, &off);
+        if (!weights) { rc = 0; goto done; }
+        if (xlen < sizeof(float) * (size_t)p->ni || ylen < sizeof(float) * (size_t)p->no) {
+            rc = -1;
+            goto done;
+        }
+        if ((size_t)p->cols > SIZE_MAX / (sizeof(float) * (size_t)p->ni) ||
+            (size_t)p->cols > SIZE_MAX / (sizeof(float) * (size_t)p->no)) {
+            rc = 0;
+            goto done;
+        }
+        xb[i] = sizeof(float) * (size_t)p->cols * (size_t)p->ni;
+        yb[i] = sizeof(float) * (size_t)p->cols * (size_t)p->no;
+        if (xb[i] > xlen || yb[i] > ylen) { rc = 0; goto done; }
+        wbufs[i] = weights;
+        woffs[i] = off;
+    }
+
+    for (int i0 = 0; i0 < np;) {
+        size_t nx = 0, ny = 0;
+        int i1 = i0;
+        while (i1 < np) {
+            const qwen4_metal_mm_part *p = &parts[i1];
+            bool reuse = false;
+            size_t pxo = nx;
+            for (int k = i0; k < i1; k++) {
+                if (parts[k].x == p->x && parts[k].xs == p->xs &&
+                    parts[k].ni == p->ni && parts[k].cols == p->cols) {
+                    reuse = true;
+                    pxo = xo[k];
+                    break;
+                }
+            }
+            if ((!reuse && (nx > xlen || xb[i1] > xlen - nx)) || ny > ylen || yb[i1] > ylen - ny) break;
+            xo[i1] = pxo;
+            yo[i1] = ny;
+            x_copy[i1] = !reuse;
+            if (!reuse) nx = (nx + xb[i1] + 15) & ~(size_t)15;
+            ny = (ny + yb[i1] + 15) & ~(size_t)15;
+            i1++;
+        }
+        if (i1 == i0) { rc = 0; goto done; }
+        wave_end[n_waves++] = i1;
+        i0 = i1;
+    }
+    if (n_waves >= np) { rc = 0; goto done; }
+
+    for (int wv = 0, i0 = 0; wv < n_waves; wv++) {
+        const int i1 = wave_end[wv];
+        id<MTLCommandBuffer> cb = [h->q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (!ce) { rc = -1; goto done; }
+        for (int i = i0; i < i1; i++) {
+            const qwen4_metal_mm_part *p = &parts[i];
+            if (x_copy[i]) {
+                float *dst = (float *)((char *)h->x.contents + xo[i]);
+                if (p->xs == p->ni) {
+                    memcpy(dst, p->x, xb[i]);
+                } else {
+                    const size_t row_b = sizeof(float) * (size_t)p->ni;
+                    for (int t = 0; t < p->cols; t++)
+                        memcpy(dst + (size_t)t * p->ni, p->x + (size_t)t * p->xs, row_b);
+                }
+            }
+            metal_product_encode(h, ce, wbufs[i], (size_t)woffs[i], p->w->type,
+                                 p->ni, p->no, p->cols, xo[i], yo[i]);
+        }
+        [ce endEncoding];
+        metal_product_buffers++;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || metal_command_failed(cb)) {
+            rc = -1;
+            goto done;
+        }
+        for (int i = i0; i < i1; i++) {
+            const qwen4_metal_mm_part *p = &parts[i];
+            const float *yb_src = (const float *)((const char *)h->y.contents + yo[i]);
+            const float scale = p->w->scale;
+            const float *bias = p->bias;
+            const size_t yi = sizeof(float) * (size_t)p->no;
+            for (int t = 0; t < p->cols; t++) {
+                float *dst = p->y + (size_t)t * p->ys;
+                if (!bias && scale == 1.0f) {
+                    memcpy(dst, yb_src + (size_t)t * p->no, yi);
+                } else {
+                    for (int o = 0; o < p->no; o++) {
+                        const float v = yb_src[(size_t)t * p->no + o] * scale;
+                        dst[o] = bias ? v + bias[o] : v;
+                    }
+                }
+            }
+        }
+        metal_product_dispatches += (unsigned long)(i1 - i0);
+        i0 = i1;
+    }
+    rc = 1;
+done:
+    pthread_mutex_unlock(&h->lock);
+    return rc;
+    }
 }
 
 // ---------------------------------------------------------------- --train-gpu on Metal

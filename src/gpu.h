@@ -871,6 +871,18 @@ int        gpu_qwen4_metal_attn_exact(model_t *m, int layer, int pos, int n, int
 unsigned long gpu_metal_qwen4_attn_exact_tiles(void);
 int        gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
                              int ni, int no, const float *bias, int cols);
+typedef struct {
+    const gguf_tensor *w;
+    const float *x;
+    int xs;
+    float *y;
+    int ys;
+    int ni;
+    int no;
+    const float *bias;
+    int cols;
+} qwen4_metal_mm_part;
+int        gpu_qwen4_metal_mm_parts(model_t *m, const qwen4_metal_mm_part *parts, int np);
 // RUNNER_QWEN4_METAL_CPU_ORDER: the same product in the CPU's own order for the call (`batched`: mv_rows'
 // dequantize-then-f32 order, else the native dot). 1 computed, 0 declined as gpu_qwen4_metal_mm declines, -1 an
 // execution error, -2 no kernel holds that order for this type, -4 a row wider than its int32 row stride: never
