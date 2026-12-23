@@ -1288,10 +1288,14 @@ static __device__ __forceinline__ void k_gemv_q5_K_row(MV_PARAMS) {
     float s = 0;
     for (int b = 0; b < nb; b++) {
         const uchar *blk = rw + (ulong64)b * 176;
-        float dd   = f16f(blk);
-        float dmin = f16f(blk + 2);
-        uchar sg, mg;
-        get_scale_min_k4(g, blk + 4, &sg, &mg);
+        uint2 h01 = *(const uint2 *)blk, h23 = *(const uint2 *)(blk + 8);
+        unsigned short hd = (unsigned short)(h01.x & 0xFFFFu), hm = (unsigned short)(h01.x >> 16);
+        float dd = __half2float(*(const __half *)&hd), dmin = __half2float(*(const __half *)&hm);
+        int i4 = 8 * (g & 3);
+        uint sg = (g < 4) ? ((h01.y >> i4) & 63u)
+                          : (((h23.y >> i4) & 0xFu) | ((((h01.y >> i4) >> 6) & 3u) << 4));
+        uint mg = (g < 4) ? ((h23.x >> i4) & 63u)
+                          : ((((h23.y >> i4) >> 4) & 0xFu) | ((((h23.x >> i4) >> 6) & 3u) << 4));
         float dg = dd * (float)sg, mmg = dmin * (float)mg;
         uint2 qv = *(const uint2 *)(blk + 48 + ji * 32 + bbase);
         uint2 hv = *(const uint2 *)(blk + 16 + bbase);
@@ -1946,23 +1950,25 @@ extern "C" __global__ void k_gemv_iq4_xs(MV_PARAMS) {
     float s = 0;
     for (int b = 0; b < nb; b++) {
         const uchar *blk = rw + (ulong64)b * 136;
-        float d = f16f(blk);
-        unsigned sh = (unsigned)blk[2] | ((unsigned)blk[3] << 8);
-        int ls = ((blk[4 + ib / 2] >> 4 * (ib % 2)) & 0xF) | (((sh >> 2 * ib) & 3) << 4);
+        uint2 hdr = *(const uint2 *)blk;
+        unsigned short hd = (unsigned short)(hdr.x & 0xFFFFu);
+        float d = __half2float(*(const __half *)&hd);
+        int ls = (int)(((hdr.y >> (4 * ib)) & 0xFu) | (((hdr.x >> (16 + 2 * ib)) & 3u) << 4));
         float dl = d * (float)(ls - 32);
         uint2 qv = *(const uint2 *)(blk + 8 + boff);
         uint v0 = hi ? (qv.x >> 4) & 0x0F0F0F0Fu : qv.x & 0x0F0F0F0Fu;
         uint v1 = hi ? (qv.y >> 4) & 0x0F0F0F0Fu : qv.y & 0x0F0F0F0Fu;
+        uint k0 = iq4_lut4(v0), k1 = iq4_lut4(v1);
         const float *xp = x + (ulong64)b * 256 + (int)lane * 8;
         float4 x0 = *(const float4 *)xp, x1 = *(const float4 *)(xp + 4);
-        float t = (float)kv_iq4[v0 & 0xFF]         * x0.x
-                + (float)kv_iq4[(v0 >>  8) & 0xFF] * x0.y
-                + (float)kv_iq4[(v0 >> 16) & 0xFF] * x0.z
-                + (float)kv_iq4[(v0 >> 24)       ] * x0.w
-                + (float)kv_iq4[v1 & 0xFF]         * x1.x
-                + (float)kv_iq4[(v1 >>  8) & 0xFF] * x1.y
-                + (float)kv_iq4[(v1 >> 16) & 0xFF] * x1.z
-                + (float)kv_iq4[(v1 >> 24)       ] * x1.w;
+        float t = (float)(signed char)(k0 & 0xFFu)         * x0.x
+                + (float)(signed char)((k0 >>  8) & 0xFFu) * x0.y
+                + (float)(signed char)((k0 >> 16) & 0xFFu) * x0.z
+                + (float)((int)k0 >> 24)                   * x0.w
+                + (float)(signed char)(k1 & 0xFFu)         * x1.x
+                + (float)(signed char)((k1 >>  8) & 0xFFu) * x1.y
+                + (float)(signed char)((k1 >> 16) & 0xFFu) * x1.z
+                + (float)((int)k1 >> 24)                   * x1.w;
         s += dl * t;
     }
     MV_TAIL;
@@ -4029,22 +4035,24 @@ extern "C" __global__ void NAME(MV_PARAMS) {                                   \
             const uchar *blk = wb + a.w_off +                                  \
                 (ulong64)(row < (unsigned)a.n_out ? row : 0) * nb * 136 +      \
                 (ulong64)b * 136;                                              \
-            float d = f16f(blk);                                               \
-            unsigned sh = (unsigned)blk[2] | ((unsigned)blk[3] << 8);          \
-            int ls = ((blk[4 + ib / 2] >> 4 * (ib % 2)) & 0xF) |               \
-                     (((sh >> 2 * ib) & 3) << 4);                              \
+            uint2 hdr = *(const uint2 *)blk;                                   \
+            unsigned short hd = (unsigned short)(hdr.x & 0xFFFFu);             \
+            float d = __half2float(*(const __half *)&hd);                      \
+            int ls = (int)(((hdr.y >> (4 * ib)) & 0xFu) |                      \
+                     (((hdr.x >> (16 + 2 * ib)) & 3u) << 4));                  \
             dl[r] = d * (float)(ls - 32);                                      \
             uint2 qv = *(const uint2 *)(blk + 8 + boff);                       \
             uint v0 = hi ? (qv.x >> 4) & 0x0F0F0F0Fu : qv.x & 0x0F0F0F0Fu;     \
             uint v1 = hi ? (qv.y >> 4) & 0x0F0F0F0Fu : qv.y & 0x0F0F0F0Fu;     \
-            w[r][0] = (float)kv_iq4[v0 & 0xFF];                                \
-            w[r][1] = (float)kv_iq4[(v0 >>  8) & 0xFF];                        \
-            w[r][2] = (float)kv_iq4[(v0 >> 16) & 0xFF];                        \
-            w[r][3] = (float)kv_iq4[(v0 >> 24)       ];                        \
-            w[r][4] = (float)kv_iq4[v1 & 0xFF];                                \
-            w[r][5] = (float)kv_iq4[(v1 >>  8) & 0xFF];                        \
-            w[r][6] = (float)kv_iq4[(v1 >> 16) & 0xFF];                        \
-            w[r][7] = (float)kv_iq4[(v1 >> 24)       ];                        \
+            uint k0 = iq4_lut4(v0), k1 = iq4_lut4(v1);                         \
+            w[r][0] = (float)(signed char)(k0 & 0xFFu);                        \
+            w[r][1] = (float)(signed char)((k0 >>  8) & 0xFFu);                \
+            w[r][2] = (float)(signed char)((k0 >> 16) & 0xFFu);                \
+            w[r][3] = (float)((int)k0 >> 24);                                  \
+            w[r][4] = (float)(signed char)(k1 & 0xFFu);                        \
+            w[r][5] = (float)(signed char)((k1 >>  8) & 0xFFu);                \
+            w[r][6] = (float)(signed char)((k1 >> 16) & 0xFFu);                \
+            w[r][7] = (float)((int)k1 >> 24);                                  \
         }                                                                      \
         _Pragma("unroll")                                                      \
         for (int t = 0; t < NC; t++) {                                         \
@@ -5377,10 +5385,14 @@ extern "C" __global__ void k_moe_mv_q5_K(MOE_MV_PARAMS) {
     int hshift = g;
     for (int b = 0; b < nb; b++) {
         const uchar *blk = rw + (ulong64)b * 176;
-        float dd   = f16f(blk);
-        float dmin = f16f(blk + 2);
-        uchar sg, mg;
-        get_scale_min_k4(g, blk + 4, &sg, &mg);
+        uint2 h01 = *(const uint2 *)blk, h23 = *(const uint2 *)(blk + 8);
+        unsigned short hd = (unsigned short)(h01.x & 0xFFFFu), hm = (unsigned short)(h01.x >> 16);
+        float dd = __half2float(*(const __half *)&hd), dmin = __half2float(*(const __half *)&hm);
+        int i4 = 8 * (g & 3);
+        uint sg = (g < 4) ? ((h01.y >> i4) & 63u)
+                          : (((h23.y >> i4) & 0xFu) | ((((h01.y >> i4) >> 6) & 3u) << 4));
+        uint mg = (g < 4) ? ((h23.x >> i4) & 63u)
+                          : ((((h23.y >> i4) >> 4) & 0xFu) | ((((h23.x >> i4) >> 6) & 3u) << 4));
         float dg = dd * (float)sg, mmg = dmin * (float)mg;
         uint2 qv = *(const uint2 *)(blk + 48 + ji * 32 + bbase);
         uint2 hv = *(const uint2 *)(blk + 16 + bbase);
@@ -5707,23 +5719,25 @@ extern "C" __global__ void k_mvseg_iq4_xs(MVSEG_PARAMS) {
     float s = 0;
     for (int b = 0; b < nb; b++) {
         const uchar *blk = rw + (ulong64)b * 136;
-        float d = f16f(blk);
-        unsigned sh = (unsigned)blk[2] | ((unsigned)blk[3] << 8);
-        int ls = ((blk[4 + ib / 2] >> 4 * (ib % 2)) & 0xF) | (((sh >> 2 * ib) & 3) << 4);
+        uint2 hdr = *(const uint2 *)blk;
+        unsigned short hd = (unsigned short)(hdr.x & 0xFFFFu);
+        float d = __half2float(*(const __half *)&hd);
+        int ls = (int)(((hdr.y >> (4 * ib)) & 0xFu) | (((hdr.x >> (16 + 2 * ib)) & 3u) << 4));
         float dl = d * (float)(ls - 32);
         uint2 qv = *(const uint2 *)(blk + 8 + boff);
         uint v0 = hi ? (qv.x >> 4) & 0x0F0F0F0Fu : qv.x & 0x0F0F0F0Fu;
         uint v1 = hi ? (qv.y >> 4) & 0x0F0F0F0Fu : qv.y & 0x0F0F0F0Fu;
+        uint k0 = iq4_lut4(v0), k1 = iq4_lut4(v1);
         const float *xp = x + (ulong64)b * 256 + (int)lane * 8;
         float4 x0 = *(const float4 *)xp, x1 = *(const float4 *)(xp + 4);
-        float t = (float)kv_iq4[v0 & 0xFF]         * x0.x
-                + (float)kv_iq4[(v0 >>  8) & 0xFF] * x0.y
-                + (float)kv_iq4[(v0 >> 16) & 0xFF] * x0.z
-                + (float)kv_iq4[(v0 >> 24)       ] * x0.w
-                + (float)kv_iq4[v1 & 0xFF]         * x1.x
-                + (float)kv_iq4[(v1 >>  8) & 0xFF] * x1.y
-                + (float)kv_iq4[(v1 >> 16) & 0xFF] * x1.z
-                + (float)kv_iq4[(v1 >> 24)       ] * x1.w;
+        float t = (float)(signed char)(k0 & 0xFFu)         * x0.x
+                + (float)(signed char)((k0 >>  8) & 0xFFu) * x0.y
+                + (float)(signed char)((k0 >> 16) & 0xFFu) * x0.z
+                + (float)((int)k0 >> 24)                   * x0.w
+                + (float)(signed char)(k1 & 0xFFu)         * x1.x
+                + (float)(signed char)((k1 >>  8) & 0xFFu) * x1.y
+                + (float)(signed char)((k1 >> 16) & 0xFFu) * x1.z
+                + (float)((int)k1 >> 24)                   * x1.w;
         s += dl * t;
     }
     MV_TAIL;
@@ -5740,23 +5754,25 @@ extern "C" __global__ void k_mvseg_iq4_xs_s(MVSEG_PARAMS, const float *esc) {
     float s = 0;
     for (int b = 0; b < nb; b++) {
         const uchar *blk = rw + (ulong64)b * 136;
-        float d = f16f(blk);
-        unsigned sh = (unsigned)blk[2] | ((unsigned)blk[3] << 8);
-        int ls = ((blk[4 + ib / 2] >> 4 * (ib % 2)) & 0xF) | (((sh >> 2 * ib) & 3) << 4);
+        uint2 hdr = *(const uint2 *)blk;
+        unsigned short hd = (unsigned short)(hdr.x & 0xFFFFu);
+        float d = __half2float(*(const __half *)&hd);
+        int ls = (int)(((hdr.y >> (4 * ib)) & 0xFu) | (((hdr.x >> (16 + 2 * ib)) & 3u) << 4));
         float dl = d * (float)(ls - 32);
         uint2 qv = *(const uint2 *)(blk + 8 + boff);
         uint v0 = hi ? (qv.x >> 4) & 0x0F0F0F0Fu : qv.x & 0x0F0F0F0Fu;
         uint v1 = hi ? (qv.y >> 4) & 0x0F0F0F0Fu : qv.y & 0x0F0F0F0Fu;
+        uint k0 = iq4_lut4(v0), k1 = iq4_lut4(v1);
         const float *xp = x + (ulong64)b * 256 + (int)lane * 8;
         float4 x0 = *(const float4 *)xp, x1 = *(const float4 *)(xp + 4);
-        float t = (float)kv_iq4[v0 & 0xFF]         * x0.x
-                + (float)kv_iq4[(v0 >>  8) & 0xFF] * x0.y
-                + (float)kv_iq4[(v0 >> 16) & 0xFF] * x0.z
-                + (float)kv_iq4[(v0 >> 24)       ] * x0.w
-                + (float)kv_iq4[v1 & 0xFF]         * x1.x
-                + (float)kv_iq4[(v1 >>  8) & 0xFF] * x1.y
-                + (float)kv_iq4[(v1 >> 16) & 0xFF] * x1.z
-                + (float)kv_iq4[(v1 >> 24)       ] * x1.w;
+        float t = (float)(signed char)(k0 & 0xFFu)         * x0.x
+                + (float)(signed char)((k0 >>  8) & 0xFFu) * x0.y
+                + (float)(signed char)((k0 >> 16) & 0xFFu) * x0.z
+                + (float)((int)k0 >> 24)                   * x0.w
+                + (float)(signed char)(k1 & 0xFFu)         * x1.x
+                + (float)(signed char)((k1 >>  8) & 0xFFu) * x1.y
+                + (float)(signed char)((k1 >> 16) & 0xFFu) * x1.z
+                + (float)((int)k1 >> 24)                   * x1.w;
         s += dl * t;
     }
     s = warp_sum(s) * sc_;
