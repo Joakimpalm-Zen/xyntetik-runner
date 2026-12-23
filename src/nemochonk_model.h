@@ -81,6 +81,7 @@ void nc_test_mxfp4_matvec_q8(const void *w, const nc_q8_block *xq, float *y, int
 bool nc_test_mxfp4_expert_cuda(const void *w1_mxfp4, const void *w2_mxfp4,
                                const nc_q8_block *zq, float *out_lat,
                                int moe_latent, int n_ff_exp);
+int  nc_test_warm_last_workers(void);
 
 void nc_gdp_step_ref_cpu(const float *q, const float *k, const float *v,
                          const float *decay, const float *beta,

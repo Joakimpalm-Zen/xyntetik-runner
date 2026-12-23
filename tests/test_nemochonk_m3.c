@@ -1172,6 +1172,48 @@ static void test_end_to_end_hot_warm_invariance(void) {
     run_model_arm(out_path, M3_EXPERTS, true, true, toks, n_toks, lg_arm, V);
     assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
 
+    // Row-tiled warm-expert dispatch: when n_threads (12) exceeds active warm
+    // expert groups (4 at T=1 with E_USED=4, E_FF=64 -> 8 32-row W1 tiles),
+    // decode must fan out across > 4 pool workers instead of capping at
+    // n_groups (4), while keeping 0-ULP bit-identity solo and batched.
+    {
+        for (int solo = 0; solo <= 1; solo++) {
+            model_t mt;
+            memset(&mt, 0, sizeof mt);
+            model_params mpt;
+            memset(&mpt, 0, sizeof mpt);
+            mpt.n_ctx = 64;
+            mpt.n_batch = 16;
+            mpt.n_threads = 12;
+            mpt.gpu_mode = GPU_OFF;
+            assert(model_load(&mt, out_path, &mpt));
+            if (solo) {
+                for (int t = 0; t < n_toks; t++) {
+                    float *lg = model_forward(&mt, toks[t], t);
+                    assert(lg != NULL);
+                    if (t == 0) {
+                        int used_w = nc_test_warm_last_workers();
+                        if (used_w <= 4) {
+                            fprintf(stderr, "FAIL: T=1 warm experts capped at %d workers on 12-thread pool (expected > 4 via row tiling)\n", used_w);
+                            assert(used_w > 4);
+                        }
+                    }
+                    memcpy(lg_arm + (size_t)t * (size_t)V, lg, sizeof(float) * (size_t)V);
+                }
+            } else {
+                assert(model_forward_batch_keep(&mt, toks, n_toks, 0));
+                for (int t = 0; t < n_toks; t++) {
+                    float *lg = model_spec_row_logits(&mt, t);
+                    assert(lg != NULL);
+                    memcpy(lg_arm + (size_t)t * (size_t)V, lg, sizeof(float) * (size_t)V);
+                }
+            }
+            assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
+            model_free(&mt);
+        }
+        printf("ok: 12-thread row-tiled warm-expert dispatch wakes > n_groups workers at T=1 with 0-ULP bit-identity\n");
+    }
+
     long bufs_after = gpu_live_buffers();
     assert(bufs_before == bufs_after);
 

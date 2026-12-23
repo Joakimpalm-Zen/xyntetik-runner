@@ -1502,9 +1502,18 @@ typedef struct {
     const nc_warm_group *groups;
     const nc_q8_block   *zq_all;
     float               *exp_out;
+    int                  gi0;
     int                  n_groups;
+    int                  row_step;
+    int                  tiles_per_grp;
+    int                  total_tiles;
     _Atomic int          next_gi;
 } nc_warm_job;
+
+static _Atomic int g_nc_last_warm_workers = 0;
+int nc_test_warm_last_workers(void) {
+    return atomic_load_explicit(&g_nc_last_warm_workers, memory_order_relaxed);
+}
 
 static void nc_warm_group_worker(void *ctx, int w0, int w1) {
     (void)w0;
@@ -1550,6 +1559,148 @@ static void nc_warm_group_worker(void *ctx, int w0, int w1) {
             done += cnt;
         }
     }
+}
+
+// Fine-grained (group, row-tile) workers for T=1 decode & T<=4 verify when
+// active warm expert groups (typically 7..9 at T=1) are fewer than 2*n_threads:
+// row_step is a multiple of 32 (exact nc_q8_block & 16-row VNNI boundaries),
+// so every output float and Q8 block is 0-ULP bit-identical to whole-expert
+// dispatch while waking all pool threads instead of leaving ~35% idle.
+static void nc_warm_w1_tile_worker(void *ctx, int w0, int w1) {
+    (void)w0;
+    (void)w1;
+    nc_warm_job *job = (nc_warm_job *)ctx;
+    const nc_rt *rt = job->rt;
+    const nemochonk_shape *sh = &rt->s;
+    const int lat = sh->moe_latent;
+    const int n_ff = sh->n_ff_exp;
+    const int zq_stride = lat >> 5;
+    const int hq_stride = n_ff >> 5;
+    const size_t w1_rb = (size_t)zq_stride * 17u;
+    const int step = job->row_step;
+    const int tpg = job->tiles_per_grp;
+
+    const nc_q8_block *zq_ptrs[256];
+    float             *h_ptrs[256];
+
+    for (;;) {
+        int ti = atomic_fetch_add_explicit(&job->next_gi, 1, memory_order_relaxed);
+        if (ti >= job->total_tiles) break;
+        int gi = job->gi0 + (ti / tpg);
+        int r0 = (ti % tpg) * step;
+        int rn = (n_ff - r0) < step ? (n_ff - r0) : step;
+        nc_warm_group grp = job->groups[gi];
+        const uint8_t *w1_strip = nc_host_expert_ptr(rt, job->blk_id, false, grp.slot) + (size_t)r0 * w1_rb;
+
+        int done = 0;
+        while (done < grp.count) {
+            int cnt = (grp.count - done) < 256 ? (grp.count - done) : 256;
+            for (int j = 0; j < cnt; j++) {
+                int idx = grp.start + done + j;
+                nc_warm_pick pk = job->picks[idx];
+                zq_ptrs[j] = job->zq_all + (size_t)pk.tok_idx * (size_t)zq_stride;
+                h_ptrs[j]  = rt->worker_h + (size_t)idx * (size_t)n_ff + (size_t)r0;
+            }
+            nc_mxfp4_matmm_q8_simd(w1_strip, zq_ptrs, h_ptrs, cnt, lat, rn, true);
+            for (int j = 0; j < cnt; j++) {
+                int idx = grp.start + done + j;
+                nc_q8_block *hq_dst = rt->worker_hq + (size_t)idx * (size_t)hq_stride + (size_t)(r0 >> 5);
+                nc_quantize_q8_cpu(h_ptrs[j], hq_dst, rn, 1);
+            }
+            done += cnt;
+        }
+    }
+}
+
+static void nc_warm_w2_tile_worker(void *ctx, int w0, int w1) {
+    (void)w0;
+    (void)w1;
+    nc_warm_job *job = (nc_warm_job *)ctx;
+    const nc_rt *rt = job->rt;
+    const nemochonk_shape *sh = &rt->s;
+    const int lat = sh->moe_latent;
+    const int n_ff = sh->n_ff_exp;
+    const int hq_stride = n_ff >> 5;
+    const size_t w2_rb = (size_t)hq_stride * 17u;
+    const int step = job->row_step;
+    const int tpg = job->tiles_per_grp;
+
+    const nc_q8_block *hq_cptrs[256];
+    float             *dst_ptrs[256];
+
+    for (;;) {
+        int ti = atomic_fetch_add_explicit(&job->next_gi, 1, memory_order_relaxed);
+        if (ti >= job->total_tiles) break;
+        int gi = job->gi0 + (ti / tpg);
+        int r0 = (ti % tpg) * step;
+        int rn = (lat - r0) < step ? (lat - r0) : step;
+        nc_warm_group grp = job->groups[gi];
+        const uint8_t *w2_strip = nc_host_expert_ptr(rt, job->blk_id, true, grp.slot) + (size_t)r0 * w2_rb;
+
+        int done = 0;
+        while (done < grp.count) {
+            int cnt = (grp.count - done) < 256 ? (grp.count - done) : 256;
+            for (int j = 0; j < cnt; j++) {
+                int idx = grp.start + done + j;
+                nc_warm_pick pk = job->picks[idx];
+                hq_cptrs[j] = rt->worker_hq + (size_t)idx * (size_t)hq_stride;
+                dst_ptrs[j] = job->exp_out + ((size_t)pk.tok_idx * (size_t)sh->n_expert_used + (size_t)pk.pick_k) * (size_t)lat + (size_t)r0;
+            }
+            nc_mxfp4_matmm_q8_simd(w2_strip, hq_cptrs, dst_ptrs, cnt, n_ff, rn, false);
+            done += cnt;
+        }
+    }
+}
+
+static void nc_run_warm_groups(tpool *tp, const nc_rt *rt, int blk_id,
+                               const nc_warm_pick *picks, const nc_warm_group *groups,
+                               int gi0, int n_groups,
+                               const nc_q8_block *zq_all, float *exp_out) {
+    int n_cpu_groups = n_groups - gi0;
+    if (n_cpu_groups <= 0) return;
+    int nw_pool = tp ? tpool_size(tp) : 1;
+    nc_warm_job wjob = {
+        .rt = rt, .blk_id = blk_id, .picks = picks, .groups = groups,
+        .zq_all = zq_all, .exp_out = exp_out,
+        .gi0 = gi0, .n_groups = n_groups, .next_gi = gi0
+    };
+    if (nw_pool <= 1) {
+        atomic_store_explicit(&g_nc_last_warm_workers, 1, memory_order_relaxed);
+        nc_warm_group_worker(&wjob, 0, 1);
+        return;
+    }
+    if (n_cpu_groups >= 2 * nw_pool) {
+        atomic_store_explicit(&g_nc_last_warm_workers, nw_pool, memory_order_relaxed);
+        tpool_run(tp, nc_warm_group_worker, &wjob, nw_pool);
+        return;
+    }
+    const int n_ff = rt->s.n_ff_exp;
+    const int lat  = rt->s.moe_latent;
+    int w1_step = (n_cpu_groups * ((n_ff + 63) / 64) >= 2 * nw_pool) ? 64 : 32;
+    int w1_tpg  = (n_ff + w1_step - 1) / w1_step;
+    int w1_tot  = n_cpu_groups * w1_tpg;
+    int nw1     = nw_pool < w1_tot ? nw_pool : w1_tot;
+
+    wjob.row_step      = w1_step;
+    wjob.tiles_per_grp = w1_tpg;
+    wjob.total_tiles   = w1_tot;
+    atomic_store_explicit(&wjob.next_gi, 0, memory_order_relaxed);
+    if (nw1 > 1) tpool_run(tp, nc_warm_w1_tile_worker, &wjob, nw1);
+    else         nc_warm_w1_tile_worker(&wjob, 0, 1);
+
+    int w2_step = 32;
+    int w2_tpg  = (lat + w2_step - 1) / w2_step;
+    int w2_tot  = n_cpu_groups * w2_tpg;
+    int nw2     = nw_pool < w2_tot ? nw_pool : w2_tot;
+
+    wjob.row_step      = w2_step;
+    wjob.tiles_per_grp = w2_tpg;
+    wjob.total_tiles   = w2_tot;
+    atomic_store_explicit(&wjob.next_gi, 0, memory_order_relaxed);
+    if (nw2 > 1) tpool_run(tp, nc_warm_w2_tile_worker, &wjob, nw2);
+    else         nc_warm_w2_tile_worker(&wjob, 0, 1);
+
+    atomic_store_explicit(&g_nc_last_warm_workers, nw1 > nw2 ? nw1 : nw2, memory_order_relaxed);
 }
 
 static int nc_build_warm_groups(nc_warm_pick *picks, int n_picks, nc_warm_group *groups) {
@@ -2766,19 +2917,8 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
             }
 
             if (n_stream < n_groups) {
-                int n_cpu_groups = n_groups - n_stream;
-                nc_warm_job wjob = {
-                    .rt = rt, .blk_id = b, .picks = warm_picks, .groups = warm_groups,
-                    .zq_all = rt->h_zq, .exp_out = rt->h_exp_out,
-                    .n_groups = n_groups, .next_gi = n_stream
-                };
-                if (m->tp && n_cpu_groups > 1) {
-                    int nw = tpool_size(m->tp);
-                    if (nw > n_cpu_groups) nw = n_cpu_groups;
-                    tpool_run(m->tp, nc_warm_group_worker, &wjob, nw);
-                } else {
-                    nc_warm_group_worker(&wjob, 0, 1);
-                }
+                nc_run_warm_groups(m->tp, rt, b, warm_picks, warm_groups,
+                                   n_stream, n_groups, rt->h_zq, rt->h_exp_out);
 
                 size_t row_b = sizeof(float) * (size_t)lat;
                 if (!gpu_nc_htod_async(g, rt->d_exp_out, rt->h_exp_out,
@@ -3421,18 +3561,8 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
                 }
             }
             int n_groups = nc_build_warm_groups(warm_picks, n_picks, warm_groups);
-            nc_warm_job wjob = {
-                .rt = rt, .blk_id = b, .picks = warm_picks, .groups = warm_groups,
-                .zq_all = rt->h_zq, .exp_out = rt->h_exp_out,
-                .n_groups = n_groups, .next_gi = 0
-            };
-            if (m->tp && n_groups > 1) {
-                int nw = tpool_size(m->tp);
-                if (nw > n_groups) nw = n_groups;
-                tpool_run(m->tp, nc_warm_group_worker, &wjob, nw);
-            } else {
-                nc_warm_group_worker(&wjob, 0, 1);
-            }
+            nc_run_warm_groups(m->tp, rt, b, warm_picks, warm_groups,
+                               0, n_groups, rt->h_zq, rt->h_exp_out);
 
             for (int t = 0; t < T; t++) {
                 float *zl = z_lat + (size_t)t * (size_t)lat;
@@ -3631,18 +3761,8 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
     }
     if (n_warm_picks > 0) {
         int n_groups = nc_build_warm_groups(warm_picks, n_warm_picks, warm_groups);
-        nc_warm_job wjob = {
-            .rt = rt, .blk_id = bm, .picks = warm_picks, .groups = warm_groups,
-            .zq_all = rt->h_zq, .exp_out = rt->h_exp_out,
-            .n_groups = n_groups, .next_gi = 0
-        };
-        if (m->tp && n_groups > 1) {
-            int nw = tpool_size(m->tp);
-            if (nw > n_groups) nw = n_groups;
-            tpool_run(m->tp, nc_warm_group_worker, &wjob, nw);
-        } else {
-            nc_warm_group_worker(&wjob, 0, 1);
-        }
+        nc_run_warm_groups(m->tp, rt, bm, warm_picks, warm_groups,
+                           0, n_groups, rt->h_zq, rt->h_exp_out);
         if (!gpu_nc_htod_async(g, rt->d_exp_out, rt->h_exp_out,
                                (size_t)total_picks * sizeof(float) * (size_t)lat, 0))
             return false;
@@ -3921,18 +4041,8 @@ static bool nc_mtp_forward_cpu(nc_rt *rt, model_t *m, const int32_t *toks,
         }
     }
     int n_groups = nc_build_warm_groups(warm_picks, n_picks, warm_groups);
-    nc_warm_job wjob = {
-        .rt = rt, .blk_id = bm, .picks = warm_picks, .groups = warm_groups,
-        .zq_all = rt->h_zq, .exp_out = rt->h_exp_out,
-        .n_groups = n_groups, .next_gi = 0
-    };
-    if (m->tp && n_groups > 1) {
-        int nw = tpool_size(m->tp);
-        if (nw > n_groups) nw = n_groups;
-        tpool_run(m->tp, nc_warm_group_worker, &wjob, nw);
-    } else {
-        nc_warm_group_worker(&wjob, 0, 1);
-    }
+    nc_run_warm_groups(m->tp, rt, bm, warm_picks, warm_groups,
+                       0, n_groups, rt->h_zq, rt->h_exp_out);
     for (int t = 0; t < T; t++) {
         float *zl = z_lat + (size_t)t * (size_t)lat;
         for (int d = 0; d < lat; d++) {
