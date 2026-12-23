@@ -14858,8 +14858,11 @@ static bool cuda_fwd_tiles(gpu_t *g, model_t *m, const int32_t *tokens, int n,
 
 static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int n,
                                int pos, bool want_logits, bool partial, int m_) {
-    for (int i = 0; i < n; i += g->win) {
-        int tn = n - i < g->win ? n - i : g->win;
+    bool wide_tc = g->xh != 0 && g->sw && g->sw->mod80 != NULL &&
+                   gpu_tc2_wide_on() && !g->ple4_step && !g->exact_rows;
+    int tn = 0;
+    for (int i = 0; i < n; i += tn) {
+        tn = model_gpu_tile_step(g->win, n - i, wide_tc);
         bool last = i + tn == n;
         int p = pos + i;
         m->fwd_pos = p;

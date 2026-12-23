@@ -2254,6 +2254,63 @@ int model_gpu_window(uint64_t spare, uint64_t per_col, int instances,
     return GPU_WINDOW_MIN;
 }
 
+static inline int gpu_tile_padded_cols(int t) {
+    if (t <= 1)  return t;
+    if (t <= 64) return 64;
+    return ((t + 127) / 128) * 128;
+}
+
+int model_gpu_tile_step(int win, int rem, bool wide_tc) {
+    if (rem <= 0) return 0;
+    if (win < 1)  return rem;
+    if (rem <= win || !wide_tc || win <= 128)
+        return rem <= win ? rem : win;
+
+    int k = (rem + win - 1) / win;
+    int lo = rem - (k - 1) * win;
+    int avg = (rem + k - 1) / k;
+    int cands[2] = { (avg + 127) & ~127, win & ~127 };
+
+    int qg = rem / win, rg = rem % win;
+    int best_cols = qg * gpu_tile_padded_cols(win) + (rg ? gpu_tile_padded_cols(rg) : 0);
+    int best_imb = rg ? (win - rg) : 0;
+    int best_t = win;
+
+    for (int ci = 0; ci < 2; ci++) {
+        int t = cands[ci];
+        if (ci == 1 && t == cands[0]) continue;
+        if (t < lo || t >= win) continue;
+
+        int cols = gpu_tile_padded_cols(t);
+        int tmax = t, tmin = t;
+        int r_left = rem - t;
+        int s_left = k - 1;
+        while (s_left > 1) {
+            int lo_s = r_left - (s_left - 1) * win;
+            int avg_s = (r_left + s_left - 1) / s_left;
+            int ts = (avg_s + 127) & ~127;
+            if (ts < lo_s || ts > win) ts = win & ~127;
+            if (ts < lo_s || ts > win) ts = win;
+            cols += gpu_tile_padded_cols(ts);
+            if (ts > tmax) tmax = ts;
+            if (ts < tmin) tmin = ts;
+            r_left -= ts;
+            s_left--;
+        }
+        if (r_left < 1 || r_left > win) continue;
+        cols += gpu_tile_padded_cols(r_left);
+        if (r_left > tmax) tmax = r_left;
+        if (r_left < tmin) tmin = r_left;
+        int imb = tmax - tmin;
+        if (cols < best_cols || (cols == best_cols && imb < best_imb)) {
+            best_cols = cols;
+            best_imb = imb;
+            best_t = t;
+        }
+    }
+    return best_t;
+}
+
 // The leading-layer split a CUDA load makes (cuda.c shared_build), from the
 // header alone. Each layer costs its `blk.N.` tensors plus its share of the
 // KV cache; the device first holds the token embedding, the activation

@@ -690,6 +690,46 @@ static void test_gpu_window(void) {
        "window: RUNNER_CUDA_WINDOW narrows it");
     ck(model_gpu_window(0, pc, 1, 512, 512) == 64,
        "window: a forced width never spends budget the split did not leave");
+
+    // Per-forward tile selector invariants and pinned multi-tile splits:
+    ck(model_gpu_tile_step(384, 384, true) == 384, "tile_step: single-tile 384 stays 384");
+    ck(model_gpu_tile_step(384, 385, true) == 384, "tile_step: 385 at win 384 avoids 129-col wide pad");
+    ck(model_gpu_tile_step(384, 448, true) == 384, "tile_step: 448 at win 384 keeps 384 + 64");
+    ck(model_gpu_tile_step(384, 449, true) == 256, "tile_step: 449 at win 384 balances 256 + 193");
+    ck(model_gpu_tile_step(384, 480, true) == 256, "tile_step: 480 at win 384 balances 256 + 224");
+    ck(model_gpu_tile_step(384, 512, true) == 256, "tile_step: 512 at win 384 balances 256 + 256");
+    ck(model_gpu_tile_step(384, 512, false) == 384, "tile_step: wide_tc off keeps greedy 384");
+    ck(model_gpu_tile_step(448, 448, true) == 448, "tile_step: single-tile 448 stays 448");
+    ck(model_gpu_tile_step(448, 449, true) == 256, "tile_step: 449 at win 448 drops 1-col tail via 256 + 193");
+    ck(model_gpu_tile_step(448, 512, true) == 256, "tile_step: 512 at win 448 saves 64 padded cols via 256 + 256");
+    ck(model_gpu_tile_step(448, 640, true) == 384, "tile_step: 640 at win 448 saves 128 padded cols via 384 + 256");
+    ck(model_gpu_tile_step(448, 768, true) == 384, "tile_step: 768 at win 448 saves 128 padded cols via 384 + 384");
+    ck(model_gpu_tile_step(448, 1024, true) == 384, "tile_step: 1024 at win 448 steps 384 + 384 + 256");
+    {
+        long bad_k = 0, bad_bounds = 0, bad_cols = 0;
+        for (int win = 64; win <= 768; win += 16) {
+            for (int n_tot = 1; n_tot <= 2048; n_tot++) {
+                int gk = (n_tot + win - 1) / win;
+                int qg = n_tot / win, rg = n_tot % win;
+                int g_pad = win <= 1 ? win : win <= 64 ? 64 : ((win + 127) / 128) * 128;
+                int r_pad = rg <= 1 ? rg : rg <= 64 ? 64 : ((rg + 127) / 128) * 128;
+                int g_cols = qg * g_pad + r_pad;
+                int rem = n_tot, ck_tiles = 0, c_cols = 0;
+                while (rem > 0) {
+                    int tn = model_gpu_tile_step(win, rem, true);
+                    if (tn < 1 || tn > win || tn > rem) { bad_bounds++; break; }
+                    int t_pad = tn <= 1 ? tn : tn <= 64 ? 64 : ((tn + 127) / 128) * 128;
+                    c_cols += t_pad;
+                    rem -= tn;
+                    ck_tiles++;
+                }
+                if (ck_tiles != gk) bad_k++;
+                if (c_cols > g_cols) bad_cols++;
+            }
+        }
+        ck(bad_k == 0 && bad_bounds == 0 && bad_cols == 0,
+           "tile_step: strictly dominates greedy across all win=64..768 x n=1..2048");
+    }
 }
 
 // R3.53: a header-only fixture, never a model load or GPU call. Two F16

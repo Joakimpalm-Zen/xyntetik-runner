@@ -2319,6 +2319,13 @@ uint64_t model_gpu_recurrent_cost(int kind, uint64_t n_rec, uint64_t conv_kernel
 // GPU_WINDOW_MIN otherwise.
 int model_gpu_window(uint64_t spare, uint64_t per_col, int instances,
                      int n_batch, int force);
+// Per-forward tile step within an allocated prompt window `win` for `rem`
+// remaining columns: keeps any `rem <= win` as a single tile, preserves the
+// minimum forward count `ceil(rem / win)`, and when 128-column wide TC2 GEMMs
+// (`wide_tc`) are active, rebalances multi-tile forwards onto 128-column
+// boundaries whenever doing so strictly dominates greedy `win` in padded GEMM
+// columns or reduces tile-width imbalance at equal padded GEMM columns.
+int model_gpu_tile_step(int win, int rem, bool wide_tc);
 // residency warning text; false when no warning is warranted (see model.c)
 // Should a load hint the WHOLE weight mapping to the OS (WILLNEED sweep)?
 // Prompt-batch default from TOTAL RAM (a fixed machine fact, not the ambient
