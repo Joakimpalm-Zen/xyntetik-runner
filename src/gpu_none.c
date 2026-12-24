@@ -199,6 +199,10 @@ bool gpu_kv_rows(const model_t *m, int *mapped, int *step) {
     (void)m; (void)mapped; (void)step;
     return false;
 }
+bool gpu_partial_ran_all(const model_t *m) {
+    (void)m;
+    return false;
+}
 const char *gpu_last_error(const model_t *m) {
     (void)m;
     return "";

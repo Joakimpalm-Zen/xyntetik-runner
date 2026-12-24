@@ -22915,7 +22915,7 @@ static float *forward_gpu_leading(model_t *m, const int32_t *tokens, int n,
             if (m->cpu_mv_failed || t_mv_failed) { *done = true; return NULL; }
             gpu_runtime_failure(m);
         } else if (gpu_forward_batch(m, tokens, n, pos, false, NULL)) {
-            *start = m->gpu_layers;
+            *start = gpu_partial_ran_all(m) ? m->n_layer : m->gpu_layers;
         } else {
             if (ple_pb && m->ple4_fwd_snap) memcpy(m->ple4_conv_hist, m->ple4_fwd_snap, ple_pb);
             if (m->cpu_mv_failed || t_mv_failed) { *done = true; return NULL; }

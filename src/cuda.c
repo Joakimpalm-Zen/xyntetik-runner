@@ -140,6 +140,7 @@ static struct {
     CUresult (*StreamCreate)(CUstream *, unsigned);
     CUresult (*StreamDestroy)(CUstream);
     CUresult (*StreamSynchronize)(CUstream);
+    CUresult (*StreamWaitEvent)(CUstream, void *, unsigned);
     CUresult (*StreamBeginCapture)(CUstream, int);
     CUresult (*StreamEndCapture)(CUstream, CUgraph *);
     CUresult (*GraphInstantiateWithFlags)(CUgraphExec *, CUgraph, unsigned long long);
@@ -261,6 +262,7 @@ static bool cu_load_now(void) {
     cu.StreamCreate       = dl_sym(cu.lib, "cuStreamCreate");
     cu.StreamDestroy      = sym2("cuStreamDestroy");
     cu.StreamSynchronize  = dl_sym(cu.lib, "cuStreamSynchronize");
+    cu.StreamWaitEvent    = dl_sym(cu.lib, "cuStreamWaitEvent");
     cu.StreamBeginCapture = sym2("cuStreamBeginCapture");
     cu.StreamEndCapture   = sym2("cuStreamEndCapture");
     cu.GraphInstantiateWithFlags = dl_sym(cu.lib, "cuGraphInstantiateWithFlags");
@@ -571,6 +573,7 @@ typedef struct gpu_weights {
     CUfunction  f_gemm2_moe_80[KT_N];   // device-compacted grouped MoE TC2 (m16n8k16)
     CUfunction  f_x_half;               // its scaled fp16 activations (k_x_half_scaled)
     CUfunction  f_gemv[KT_N];           // decode coalesced GEMV variants (Q8_0/Q4_K)
+    CUfunction  f_gemv_q6k_mr4;         // 4-row-per-warp coalesced Q6_K decode GEMV
     // cross-sequence decode microbatch (Phase 6): per-column position and KV
     CUfunction  f_rope_seq, f_store_seq, f_attn_dec_seq;
     CUfunction  f_attn_dec_gqa_seq, f_attn_merge32_seq; // f_attn_dec_gqa's twins
@@ -883,6 +886,33 @@ typedef struct {
     bool         kvg_pinned;
     size_t       kvg_bytes;
     void        *h_kvg_tab;
+    // Double-buffered PCIe async host-layer streaming for partial-split prefill:
+    // 3 pinned host strip slots feed 2 device strip buffers on copy_stream while
+    // TC2 Tensor Core kernels consume them on g->stream.
+    #define STREAM_HOST_SLOTS 3
+    #define STREAM_DEV_SLOTS  2
+    #define STREAM_BUF_BYTES  (40ULL << 20)
+    bool         stream_ok, stream_active, stream_ran_all;
+    int          stream_kv_rows;
+    struct {
+        const gguf_tensor *w;
+        const uint8_t     *host_ptr;
+        size_t             nbytes;
+        int                row0, nrows;
+    } *stream_strips;
+    int          n_stream_strips, stream_cursor;
+    CUdeviceptr  stream_w[STREAM_DEV_SLOTS];
+    void        *h_stream_w[STREAM_HOST_SLOTS];
+    CUstream     copy_stream;
+    CUevent      stream_h2d_ev[STREAM_DEV_SLOTS];
+    CUevent      stream_cmp_ev[STREAM_DEV_SLOTS];
+    CUevent      host_h2d_ev[STREAM_HOST_SLOTS];
+    pthread_t    stream_thr;
+    bool         stream_thr_live, stream_stop, stream_abort;
+    pthread_mutex_t stream_mu;
+    pthread_cond_t  stream_cv;
+    uint64_t     stream_job_gen, stream_done_gen;
+    int          stream_ready_seq, stream_enq_seq;
 } gpu_t;
 
 // Max tokens per matvec tile; must match MVB in kernels.cu (every activation
@@ -3205,6 +3235,7 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_gemv[T_Q3_K], "k_gemv_q3_K" },
         { &w->f_gemv[T_IQ4_XS], "k_gemv_iq4_xs" },
         { &w->f_gemv[T_Q6_K], "k_gemv_q6_K" },
+        { &w->f_gemv_q6k_mr4, "k_gemv_q6_K_mr4" },
         // cross-sequence decode microbatch: per-column position and KV,
         // plus the multi-column twins of the decode GEMVs above
         { &w->f_rope_seq,      "k_rope_seq" },
@@ -4700,6 +4731,248 @@ static bool v_from_k_capturable(const model_t *m, int l) {
            !(m->l_no_attn && m->l_no_attn[l]);
 }
 
+static void cuda_stream_free(gpu_t *g) {
+    if (!g) return;
+    if (g->stream_thr_live) {
+        pthread_mutex_lock(&g->stream_mu);
+        g->stream_stop = true;
+        pthread_cond_broadcast(&g->stream_cv);
+        pthread_mutex_unlock(&g->stream_mu);
+        pthread_join(g->stream_thr, NULL);
+        pthread_cond_destroy(&g->stream_cv);
+        pthread_mutex_destroy(&g->stream_mu);
+        g->stream_thr_live = false;
+    }
+    if (g->copy_stream && cu.StreamSynchronize) cu.StreamSynchronize(g->copy_stream);
+    if (g->copy_stream && cu.StreamDestroy) {
+        cu.StreamDestroy(g->copy_stream);
+        g->copy_stream = NULL;
+    }
+    for (int i = 0; i < STREAM_DEV_SLOTS; i++) {
+        if (g->stream_h2d_ev[i] && cu.EventDestroy) {
+            cu.EventDestroy(g->stream_h2d_ev[i]);
+            g->stream_h2d_ev[i] = NULL;
+        }
+        if (g->stream_cmp_ev[i] && cu.EventDestroy) {
+            cu.EventDestroy(g->stream_cmp_ev[i]);
+            g->stream_cmp_ev[i] = NULL;
+        }
+        if (g->stream_w[i]) {
+            cu.MemFree(g->stream_w[i]);
+            g->stream_w[i] = 0;
+        }
+    }
+    for (int i = 0; i < STREAM_HOST_SLOTS; i++) {
+        if (g->host_h2d_ev[i] && cu.EventDestroy) {
+            cu.EventDestroy(g->host_h2d_ev[i]);
+            g->host_h2d_ev[i] = NULL;
+        }
+        if (g->h_stream_w[i] && cu.MemFreeHost) {
+            cu.MemFreeHost(g->h_stream_w[i]);
+            g->h_stream_w[i] = NULL;
+        }
+    }
+    free(g->stream_strips);
+    g->stream_strips = NULL;
+    g->n_stream_strips = 0;
+    g->stream_ok = false;
+}
+
+static void *cuda_stream_feeder_main(void *arg) {
+    gpu_t *g = (gpu_t *)arg;
+    if (g->sw && g->sw->ctx) cu.CtxSetCurrent(g->sw->ctx);
+    uint64_t seen_gen = 0;
+    for (;;) {
+        pthread_mutex_lock(&g->stream_mu);
+        while (!g->stream_stop && g->stream_job_gen == seen_gen)
+            pthread_cond_wait(&g->stream_cv, &g->stream_mu);
+        if (g->stream_stop) {
+            pthread_mutex_unlock(&g->stream_mu);
+            return NULL;
+        }
+        seen_gen = g->stream_job_gen;
+        pthread_mutex_unlock(&g->stream_mu);
+
+        for (int j = 0; j < g->n_stream_strips; j++) {
+            int hs = j % STREAM_HOST_SLOTS;
+            if (j >= STREAM_HOST_SLOTS) {
+                pthread_mutex_lock(&g->stream_mu);
+                while (!g->stream_stop && !g->stream_abort &&
+                       g->stream_job_gen == seen_gen &&
+                       g->stream_enq_seq < j - STREAM_HOST_SLOTS)
+                    pthread_cond_wait(&g->stream_cv, &g->stream_mu);
+                bool stop_now = g->stream_stop || g->stream_abort || g->stream_job_gen != seen_gen;
+                pthread_mutex_unlock(&g->stream_mu);
+                if (stop_now) break;
+                if (cu.EventSynchronize(g->host_h2d_ev[hs]) != 0) break;
+            } else {
+                pthread_mutex_lock(&g->stream_mu);
+                bool stop_now = g->stream_stop || g->stream_abort || g->stream_job_gen != seen_gen;
+                pthread_mutex_unlock(&g->stream_mu);
+                if (stop_now) break;
+            }
+            memcpy(g->h_stream_w[hs], g->stream_strips[j].host_ptr, g->stream_strips[j].nbytes);
+            pthread_mutex_lock(&g->stream_mu);
+            if (g->stream_job_gen == seen_gen && !g->stream_abort) {
+                g->stream_ready_seq = j;
+                pthread_cond_broadcast(&g->stream_cv);
+            }
+            pthread_mutex_unlock(&g->stream_mu);
+        }
+
+        pthread_mutex_lock(&g->stream_mu);
+        if (g->stream_job_gen == seen_gen) {
+            g->stream_done_gen = seen_gen;
+            pthread_cond_broadcast(&g->stream_cv);
+        }
+        pthread_mutex_unlock(&g->stream_mu);
+    }
+}
+
+static bool cuda_stream_add_tensor(gpu_t *g, int *cap, const gguf_tensor *t, int n_in, int n_out) {
+    if (!t || !t->data || t->scale != 1.0f || n_in <= 0 || n_out <= 0) return false;
+    if ((n_in % G2_BK) != 0 || n_in > g->xh_cap) return false;
+    CUfunction f2 = g->sw->mod80 ? g->sw->f_gemm2_80[t->type] : g->sw->f_gemm2[t->type];
+    if (!f2) return false;
+    size_t rb = ggml_row_size(t->type, n_in);
+    if (rb == 0 || rb * 256 > STREAM_BUF_BYTES) return false;
+    int max_rows = (int)(STREAM_BUF_BYTES / rb);
+    int step = (max_rows / 256) * 256;
+    if (step < 256) return false;
+    if (step >= n_out) step = n_out;
+    for (int r0 = 0; r0 < n_out; r0 += step) {
+        int nr = n_out - r0 < step ? n_out - r0 : step;
+        if (g->n_stream_strips == *cap) {
+            int ncap = *cap ? *cap * 2 : 256;
+            void *ns = realloc(g->stream_strips, sizeof(*g->stream_strips) * (size_t)ncap);
+            if (!ns) return false;
+            g->stream_strips = ns;
+            *cap = ncap;
+        }
+        g->stream_strips[g->n_stream_strips].w = t;
+        g->stream_strips[g->n_stream_strips].host_ptr = (const uint8_t *)t->data + (size_t)r0 * rb;
+        g->stream_strips[g->n_stream_strips].nbytes = (size_t)nr * rb;
+        g->stream_strips[g->n_stream_strips].row0 = r0;
+        g->stream_strips[g->n_stream_strips].nrows = nr;
+        g->n_stream_strips++;
+    }
+    return true;
+}
+
+static void cuda_stream_init(model_t *m, gpu_t *g, const model_gpu_inst_shape *S) {
+    if (m->gpu_layers <= 0 || m->gpu_layers >= m->n_layer || !g->stream || !g->xh) return;
+    if (m->n_expert > 0 || m->moe_gemma || m->hyper_conn || m->qsa || g->qsa_paged ||
+        m->deepseek2 || m->qwen35 || m->granite_hybrid || m->nemotron_h || m->lfm2 ||
+        m->n_embd_ple > 0 || m->l_no_attn || m->n_removed > 0)
+        return;
+    if (!cu.StreamCreate || !cu.StreamDestroy || !cu.StreamSynchronize || !cu.StreamWaitEvent ||
+        !cu.EventCreate || !cu.EventRecord || !cu.EventSynchronize || !cu.EventDestroy ||
+        !cu.MemcpyHtoDAsync || !cu.MemAllocHost || !cu.MemFreeHost)
+        return;
+
+    int cap = 0;
+    for (int l = m->gpu_layers; l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        if (ly->recurrent || ly->skip_mixer || ly->skip_ffn || ly->is_moe) {
+            cuda_stream_free(g);
+            return;
+        }
+        int q_dim = model_q_dim(m, l), kv_dim = model_kv_dim(m, l);
+        bool owns_kv = model_kv_owner(m, l) == l;
+        if (!cuda_stream_add_tensor(g, &cap, ly->wq, m->n_embd, q_dim)) { cuda_stream_free(g); return; }
+        if (m->attn_out_gate && ly->wq_gate &&
+            !cuda_stream_add_tensor(g, &cap, ly->wq_gate, m->n_embd,
+                                    m->attn_gate_heads ? m->n_head : q_dim)) {
+            cuda_stream_free(g);
+            return;
+        }
+        if (owns_kv) {
+            if (!cuda_stream_add_tensor(g, &cap, ly->wk, m->n_embd, kv_dim)) { cuda_stream_free(g); return; }
+            if (ly->wv && !cuda_stream_add_tensor(g, &cap, ly->wv, m->n_embd, kv_dim)) {
+                cuda_stream_free(g);
+                return;
+            }
+        }
+        if (!cuda_stream_add_tensor(g, &cap, ly->wo, q_dim, m->n_embd)) { cuda_stream_free(g); return; }
+        if (!ly->w_gate) {
+            if (!cuda_stream_add_tensor(g, &cap, ly->w_up, m->n_embd, ly->n_ff)) { cuda_stream_free(g); return; }
+        } else {
+            if (!cuda_stream_add_tensor(g, &cap, ly->w_gate, m->n_embd, ly->n_ff) ||
+                !cuda_stream_add_tensor(g, &cap, ly->w_up, m->n_embd, ly->n_ff)) {
+                cuda_stream_free(g);
+                return;
+            }
+        }
+        if (!cuda_stream_add_tensor(g, &cap, ly->w_down, ly->n_ff, m->n_embd)) {
+            cuda_stream_free(g);
+            return;
+        }
+    }
+    if (g->n_stream_strips <= 0) { cuda_stream_free(g); return; }
+
+    uint64_t full_kb = model_k_boundary_bytes(m, m->n_layer);
+    uint64_t full_vb = S->v_shared ? 0 : model_v_boundary_bytes(m, m->n_layer);
+    uint64_t cur_vb = S->v_shared ? 0 : S->v_bytes;
+    uint64_t extra_kv = (full_kb > S->k_bytes ? full_kb - S->k_bytes : 0) +
+                        (full_vb > cur_vb ? full_vb - cur_vb : 0);
+    if (extra_kv > (256ULL << 20)) { cuda_stream_free(g); return; }
+
+    size_t vfree = 0, vtot = 0;
+    uint64_t need_vram = extra_kv + STREAM_DEV_SLOTS * STREAM_BUF_BYTES + (384ULL << 20);
+    if (cu.MemGetInfo(&vfree, &vtot) != 0 || vfree < need_vram) {
+        cuda_stream_free(g);
+        return;
+    }
+
+    CUdeviceptr new_kc = 0, new_vc = 0;
+    size_t k_alloc = full_kb ? (size_t)full_kb : 256;
+    size_t v_alloc = full_vb ? (size_t)full_vb : 256;
+    if (cu.MemAlloc(&new_kc, k_alloc) != 0 ||
+        (!S->v_shared && cu.MemAlloc(&new_vc, v_alloc) != 0))
+        goto stream_fail;
+    for (int i = 0; i < STREAM_DEV_SLOTS; i++) {
+        if (cu.MemAlloc(&g->stream_w[i], STREAM_BUF_BYTES) != 0 ||
+            cu.EventCreate(&g->stream_h2d_ev[i], 2) != 0 ||
+            cu.EventCreate(&g->stream_cmp_ev[i], 2) != 0)
+            goto stream_fail;
+    }
+    for (int i = 0; i < STREAM_HOST_SLOTS; i++) {
+        if (cu.MemAllocHost(&g->h_stream_w[i], STREAM_BUF_BYTES) != 0 ||
+            cu.EventCreate(&g->host_h2d_ev[i], 2) != 0)
+            goto stream_fail;
+    }
+    if (cu.StreamCreate(&g->copy_stream, 1) != 0) goto stream_fail;
+    if (cu.MemsetD8(new_kc, full_kb ? 0 : 0xFF, k_alloc) != 0 ||
+        (!S->v_shared && cu.MemsetD8(new_vc, full_vb ? 0 : 0xFF, v_alloc) != 0))
+        goto stream_fail;
+
+    if (pthread_mutex_init(&g->stream_mu, NULL) != 0) goto stream_fail;
+    if (pthread_cond_init(&g->stream_cv, NULL) != 0) {
+        pthread_mutex_destroy(&g->stream_mu);
+        goto stream_fail;
+    }
+    g->stream_ready_seq = -1;
+    g->stream_enq_seq = -1;
+    if (pthread_create(&g->stream_thr, NULL, cuda_stream_feeder_main, g) != 0) {
+        pthread_cond_destroy(&g->stream_cv);
+        pthread_mutex_destroy(&g->stream_mu);
+        goto stream_fail;
+    }
+    g->stream_thr_live = true;
+
+    if (g->vc && g->vc != g->kc) cu.MemFree(g->vc);
+    if (g->kc) cu.MemFree(g->kc);
+    g->kc = new_kc;
+    g->vc = S->v_shared ? new_kc : new_vc;
+    g->dev_kv_bytes = (size_t)(full_kb + full_vb);
+    g->stream_ok = true;
+    return;
+
+stream_fail:
+    if (new_vc) cu.MemFree(new_vc);
+    if (new_kc) cu.MemFree(new_kc);
+    cuda_stream_free(g);
+}
 // The stream graphs are captured on, and whether this model can be captured.
 static void cuda_plan_graphs(model_t *m, gpu_t *g) {
     if ((cu_graphs_ok() || (g->ple4_work && cu.StreamCreate && cu.StreamDestroy && cu.StreamSynchronize)) &&
@@ -4959,8 +5232,8 @@ bool gpu_init(model_t *m) {
     g->qsa_paged = g->qsa_plan.live && g->qsa_plan.mode == QSA_KV_PAGED;
     g->qsa_all_attn = g->sw->qsa_all_attn;
     CK(cu.CtxSetCurrent(g->sw->ctx));
+    model_gpu_inst_shape S;
     {   // R3.82.6: the instance's buffers, from the one table (model_gpu_inst_rows)
-        model_gpu_inst_shape S;
         int *replay_tab = NULL;
         bool ok = cuda_instance_shape(m, g, &D, &S, &replay_tab) &&
                   cuda_alloc_instance(g, &S) &&
@@ -4969,6 +5242,7 @@ bool gpu_init(model_t *m) {
         if (!ok) goto fail;
     }
     cuda_plan_graphs(m, g);
+    cuda_stream_init(m, g, &S);
     if (g->ple4_work && g->sw->ple4_weights && g->stream && cu.MemcpyHtoDAsync &&
         cu.EventCreate && cu.EventRecord && cu.EventSynchronize && cu.EventDestroy &&
         cu.MemAllocHost && cu.MemFreeHost) {
@@ -5714,6 +5988,139 @@ int gpu_prefill_route_shape(const model_t *m, int type, int n_in, int n_out, int
 static bool batch_mv_twin_ok(const gpu_t *g, const gguf_tensor *t);
 
 static bool enc_scale(gpu_t *g, CUdeviceptr x, float s, int n, int batch, int xs);
+
+static bool cuda_stream_tile_begin(gpu_t *g) {
+    pthread_mutex_lock(&g->stream_mu);
+    g->stream_abort = false;
+    g->stream_ready_seq = -1;
+    g->stream_enq_seq = -1;
+    g->stream_cursor = 0;
+    g->stream_job_gen++;
+    pthread_cond_broadcast(&g->stream_cv);
+    pthread_mutex_unlock(&g->stream_mu);
+
+    for (int j = 0; j < STREAM_DEV_SLOTS && j < g->n_stream_strips; j++) {
+        pthread_mutex_lock(&g->stream_mu);
+        while (g->stream_ready_seq < j)
+            pthread_cond_wait(&g->stream_cv, &g->stream_mu);
+        pthread_mutex_unlock(&g->stream_mu);
+
+        int ds = j & 1, hs = j % STREAM_HOST_SLOTS;
+        if (cu.MemcpyHtoDAsync(g->stream_w[ds], g->h_stream_w[hs],
+                               g->stream_strips[j].nbytes, g->copy_stream) != 0 ||
+            cu.EventRecord(g->stream_h2d_ev[ds], g->copy_stream) != 0 ||
+            cu.EventRecord(g->host_h2d_ev[hs], g->copy_stream) != 0)
+            return false;
+
+        pthread_mutex_lock(&g->stream_mu);
+        g->stream_enq_seq = j;
+        pthread_cond_broadcast(&g->stream_cv);
+        pthread_mutex_unlock(&g->stream_mu);
+    }
+    g->stream_active = true;
+    return true;
+}
+
+static void cuda_stream_tile_end(gpu_t *g, bool ok) {
+    g->stream_active = false;
+    pthread_mutex_lock(&g->stream_mu);
+    uint64_t gen = g->stream_job_gen;
+    if (!ok) {
+        g->stream_abort = true;
+        pthread_cond_broadcast(&g->stream_cv);
+    }
+    while (g->stream_done_gen < gen)
+        pthread_cond_wait(&g->stream_cv, &g->stream_mu);
+    pthread_mutex_unlock(&g->stream_mu);
+}
+
+static bool stream_enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
+                          CUdeviceptr y, int n_in, int n_out, CUdeviceptr bias,
+                          int batch, int xs, int ys, unsigned long seq) {
+    if (w->scale != 1.0f || !g->xh || n_in % G2_BK != 0 || n_in > g->xh_cap || batch > g->win)
+        return false;
+    CUfunction f2_base = tc2_fn(g, w->type);
+    if (!f2_base || !tc_on(m, w->type)) return false;
+
+    if (g->xh_reuse && xh_reuse_on() && g->xh_seq == seq - 1 && g->xh_src == x &&
+        g->xh_n == n_in && g->xh_xs == xs && g->xh_batch == batch) {
+        g_tc2_reused++;
+    } else {
+        void *pm[] = { &x, &g->xsc, &n_in, &xs, &batch };
+        KPARAMS_CHECK(k_colabsmax, pm);
+        if (!launch(g, g->sw->f_colabsmax, (unsigned)batch, 1, 1, 256, pm)) return false;
+        void *ph[] = { &x, &g->xsc, &g->xh, &n_in, &xs, &batch };
+        KPARAMS_CHECK(k_x_half_scaled, ph);
+        if (!launch(g, g->sw->f_x_half, (unsigned)((n_in + 255) / 256), (unsigned)batch,
+                    1, 256, ph))
+            return false;
+        g->xh_src = x; g->xh_n = n_in; g->xh_xs = xs; g->xh_batch = batch;
+    }
+    g->xh_seq = seq;
+    g_tc_dispatches++;
+    g_tc_dispatches_type[w->type]++;
+    g_tc2_dispatches++;
+    if (f2_base == g->sw->f_gemm2_80[w->type]) g_tc2_80_dispatches++;
+
+    int covered = 0;
+    while (covered < n_out) {
+        int k = g->stream_cursor;
+        if (k >= g->n_stream_strips || g->stream_strips[k].w != w ||
+            g->stream_strips[k].row0 != covered)
+            return false;
+        int nr = g->stream_strips[k].nrows;
+        g->stream_cursor = k + 1;
+
+        int ds = k & 1;
+        if (cu.StreamWaitEvent(g->stream, g->stream_h2d_ev[ds], 0) != 0) return false;
+
+        CUfunction f2 = f2_base;
+        int bn = G2_BN;
+        unsigned smem = G2_SMEM;
+        unsigned gx = (unsigned)((nr + G2_BM - 1) / G2_BM);
+        unsigned gy_w = (unsigned)((batch + G2_BN_W - 1) / G2_BN_W);
+        if (f2 == g->sw->f_gemm2_80[w->type] && batch > G2_BN &&
+            g->sw->f_gemm2_80w[w->type] && gpu_tc2_wide_on() &&
+            (g_tc2_wide_force == 1 || n_in < 1024 || gx * gy_w >= 16)) {
+            f2 = g->sw->f_gemm2_80w[w->type];
+            bn = G2_BN_W;
+            smem = G2_SMEM_W;
+            if (covered == 0) g_tc2_wide_dispatches++;
+        }
+
+        CUdeviceptr w_dev = g->stream_w[ds];
+        CUdeviceptr y_strip = y + (size_t)covered * sizeof(float);
+        CUdeviceptr b_strip = bias ? (bias + (size_t)covered * sizeof(float)) : g->sw->dummy;
+        mv_args a = { n_in, nr, 0, bias != 0, batch, xs, ys };
+        void *pg[] = { &w_dev, &g->xh, &y_strip, &a, &b_strip, &g->xsc };
+        if (!launch_smem(g, f2, gx, (unsigned)((batch + bn - 1) / bn), 1, 256, smem, pg))
+            return false;
+        if (cu.EventRecord(g->stream_cmp_ev[ds], g->stream) != 0) return false;
+
+        int next_j = k + STREAM_DEV_SLOTS;
+        if (next_j < g->n_stream_strips) {
+            pthread_mutex_lock(&g->stream_mu);
+            while (g->stream_ready_seq < next_j)
+                pthread_cond_wait(&g->stream_cv, &g->stream_mu);
+            pthread_mutex_unlock(&g->stream_mu);
+
+            int hs_next = next_j % STREAM_HOST_SLOTS;
+            if (cu.StreamWaitEvent(g->copy_stream, g->stream_cmp_ev[ds], 0) != 0 ||
+                cu.MemcpyHtoDAsync(g->stream_w[ds], g->h_stream_w[hs_next],
+                                   g->stream_strips[next_j].nbytes, g->copy_stream) != 0 ||
+                cu.EventRecord(g->stream_h2d_ev[ds], g->copy_stream) != 0 ||
+                cu.EventRecord(g->host_h2d_ev[hs_next], g->copy_stream) != 0)
+                return false;
+
+            pthread_mutex_lock(&g->stream_mu);
+            g->stream_enq_seq = next_j;
+            pthread_cond_broadcast(&g->stream_cv);
+            pthread_mutex_unlock(&g->stream_mu);
+        }
+        covered += nr;
+    }
+    return true;
+}
 static bool enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
                    CUdeviceptr y, int n_in, int n_out, CUdeviceptr bias,
                    int batch, int xs, int ys) {
@@ -5746,6 +6153,9 @@ static bool enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
     CUdeviceptr weights = 0;
     uint64_t w_off = 0;
     if (!binding_find(g->sw, m, w, &weights, &w_off)) {
+        if (g->stream_active && batch >= 1 &&
+            stream_enc_mv(g, m, w, x, y, n_in, n_out, bias, batch, xs, ys, seq))
+            return true;
         gpu_first_error("tensor '%s' is not resident on the device "
                         "(no binding covers it)", w->name);
         return false;
@@ -5867,10 +6277,13 @@ static bool enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
         g_tc2_dispatches++;
         int bn = G2_BN;
         unsigned smem = G2_SMEM;
+        unsigned gx = (unsigned)((n_out + G2_BM - 1) / G2_BM);
         if (f2 == g->sw->f_gemm2_80[w->type]) {
             g_tc2_80_dispatches++;
             // the 128-column twin for a GEMM over 64 columns: same outputs
-            if (batch > G2_BN && g->sw->f_gemm2_80w[w->type] && gpu_tc2_wide_on()) {
+            unsigned gy_w = (unsigned)((batch + G2_BN_W - 1) / G2_BN_W);
+            if (batch > G2_BN && g->sw->f_gemm2_80w[w->type] && gpu_tc2_wide_on() &&
+                (g_tc2_wide_force == 1 || n_in < 1024 || gx * gy_w >= 16)) {
                 f2 = g->sw->f_gemm2_80w[w->type];
                 bn = G2_BN_W;
                 smem = G2_SMEM_W;
@@ -5878,7 +6291,7 @@ static bool enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
             }
         }
         void *pg[] = { &weights, &g->xh, &y, &a, &b, &g->xsc };
-        if (!launch_smem(g, f2, (unsigned)((n_out + G2_BM - 1) / G2_BM),
+        if (!launch_smem(g, f2, gx,
                          (unsigned)((batch + bn - 1) / bn), 1, 256, smem, pg))
             return false;
         return w->scale == 1.0f || enc_scale(g, y, w->scale, n_out, batch, ys);
@@ -5942,8 +6355,13 @@ static bool enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
     // Decode (batch==1) uses the coalesced lane-per-element GEMV where available
     // (Q8_0/Q4_K); same 4-rows/block shape, so capture-compatible with no
     // host-side branching on per-token state.
-    if (batch == 1 && w->scale == 1.0f && g->sw->f_gemv[w->type])
+    if (batch == 1 && w->scale == 1.0f && g->sw->f_gemv[w->type]) {
+        if (w->type == T_Q6_K && g->sw->f_gemv_q6k_mr4 && (n_in % 256) == 0) {
+            KPARAMS_CHECK(k_gemv_q6_K_mr4, p);
+            return launch(g, g->sw->f_gemv_q6k_mr4, (unsigned)((n_out + 15) / 16), 1, 1, 128, p);
+        }
         return launch(g, g->sw->f_gemv[w->type], (n_out + 3) / 4, 1, 1, 128, p);
+    }
     // 128 threads = 4 warps = 4 rows per block; the tile variant applies each
     // decoded weight to all columns, the single variant is faster at batch 1.
     // Over one column only F32, F16 and BF16 reach here (their f_mvb is the
@@ -6205,6 +6623,7 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
         if (g->graph[i] && cu.GraphDestroy) cu.GraphDestroy(g->graph[i]);
     }
     if (g->qsa_pack_pending) cu.StreamSynchronize(g->stream);
+    cuda_stream_free(g);
     if (g->stream && cu.StreamDestroy) cu.StreamDestroy(g->stream);
     if (g->tap_host && cu.MemHostUnregister) cu.MemHostUnregister(g->tap_host);
     // every row of the instance table (MGB_OFF), so nothing allocated is left
@@ -6714,6 +7133,10 @@ bool gpu_kv_rows(const model_t *m, int *mapped, int *step) {
     (void)m; (void)mapped; (void)step;
     return false;
 }
+bool gpu_partial_ran_all(const model_t *m) {
+    const gpu_t *g = m ? m->gpu : NULL;
+    return g && g->stream_ran_all;
+}
 const char *gpu_last_error(const model_t *m) {
     (void)m;
     return "";
@@ -6769,7 +7192,8 @@ static bool kv_gather_launch(gpu_t *g, model_t *m) {
 // KVG_ROWS rows of one tile. Longer forwards move each layer's rows as
 // spans large enough that the per-layer copies cost little per row.
 static bool kv_gather_rows_ok(const gpu_t *g, int n, bool partial) {
-    return g->kvg_dev && !partial && n >= 1 && n <= KVG_ROWS && n <= g->win;
+    (void)partial;
+    return g->kvg_dev && n >= 1 && n <= KVG_ROWS && n <= g->win;
 }
 
 // R3.4.1: an n-row forward's rows, each into its own staging row, from the
@@ -6936,27 +7360,35 @@ static bool kv_move(gpu_t *g, model_t *m, int l, int lo, int hi, bool up) {
            (vb == 0 || cu.MemcpyDtoH((uint8_t *)m->vcache + hvoff, g->vc + dvoff, vb) == 0);
 }
 
-// upload host KV rows [lo, hi) for every device layer: rows the device does
-// not hold as the host does (gpu_forward_batch's kv_rows)
-static bool kv_upload(gpu_t *g, model_t *m, int lo, int hi) {
-    if (lo >= hi) return true;
-    for (int l = 0; l < m->gpu_layers; l++) {
+static bool kv_upload_layers(gpu_t *g, model_t *m, int l0, int l1, int lo, int hi) {
+    if (lo >= hi || l0 >= l1) return true;
+    for (int l = l0; l < l1; l++) {
         int a[2], b[2], ns = kv_spans(m, l, lo, hi, a, b);
         for (int s = 0; s < ns; s++)
             if (!kv_move(g, m, l, a[s], b[s], true)) return false;
     }
-    return qsa_state_move(g, m, lo, hi, true);
+    return l0 == 0 ? qsa_state_move(g, m, lo, hi, true) : true;
 }
 
-// copy device KV rows [lo, hi) back to the (authoritative) host cache
-static bool kv_copyback(gpu_t *g, model_t *m, int lo, int hi) {
-    if (lo >= hi) return true;
-    for (int l = 0; l < m->gpu_layers; l++) {
+static bool kv_copyback_layers(gpu_t *g, model_t *m, int l0, int l1, int lo, int hi) {
+    if (lo >= hi || l0 >= l1) return true;
+    for (int l = l0; l < l1; l++) {
         int a[2], b[2], ns = kv_spans(m, l, lo, hi, a, b);
         for (int s = 0; s < ns; s++)
             if (!kv_move(g, m, l, a[s], b[s], false)) return false;
     }
-    return qsa_state_move(g, m, lo, hi, false);
+    return l0 == 0 ? qsa_state_move(g, m, lo, hi, false) : true;
+}
+
+// upload host KV rows [lo, hi) for every device layer: rows the device does
+// not hold as the host does (gpu_forward_batch's kv_rows)
+static bool kv_upload(gpu_t *g, model_t *m, int lo, int hi) {
+    return kv_upload_layers(g, m, 0, m->gpu_layers, lo, hi);
+}
+
+// copy device KV rows [lo, hi) back to the (authoritative) host cache
+static bool kv_copyback(gpu_t *g, model_t *m, int lo, int hi) {
+    return kv_copyback_layers(g, m, 0, m->gpu_layers, lo, hi);
 }
 
 // stage the tile's token embeddings into g->x (host dequant + one HtoD);
@@ -9545,8 +9977,10 @@ static bool tile_attn_tiled(gpu_t *g, model_t *m, int tn, int hd, int n_kv,
 // failed its row and windowed files have none, so they keep the tile; 1 / 0
 // force it on / off everywhere. Rows: docs/tc-promotion-evidence.md.
 static bool attn_tc_family(const model_t *m) {
+    if (!m) return false;
+    if (strcmp(m->arch, "muse-glimmer") == 0) return tc_on(m, T_Q4_K);
     static const char *const fam[] = { "llama", "qwen2", "qwen3", "qwen3moe", "granite", "phi3" };
-    if (!m || m->swa_window > 0) return false;
+    if (m->swa_window > 0) return false;
     for (size_t i = 0; i < sizeof fam / sizeof *fam; i++)
         if (strcmp(m->arch, fam[i]) == 0) return true;
     return false;
@@ -14088,6 +14522,7 @@ void gpu_kv_host_wrote(model_t *m, int lo) {
     qsa_delta_rewind(g, m, lo);
     kv_dirty_clamp_below(g, m, lo);
     if (lo < g->kv_rows) g->kv_rows = lo;
+    if (lo < g->stream_kv_rows) g->stream_kv_rows = lo;
 }
 
 bool gpu_kv_sync_host(model_t *m, int upto) {
@@ -15153,7 +15588,7 @@ static bool cuda_fwd_prepare(gpu_t *g, model_t *m, int n, int pos) {
 // A single-token decode through the captured graph (capturing it on first
 // use): 1 served, 0 not served (the plain path runs), -1 failed.
 static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
-                                 int pos, float **logits, int m_, double t_fwd0) {
+                                 int pos, float **logits, bool partial, int m_, double t_fwd0) {
     double ts0 = prof.on ? prof_now() : 0;
     if (!stage_x(g, m, tokens, 1) ||
         (g->ple4_step && !ple4_stage_engram_1(g, m, tokens[0], pos)) ||
@@ -15195,9 +15630,9 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
         CUresult r = 0;
         const char *stage = NULL;
         if ((r = capture_begin(g->stream)) != 0) stage = "the start";
-        else if (!fwd_tile(g, m, tokens, 1, pos, true, 0, m->gpu_layers)) stage = "the forward";
+        else if (!fwd_tile(g, m, tokens, 1, pos, !partial, 0, m->gpu_layers)) stage = "the forward";
         else if (g->kvg_dev && !kv_gather_launch(g, m)) stage = "the KV gather";
-        else if (qsa_gather_d1_ok(g, m) && !qsa_gather_d1_launch(g, m)) stage = "the QSA gather";
+        else if (!partial && qsa_gather_d1_ok(g, m) && !qsa_gather_d1_launch(g, m)) stage = "the QSA gather";
         else if ((r = capture_end(g->stream, &g->graph[gi])) != 0) stage = "the end";
         else if ((r = cu.GraphInstantiateWithFlags(&g->gexec[gi], g->graph[gi], 0)) != 0)
             stage = "instantiation";
@@ -15211,10 +15646,11 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
         prof.capturing = 0;
     }
     if (g->gexec[gi]) {
-        bool qsa_g = qsa_gather_d1_ok(g, m);
+        bool qsa_g = !partial && qsa_gather_d1_ok(g, m);
         bool fast_async = !g->mtp_rows && !prof.on && cu.MemcpyDtoHAsync &&
-                          g->kvg_dev && g->kvg_pinned && g->h_logits_pinned &&
-                          (!m->qsa || !g->qsa_kraw || !m->qsa_kraw || (qsa_g && g->qsa_gather_pinned));
+                          g->kvg_dev && g->kvg_pinned &&
+                          (partial ? g->h_x_pinned : g->h_logits_pinned) &&
+                          (partial || !m->qsa || !g->qsa_kraw || !m->qsa_kraw || (qsa_g && g->qsa_gather_pinned));
         if (fast_async) {
             bool has_grp = qsa_g && ((pos + 1) / m->qsa_ratio > pos / m->qsa_ratio);
             size_t qb = qsa_g ? (size_t)(has_grp ? 2 : 1) * (size_t)g->qsa_dev_slots *
@@ -15222,14 +15658,17 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
             bool ok_a = cu.GraphLaunch(g->gexec[gi], g->stream) == 0 &&
                         cu.MemcpyDtoHAsync(g->kvg_host, g->kvg_dev, g->kvg_bytes, g->stream) == 0 &&
                         (!qsa_g || cu.MemcpyDtoHAsync(g->qsa_gather_host, g->qsa_sc, qb, g->stream) == 0) &&
-                        cu.MemcpyDtoHAsync(g->h_logits, g->logits, sizeof(float) * (size_t)m->n_vocab, g->stream) == 0 &&
+                        (partial
+                         ? cu.MemcpyDtoHAsync(g->h_x, g->x, sizeof(float) * (size_t)m->n_embd, g->stream) == 0
+                         : cu.MemcpyDtoHAsync(g->h_logits, g->logits, sizeof(float) * (size_t)m->n_vocab, g->stream) == 0) &&
                         cu.StreamSynchronize(g->stream) == 0;
             if (ok_a) {
+                if (partial) memcpy(m->x, g->h_x, sizeof(float) * (size_t)m->n_embd);
                 kv_dirty_clamp_below(g, m, pos);
                 kv_gather_unpack_host(g, m, pos, 1);
                 if (qsa_g) qsa_gather_d1_unpack(g, m, pos);
                 g->kv_rows = pos + 1;
-                if (m->qsa && g->qsa_kraw && !g->qsa_paged &&
+                if (!partial && m->qsa && g->qsa_kraw && !g->qsa_paged &&
                     (pos + 1) / m->qsa_ratio > m->qsa_budget / m->qsa_ratio) {
                     int h_fault_acc = 0;
                     if (cu.MemcpyDtoH(&h_fault_acc, g->qsa_fault + sizeof(int), sizeof(int)) != 0)
@@ -15251,7 +15690,7 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
                             ginj);
                     return -1;
                 }
-                if (logits) *logits = g->h_logits;
+                if (!partial && logits) *logits = g->h_logits;
                 return 1;
             }
         }
@@ -15268,9 +15707,12 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
             if (prof.on) prof.t_copyback[m_] += prof_now() - tc0;
             g->kv_rows = pos + 1;
             double tl0 = prof.on ? prof_now() : 0;
-            if (cu.MemcpyDtoH(g->h_logits, g->logits, sizeof(float) * m->n_vocab) != 0)
+            if (partial) {
+                if (cu.MemcpyDtoH(m->x, g->x, sizeof(float) * (size_t)m->n_embd) != 0)
+                    return -1;
+            } else if (cu.MemcpyDtoH(g->h_logits, g->logits, sizeof(float) * m->n_vocab) != 0)
                 return -1;
-            if (m->qsa && g->qsa_kraw && !g->qsa_paged &&
+            if (!partial && m->qsa && g->qsa_kraw && !g->qsa_paged &&
                 (pos + 1) / m->qsa_ratio > m->qsa_budget / m->qsa_ratio) {
                 int h_fault_acc = 0;
                 if (cu.MemcpyDtoH(&h_fault_acc, g->qsa_fault + sizeof(int), sizeof(int)) != 0)
@@ -15302,7 +15744,7 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
                         ginj);
                 return -1;
             }
-            if (logits) *logits = g->h_logits;
+            if (!partial && logits) *logits = g->h_logits;
             return 1;
         }
     }
@@ -15327,27 +15769,27 @@ static bool set_rows(gpu_t *g, int pos, int tn) {
 }
 
 static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int n,
-                               int pos, bool want_logits, bool partial, int m_);
+                               int pos, bool want_logits, bool partial, bool stream_all, int m_);
 
 // The batch in tiles of the instance's prompt window (model_gpu_window):
 // stage, run the device layers, hand a partial split's boundary activation
 // to the host.
 static bool cuda_fwd_tiles(gpu_t *g, model_t *m, const int32_t *tokens, int n,
-                           int pos, bool want_logits, bool partial, int m_) {
+                           int pos, bool want_logits, bool partial, bool stream_all, int m_) {
     // a speculative verify round (model_forward_verify) or the walk's re-fold
     // of its kept rows (model_forward_refold) in one tile: its rows in the
     // one-token decode arithmetic (enc_mv, tile_attn_rows, the MoE dispatch),
     // so each row's bits are a solo step's at its position
     int saved_fwd_pos = m->fwd_pos;
     g->exact_rows = m->spec_exact && n > 1 && n <= g->win && n <= MVB;
-    bool ok = cuda_fwd_tiles_run(g, m, tokens, n, pos, want_logits, partial, m_);
+    bool ok = cuda_fwd_tiles_run(g, m, tokens, n, pos, want_logits, partial, stream_all, m_);
     g->exact_rows = false;
     m->fwd_pos = saved_fwd_pos;
     return ok;
 }
 
 static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int n,
-                               int pos, bool want_logits, bool partial, int m_) {
+                               int pos, bool want_logits, bool partial, bool stream_all, int m_) {
     bool portable_ple_1 = g->ple4_step && (g->ple4.bf16_lanes > 0 || g->ple4_ref != NULL);
     bool wide_tc = g->xh != 0 && g->sw && g->sw->mod80 != NULL &&
                    gpu_tc2_wide_on() && !portable_ple_1 && !g->exact_rows;
@@ -15357,8 +15799,12 @@ static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int 
         bool last = i + tn == n;
         int p = pos + i;
         m->fwd_pos = p;
-        // device runs layers [0, gpu_layers); logits only when it owns the whole
-        // model (partial hands the boundary activation back to the CPU)
+        // device runs layers [0, gpu_layers) (or [0, n_layer) under stream_all);
+        // logits only when it owns the whole model
+        if (stream_all && !cuda_stream_tile_begin(g)) {
+            fprintf(stderr, "gpu: host-layer stream staging failed — falling back to CPU\n");
+            return false;
+        }
         double ts0 = prof.on ? prof_now() : 0;
         bool sok = portable_ple_1
                  ? set_pos(g, p, tn) && ple4_stage(g, m, tokens[i], p)
@@ -15370,17 +15816,19 @@ static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int 
         if (sok && g->exact_rows) g_exact_verify_tiles++;
         if (prof.on) { prof.t_stage[m_] += prof_now() - ts0; prof.n_tiles[m_] += 1;
                        prof.n_tokens[m_] += tn; }
-        if (!sok ||
-            !fwd_tile(g, m, tokens + i, tn, p,
-                      want_logits && last && !partial, 0, m->gpu_layers)) {
+        bool fok = sok && fwd_tile(g, m, tokens + i, tn, p,
+                                   want_logits && last && !partial, 0,
+                                   stream_all ? m->n_layer : m->gpu_layers);
+        if (stream_all) cuda_stream_tile_end(g, fok);
+        if (!fok) {
             fprintf(stderr, "gpu: kernel launch failed — falling back to CPU\n");
             return false;
         }
         g->rec_tile0 = false;
         if (!mtp_save_rows(g, m, i, tn)) return false;
         // one tile when the gather takes the rows (n <= KVG_ROWS <= win);
-        // skipped when S2 defers host copy-back for this prefill.
-        if (!kv_lazy_prefill_ok(g, m, n, partial) && kv_gather_rows_ok(g, n, partial) &&
+        // skipped when S2 defers host copy-back for this prefill or stream_all ran all layers.
+        if (!stream_all && !kv_lazy_prefill_ok(g, m, n, partial) && kv_gather_rows_ok(g, n, partial) &&
             !(n == 1 ? kv_gather_launch(g, m) : kv_gather_rows_launch(g, m, p, n)))
             return false;
         int inj = inject_fail_ordinal();
@@ -15392,11 +15840,22 @@ static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int 
                             "forward %d — falling back to CPU\n", inj);
             return false;
         }
-        // partial: copy this tile's post-boundary activation to the host
-        // buffer so the CPU layer loop can continue from gpu_layers. Under
-        // hyper-connections the residual is the wide x_hc (hc * n_embd per
-        // row), not x: handing x over leaves the CPU layers a stale stream.
-        if (partial) {
+        if (stream_all) {
+            if (last) {
+                CUdeviceptr xlast = g->x + (size_t)(tn - 1) * (size_t)m->n_embd * sizeof(float);
+                if (cu.MemcpyDtoHAsync && g->h_x_pinned) {
+                    if (cu.MemcpyDtoHAsync(g->h_x, xlast, sizeof(float) * (size_t)m->n_embd, g->stream) != 0)
+                        return false;
+                } else if (cu.MemcpyDtoH((uint8_t *)m->x + (size_t)(n - 1) * (size_t)m->n_embd * sizeof(float),
+                                         xlast, sizeof(float) * (size_t)m->n_embd) != 0) {
+                    return false;
+                }
+            }
+        } else if (partial) {
+            // partial: copy this tile's post-boundary activation to the host
+            // buffer so the CPU layer loop can continue from gpu_layers. Under
+            // hyper-connections the residual is the wide x_hc (hc * n_embd per
+            // row), not x: handing x over leaves the CPU layers a stale stream.
             if (m->hyper_conn) {
                 size_t hcd = (size_t)m->hc_count * m->n_embd;
                 if (cu.MemcpyDtoH(m->x_hc + (size_t)i * hcd, g->x_hc,
@@ -15421,7 +15880,7 @@ static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int 
 // The forward synchronized, the KV rows copied back (the host cache stays
 // authoritative), the logits read.
 static bool cuda_fwd_finish(gpu_t *g, model_t *m, int n, int pos, bool want_logits,
-                            bool partial, float **logits, int m_, double t_fwd0) {
+                            bool partial, bool stream_all, float **logits, int m_, double t_fwd0) {
     double tsy0 = prof.on ? prof_now() : 0;
     if (cu.CtxSynchronize() != 0) {
         fprintf(stderr, "gpu: forward failed — falling back to CPU\n");
@@ -15430,7 +15889,11 @@ static bool cuda_fwd_finish(gpu_t *g, model_t *m, int n, int pos, bool want_logi
     if (prof.on) { prof.t_sync[m_] += prof_now() - tsy0; prof_flush(); }
     route_replay_flush(g);
 
-    bool lazy = kv_lazy_prefill_ok(g, m, n, partial);
+    if (stream_all && cu.MemcpyDtoHAsync && g->h_x_pinned)
+        memcpy((uint8_t *)m->x + (size_t)(n - 1) * (size_t)m->n_embd * sizeof(float),
+               g->h_x, sizeof(float) * (size_t)m->n_embd);
+
+    bool lazy = !stream_all && kv_lazy_prefill_ok(g, m, n, partial);
     if (g->snap_on) { g->snap_valid = n; g->snap_on = 0; }
     // S2 (R18.12.2): on prefill of f32/f16 K/V on a fully device-resident dense
     // model, leave the KV rows on the device and record [pos, pos + n) as dirty
@@ -15442,12 +15905,19 @@ static bool cuda_fwd_finish(gpu_t *g, model_t *m, int n, int pos, bool want_logi
     } else {
         double tc0 = prof.on ? prof_now() : 0;
         kv_dirty_clamp_below(g, m, pos);
-        if (kv_gather_rows_ok(g, n, partial) ? !kv_gather_finish(g, m, pos, n)
-                                             : !kv_copyback(g, m, pos, pos + n))
+        if (stream_all) {
+            if (!kv_copyback_layers(g, m, 0, m->n_layer, pos, pos + n))
+                return false;
+        } else if (kv_gather_rows_ok(g, n, partial) ? !kv_gather_finish(g, m, pos, n)
+                                                    : !kv_copyback(g, m, pos, pos + n))
             return false;
         if (prof.on) prof.t_copyback[m_] += prof_now() - tc0;
     }
     g->kv_rows = pos + n;
+    if (stream_all) {
+        g->stream_kv_rows = pos + n;
+        g->stream_ran_all = true;
+    }
 
     if (want_logits && !partial) {
         double tl0 = prof.on ? prof_now() : 0;
@@ -15486,6 +15956,7 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
                        bool want_logits, float **logits) {
     gpu_t *g = m->gpu;
     if (logits) *logits = NULL;
+    if (g) g->stream_ran_all = false;
     if (n < 1) return true;
     // A prior recoverable GPU failure runs gpu_disable(), which frees the
     // context and clears m->gpu. Decline rather than deref a NULL g (the
@@ -15499,23 +15970,39 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
     int m_ = prof.cur_mode;
     double t_fwd0 = prof.on ? prof_now() : 0;
 
+    bool partial = m->gpu_layers < m->n_layer;
+    bool stream_all = partial && g->stream_ok && n >= 24 &&
+                      !m->spec_exact && m->spec_want_all == 0 &&
+                      !m->want_hidden && !m->tape && !m->lora && !g->lora_a &&
+                      tc_on(m, T_Q4_K) &&
+                      !getenv("RUNNER_ACT_TRACE") && !getenv("RUNNER_DEBUG_ACT");
+
     // the rows this forward reads that the device does not hold as the host
     // does (rows past its last forward, a snapshot the host installed):
     // [kv_rows, pos).
     // A position at or below kv_rows needs none: the rows under it are the
     // host's, and the forward writes its own.
     if (pos > g->kv_rows && !kv_upload(g, m, g->kv_rows, pos)) return false;
+    if (stream_all) {
+        if (pos > g->stream_kv_rows &&
+            !kv_upload_layers(g, m, m->gpu_layers, m->n_layer, g->stream_kv_rows, pos))
+            return false;
+    } else if (g->stream_kv_rows > pos) {
+        g->stream_kv_rows = pos;
+    }
 
-    bool partial = m->gpu_layers < m->n_layer;
     // !prof.on: a replayed CUDA graph never re-enters the instrumented launch
     // path, so its phase counters stay 0: profiling runs decode eagerly. The
     // absolute decode wall is then pessimistic; the phase split is what the
     // profile is for.
     // !snap_on: a keep-forward's per-row checkpoints are copies the decode
     // graph does not hold
-    if (n == 1 && want_logits && !partial && !g->graph_bad && g->stream &&
+    bool graph_decode_ok = n == 1 && (!partial
+                         ? want_logits
+                         : (!m->hyper_conn && !m->qsa && !m->want_hidden && m->n_embd_ple == 0));
+    if (graph_decode_ok && !g->graph_bad && g->stream &&
         !g->snap_on && !prof.on && !getenv("RUNNER_CUDA_GRAPH_OFF")) {
-        int served = cuda_fwd_graph_decode(g, m, tokens, pos, logits, m_, t_fwd0);
+        int served = cuda_fwd_graph_decode(g, m, tokens, pos, logits, partial, m_, t_fwd0);
         if (served) return served > 0;
     } else if (n == 1 && want_logits && !partial && graph_capture_required()) {
         // eager by design: say why once (graph_why); a graph_bad no rule
@@ -15528,8 +16015,8 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
         graph_eager_note("decode", why, &g->graph_why_said);
     }
 
-    if (!cuda_fwd_tiles(g, m, tokens, n, pos, want_logits, partial, m_)) return false;
-    return cuda_fwd_finish(g, m, n, pos, want_logits, partial, logits, m_, t_fwd0);
+    if (!cuda_fwd_tiles(g, m, tokens, n, pos, want_logits, partial, stream_all, m_)) return false;
+    return cuda_fwd_finish(g, m, n, pos, want_logits, partial, stream_all, logits, m_, t_fwd0);
 }
 
 // ================================================================ R4.48.9: Inkling 2 Mini's weights on the device

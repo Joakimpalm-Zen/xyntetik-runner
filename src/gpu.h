@@ -716,6 +716,10 @@ bool   gpu_kv_reserve(model_t *m, int rows, char *why, size_t cap);
 // R3.68: the KV rows the device maps now and its grow step, for the route
 // record; false where the cache is allocated whole.
 bool   gpu_kv_rows(const model_t *m, int *mapped, int *step);
+// True when the last partial-split gpu_forward_batch streamed the trailing
+// host layers on the device as well, leaving the post-(n_layer-1) last row in
+// m->x and all n_layer KV rows synced to host caches.
+bool   gpu_partial_ran_all(const model_t *m);
 // R6.98: last runtime failure detail on the active backend (command buffer
 // NSError, scratch allocation, weight-wrap, or KV-map failure), or "" when
 // none. Read by gpu_runtime_failure() before gpu_disable() releases the handle.
