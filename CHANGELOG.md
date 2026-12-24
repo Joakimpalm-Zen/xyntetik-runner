@@ -32,7 +32,9 @@ Runner 1.28.0 accelerates CUDA, Metal and hybrid AVX-512 plus GPU inference acro
 
 ### Gates
 
-- Release verification on engine pin `9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318` is in progress across Linux CPU, Linux CUDA (GeForce RTX 5060 Ti 16 GB) and macOS Metal (Apple M5 128 GB); gate links and counts are recorded before merge.
+- The Linux CPU gold-logits suite passed all 25 tests without skips. Training replay matched the checksum-verified 1.24.0 release binary.
+- Linux CUDA on the GeForce RTX 5060 Ti passed all 37 device checks including MoE replay, 13 smoke checks, the activation probe, all five NemoChonk device targets, the 1,971-token NVFP4 prefill check (2,271.38 tokens/s default vs 91.71 tokens/s with `RUNNER_CUDA_TC_NVFP4=0`), both Inkling 2 memory-squeeze checks and the release suite (`4,924` passed, `603` listed skips, `74/74` C skips listed, zero unlisted skips). All 12 Linux Tier 1 cells passed on the Ubuntu 24.04 release-recipe binary (`10` matched existing pins; Qwen4 `Q2_K` and NemoChonk Nano on CUDA were re-pinned and verified for the new device routing and Tensor Core reduction order). [Linux results](docs/device-runs-2026-12-24/linux-x86_64-cuda/release-1.28.0.md)
+- All eight macOS release steps passed on Apple M5 (`5,279` root cases passed, `248` listed skips, `50/50` C skips listed, zero unlisted skips, `576/576` conformance tests with the optional client SDKs installed, Gemma 4 E4B CPU compatibility, Metal soak with zero findings, `5/5` real-file tolerance gates with zero twin refusals, `25/25` CPU gold-logits and the canonical T3 Metal suite across all 278 kernels with `0.00 MiB` peak swap rise). All six Tier 1 Metal smoke checks matched their pins. [macOS results](docs/device-runs-2026-12-24/macos-arm64-metal/macos-gates.md)
 
 ### Known limits
 
