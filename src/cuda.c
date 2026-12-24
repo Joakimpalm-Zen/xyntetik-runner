@@ -19167,7 +19167,7 @@ struct gpu_nc {
     CUdevice   dev;
     CUcontext  ctx;
     CUmodule   mod;
-    CUfunction fn[GPU_NC_K_COUNT];
+    CUfunction fn[GPU_NC_K_CUDA_COUNT];
     CUstream   streams[2];
     bool       has_stream[2];
 };
@@ -19190,7 +19190,7 @@ gpu_nc *gpu_nc_open(void) {
         free(g);
         return NULL;
     }
-    static const char *const k_names[GPU_NC_K_COUNT] = {
+    static const char *const k_names[GPU_NC_K_CUDA_COUNT] = {
         [GPU_NC_K_EMBED]     = "nc_embed_init_streams",
         [GPU_NC_K_HC_READ]   = "nc_hc_read_rmsnorm",
         [GPU_NC_K_RMSNORM]   = "nc_rmsnorm_rows",
@@ -19218,8 +19218,26 @@ gpu_nc *gpu_nc_open(void) {
         [GPU_NC_K_MTP_PREP]       = "nc_mtp_prep_concat",
         [GPU_NC_K_MTP_STORE_BF16] = "nc_mtp_mqa_store_bf16",
         [GPU_NC_K_MTP_ATTN_BF16]  = "nc_mtp_mqa_attn_bf16",
+        [GPU_NC_K_QUANT_Q8_FAST]  = "nc_quant_q8_fast",
+        [GPU_NC_K_GEMV_Q8_DP4A]   = "nc_gemv_q8_0_dp4a",
+        [GPU_NC_K_GEMM_I8_Q8]     = "nc_gemm_i8_q8_0",
+        [GPU_NC_K_GEMV_BF16_FAST] = "nc_gemv_bf16_fast",
+        [GPU_NC_K_GEMM_BF16_FAST] = "nc_gemm_bf16_fast",
+        [GPU_NC_K_HC_READ_FAST]   = "nc_hc_read_rmsnorm_fast",
+        [GPU_NC_K_RMSNORM_FAST]   = "nc_rmsnorm_rows_fast",
+        [GPU_NC_K_LAYERNORM_FAST] = "nc_layernorm_rows_fast",
+        [GPU_NC_K_CRELU2_FAST]    = "nc_clamped_relu2_fast",
+        [GPU_NC_K_GDP_CONV_FAST]  = "nc_gdp_conv_silu_fast",
+        [GPU_NC_K_GDP_PREP_FAST]  = "nc_gdp_prep_qkv_gates_fast",
+        [GPU_NC_K_GDP_RECUR_FAST] = "nc_gdp_recur_fast",
+        [GPU_NC_K_MOE_ROUTE_FAST] = "nc_moe_route_fast",
+        [GPU_NC_K_MQA_SPARSE_FAST]= "nc_mqa_sparse_attn_fast",
+        [GPU_NC_K_MXFP4_W1_FAST]  = "nc_mxfp4_hot_w1_fast",
+        [GPU_NC_K_MXFP4_TC_W1]    = "nc_mxfp4_grouped_tc_w1",
+        [GPU_NC_K_MXFP4_TC_W2]    = "nc_mxfp4_grouped_tc_w2",
+        [GPU_NC_K_SCATTER_WARM]   = "nc_scatter_warm_out",
     };
-    for (int i = 0; i < GPU_NC_K_COUNT; i++) {
+    for (int i = 0; i < GPU_NC_K_CUDA_COUNT; i++) {
         if (cu.ModuleGetFunction(&g->fn[i], g->mod, k_names[i]) != 0 || !g->fn[i]) {
             gpu_nc_close(g);
             return NULL;
@@ -19254,6 +19272,21 @@ void gpu_nc_close(gpu_nc *g) {
 
 bool gpu_nc_activate(gpu_nc *g) {
     return g && cu.CtxSetCurrent(g->ctx) == 0;
+}
+
+bool gpu_nc_fast_ok(const gpu_nc *g) {
+    if (!g) return false;
+    int p = g_route_pin;
+    if (p < 0) p = route_env();
+    if (p == 0) return false;
+    int st = g_tc_state;
+    if (st == TC_ENV_UNSET) {
+        const char *e = getenv("RUNNER_CUDA_TC");
+        int v = !e || !*e ? -1
+              : strcmp(e, "0") != 0 && strcmp(e, "off") != 0;
+        st = atomic_compare_exchange_strong(&g_tc_state, &(int){ TC_ENV_UNSET }, v) ? v : g_tc_state;
+    }
+    return st != 0;
 }
 
 bool gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) {
@@ -19345,7 +19378,7 @@ bool gpu_nc_memset_zero(gpu_nc *g, uint64_t dst, size_t nbytes) {
 bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
                    unsigned bx, unsigned by, unsigned bz, unsigned smem,
                    int stream_id, void **args) {
-    if (!g || kid < 0 || kid >= GPU_NC_K_COUNT || !g->fn[kid]) return false;
+    if (!g || kid < 0 || kid >= GPU_NC_K_CUDA_COUNT || !g->fn[kid]) return false;
     if (gx == 0 || gy == 0 || gz == 0) return true;
     if (cu.CtxSetCurrent(g->ctx) != 0) return false;
     int sid = (stream_id == 1) ? 1 : 0;

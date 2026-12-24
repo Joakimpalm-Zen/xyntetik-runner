@@ -120,28 +120,7 @@ static inline int8_t nc_round_i8_host(float v) {
     return (int8_t)(v < 0.0f ? -iv : iv);
 }
 
-void nc_quantize_q8_cpu(const float *x, nc_q8_block *out, int n_cols, int n_rows) {
-    int n_blocks = n_cols >> 5;
-    int total = n_rows * n_blocks;
-    for (int idx = 0; idx < total; idx++) {
-        const float *xp = x + (size_t)idx * 32u;
-        float amax = 0.0f;
-        for (int j = 0; j < 32; j++) {
-            float av = fabsf(xp[j]);
-            if (av > amax) amax = av;
-        }
-        float d = amax / 127.0f;
-        float id = d != 0.0f ? (1.0f / d) : 0.0f;
-        int32_t sq = 0;
-        for (int j = 0; j < 32; j++) {
-            int8_t q = nc_round_i8_host(xp[j] * id);
-            out[idx].qs[j] = q;
-            sq += (int32_t)q;
-        }
-        out[idx].d = d;
-        out[idx].sum_q = sq;
-    }
-}
+void nc_quantize_q8_cpu(const float *x, nc_q8_block *out, int n_cols, int n_rows);
 
 // Exact 8-lane reduction matching CUDA __shfl_down_sync(..., 4, 8), (..., 2, 8), (..., 1, 8)
 static inline float nc_reduce8_f32(const float acc[8]) {
@@ -193,19 +172,242 @@ static void nc_mxfp4_matvec_q8_ref(const uint8_t *W, const nc_q8_block *xq,
     }
 }
 
-// Keep the baseline ISA of the distributed binary. Only these two kernels
-// and their reduction helper may use the wider instructions. The compiler's
+// Keep the baseline ISA of the distributed binary. Only these kernels
+// and their helpers may use the wider instructions. The compiler's
 // CPU check includes OS support for saving the extended register state.
 #if defined(__x86_64__) && (__GNUC__ >= 9 || (defined(__clang__) && __clang_major__ >= 12))
 #define NC_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
+#define NC_VBMI __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")))
 static bool nc_use_vnni(void) {
     return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
            __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni");
 }
+static bool nc_use_vbmi(void) {
+    return nc_use_vnni() && __builtin_cpu_supports("avx512vbmi");
+}
 #elif defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
 #define NC_VNNI
 static bool nc_use_vnni(void) { return true; }
+#ifdef __AVX512VBMI__
+#define NC_VBMI
+static bool nc_use_vbmi(void) { return true; }
 #endif
+#endif
+
+#ifdef NC_VNNI
+// 0-ULP bit-identical AVX-512 block-32 Q8 quantizer
+NC_VNNI static void nc_quantize_q8_vnni(const float *x, nc_q8_block *out, int n_cols, int n_rows) {
+    int total = n_rows * (n_cols >> 5);
+    const __m512 half512 = _mm512_set1_ps(0.5f);
+    const __m512 zero512 = _mm512_setzero_ps();
+    const __m512i one_i  = _mm512_set1_epi32(1);
+    const __m512i max_i  = _mm512_set1_epi32(127);
+    const __m512i zero_i = _mm512_setzero_si512();
+
+    for (int idx = 0; idx < total; idx++) {
+        const float *xp = x + (size_t)idx * 32u;
+        __m512 v0 = _mm512_loadu_ps(xp);
+        __m512 v1 = _mm512_loadu_ps(xp + 16);
+        __m512 a0 = _mm512_abs_ps(v0);
+        __m512 a1 = _mm512_abs_ps(v1);
+        float amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
+        float d = amax / 127.0f;
+        float id = d != 0.0f ? (1.0f / d) : 0.0f;
+        __m512 idv = _mm512_set1_ps(id);
+
+        __m512 sv0 = _mm512_mul_ps(v0, idv);
+        __m512 av0 = _mm512_abs_ps(sv0);
+        __m512i iv0 = _mm512_cvttps_epi32(_mm512_add_ps(av0, half512));
+        __mmask16 dec0 = _mm512_cmp_ps_mask(_mm512_sub_ps(_mm512_cvtepi32_ps(iv0), av0), half512, _CMP_GT_OQ);
+        iv0 = _mm512_mask_sub_epi32(iv0, dec0, iv0, one_i);
+        iv0 = _mm512_min_epi32(iv0, max_i);
+        __mmask16 neg0 = _mm512_cmp_ps_mask(sv0, zero512, _CMP_LT_OQ);
+        iv0 = _mm512_mask_sub_epi32(iv0, neg0, zero_i, iv0);
+
+        __m512 sv1 = _mm512_mul_ps(v1, idv);
+        __m512 av1 = _mm512_abs_ps(sv1);
+        __m512i iv1 = _mm512_cvttps_epi32(_mm512_add_ps(av1, half512));
+        __mmask16 dec1 = _mm512_cmp_ps_mask(_mm512_sub_ps(_mm512_cvtepi32_ps(iv1), av1), half512, _CMP_GT_OQ);
+        iv1 = _mm512_mask_sub_epi32(iv1, dec1, iv1, one_i);
+        iv1 = _mm512_min_epi32(iv1, max_i);
+        __mmask16 neg1 = _mm512_cmp_ps_mask(sv1, zero512, _CMP_LT_OQ);
+        iv1 = _mm512_mask_sub_epi32(iv1, neg1, zero_i, iv1);
+
+        _mm_storeu_si128((__m128i *)(out[idx].qs),      _mm512_cvtepi32_epi8(iv0));
+        _mm_storeu_si128((__m128i *)(out[idx].qs + 16), _mm512_cvtepi32_epi8(iv1));
+        out[idx].d = d;
+        out[idx].sum_q = _mm512_reduce_add_epi32(_mm512_add_epi32(iv0, iv1));
+    }
+}
+
+// Branchless 8-wide E8M0 -> FP32 scale decoder (0-ULP bit-identical across all 0..255 codes)
+NC_VNNI static inline __m256 nc_e8m0_x8_ps(const uint8_t *wb) {
+    __m128i b8 = _mm_setr_epi8((char)wb[0 * 17], (char)wb[1 * 17], (char)wb[2 * 17], (char)wb[3 * 17],
+                               (char)wb[4 * 17], (char)wb[5 * 17], (char)wb[6 * 17], (char)wb[7 * 17],
+                               0, 0, 0, 0, 0, 0, 0, 0);
+    __m256i e32 = _mm256_cvtepu8_epi32(b8);
+    __m256i norm = _mm256_slli_epi32(_mm256_sub_epi32(e32, _mm256_set1_epi32(1)), 23);
+    __mmask8 m0   = _mm256_cmpeq_epi32_mask(e32, _mm256_setzero_si256());
+    __mmask8 m1   = _mm256_cmpeq_epi32_mask(e32, _mm256_set1_epi32(1));
+    __mmask8 m255 = _mm256_cmpeq_epi32_mask(e32, _mm256_set1_epi32(255));
+    norm = _mm256_mask_mov_epi32(norm, m0,   _mm256_set1_epi32(0x00200000));
+    norm = _mm256_mask_mov_epi32(norm, m1,   _mm256_set1_epi32(0x00400000));
+    norm = _mm256_mask_mov_epi32(norm, m255, _mm256_set1_epi32(0x7F800000));
+    return _mm256_castsi256_ps(norm);
+}
+
+typedef struct {
+    __m512i xlo_a;
+    __m512i xhi_a;
+    __m512i xlo_b;
+    __m512i xhi_b;
+    __m128i bias_a;
+    __m128i bias_b;
+    __m256  xd8;
+} nc_q8_pack8;
+
+NC_VNNI static inline void nc_pack_xq_col(const nc_q8_block *xq, nc_q8_pack8 *dst, int n_sb) {
+    for (int sb = 0; sb < n_sb; sb++) {
+        int b = sb * 8;
+        __m128i xl_a0 = _mm_loadu_si128((const __m128i *)xq[b + 0].qs);
+        __m128i xl_a1 = _mm_loadu_si128((const __m128i *)xq[b + 1].qs);
+        __m128i xl_a2 = _mm_loadu_si128((const __m128i *)xq[b + 2].qs);
+        __m128i xl_a3 = _mm_loadu_si128((const __m128i *)xq[b + 3].qs);
+        dst[sb].xlo_a = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xl_a0), xl_a1, 1), xl_a2, 2), xl_a3, 3);
+
+        __m128i xh_a0 = _mm_loadu_si128((const __m128i *)(xq[b + 0].qs + 16));
+        __m128i xh_a1 = _mm_loadu_si128((const __m128i *)(xq[b + 1].qs + 16));
+        __m128i xh_a2 = _mm_loadu_si128((const __m128i *)(xq[b + 2].qs + 16));
+        __m128i xh_a3 = _mm_loadu_si128((const __m128i *)(xq[b + 3].qs + 16));
+        dst[sb].xhi_a = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xh_a0), xh_a1, 1), xh_a2, 2), xh_a3, 3);
+
+        __m128i xl_b0 = _mm_loadu_si128((const __m128i *)xq[b + 4].qs);
+        __m128i xl_b1 = _mm_loadu_si128((const __m128i *)xq[b + 5].qs);
+        __m128i xl_b2 = _mm_loadu_si128((const __m128i *)xq[b + 6].qs);
+        __m128i xl_b3 = _mm_loadu_si128((const __m128i *)xq[b + 7].qs);
+        dst[sb].xlo_b = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xl_b0), xl_b1, 1), xl_b2, 2), xl_b3, 3);
+
+        __m128i xh_b0 = _mm_loadu_si128((const __m128i *)(xq[b + 4].qs + 16));
+        __m128i xh_b1 = _mm_loadu_si128((const __m128i *)(xq[b + 5].qs + 16));
+        __m128i xh_b2 = _mm_loadu_si128((const __m128i *)(xq[b + 6].qs + 16));
+        __m128i xh_b3 = _mm_loadu_si128((const __m128i *)(xq[b + 7].qs + 16));
+        dst[sb].xhi_b = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xh_b0), xh_b1, 1), xh_b2, 2), xh_b3, 3);
+
+        dst[sb].bias_a = _mm_setr_epi32(12 * xq[b + 0].sum_q, 12 * xq[b + 1].sum_q,
+                                        12 * xq[b + 2].sum_q, 12 * xq[b + 3].sum_q);
+        dst[sb].bias_b = _mm_setr_epi32(12 * xq[b + 4].sum_q, 12 * xq[b + 5].sum_q,
+                                        12 * xq[b + 6].sum_q, 12 * xq[b + 7].sum_q);
+        dst[sb].xd8 = _mm256_setr_ps(xq[b + 0].d, xq[b + 1].d, xq[b + 2].d, xq[b + 3].d,
+                                     xq[b + 4].d, xq[b + 5].d, xq[b + 6].d, xq[b + 7].d);
+    }
+}
+
+// 0-ULP bit-identical 8-wide AVX-512 double-polynomial clamped_relu2(x)
+NC_VNNI static inline __m256 nc_clamped_relu2_x8_vnni(__m256 xv) {
+    const __m256 zero_f = _mm256_setzero_ps();
+    __mmask8 pos = _mm256_cmp_ps_mask(xv, zero_f, _CMP_GT_OQ);
+    if (pos == 0) return zero_f;
+
+    __m256 sv = _mm256_maskz_mul_ps(pos, xv, _mm256_set1_ps(0.0625f));
+    __m512d xd = _mm512_cvtps_pd(sv);
+
+    __mmask8 m_hi   = _mm512_cmp_pd_mask(xd, _mm512_set1_pd(20.0), _CMP_GT_OQ);
+    __mmask8 m_tiny = _mm512_cmp_pd_mask(xd, _mm512_set1_pd(1e-4), _CMP_LT_OQ);
+
+    __m512d xd2 = _mm512_mul_pd(xd, xd);
+    __m512d tiny_d = _mm512_mul_pd(xd, _mm512_sub_pd(_mm512_set1_pd(1.0),
+                                                     _mm512_mul_pd(xd2, _mm512_set1_pd(1.0 / 3.0))));
+    __m256 tiny_f = _mm512_cvtpd_ps(tiny_d);
+
+    __m512d two_x = _mm512_min_pd(_mm512_mul_pd(_mm512_set1_pd(2.0), xd), _mm512_set1_pd(40.0));
+    __m512d kd = _mm512_mul_pd(two_x, _mm512_set1_pd(1.44269504088896338700e+00));
+    __m256i ki = _mm512_cvttpd_epi32(_mm512_add_pd(kd, _mm512_set1_pd(0.5)));
+    __m512d kf = _mm512_cvtepi32_pd(ki);
+    __m512d r  = _mm512_sub_pd(_mm512_sub_pd(two_x, _mm512_mul_pd(kf, _mm512_set1_pd(6.93147180369123816490e-01))),
+                               _mm512_mul_pd(kf, _mm512_set1_pd(1.90821492927058770002e-10)));
+
+    __m512d p = _mm512_set1_pd(1.0 / 6227020800.0);
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0 / 479001600.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0 / 39916800.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0 / 3628800.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0 / 362880.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0 / 40320.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0 / 5040.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0 / 720.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0 / 120.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0 / 24.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0 / 6.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(0.5));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, r), _mm512_set1_pd(1.0));
+
+    __m512i k64 = _mm512_cvtepi32_epi64(_mm256_add_epi32(ki, _mm256_set1_epi32(1023)));
+    __m512d pow2k = _mm512_castsi512_pd(_mm512_slli_epi64(k64, 52));
+    __m512d e = _mm512_mul_pd(p, pow2k);
+    __m512d one_d = _mm512_set1_pd(1.0);
+    __m256 th_f = _mm512_cvtpd_ps(_mm512_div_pd(_mm512_sub_pd(e, one_d), _mm512_add_pd(e, one_d)));
+
+    th_f = _mm256_mask_mov_ps(th_f, m_tiny, tiny_f);
+    th_f = _mm256_mask_mov_ps(th_f, m_hi, _mm256_set1_ps(1.0f));
+
+    __m256 cv = _mm256_mul_ps(_mm256_set1_ps(16.0f), th_f);
+    __mmask8 cpos = (pos & _mm256_cmp_ps_mask(cv, zero_f, _CMP_GT_OQ));
+    return _mm256_maskz_mul_ps(cpos, cv, cv);
+}
+
+NC_VNNI static inline void nc_clamped_relu2_inplace_vnni(float *y, int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(y + i, nc_clamped_relu2_x8_vnni(_mm256_loadu_ps(y + i)));
+    }
+    for (; i < n; i++) {
+        y[i] = nc_clamped_relu2_scalar(y[i]);
+    }
+}
+#endif
+
+static inline void nc_clamped_relu2_inplace_cpu(float *y, int n) {
+#ifdef NC_VNNI
+    if (nc_use_vnni()) {
+        unsigned csr = nc_mxcsr_strict_enter();
+        nc_clamped_relu2_inplace_vnni(y, n);
+        nc_mxcsr_strict_leave(csr);
+        return;
+    }
+#endif
+    for (int i = 0; i < n; i++) y[i] = nc_clamped_relu2_scalar(y[i]);
+}
+
+void nc_quantize_q8_cpu(const float *x, nc_q8_block *out, int n_cols, int n_rows) {
+#ifdef NC_VNNI
+    if (nc_use_vnni()) {
+        unsigned csr = nc_mxcsr_strict_enter();
+        nc_quantize_q8_vnni(x, out, n_cols, n_rows);
+        nc_mxcsr_strict_leave(csr);
+        return;
+    }
+#endif
+    int n_blocks = n_cols >> 5;
+    int total = n_rows * n_blocks;
+    for (int idx = 0; idx < total; idx++) {
+        const float *xp = x + (size_t)idx * 32u;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float av = fabsf(xp[j]);
+            if (av > amax) amax = av;
+        }
+        float d = amax / 127.0f;
+        float id = d != 0.0f ? (1.0f / d) : 0.0f;
+        int32_t sq = 0;
+        for (int j = 0; j < 32; j++) {
+            int8_t q = nc_round_i8_host(xp[j] * id);
+            out[idx].qs[j] = q;
+            sq += (int32_t)q;
+        }
+        out[idx].d = d;
+        out[idx].sum_q = sq;
+    }
+}
 
 static const char *nc_host_mx_kernel(void) {
 #ifdef NC_VNNI
@@ -233,114 +435,168 @@ NC_VNNI static inline __m128i nc_hsum4x4_epi32(__m512i p16) {
     return _mm_hadd_epi32(ab, cd);
 }
 
+NC_VNNI static inline void nc_mxfp4_load_unpack8_vnni(
+    const uint8_t *wb, __m512i tbl512, __m512i m0f512,
+    __m512i *u_lo_a, __m512i *u_hi_a,
+    __m512i *u_lo_b, __m512i *u_hi_b,
+    __m256 *ws8)
+{
+    __m128i qa0 = _mm_loadu_si128((const __m128i *)(wb + 0 * 17 + 1));
+    __m128i qa1 = _mm_loadu_si128((const __m128i *)(wb + 1 * 17 + 1));
+    __m128i qa2 = _mm_loadu_si128((const __m128i *)(wb + 2 * 17 + 1));
+    __m128i qa3 = _mm_loadu_si128((const __m128i *)(wb + 3 * 17 + 1));
+    __m512i qa = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(qa0), qa1, 1), qa2, 2), qa3, 3);
+    *u_lo_a = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(qa, m0f512));
+    *u_hi_a = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(_mm512_srli_epi16(qa, 4), m0f512));
+
+    __m128i qb0 = _mm_loadu_si128((const __m128i *)(wb + 4 * 17 + 1));
+    __m128i qb1 = _mm_loadu_si128((const __m128i *)(wb + 5 * 17 + 1));
+    __m128i qb2 = _mm_loadu_si128((const __m128i *)(wb + 6 * 17 + 1));
+    __m128i qb3 = _mm_loadu_si128((const __m128i *)(wb + 7 * 17 + 1));
+    __m512i qb = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(qb0), qb1, 1), qb2, 2), qb3, 3);
+    *u_lo_b = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(qb, m0f512));
+    *u_hi_b = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(_mm512_srli_epi16(qb, 4), m0f512));
+
+    *ws8 = nc_e8m0_x8_ps(wb);
+}
+
+#ifdef NC_VBMI
+static const uint8_t g_nc_vbmi_q_perm[64] = {
+     1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15, 16,
+    18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+    35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+   112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127
+};
+static const uint8_t g_nc_vbmi_sc_perm[64] = {
+    0, 17, 34, 51, 64, 81, 98, 115,
+    0,  0,  0,  0,  0,  0,  0,   0,
+    0,  0,  0,  0,  0,  0,  0,   0,
+    0,  0,  0,  0,  0,  0,  0,   0,
+    0,  0,  0,  0,  0,  0,  0,   0,
+    0,  0,  0,  0,  0,  0,  0,   0,
+    0,  0,  0,  0,  0,  0,  0,   0,
+    0,  0,  0,  0,  0,  0,  0,   0
+};
+
+NC_VBMI static inline void nc_mxfp4_load_unpack8_vbmi(
+    const uint8_t *wb, __m512i tbl512, __m512i m0f512,
+    __m512i q_perm, __m512i sc_perm,
+    __m512i *u_lo_a, __m512i *u_hi_a,
+    __m512i *u_lo_b, __m512i *u_hi_b,
+    __m256 *ws8)
+{
+    __m512i v0_a = _mm512_loadu_si512((const void *)(wb + 0));
+    __m512i v1_a = _mm512_loadu_si512((const void *)(wb + 4));
+    __m512i v0_b = _mm512_loadu_si512((const void *)(wb + 68));
+    __m512i v1_b = _mm512_loadu_si512((const void *)(wb + 72));
+
+    __m512i qa = _mm512_permutex2var_epi8(v0_a, q_perm, v1_a);
+    __m512i qb = _mm512_permutex2var_epi8(v0_b, q_perm, v1_b);
+    *u_lo_a = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(qa, m0f512));
+    *u_hi_a = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(_mm512_srli_epi16(qa, 4), m0f512));
+    *u_lo_b = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(qb, m0f512));
+    *u_hi_b = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(_mm512_srli_epi16(qb, 4), m0f512));
+
+    __m128i b8 = _mm512_castsi512_si128(_mm512_permutex2var_epi8(v0_a, sc_perm, v0_b));
+    __m256i e32 = _mm256_cvtepu8_epi32(b8);
+    __m256i norm = _mm256_slli_epi32(_mm256_sub_epi32(e32, _mm256_set1_epi32(1)), 23);
+    __mmask8 m0   = _mm256_cmpeq_epi32_mask(e32, _mm256_setzero_si256());
+    __mmask8 m1   = _mm256_cmpeq_epi32_mask(e32, _mm256_set1_epi32(1));
+    __mmask8 m255 = _mm256_cmpeq_epi32_mask(e32, _mm256_set1_epi32(255));
+    norm = _mm256_mask_mov_epi32(norm, m0,   _mm256_set1_epi32(0x00200000));
+    norm = _mm256_mask_mov_epi32(norm, m1,   _mm256_set1_epi32(0x00400000));
+    norm = _mm256_mask_mov_epi32(norm, m255, _mm256_set1_epi32(0x7F800000));
+    *ws8 = _mm256_castsi256_ps(norm);
+}
+#endif
+
+NC_VNNI static inline __m256 nc_dot_pack8_vnni(
+    __m256 acc, __m512i u_lo_a, __m512i u_hi_a, __m512i u_lo_b, __m512i u_hi_b,
+    __m256 ws8, const nc_q8_pack8 *pk)
+{
+    __m512i pa = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u_lo_a, pk->xlo_a);
+    pa = _mm512_dpbusd_epi32(pa, u_hi_a, pk->xhi_a);
+    __m128i ia = _mm_sub_epi32(nc_hsum4x4_epi32(pa), pk->bias_a);
+
+    __m512i pb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u_lo_b, pk->xlo_b);
+    pb = _mm512_dpbusd_epi32(pb, u_hi_b, pk->xhi_b);
+    __m128i ib = _mm_sub_epi32(nc_hsum4x4_epi32(pb), pk->bias_b);
+
+    __m256 f8 = _mm256_cvtepi32_ps(_mm256_set_m128i(ib, ia));
+    return _mm256_add_ps(acc, _mm256_mul_ps(f8, _mm256_mul_ps(ws8, pk->xd8)));
+}
+
 NC_VNNI static void nc_mxfp4_matvec_q8_vnni(const uint8_t *W, const nc_q8_block *xq,
                                     float *y, int n_in, int n_out, bool apply_act) {
     unsigned csr = nc_mxcsr_strict_enter();
     const int n_blocks = n_in >> 5;
+    const int n_sb = n_blocks >> 3;
     const size_t row_bytes = (size_t)n_blocks * 17u;
     const __m128i tbl128 = _mm_loadu_si128((const __m128i *)g_nc_e2m1_u8);
     const __m512i tbl512 = _mm512_broadcast_i32x4(tbl128);
     const __m512i m0f512 = _mm512_set1_epi8(0x0F);
+#ifdef NC_VBMI
+    const bool use_vbmi = nc_use_vbmi();
+    const __m512i q_perm  = _mm512_loadu_si512((const void *)g_nc_vbmi_q_perm);
+    const __m512i sc_perm = _mm512_loadu_si512((const void *)g_nc_vbmi_sc_perm);
+#endif
+
+    __attribute__((aligned(64))) nc_q8_pack8 pk_stk[32];
+    nc_q8_pack8 *pk_heap = NULL;
+    nc_q8_pack8 *pk = pk_stk;
+    if (n_sb > 32) {
+        size_t pkb = ((size_t)n_sb * sizeof(nc_q8_pack8) + 63u) & ~(size_t)63u;
+        pk_heap = aligned_alloc(64u, pkb);
+        pk = pk_heap;
+    }
+    if (n_sb > 0 && pk) {
+        nc_pack_xq_col(xq, pk, n_sb);
+    }
 
     int row_i = 0;
-    // Process 4 rows simultaneously when n_blocks >= 8, reusing preloaded xq ZMM vectors
-    for (; n_blocks >= 8 && row_i + 4 <= n_out; row_i += 4) {
-        const uint8_t *wr0 = W + (size_t)(row_i + 0) * row_bytes;
-        const uint8_t *wr1 = W + (size_t)(row_i + 1) * row_bytes;
-        const uint8_t *wr2 = W + (size_t)(row_i + 2) * row_bytes;
-        const uint8_t *wr3 = W + (size_t)(row_i + 3) * row_bytes;
-        __m256 acc0 = _mm256_setzero_ps();
-        __m256 acc1 = _mm256_setzero_ps();
-        __m256 acc2 = _mm256_setzero_ps();
-        __m256 acc3 = _mm256_setzero_ps();
+    for (; n_sb > 0 && pk && row_i + 4 <= n_out; row_i += 4) {
+        const uint8_t *wrs[4] = {
+            W + (size_t)(row_i + 0) * row_bytes,
+            W + (size_t)(row_i + 1) * row_bytes,
+            W + (size_t)(row_i + 2) * row_bytes,
+            W + (size_t)(row_i + 3) * row_bytes
+        };
+        __m256 accs[4] = {
+            _mm256_setzero_ps(), _mm256_setzero_ps(),
+            _mm256_setzero_ps(), _mm256_setzero_ps()
+        };
 
-        int b = 0;
-        for (; b + 8 <= n_blocks; b += 8) {
-            __m128i xl_a0 = _mm_loadu_si128((const __m128i *)xq[b + 0].qs);
-            __m128i xl_a1 = _mm_loadu_si128((const __m128i *)xq[b + 1].qs);
-            __m128i xl_a2 = _mm_loadu_si128((const __m128i *)xq[b + 2].qs);
-            __m128i xl_a3 = _mm_loadu_si128((const __m128i *)xq[b + 3].qs);
-            __m512i xlo_a = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xl_a0), xl_a1, 1), xl_a2, 2), xl_a3, 3);
-
-            __m128i xh_a0 = _mm_loadu_si128((const __m128i *)(xq[b + 0].qs + 16));
-            __m128i xh_a1 = _mm_loadu_si128((const __m128i *)(xq[b + 1].qs + 16));
-            __m128i xh_a2 = _mm_loadu_si128((const __m128i *)(xq[b + 2].qs + 16));
-            __m128i xh_a3 = _mm_loadu_si128((const __m128i *)(xq[b + 3].qs + 16));
-            __m512i xhi_a = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xh_a0), xh_a1, 1), xh_a2, 2), xh_a3, 3);
-
-            __m128i xl_b0 = _mm_loadu_si128((const __m128i *)xq[b + 4].qs);
-            __m128i xl_b1 = _mm_loadu_si128((const __m128i *)xq[b + 5].qs);
-            __m128i xl_b2 = _mm_loadu_si128((const __m128i *)xq[b + 6].qs);
-            __m128i xl_b3 = _mm_loadu_si128((const __m128i *)xq[b + 7].qs);
-            __m512i xlo_b = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xl_b0), xl_b1, 1), xl_b2, 2), xl_b3, 3);
-
-            __m128i xh_b0 = _mm_loadu_si128((const __m128i *)(xq[b + 4].qs + 16));
-            __m128i xh_b1 = _mm_loadu_si128((const __m128i *)(xq[b + 5].qs + 16));
-            __m128i xh_b2 = _mm_loadu_si128((const __m128i *)(xq[b + 6].qs + 16));
-            __m128i xh_b3 = _mm_loadu_si128((const __m128i *)(xq[b + 7].qs + 16));
-            __m512i xhi_b = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xh_b0), xh_b1, 1), xh_b2, 2), xh_b3, 3);
-
-            __m128i bias_a = _mm_setr_epi32(12 * xq[b + 0].sum_q, 12 * xq[b + 1].sum_q,
-                                            12 * xq[b + 2].sum_q, 12 * xq[b + 3].sum_q);
-            __m128i bias_b = _mm_setr_epi32(12 * xq[b + 4].sum_q, 12 * xq[b + 5].sum_q,
-                                            12 * xq[b + 6].sum_q, 12 * xq[b + 7].sum_q);
-            __m256 xd8 = _mm256_setr_ps(xq[b + 0].d, xq[b + 1].d, xq[b + 2].d, xq[b + 3].d,
-                                        xq[b + 4].d, xq[b + 5].d, xq[b + 6].d, xq[b + 7].d);
-
-            const uint8_t *wrs[4] = { wr0, wr1, wr2, wr3 };
-            __m256 *accs[4] = { &acc0, &acc1, &acc2, &acc3 };
+        for (int sb = 0; sb < n_sb; sb++) {
+            const nc_q8_pack8 *pkb = &pk[sb];
+            size_t boff = (size_t)sb * (8u * 17u);
             for (int r = 0; r < 4; r++) {
-                const uint8_t *wb = wrs[r] + (size_t)b * 17u;
-                __m128i qa0 = _mm_loadu_si128((const __m128i *)(wb + 0 * 17 + 1));
-                __m128i qa1 = _mm_loadu_si128((const __m128i *)(wb + 1 * 17 + 1));
-                __m128i qa2 = _mm_loadu_si128((const __m128i *)(wb + 2 * 17 + 1));
-                __m128i qa3 = _mm_loadu_si128((const __m128i *)(wb + 3 * 17 + 1));
-                __m512i qa = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(qa0), qa1, 1), qa2, 2), qa3, 3);
-                __m512i pa = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
-                                                 _mm512_shuffle_epi8(tbl512, _mm512_and_si512(qa, m0f512)), xlo_a);
-                pa = _mm512_dpbusd_epi32(pa, _mm512_shuffle_epi8(tbl512, _mm512_and_si512(_mm512_srli_epi16(qa, 4), m0f512)), xhi_a);
-                __m128i ia = _mm_sub_epi32(nc_hsum4x4_epi32(pa), bias_a);
-
-                __m128i qb0 = _mm_loadu_si128((const __m128i *)(wb + 4 * 17 + 1));
-                __m128i qb1 = _mm_loadu_si128((const __m128i *)(wb + 5 * 17 + 1));
-                __m128i qb2 = _mm_loadu_si128((const __m128i *)(wb + 6 * 17 + 1));
-                __m128i qb3 = _mm_loadu_si128((const __m128i *)(wb + 7 * 17 + 1));
-                __m512i qb = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(qb0), qb1, 1), qb2, 2), qb3, 3);
-                __m512i pb = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
-                                                 _mm512_shuffle_epi8(tbl512, _mm512_and_si512(qb, m0f512)), xlo_b);
-                pb = _mm512_dpbusd_epi32(pb, _mm512_shuffle_epi8(tbl512, _mm512_and_si512(_mm512_srli_epi16(qb, 4), m0f512)), xhi_b);
-                __m128i ib = _mm_sub_epi32(nc_hsum4x4_epi32(pb), bias_b);
-
-                __m256 f8 = _mm256_cvtepi32_ps(_mm256_set_m128i(ib, ia));
-                __m256 ws8 = _mm256_setr_ps(
-                    nc_e8m0_half_f32(wb[0 * 17]), nc_e8m0_half_f32(wb[1 * 17]),
-                    nc_e8m0_half_f32(wb[2 * 17]), nc_e8m0_half_f32(wb[3 * 17]),
-                    nc_e8m0_half_f32(wb[4 * 17]), nc_e8m0_half_f32(wb[5 * 17]),
-                    nc_e8m0_half_f32(wb[6 * 17]), nc_e8m0_half_f32(wb[7 * 17]));
-                __m256 sc8 = _mm256_mul_ps(ws8, xd8);
-                *accs[r] = _mm256_add_ps(*accs[r], _mm256_mul_ps(f8, sc8));
+                __m512i ula, uha, ulb, uhb;
+                __m256 ws8;
+#ifdef NC_VBMI
+                if (use_vbmi)
+                    nc_mxfp4_load_unpack8_vbmi(wrs[r] + boff, tbl512, m0f512, q_perm, sc_perm, &ula, &uha, &ulb, &uhb, &ws8);
+                else
+#endif
+                    nc_mxfp4_load_unpack8_vnni(wrs[r] + boff, tbl512, m0f512, &ula, &uha, &ulb, &uhb, &ws8);
+                accs[r] = nc_dot_pack8_vnni(accs[r], ula, uha, ulb, uhb, ws8, pkb);
             }
         }
 
         float lanes[4][8];
-        _mm256_storeu_ps(lanes[0], acc0);
-        _mm256_storeu_ps(lanes[1], acc1);
-        _mm256_storeu_ps(lanes[2], acc2);
-        _mm256_storeu_ps(lanes[3], acc3);
+        for (int r = 0; r < 4; r++) _mm256_storeu_ps(lanes[r], accs[r]);
 
-        for (int b_rem = b; b_rem < n_blocks; b_rem++) {
+        for (int b_rem = n_sb * 8; b_rem < n_blocks; b_rem++) {
             const nc_q8_block *xb = &xq[b_rem];
-            const uint8_t *wrs[4] = { wr0, wr1, wr2, wr3 };
+            __m128i x0 = _mm_loadu_si128((const __m128i *)xb->qs);
+            __m128i x1 = _mm_loadu_si128((const __m128i *)(xb->qs + 16));
+            __m128i m0f = _mm_set1_epi8(0x0F);
             int l = b_rem & 7;
             for (int r = 0; r < 4; r++) {
                 const uint8_t *wb = wrs[r] + (size_t)b_rem * 17u;
                 __m128i q = _mm_loadu_si128((const __m128i *)(wb + 1));
-                __m128i m0f = _mm_set1_epi8(0x0F);
                 __m128i p4 = _mm_dpbusd_epi32(_mm_setzero_si128(),
-                                              _mm_shuffle_epi8(tbl128, _mm_and_si128(q, m0f)),
-                                              _mm_loadu_si128((const __m128i *)xb->qs));
-                p4 = _mm_dpbusd_epi32(p4, _mm_shuffle_epi8(tbl128, _mm_and_si128(_mm_srli_epi16(q, 4), m0f)),
-                                      _mm_loadu_si128((const __m128i *)(xb->qs + 16)));
+                                              _mm_shuffle_epi8(tbl128, _mm_and_si128(q, m0f)), x0);
+                p4 = _mm_dpbusd_epi32(p4, _mm_shuffle_epi8(tbl128, _mm_and_si128(_mm_srli_epi16(q, 4), m0f)), x1);
                 p4 = _mm_hadd_epi32(p4, p4);
                 p4 = _mm_hadd_epi32(p4, p4);
                 int32_t ib = _mm_cvtsi128_si32(p4) - 12 * xb->sum_q;
@@ -350,23 +606,26 @@ NC_VNNI static void nc_mxfp4_matvec_q8_vnni(const uint8_t *W, const nc_q8_block 
         }
 
         for (int r = 0; r < 4; r++) {
-            float val = nc_reduce8_f32(lanes[r]);
-            y[row_i + r] = apply_act ? nc_clamped_relu2_scalar(val) : val;
+            y[row_i + r] = nc_reduce8_f32(lanes[r]);
         }
     }
 
     if (row_i < n_out) {
         nc_mxfp4_matvec_q8_ref(W + (size_t)row_i * row_bytes, xq, y + row_i,
-                               n_in, n_out - row_i, apply_act);
+                               n_in, n_out - row_i, false);
     }
+    if (apply_act) {
+        nc_clamped_relu2_inplace_vnni(y, n_out);
+    }
+    free(pk_heap);
     nc_mxcsr_strict_leave(csr);
 }
 
 // Multi-token L2-tiled MXFP4 x Canonical-Q8 dispatch for warm experts shared
-// across 2..256 tokens (prefill chunks & W=4 MTP verify): streams each 16-row
-// tile of W (<= 34.8 KiB, 100% resident in private L2 cache) from DDR5 ONCE
-// while reusing unpacked MXFP4 weights in AVX-512 registers across 4 token
-// columns at a time at 0-ULP bit-for-bit identity.
+// across 2..256 tokens (prefill chunks & W=4 MTP verify): packs each token
+// column's Q8 blocks ONCE outside the row loop, streams each 16-row tile of W
+// (<= 34.8 KiB, 100% resident in private L2 cache) from DDR5, and tiles 2 rows
+// x 4 columns in AVX-512 registers at 0-ULP bit-for-bit identity.
 NC_VNNI static void nc_mxfp4_matmm_q8_vnni(const uint8_t *W, const nc_q8_block *const *xq_cols,
                                    float *const *y_cols, int n_cols,
                                    int n_in, int n_out, bool apply_act) {
@@ -377,124 +636,188 @@ NC_VNNI static void nc_mxfp4_matmm_q8_vnni(const uint8_t *W, const nc_q8_block *
         return;
     }
     unsigned csr = nc_mxcsr_strict_enter();
+    const int n_sb = n_blocks >> 3;
     const size_t row_bytes = (size_t)n_blocks * 17u;
     const __m128i tbl128 = _mm_loadu_si128((const __m128i *)g_nc_e2m1_u8);
     const __m512i tbl512 = _mm512_broadcast_i32x4(tbl128);
     const __m512i m0f512 = _mm512_set1_epi8(0x0F);
+#ifdef NC_VBMI
+    const bool use_vbmi = nc_use_vbmi();
+    const __m512i q_perm  = _mm512_loadu_si512((const void *)g_nc_vbmi_q_perm);
+    const __m512i sc_perm = _mm512_loadu_si512((const void *)g_nc_vbmi_sc_perm);
+#endif
 
-    for (int r0 = 0; r0 < n_out; r0 += 16) {
-        int r1 = (r0 + 16 < n_out) ? (r0 + 16) : n_out;
-        for (int c0 = 0; c0 < n_cols; c0 += 4) {
-            int nc = (n_cols - c0) < 4 ? (n_cols - c0) : 4;
-            const nc_q8_block *xqs[4] = {
-                xq_cols[c0],
-                nc >= 2 ? xq_cols[c0 + 1] : xq_cols[c0],
-                nc >= 3 ? xq_cols[c0 + 2] : xq_cols[c0],
-                nc >= 4 ? xq_cols[c0 + 3] : xq_cols[c0]
-            };
-            for (int row_i = r0; row_i < r1; row_i++) {
-                const uint8_t *wrow = W + (size_t)row_i * row_bytes;
-                __m256 accs[4] = {
-                    _mm256_setzero_ps(), _mm256_setzero_ps(),
-                    _mm256_setzero_ps(), _mm256_setzero_ps()
+    int mb_cap = 128 / n_sb;
+    if (mb_cap >= 4) mb_cap &= ~3;
+    if (mb_cap < 4) mb_cap = 4;
+    if (mb_cap > 32) mb_cap = 32;
+
+    __attribute__((aligned(64))) nc_q8_pack8 pk_stk[128];
+    nc_q8_pack8 *pk_heap = NULL;
+    nc_q8_pack8 *pk_base = pk_stk;
+    if ((size_t)mb_cap * (size_t)n_sb > 128u) {
+        size_t pkb = ((size_t)mb_cap * (size_t)n_sb * sizeof(nc_q8_pack8) + 63u) & ~(size_t)63u;
+        pk_heap = aligned_alloc(64u, pkb);
+        if (!pk_heap) {
+            nc_mxcsr_strict_leave(csr);
+            for (int c = 0; c < n_cols; c++)
+                nc_mxfp4_matvec_q8_vnni(W, xq_cols[c], y_cols[c], n_in, n_out, apply_act);
+            return;
+        }
+        pk_base = pk_heap;
+    }
+
+    for (int c_mb = 0; c_mb < n_cols; c_mb += mb_cap) {
+        int mb_n = (n_cols - c_mb) < mb_cap ? (n_cols - c_mb) : mb_cap;
+        for (int j = 0; j < mb_n; j++) {
+            nc_pack_xq_col(xq_cols[c_mb + j], pk_base + (size_t)j * (size_t)n_sb, n_sb);
+        }
+
+        for (int r0 = 0; r0 < n_out; r0 += 16) {
+            int r1 = (r0 + 16 < n_out) ? (r0 + 16) : n_out;
+            for (int j0 = 0; j0 < mb_n; j0 += 4) {
+                int nc = (mb_n - j0) < 4 ? (mb_n - j0) : 4;
+                const nc_q8_pack8 *pks[4] = {
+                    pk_base + (size_t)(j0 + 0) * (size_t)n_sb,
+                    nc >= 2 ? (pk_base + (size_t)(j0 + 1) * (size_t)n_sb) : (pk_base + (size_t)j0 * (size_t)n_sb),
+                    nc >= 3 ? (pk_base + (size_t)(j0 + 2) * (size_t)n_sb) : (pk_base + (size_t)j0 * (size_t)n_sb),
+                    nc >= 4 ? (pk_base + (size_t)(j0 + 3) * (size_t)n_sb) : (pk_base + (size_t)j0 * (size_t)n_sb)
                 };
-                int b = 0;
-                for (; b + 8 <= n_blocks; b += 8) {
-                    const uint8_t *wb = wrow + (size_t)b * 17u;
-                    __m128i qa0 = _mm_loadu_si128((const __m128i *)(wb + 0 * 17 + 1));
-                    __m128i qa1 = _mm_loadu_si128((const __m128i *)(wb + 1 * 17 + 1));
-                    __m128i qa2 = _mm_loadu_si128((const __m128i *)(wb + 2 * 17 + 1));
-                    __m128i qa3 = _mm_loadu_si128((const __m128i *)(wb + 3 * 17 + 1));
-                    __m512i qa = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(qa0), qa1, 1), qa2, 2), qa3, 3);
-                    __m512i u_lo_a = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(qa, m0f512));
-                    __m512i u_hi_a = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(_mm512_srli_epi16(qa, 4), m0f512));
 
-                    __m128i qb0 = _mm_loadu_si128((const __m128i *)(wb + 4 * 17 + 1));
-                    __m128i qb1 = _mm_loadu_si128((const __m128i *)(wb + 5 * 17 + 1));
-                    __m128i qb2 = _mm_loadu_si128((const __m128i *)(wb + 6 * 17 + 1));
-                    __m128i qb3 = _mm_loadu_si128((const __m128i *)(wb + 7 * 17 + 1));
-                    __m512i qb = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(qb0), qb1, 1), qb2, 2), qb3, 3);
-                    __m512i u_lo_b = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(qb, m0f512));
-                    __m512i u_hi_b = _mm512_shuffle_epi8(tbl512, _mm512_and_si512(_mm512_srli_epi16(qb, 4), m0f512));
+                int row_i = r0;
+                for (; row_i + 2 <= r1; row_i += 2) {
+                    const uint8_t *wr0 = W + (size_t)(row_i + 0) * row_bytes;
+                    const uint8_t *wr1 = W + (size_t)(row_i + 1) * row_bytes;
+                    __m256 a0_0 = _mm256_setzero_ps(), a0_1 = _mm256_setzero_ps(),
+                           a0_2 = _mm256_setzero_ps(), a0_3 = _mm256_setzero_ps();
+                    __m256 a1_0 = _mm256_setzero_ps(), a1_1 = _mm256_setzero_ps(),
+                           a1_2 = _mm256_setzero_ps(), a1_3 = _mm256_setzero_ps();
 
-                    __m256 ws8 = _mm256_setr_ps(
-                        nc_e8m0_half_f32(wb[0 * 17]), nc_e8m0_half_f32(wb[1 * 17]),
-                        nc_e8m0_half_f32(wb[2 * 17]), nc_e8m0_half_f32(wb[3 * 17]),
-                        nc_e8m0_half_f32(wb[4 * 17]), nc_e8m0_half_f32(wb[5 * 17]),
-                        nc_e8m0_half_f32(wb[6 * 17]), nc_e8m0_half_f32(wb[7 * 17]));
+                    for (int sb = 0; sb < n_sb; sb++) {
+                        size_t boff = (size_t)sb * (8u * 17u);
+                        __m512i ula0, uha0, ulb0, uhb0, ula1, uha1, ulb1, uhb1;
+                        __m256 ws8_0, ws8_1;
+#ifdef NC_VBMI
+                        if (use_vbmi) {
+                            nc_mxfp4_load_unpack8_vbmi(wr0 + boff, tbl512, m0f512, q_perm, sc_perm, &ula0, &uha0, &ulb0, &uhb0, &ws8_0);
+                            nc_mxfp4_load_unpack8_vbmi(wr1 + boff, tbl512, m0f512, q_perm, sc_perm, &ula1, &uha1, &ulb1, &uhb1, &ws8_1);
+                        } else
+#endif
+                        {
+                            nc_mxfp4_load_unpack8_vnni(wr0 + boff, tbl512, m0f512, &ula0, &uha0, &ulb0, &uhb0, &ws8_0);
+                            nc_mxfp4_load_unpack8_vnni(wr1 + boff, tbl512, m0f512, &ula1, &uha1, &ulb1, &uhb1, &ws8_1);
+                        }
+                        a0_0 = nc_dot_pack8_vnni(a0_0, ula0, uha0, ulb0, uhb0, ws8_0, &pks[0][sb]);
+                        a1_0 = nc_dot_pack8_vnni(a1_0, ula1, uha1, ulb1, uhb1, ws8_1, &pks[0][sb]);
+                        if (nc >= 2) {
+                            a0_1 = nc_dot_pack8_vnni(a0_1, ula0, uha0, ulb0, uhb0, ws8_0, &pks[1][sb]);
+                            a1_1 = nc_dot_pack8_vnni(a1_1, ula1, uha1, ulb1, uhb1, ws8_1, &pks[1][sb]);
+                        }
+                        if (nc >= 3) {
+                            a0_2 = nc_dot_pack8_vnni(a0_2, ula0, uha0, ulb0, uhb0, ws8_0, &pks[2][sb]);
+                            a1_2 = nc_dot_pack8_vnni(a1_2, ula1, uha1, ulb1, uhb1, ws8_1, &pks[2][sb]);
+                        }
+                        if (nc >= 4) {
+                            a0_3 = nc_dot_pack8_vnni(a0_3, ula0, uha0, ulb0, uhb0, ws8_0, &pks[3][sb]);
+                            a1_3 = nc_dot_pack8_vnni(a1_3, ula1, uha1, ulb1, uhb1, ws8_1, &pks[3][sb]);
+                        }
+                    }
+
+                    float l0[4][8], l1[4][8];
+                    _mm256_storeu_ps(l0[0], a0_0); _mm256_storeu_ps(l1[0], a1_0);
+                    if (nc >= 2) { _mm256_storeu_ps(l0[1], a0_1); _mm256_storeu_ps(l1[1], a1_1); }
+                    if (nc >= 3) { _mm256_storeu_ps(l0[2], a0_2); _mm256_storeu_ps(l1[2], a1_2); }
+                    if (nc >= 4) { _mm256_storeu_ps(l0[3], a0_3); _mm256_storeu_ps(l1[3], a1_3); }
+
+                    for (int b_rem = n_sb * 8; b_rem < n_blocks; b_rem++) {
+                        __m128i m0f = _mm_set1_epi8(0x0F);
+                        const uint8_t *wb0 = wr0 + (size_t)b_rem * 17u;
+                        const uint8_t *wb1 = wr1 + (size_t)b_rem * 17u;
+                        __m128i q0 = _mm_loadu_si128((const __m128i *)(wb0 + 1));
+                        __m128i q1 = _mm_loadu_si128((const __m128i *)(wb1 + 1));
+                        __m128i ul0 = _mm_shuffle_epi8(tbl128, _mm_and_si128(q0, m0f));
+                        __m128i uh0 = _mm_shuffle_epi8(tbl128, _mm_and_si128(_mm_srli_epi16(q0, 4), m0f));
+                        __m128i ul1 = _mm_shuffle_epi8(tbl128, _mm_and_si128(q1, m0f));
+                        __m128i uh1 = _mm_shuffle_epi8(tbl128, _mm_and_si128(_mm_srli_epi16(q1, 4), m0f));
+                        float ws0 = nc_e8m0_half_f32(wb0[0]);
+                        float ws1 = nc_e8m0_half_f32(wb1[0]);
+                        int l = b_rem & 7;
+                        for (int k = 0; k < nc; k++) {
+                            const nc_q8_block *xb = &xq_cols[c_mb + j0 + k][b_rem];
+                            __m128i x0 = _mm_loadu_si128((const __m128i *)xb->qs);
+                            __m128i x1 = _mm_loadu_si128((const __m128i *)(xb->qs + 16));
+                            __m128i p4_0 = _mm_dpbusd_epi32(_mm_dpbusd_epi32(_mm_setzero_si128(), ul0, x0), uh0, x1);
+                            p4_0 = _mm_hadd_epi32(p4_0, p4_0); p4_0 = _mm_hadd_epi32(p4_0, p4_0);
+                            __m128i p4_1 = _mm_dpbusd_epi32(_mm_dpbusd_epi32(_mm_setzero_si128(), ul1, x0), uh1, x1);
+                            p4_1 = _mm_hadd_epi32(p4_1, p4_1); p4_1 = _mm_hadd_epi32(p4_1, p4_1);
+                            int32_t ib0 = _mm_cvtsi128_si32(p4_0) - 12 * xb->sum_q;
+                            int32_t ib1 = _mm_cvtsi128_si32(p4_1) - 12 * xb->sum_q;
+                            l0[k][l] = l0[k][l] + ((float)ib0 * (ws0 * xb->d));
+                            l1[k][l] = l1[k][l] + ((float)ib1 * (ws1 * xb->d));
+                        }
+                    }
 
                     for (int k = 0; k < nc; k++) {
-                        const nc_q8_block *xq = xqs[k];
-                        __m128i xl_a0 = _mm_loadu_si128((const __m128i *)xq[b + 0].qs);
-                        __m128i xl_a1 = _mm_loadu_si128((const __m128i *)xq[b + 1].qs);
-                        __m128i xl_a2 = _mm_loadu_si128((const __m128i *)xq[b + 2].qs);
-                        __m128i xl_a3 = _mm_loadu_si128((const __m128i *)xq[b + 3].qs);
-                        __m512i xlo_a = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xl_a0), xl_a1, 1), xl_a2, 2), xl_a3, 3);
-
-                        __m128i xh_a0 = _mm_loadu_si128((const __m128i *)(xq[b + 0].qs + 16));
-                        __m128i xh_a1 = _mm_loadu_si128((const __m128i *)(xq[b + 1].qs + 16));
-                        __m128i xh_a2 = _mm_loadu_si128((const __m128i *)(xq[b + 2].qs + 16));
-                        __m128i xh_a3 = _mm_loadu_si128((const __m128i *)(xq[b + 3].qs + 16));
-                        __m512i xhi_a = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xh_a0), xh_a1, 1), xh_a2, 2), xh_a3, 3);
-
-                        __m512i pa = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u_lo_a, xlo_a);
-                        pa = _mm512_dpbusd_epi32(pa, u_hi_a, xhi_a);
-                        __m128i bias_a = _mm_setr_epi32(12 * xq[b + 0].sum_q, 12 * xq[b + 1].sum_q,
-                                                        12 * xq[b + 2].sum_q, 12 * xq[b + 3].sum_q);
-                        __m128i ia = _mm_sub_epi32(nc_hsum4x4_epi32(pa), bias_a);
-
-                        __m128i xl_b0 = _mm_loadu_si128((const __m128i *)xq[b + 4].qs);
-                        __m128i xl_b1 = _mm_loadu_si128((const __m128i *)xq[b + 5].qs);
-                        __m128i xl_b2 = _mm_loadu_si128((const __m128i *)xq[b + 6].qs);
-                        __m128i xl_b3 = _mm_loadu_si128((const __m128i *)xq[b + 7].qs);
-                        __m512i xlo_b = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xl_b0), xl_b1, 1), xl_b2, 2), xl_b3, 3);
-
-                        __m128i xh_b0 = _mm_loadu_si128((const __m128i *)(xq[b + 4].qs + 16));
-                        __m128i xh_b1 = _mm_loadu_si128((const __m128i *)(xq[b + 5].qs + 16));
-                        __m128i xh_b2 = _mm_loadu_si128((const __m128i *)(xq[b + 6].qs + 16));
-                        __m128i xh_b3 = _mm_loadu_si128((const __m128i *)(xq[b + 7].qs + 16));
-                        __m512i xhi_b = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xh_b0), xh_b1, 1), xh_b2, 2), xh_b3, 3);
-
-                        __m512i pb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u_lo_b, xlo_b);
-                        pb = _mm512_dpbusd_epi32(pb, u_hi_b, xhi_b);
-                        __m128i bias_b = _mm_setr_epi32(12 * xq[b + 4].sum_q, 12 * xq[b + 5].sum_q,
-                                                        12 * xq[b + 6].sum_q, 12 * xq[b + 7].sum_q);
-                        __m128i ib = _mm_sub_epi32(nc_hsum4x4_epi32(pb), bias_b);
-
-                        __m256 f8 = _mm256_cvtepi32_ps(_mm256_set_m128i(ib, ia));
-                        __m256 xd8 = _mm256_setr_ps(xq[b + 0].d, xq[b + 1].d, xq[b + 2].d, xq[b + 3].d,
-                                                    xq[b + 4].d, xq[b + 5].d, xq[b + 6].d, xq[b + 7].d);
-                        accs[k] = _mm256_add_ps(accs[k], _mm256_mul_ps(f8, _mm256_mul_ps(ws8, xd8)));
+                        y_cols[c_mb + j0 + k][row_i + 0] = nc_reduce8_f32(l0[k]);
+                        y_cols[c_mb + j0 + k][row_i + 1] = nc_reduce8_f32(l1[k]);
                     }
                 }
 
-                float lanes[4][8];
-                for (int k = 0; k < nc; k++) _mm256_storeu_ps(lanes[k], accs[k]);
-                for (int b_rem = b; b_rem < n_blocks; b_rem++) {
-                    const uint8_t *wb = wrow + (size_t)b_rem * 17u;
-                    __m128i q = _mm_loadu_si128((const __m128i *)(wb + 1));
-                    __m128i m0f = _mm_set1_epi8(0x0F);
-                    __m128i ul = _mm_shuffle_epi8(tbl128, _mm_and_si128(q, m0f));
-                    __m128i uh = _mm_shuffle_epi8(tbl128, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
-                    float ws = nc_e8m0_half_f32(wb[0]);
-                    int l = b_rem & 7;
+                for (; row_i < r1; row_i++) {
+                    const uint8_t *wrow = W + (size_t)row_i * row_bytes;
+                    __m256 accs[4] = {
+                        _mm256_setzero_ps(), _mm256_setzero_ps(),
+                        _mm256_setzero_ps(), _mm256_setzero_ps()
+                    };
+                    for (int sb = 0; sb < n_sb; sb++) {
+                        size_t boff = (size_t)sb * (8u * 17u);
+                        __m512i ula, uha, ulb, uhb;
+                        __m256 ws8;
+#ifdef NC_VBMI
+                        if (use_vbmi)
+                            nc_mxfp4_load_unpack8_vbmi(wrow + boff, tbl512, m0f512, q_perm, sc_perm, &ula, &uha, &ulb, &uhb, &ws8);
+                        else
+#endif
+                            nc_mxfp4_load_unpack8_vnni(wrow + boff, tbl512, m0f512, &ula, &uha, &ulb, &uhb, &ws8);
+                        for (int k = 0; k < nc; k++) {
+                            accs[k] = nc_dot_pack8_vnni(accs[k], ula, uha, ulb, uhb, ws8, &pks[k][sb]);
+                        }
+                    }
+                    float lanes[4][8];
+                    for (int k = 0; k < nc; k++) _mm256_storeu_ps(lanes[k], accs[k]);
+                    for (int b_rem = n_sb * 8; b_rem < n_blocks; b_rem++) {
+                        const uint8_t *wb = wrow + (size_t)b_rem * 17u;
+                        __m128i q = _mm_loadu_si128((const __m128i *)(wb + 1));
+                        __m128i m0f = _mm_set1_epi8(0x0F);
+                        __m128i ul = _mm_shuffle_epi8(tbl128, _mm_and_si128(q, m0f));
+                        __m128i uh = _mm_shuffle_epi8(tbl128, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
+                        float ws = nc_e8m0_half_f32(wb[0]);
+                        int l = b_rem & 7;
+                        for (int k = 0; k < nc; k++) {
+                            const nc_q8_block *xb = &xq_cols[c_mb + j0 + k][b_rem];
+                            __m128i p4 = _mm_dpbusd_epi32(_mm_setzero_si128(), ul, _mm_loadu_si128((const __m128i *)xb->qs));
+                            p4 = _mm_dpbusd_epi32(p4, uh, _mm_loadu_si128((const __m128i *)(xb->qs + 16)));
+                            p4 = _mm_hadd_epi32(p4, p4);
+                            p4 = _mm_hadd_epi32(p4, p4);
+                            int32_t ib = _mm_cvtsi128_si32(p4) - 12 * xb->sum_q;
+                            lanes[k][l] = lanes[k][l] + ((float)ib * (ws * xb->d));
+                        }
+                    }
                     for (int k = 0; k < nc; k++) {
-                        const nc_q8_block *xb = &xqs[k][b_rem];
-                        __m128i p4 = _mm_dpbusd_epi32(_mm_setzero_si128(), ul, _mm_loadu_si128((const __m128i *)xb->qs));
-                        p4 = _mm_dpbusd_epi32(p4, uh, _mm_loadu_si128((const __m128i *)(xb->qs + 16)));
-                        p4 = _mm_hadd_epi32(p4, p4);
-                        p4 = _mm_hadd_epi32(p4, p4);
-                        int32_t ib = _mm_cvtsi128_si32(p4) - 12 * xb->sum_q;
-                        lanes[k][l] = lanes[k][l] + ((float)ib * (ws * xb->d));
+                        y_cols[c_mb + j0 + k][row_i] = nc_reduce8_f32(lanes[k]);
                     }
                 }
-                for (int k = 0; k < nc; k++) {
-                    float val = nc_reduce8_f32(lanes[k]);
-                    y_cols[c0 + k][row_i] = apply_act ? nc_clamped_relu2_scalar(val) : val;
+
+                if (apply_act) {
+                    for (int k = 0; k < nc; k++) {
+                        nc_clamped_relu2_inplace_vnni(y_cols[c_mb + j0 + k] + r0, r1 - r0);
+                    }
                 }
             }
         }
     }
+
+    free(pk_heap);
     nc_mxcsr_strict_leave(csr);
 }
 #endif
@@ -1149,7 +1472,17 @@ typedef struct {
     uint64_t d_perm;     // uint16_t[E] on GPU
     uint64_t d_w1_hot;   // eff_hot[b] MXFP4 w1 slices on GPU
     uint64_t d_w2_hot;   // eff_hot[b] MXFP4 w2 slices on GPU
+    uint64_t d_w1_extra; // opportunistic extra warm experts cached in GDDR7 [eff_hot[b] .. +n_extra_hot)
+    uint64_t d_w2_extra;
+    int      n_extra_hot;
 } nc_block;
+
+typedef struct {
+    int32_t slot;
+    int32_t task0;
+    int32_t n_cols;
+    int32_t pad;
+} nc_hot_tile_host;
 
 typedef struct {
     nemochonk_shape s;
@@ -1272,6 +1605,18 @@ typedef struct {
     nc_q8_block    *h_zq;           bool p_zq;
     float          *h_exp_out;      bool p_exp_out;
     nc_hot_task    *h_hot_tasks;    bool p_hot_tasks;
+
+    // CUDA sm_120 fast-path metadata & opportunistic GDDR7 warm-expert cache
+    bool            fast_cuda;
+    bool            hot_override_given;
+    size_t          hot_hq_cap_bytes;
+    size_t          hot_h_cap_bytes;
+    size_t          moe_logits_cap_bytes;
+    size_t          moe_slots_cap_bytes;
+    uint64_t        d_warm_cache;
+    nc_hot_tile_host *h_hot_tiles;   bool p_hot_tiles;
+    nc_hot_task    *h_extra_tasks;  bool p_extra_tasks;
+    uint16_t       *h_warm_dst;     bool p_warm_dst;
 
     // Host fallback state & scratch (used when --gpu off or no sm_120 GPU)
     float          *cpu_gdp_s;
@@ -1507,6 +1852,7 @@ typedef struct {
     int                  row_step;
     int                  tiles_per_grp;
     int                  total_tiles;
+    bool                 compact_dst;
     _Atomic int          next_gi;
 } nc_warm_job;
 
@@ -1549,7 +1895,10 @@ static void nc_warm_group_worker(void *ctx, int w0, int w1) {
                 h_ptrs[j]   = rt->worker_h + (size_t)idx * (size_t)n_ff;
                 hq_ptrs[j]  = rt->worker_hq + (size_t)idx * (size_t)hq_stride;
                 hq_cptrs[j] = hq_ptrs[j];
-                dst_ptrs[j] = job->exp_out + ((size_t)pk.tok_idx * (size_t)sh->n_expert_used + (size_t)pk.pick_k) * (size_t)lat;
+                size_t dst_row = job->compact_dst
+                    ? (size_t)idx
+                    : ((size_t)pk.tok_idx * (size_t)sh->n_expert_used + (size_t)pk.pick_k);
+                dst_ptrs[j] = job->exp_out + dst_row * (size_t)lat;
             }
             nc_mxfp4_matmm_q8_simd(w1_ptr, zq_ptrs, h_ptrs, cnt, lat, n_ff, true);
             for (int j = 0; j < cnt; j++) {
@@ -1644,7 +1993,10 @@ static void nc_warm_w2_tile_worker(void *ctx, int w0, int w1) {
                 int idx = grp.start + done + j;
                 nc_warm_pick pk = job->picks[idx];
                 hq_cptrs[j] = rt->worker_hq + (size_t)idx * (size_t)hq_stride;
-                dst_ptrs[j] = job->exp_out + ((size_t)pk.tok_idx * (size_t)sh->n_expert_used + (size_t)pk.pick_k) * (size_t)lat + (size_t)r0;
+                size_t dst_row = job->compact_dst
+                    ? (size_t)idx
+                    : ((size_t)pk.tok_idx * (size_t)sh->n_expert_used + (size_t)pk.pick_k);
+                dst_ptrs[j] = job->exp_out + dst_row * (size_t)lat + (size_t)r0;
             }
             nc_mxfp4_matmm_q8_simd(w2_strip, hq_cptrs, dst_ptrs, cnt, n_ff, rn, false);
             done += cnt;
@@ -1652,17 +2004,19 @@ static void nc_warm_w2_tile_worker(void *ctx, int w0, int w1) {
     }
 }
 
-static void nc_run_warm_groups(tpool *tp, const nc_rt *rt, int blk_id,
-                               const nc_warm_pick *picks, const nc_warm_group *groups,
-                               int gi0, int n_groups,
-                               const nc_q8_block *zq_all, float *exp_out) {
+static void nc_run_warm_groups_ex(tpool *tp, const nc_rt *rt, int blk_id,
+                                  const nc_warm_pick *picks, const nc_warm_group *groups,
+                                  int gi0, int n_groups,
+                                  const nc_q8_block *zq_all, float *exp_out,
+                                  bool compact_dst) {
     int n_cpu_groups = n_groups - gi0;
     if (n_cpu_groups <= 0) return;
     int nw_pool = tp ? tpool_size(tp) : 1;
     nc_warm_job wjob = {
         .rt = rt, .blk_id = blk_id, .picks = picks, .groups = groups,
         .zq_all = zq_all, .exp_out = exp_out,
-        .gi0 = gi0, .n_groups = n_groups, .next_gi = gi0
+        .gi0 = gi0, .n_groups = n_groups, .compact_dst = compact_dst,
+        .next_gi = gi0
     };
     if (nw_pool <= 1) {
         atomic_store_explicit(&g_nc_last_warm_workers, 1, memory_order_relaxed);
@@ -1701,6 +2055,13 @@ static void nc_run_warm_groups(tpool *tp, const nc_rt *rt, int blk_id,
     else         nc_warm_w2_tile_worker(&wjob, 0, 1);
 
     atomic_store_explicit(&g_nc_last_warm_workers, nw1 > nw2 ? nw1 : nw2, memory_order_relaxed);
+}
+
+static void nc_run_warm_groups(tpool *tp, const nc_rt *rt, int blk_id,
+                               const nc_warm_pick *picks, const nc_warm_group *groups,
+                               int gi0, int n_groups,
+                               const nc_q8_block *zq_all, float *exp_out) {
+    nc_run_warm_groups_ex(tp, rt, blk_id, picks, groups, gi0, n_groups, zq_all, exp_out, false);
 }
 
 static int nc_build_warm_groups(nc_warm_pick *picks, int n_picks, nc_warm_group *groups) {
@@ -2120,6 +2481,11 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
     nemochonk_layout L;
     nemochonk_layout_compute(sh, rt->n_ctx, rt->n_batch, true, rt->mtp_bound, rt->pcie_frac > 0.0f, &L);
     rt->dev_bytes = L.device_total;
+    rt->fast_cuda = (sh->n_expert >= 64) && gpu_nc_fast_ok(g);
+    rt->moe_logits_cap_bytes = sizeof(float) * (size_t)L.max_chunk * (size_t)(sh->n_expert > 0 ? sh->n_expert : 1);
+    rt->moe_slots_cap_bytes  = sizeof(uint16_t) * (size_t)L.max_picks;
+    rt->hot_h_cap_bytes      = sizeof(float) * (size_t)L.max_picks * (size_t)(sh->n_ff_exp > 0 ? sh->n_ff_exp : 32);
+    rt->hot_hq_cap_bytes     = sizeof(nc_q8_block) * (size_t)L.max_picks * (size_t)((sh->n_ff_exp > 0 ? sh->n_ff_exp : 32) >> 5);
 
     // 1. Measure & upload dense + shared + router/norm arena
     nc_arena_packer pk = { .gpu = g, .base = 0, .cur = 0, .upload = false, .ok = true };
@@ -2276,6 +2642,69 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
             plat_release_pages(map0, (size_t)sh->warm_region_offset);
         }
     }
+
+#ifdef RUNNER_GPU_CUDA
+    // Opportunistically cache top warm experts [eff_hot .. eff_hot + max_add) in idle GDDR7 VRAM
+    // after all 5 layout arenas are allocated, preserving >= 1,856 MiB free VRAM for the desktop compositor.
+    if (rt->fast_cuda && !rt->hot_override_given && !src_rt && !rt->mtp_bound &&
+        sh->n_expert >= 256 && sh->n_moe_blocks > 0 && w1_slice_b > 0 && w2_slice_b > 0) {
+        size_t free_vram = 0, total_vram = 0;
+        const size_t safety_floor = (size_t)1856u * 1024u * 1024u;
+        size_t per_exp_b = nc_align256(w1_slice_b) + nc_align256(w2_slice_b);
+        size_t per_step_b = (size_t)sh->n_moe_blocks * per_exp_b;
+        if (per_step_b > 0 && gpu_mem_info(&free_vram, &total_vram) && free_vram > safety_floor + per_step_b) {
+            int max_add = (int)((free_vram - safety_floor) / per_step_b);
+            for (int b = 0; b < sh->n_trunk; b++) {
+                if (sh->block_ffn[b] != 'E') continue;
+                int rem = sh->n_expert - (int)sh->eff_hot[b];
+                if (rem < max_add) max_add = rem;
+            }
+            if (max_add > 32) max_add = 32;
+            if (max_add > 0) {
+                size_t cache_b = (size_t)max_add * per_step_b;
+                if (gpu_nc_alloc(g, &rt->d_warm_cache, cache_b)) {
+                    size_t woff = 0;
+                    bool up_ok = true;
+                    for (int b = 0; b < sh->n_trunk && up_ok; b++) {
+                        if (sh->block_ffn[b] != 'E') continue;
+                        nc_block *blk = &rt->blks[b];
+                        int eh = (int)sh->eff_hot[b];
+                        woff = nc_align256(woff);
+                        blk->d_w1_extra = rt->d_warm_cache + (uint64_t)woff;
+                        for (int sl = 0; sl < max_add; sl++) {
+                            const uint8_t *src = nc_host_expert_ptr(rt, b, false, eh + sl);
+                            if (!gpu_nc_htod(g, blk->d_w1_extra + (uint64_t)((size_t)sl * w1_slice_b), src, w1_slice_b)) {
+                                up_ok = false;
+                                break;
+                            }
+                        }
+                        woff += (size_t)max_add * w1_slice_b;
+                        woff = nc_align256(woff);
+                        blk->d_w2_extra = rt->d_warm_cache + (uint64_t)woff;
+                        for (int sl = 0; sl < max_add && up_ok; sl++) {
+                            const uint8_t *src = nc_host_expert_ptr(rt, b, true, eh + sl);
+                            if (!gpu_nc_htod(g, blk->d_w2_extra + (uint64_t)((size_t)sl * w2_slice_b), src, w2_slice_b)) {
+                                up_ok = false;
+                                break;
+                            }
+                        }
+                        woff += (size_t)max_add * w2_slice_b;
+                        if (up_ok) blk->n_extra_hot = max_add;
+                    }
+                    if (!up_ok) {
+                        for (int b = 0; b < sh->n_trunk; b++) {
+                            rt->blks[b].d_w1_extra = rt->blks[b].d_w2_extra = 0;
+                            rt->blks[b].n_extra_hot = 0;
+                        }
+                        gpu_nc_free_ptr(g, rt->d_warm_cache);
+                        rt->d_warm_cache = 0;
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     return true;
 }
 
@@ -2314,6 +2743,7 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     rt->gdp_snap_pos = -1;
     rt->mtp_logits_target_pos = -1;
     rt->pcie_frac = (p && p->pcie_frac > 0.0f) ? (p->pcie_frac < 1.0f ? p->pcie_frac : 1.0f) : 0.0f;
+    rt->hot_override_given = (p && p->hot_experts_given);
     rt->mtp_vocab = (p && p->mtp_vocab > 0) ? p->mtp_vocab : 0;
     m->mtp_vocab  = rt->mtp_vocab;
 
@@ -2363,12 +2793,15 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
             fprintf(stderr, "nemochonk: the %s device path did not start (reason above); the whole model runs on the "
                             "CPU\n", NC_DEV_ROUTE);
 #endif
+            gpu_nc_free_ptr(rt->gpu, rt->d_warm_cache);
             gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
             gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
             gpu_nc_free_ptr(rt->gpu, rt->d_gdp_arena);
             nc_drop_weights(rt);
             gpu_nc_close(rt->gpu);
             rt->gpu = NULL;
+            rt->fast_cuda = false;
+            rt->d_warm_cache = 0;
             rt->d_scratch_arena = rt->d_mqa_arena = rt->d_gdp_arena = 0;
             rt->d_hot_arena = rt->d_weights_arena = 0;
         }
@@ -2382,6 +2815,14 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     rt->h_hot_tasks = NC_HHOST(sizeof(nc_hot_task) * (size_t)max_picks, &rt->p_hot_tasks);
     if (!rt->h_slots || !rt->h_weights || !rt->h_zq || !rt->h_exp_out || !rt->h_hot_tasks)
         return false;
+
+    if (rt->on_cuda && rt->fast_cuda) {
+        rt->h_hot_tiles   = gpu_nc_host_alloc(rt->gpu, sizeof(nc_hot_tile_host) * (size_t)(max_picks + 64), &rt->p_hot_tiles);
+        rt->h_extra_tasks = gpu_nc_host_alloc(rt->gpu, sizeof(nc_hot_task) * (size_t)max_picks, &rt->p_extra_tasks);
+        rt->h_warm_dst    = gpu_nc_host_alloc(rt->gpu, sizeof(uint16_t) * (size_t)max_picks, &rt->p_warm_dst);
+        if (!rt->h_hot_tiles || !rt->h_extra_tasks || !rt->h_warm_dst)
+            return false;
+    }
 
     if (rt->on_cuda && rt->pcie_frac > 0.0f) {
         size_t w1b = rt->w1_slice_bytes > 0 ? rt->w1_slice_bytes : 256u;
@@ -2489,9 +2930,41 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
 // -----------------------------------------------------------------------------
 // GPU Forward Chunk (T <= max_chunk)
 // -----------------------------------------------------------------------------
-static bool nc_gpu_matvec(nc_rt *rt, const nc_wt *wt, uint64_t d_x, uint64_t d_y,
-                          int n_in, int n_out, int T) {
+static bool nc_gpu_matvec_ex(nc_rt *rt, const nc_wt *wt, uint64_t d_x, uint64_t d_y,
+                             int n_in, int n_out, int T, bool reuse_q8) {
     uint64_t dw = wt->dptr;
+    if (rt->fast_cuda) {
+        if (wt->t->type == T_Q8_0 && (n_in & 31) == 0) {
+            size_t xq_need = (size_t)T * (size_t)(n_in >> 5) * sizeof(nc_q8_block);
+            if (xq_need <= rt->hot_hq_cap_bytes && (T <= 8 || (n_in & 63) == 0)) {
+                uint64_t d_xq = rt->d_hot_hq;
+                if (!reuse_q8) {
+                    int tot_blks = T * (n_in >> 5);
+                    void *aq[] = { &d_x, &d_xq, &n_in, &T };
+                    if (!gpu_nc_launch(rt->gpu, GPU_NC_K_QUANT_Q8_FAST,
+                                       (unsigned)((tot_blks + 7) / 8), 1, 1, 256, 1, 1, 0, 0, aq))
+                        return false;
+                }
+                void *amv[] = { &dw, &d_xq, &d_y, &n_in, &n_out, &T };
+                if (T <= 8) {
+                    return gpu_nc_launch(rt->gpu, GPU_NC_K_GEMV_Q8_DP4A,
+                                         (unsigned)((n_out + 7) / 8), 1, 1, 256, 1, 1, 0, 0, amv);
+                }
+                return gpu_nc_launch(rt->gpu, GPU_NC_K_GEMM_I8_Q8,
+                                     (unsigned)((n_out + 127) / 128), (unsigned)((T + 63) / 64), 1,
+                                     256, 1, 1, 0, 0, amv);
+            }
+        } else if (wt->t->type == T_BF16 && (n_in & 255) == 0) {
+            void *abf[] = { &dw, &d_x, &d_y, &n_in, &n_out, &T };
+            if (T <= 8) {
+                return gpu_nc_launch(rt->gpu, GPU_NC_K_GEMV_BF16_FAST,
+                                     (unsigned)((n_out + 7) / 8), 1, 1, 256, 1, 1, 0, 0, abf);
+            }
+            return gpu_nc_launch(rt->gpu, GPU_NC_K_GEMM_BF16_FAST,
+                                 (unsigned)((n_out + 3) / 4), (unsigned)((T + 31) / 32), 1,
+                                 128, 1, 1, 0, 0, abf);
+        }
+    }
     void *args[] = { &dw, &d_x, &d_y, &n_in, &n_out, &T };
     int kid = (wt->t->type == T_Q8_0) ? GPU_NC_K_MV_Q8 : GPU_NC_K_MV_BF16;
     unsigned gx = (unsigned)((n_out + 31) / 32);
@@ -2499,12 +2972,81 @@ static bool nc_gpu_matvec(nc_rt *rt, const nc_wt *wt, uint64_t d_x, uint64_t d_y
     return gpu_nc_launch(rt->gpu, kid, gx, gy, 1, 256, 1, 1, 0, 0, args);
 }
 
+static bool nc_gpu_matvec(nc_rt *rt, const nc_wt *wt, uint64_t d_x, uint64_t d_y,
+                          int n_in, int n_out, int T) {
+    return nc_gpu_matvec_ex(rt, wt, d_x, d_y, n_in, n_out, T, false);
+}
+
 static bool nc_gpu_hc_read(nc_rt *rt, uint64_t d_H, const nc_wt *hc_read,
                            const nc_wt *norm, uint64_t d_out, int D, int T) {
     uint64_t dr = hc_read->dptr, dn = norm->dptr;
     float eps = rt->s.rms_eps;
     void *args[] = { &d_H, &dr, &dn, &d_out, &eps, &D, &T };
-    return gpu_nc_launch(rt->gpu, GPU_NC_K_HC_READ, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, args);
+    int kid = rt->fast_cuda ? GPU_NC_K_HC_READ_FAST : GPU_NC_K_HC_READ;
+    return gpu_nc_launch(rt->gpu, kid, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, args);
+}
+
+// Sort hot tasks by slot (O(n_tasks + n_slots) counting sort) and build 16-col tiles
+static int nc_sort_and_tile_hot_tasks(const nc_hot_task *in_tasks, nc_hot_task *out_tasks,
+                                      int n_tasks, int n_slots, nc_hot_tile_host *out_tiles) {
+    if (n_tasks <= 0) return 0;
+    int cnt[NEMOCHONK_MAX_EXPERTS];
+    int off[NEMOCHONK_MAX_EXPERTS];
+    int ns = n_slots <= NEMOCHONK_MAX_EXPERTS ? n_slots : NEMOCHONK_MAX_EXPERTS;
+    memset(cnt, 0, sizeof(int) * (size_t)ns);
+    for (int i = 0; i < n_tasks; i++) {
+        int sl = (int)in_tasks[i].slot;
+        if (sl >= 0 && sl < ns) cnt[sl]++;
+    }
+    int sum = 0, n_tiles = 0;
+    for (int s = 0; s < ns; s++) {
+        off[s] = sum;
+        int c = cnt[s];
+        if (c > 0 && out_tiles) {
+            for (int c0 = 0; c0 < c; c0 += 16) {
+                int nc = (c - c0) < 16 ? (c - c0) : 16;
+                out_tiles[n_tiles++] = (nc_hot_tile_host){ s, sum + c0, nc, 0 };
+            }
+        }
+        sum += c;
+    }
+    for (int i = 0; i < n_tasks; i++) {
+        nc_hot_task tk = in_tasks[i];
+        out_tasks[off[tk.slot]++] = tk;
+    }
+    return n_tiles;
+}
+
+static bool nc_launch_hot_bank_cuda(nc_rt *rt, uint64_t d_w1, uint64_t d_w2,
+                                    uint64_t d_tasks, uint64_t d_tiles,
+                                    uint64_t d_h, uint64_t d_hq,
+                                    int n_tasks, int n_tiles, bool use_tc,
+                                    int lat, int n_ff_e, int K_u) {
+    if (n_tasks <= 0) return true;
+    gpu_nc *g = rt->gpu;
+    int qblks = n_tasks * (n_ff_e >> 5);
+    if (use_tc) {
+        void *aw1[] = { &d_w1, &rt->d_moe_zq, &d_tasks, &d_tiles, &d_h, &lat, &n_ff_e, &n_tiles };
+        void *aq[]  = { &d_h, &d_hq, &n_ff_e, &n_tasks };
+        void *aw2[] = { &d_w2, &d_hq, &d_tasks, &d_tiles, &rt->d_exp_out, &n_ff_e, &lat, &K_u, &n_tiles };
+        return gpu_nc_launch(g, GPU_NC_K_MXFP4_TC_W1,
+                             (unsigned)((n_ff_e + 63) / 64), (unsigned)n_tiles, 1, 128, 1, 1, 0, 0, aw1) &&
+               gpu_nc_launch(g, GPU_NC_K_QUANT_Q8_FAST,
+                             (unsigned)((qblks + 7) / 8), 1, 1, 256, 1, 1, 0, 0, aq) &&
+               gpu_nc_launch(g, GPU_NC_K_MXFP4_TC_W2,
+                             (unsigned)((lat + 63) / 64), (unsigned)n_tiles, 1, 128, 1, 1, 0, 0, aw2);
+    }
+    void *ah1[] = { &d_w1, &rt->d_moe_zq, &d_tasks, &d_h, &lat, &n_ff_e, &n_tasks };
+    void *ahq[] = { &d_h, &d_hq, &n_ff_e, &n_tasks };
+    void *ah2[] = { &d_w2, &d_hq, &d_tasks, &rt->d_exp_out, &n_ff_e, &lat, &K_u, &n_tasks };
+    int kw1 = rt->fast_cuda ? GPU_NC_K_MXFP4_W1_FAST : GPU_NC_K_MXFP4_W1;
+    if (!gpu_nc_launch(g, kw1, (unsigned)((n_ff_e + 31) / 32), (unsigned)n_tasks, 1, 256, 1, 1, 0, 0, ah1))
+        return false;
+    bool q_ok = rt->fast_cuda
+        ? gpu_nc_launch(g, GPU_NC_K_QUANT_Q8_FAST, (unsigned)((qblks + 7) / 8), 1, 1, 256, 1, 1, 0, 0, ahq)
+        : gpu_nc_launch(g, GPU_NC_K_QUANT_Q8,      (unsigned)((qblks + 63) / 64), 1, 1, 64, 1, 1, 0, 0, ahq);
+    return q_ok &&
+           gpu_nc_launch(g, GPU_NC_K_MXFP4_W2, (unsigned)((lat + 31) / 32), (unsigned)n_tasks, 1, 256, 1, 1, 0, 0, ah2);
 }
 
 static bool nc_gpu_hc_write(nc_rt *rt, uint64_t d_H, uint64_t d_delta,
@@ -2604,12 +3146,13 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
         int cdim = qdim + kdim + vdim;
         int rst  = (pos == 0) ? 1 : 0;
 
-        if (!nc_gpu_matvec(rt, &blk->attn_q,    rt->d_x, rt->d_q,     D, qdim,  T) ||
-            !nc_gpu_matvec(rt, &blk->attn_k,    rt->d_x, rt->d_k,     D, kdim,  T) ||
-            !nc_gpu_matvec(rt, &blk->attn_v,    rt->d_x, rt->d_v,     D, vdim,  T) ||
-            !nc_gpu_matvec(rt, &blk->attn_gate, rt->d_x, rt->d_gate,  D, gdim,  T) ||
-            !nc_gpu_matvec(rt, &blk->ssm_alpha, rt->d_x, rt->d_alpha, D, H_g,   T) ||
-            !nc_gpu_matvec(rt, &blk->ssm_beta,  rt->d_x, rt->d_beta,  D, 3*H_g, T) ||
+        bool q8_x = (blk->attn_q.t->type == T_Q8_0);
+        if (!nc_gpu_matvec_ex(rt, &blk->attn_q,    rt->d_x, rt->d_q,     D, qdim,  T, false) ||
+            !nc_gpu_matvec_ex(rt, &blk->attn_k,    rt->d_x, rt->d_k,     D, kdim,  T, q8_x) ||
+            !nc_gpu_matvec_ex(rt, &blk->attn_v,    rt->d_x, rt->d_v,     D, vdim,  T, q8_x) ||
+            !nc_gpu_matvec_ex(rt, &blk->attn_gate, rt->d_x, rt->d_gate,  D, gdim,  T, q8_x) ||
+            !nc_gpu_matvec_ex(rt, &blk->ssm_alpha, rt->d_x, rt->d_alpha, D, H_g,   T, q8_x) ||
+            !nc_gpu_matvec_ex(rt, &blk->ssm_beta,  rt->d_x, rt->d_beta,  D, 3*H_g, T, q8_x) ||
             !NC_DLORA(bix, LW_Q,     rt->d_x, rt->d_q,     D, qdim,  T) ||
             !NC_DLORA(bix, LW_K,     rt->d_x, rt->d_k,     D, kdim,  T) ||
             !NC_DLORA(bix, LW_V,     rt->d_x, rt->d_v,     D, vdim,  T) ||
@@ -2626,7 +3169,8 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
         void *ac[] = { &rt->d_q, &rt->d_k, &rt->d_v, &d_conv_w, &d_conv_s,
                        &sstride, &sl_in, &vring, &rt->d_conv_out,
                        &qdim, &kdim, &vdim, &T, &rst };
-        if (!gpu_nc_launch(rt->gpu, GPU_NC_K_GDP_CONV, (unsigned)((cdim + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ac))
+        int k_conv = rt->fast_cuda ? GPU_NC_K_GDP_CONV_FAST : GPU_NC_K_GDP_CONV;
+        if (!gpu_nc_launch(rt->gpu, k_conv, (unsigned)((cdim + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ac))
             return false;
 
         uint64_t d_a  = blk->ssm_a.dptr;
@@ -2634,7 +3178,8 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
         void *ap[] = { &rt->d_conv_out, &rt->d_alpha, &rt->d_beta, &d_a, &d_dt,
                        &rt->d_qn, &rt->d_kn, &rt->d_vn, &rt->d_dec, &rt->d_bet,
                        &H_g, &K_g, &V_g, &T };
-        if (!gpu_nc_launch(rt->gpu, GPU_NC_K_GDP_PREP, (unsigned)H_g, (unsigned)T, 1, 32, 1, 1, 0, 0, ap))
+        int k_prep = rt->fast_cuda ? GPU_NC_K_GDP_PREP_FAST : GPU_NC_K_GDP_PREP;
+        if (!gpu_nc_launch(rt->gpu, k_prep, (unsigned)H_g, (unsigned)T, 1, 32, 1, 1, 0, 0, ap))
             return false;
 
         uint64_t d_on = blk->ssm_norm.dptr;
@@ -2643,7 +3188,8 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
         void *ar[] = { &rt->d_qn, &rt->d_kn, &rt->d_vn, &rt->d_dec, &rt->d_bet,
                        &rt->d_gate, &d_on, &d_S, &sstride, &sl_in, &vring,
                        &rt->d_ff_mid, &eps, &H_g, &K_g, &V_g, &T, &rst };
-        if (!gpu_nc_launch(rt->gpu, GPU_NC_K_GDP_RECUR, (unsigned)H_g, 1, 1, 32, 8, 1, 0, 0, ar))
+        int k_rec = (rt->fast_cuda && K_g <= 128 && V_g <= 64) ? GPU_NC_K_GDP_RECUR_FAST : GPU_NC_K_GDP_RECUR;
+        if (!gpu_nc_launch(rt->gpu, k_rec, (unsigned)H_g, 1, 1, 32, 8, 1, 0, 0, ar))
             return false;
 
         if (!nc_gpu_matvec(rt, &blk->attn_output, rt->d_ff_mid, rt->d_delta, gdim, D, T) ||
@@ -2657,19 +3203,21 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
         int id = sh->idx_dim;
         int itop = sh->idx_topk;
         float ln_eps = sh->ln_eps;
+        int k_ln = rt->fast_cuda ? GPU_NC_K_LAYERNORM_FAST : GPU_NC_K_LAYERNORM;
+        bool q8_x = (blk->attn_q.t->type == T_Q8_0);
 
-        if (!nc_gpu_matvec(rt, &blk->attn_q, rt->d_x, rt->d_q, D, qdim, T) ||
-            !nc_gpu_matvec(rt, &blk->attn_k, rt->d_x, rt->d_k, D, hd,   T) ||
-            !nc_gpu_matvec(rt, &blk->attn_v, rt->d_x, rt->d_v, D, hd,   T) ||
+        if (!nc_gpu_matvec_ex(rt, &blk->attn_q, rt->d_x, rt->d_q, D, qdim, T, false) ||
+            !nc_gpu_matvec_ex(rt, &blk->attn_k, rt->d_x, rt->d_k, D, hd,   T, q8_x) ||
+            !nc_gpu_matvec_ex(rt, &blk->attn_v, rt->d_x, rt->d_v, D, hd,   T, q8_x) ||
             !NC_DLORA(bix, LW_Q, rt->d_x, rt->d_q, D, qdim, T) ||
             !NC_DLORA(bix, LW_K, rt->d_x, rt->d_k, D, hd,   T) ||
             !NC_DLORA(bix, LW_V, rt->d_x, rt->d_v, D, hd,   T) ||
-            !nc_gpu_matvec(rt, &blk->idx_wk, rt->d_x, rt->d_idx_k_raw, D, id, T))
+            !nc_gpu_matvec_ex(rt, &blk->idx_wk, rt->d_x, rt->d_idx_k_raw, D, id, T, q8_x && !rt->lp_valid))
             return false;
 
         uint64_t dikw = blk->idx_k_norm_w.dptr, dikb = blk->idx_k_norm_b.dptr;
         void *akln[] = { &rt->d_idx_k_raw, &dikw, &dikb, &rt->d_idx_k_ln, &ln_eps, &id, &T };
-        if (!gpu_nc_launch(rt->gpu, GPU_NC_K_LAYERNORM, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, akln))
+        if (!gpu_nc_launch(rt->gpu, k_ln, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, akln))
             return false;
 
         size_t mi = (size_t)blk->mqa_idx;
@@ -2692,7 +3240,7 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
             uint64_t dx_sp = rt->d_x + (uint64_t)((size_t)t_sp0 * (size_t)D * sizeof(float));
             uint64_t diqw = blk->idx_q_norm_w.dptr, diqb = blk->idx_q_norm_b.dptr;
             void *aqln[] = { &dx_sp, &diqw, &diqb, &rt->d_idx_u_ln, &ln_eps, &D, &n_q };
-            if (!gpu_nc_launch(rt->gpu, GPU_NC_K_LAYERNORM, (unsigned)n_q, 1, 1, 256, 1, 1, 0, 0, aqln) ||
+            if (!gpu_nc_launch(rt->gpu, k_ln, (unsigned)n_q, 1, 1, 256, 1, 1, 0, 0, aqln) ||
                 !nc_gpu_matvec(rt, &blk->idx_wq_b, rt->d_idx_u_ln, rt->d_idx_q_raw, D, ih * id, n_q) ||
                 !nc_gpu_matvec(rt, &blk->idx_proj, dx_sp, rt->d_idx_w_raw, D, ih, n_q))
                 return false;
@@ -2745,7 +3293,8 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
         unsigned smem_b = (unsigned)(sizeof(float) * (size_t)(itop + 16));
         void *am[] = { &rt->d_q, &dk_fp8, &dv_fp8, &dkv_sc, &rt->d_sel_keys, &rt->d_ff_mid,
                        &nh, &hd, &itop, &pos, &T };
-        if (!gpu_nc_launch(rt->gpu, GPU_NC_K_MQA_SPARSE, (unsigned)nh, (unsigned)T, 1, 256, 1, 1, smem_b, 0, am))
+        int k_mqa = rt->fast_cuda ? GPU_NC_K_MQA_SPARSE_FAST : GPU_NC_K_MQA_SPARSE;
+        if (!gpu_nc_launch(rt->gpu, k_mqa, (unsigned)nh, (unsigned)T, 1, 256, 1, 1, smem_b, 0, am))
             return false;
 
         if (!nc_gpu_matvec(rt, &blk->attn_output, rt->d_ff_mid, rt->d_delta, qdim, D, T) ||
@@ -2786,12 +3335,13 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
             if (blk->ffn == '-') {
                 int n_ff = sh->n_ff_dense;
                 int tot_ff = T * n_ff;
+                int k_cr = rt->fast_cuda ? GPU_NC_K_CRELU2_FAST : GPU_NC_K_CRELU2;
                 if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_ffn_read, &blk->ffn_norm, rt->d_x, D, T) ||
                     !nc_gpu_matvec(rt, &blk->ffn_up, rt->d_x, rt->d_ff_mid, D, n_ff, T) ||
                     !NC_DLORA(b, LW_UP, rt->d_x, rt->d_ff_mid, D, n_ff, T))
                     return false;
                 void *aa[] = { &rt->d_ff_mid, &rt->d_ff_mid, &tot_ff };
-                if (!gpu_nc_launch(g, GPU_NC_K_CRELU2, (unsigned)((tot_ff + 255) / 256), 1, 1, 256, 1, 1, 0, 0, aa) ||
+                if (!gpu_nc_launch(g, k_cr, (unsigned)((tot_ff + 255) / 256), 1, 1, 256, 1, 1, 0, 0, aa) ||
                     !nc_gpu_matvec(rt, &blk->ffn_down, rt->d_ff_mid, rt->d_delta, n_ff, D, T) ||
                     !NC_DLORA(b, LW_DOWN, rt->d_ff_mid, rt->d_delta, n_ff, D, T) ||
                     !nc_gpu_hc_write(rt, rt->d_H, rt->d_delta, &blk->hc_ffn_mix, &blk->hc_ffn_write, D, T))
@@ -2807,12 +3357,14 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
         int lat = sh->moe_latent;
         int n_ff_e = sh->n_ff_exp;
         int eh = (int)sh->eff_hot[b];
+        int ex = rt->fast_cuda ? blk->n_extra_hot : 0;
         int total_picks = T * K_u;
         size_t zq_bytes = sizeof(nc_q8_block) * (size_t)T * (size_t)(lat >> 5);
 
         if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_moe_read, &blk->ffn_pre_exp_norm, rt->d_short, D, T) ||
-            !nc_gpu_matvec(rt, &blk->ffn_gate_inp, rt->d_short, rt->d_moe_logits, D, E, T) ||
-            !nc_gpu_matvec(rt, &blk->ffn_latent_down, rt->d_short, rt->d_moe_z, D, lat, T))
+            !nc_gpu_matvec_ex(rt, &blk->ffn_gate_inp, rt->d_short, rt->d_moe_logits, D, E, T, false) ||
+            !nc_gpu_matvec_ex(rt, &blk->ffn_latent_down, rt->d_short, rt->d_moe_z, D, lat, T,
+                              blk->ffn_gate_inp.t->type == T_Q8_0))
             return false;
 
         uint64_t d_rb = blk->exp_probs_b.dptr;
@@ -2821,15 +3373,118 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
         void *ar[] = { &rt->d_moe_logits, &d_rb, &d_pm, &rt->d_moe_z,
                        &rt->d_moe_slots, &rt->d_moe_weights, &rt->d_moe_zq,
                        &rscale, &E, &K_u, &lat, &T };
-        if (!gpu_nc_launch(g, GPU_NC_K_MOE_ROUTE, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, ar))
+        int k_rt = (rt->fast_cuda && E <= 512 && K_u <= 32) ? GPU_NC_K_MOE_ROUTE_FAST : GPU_NC_K_MOE_ROUTE;
+        if (!gpu_nc_launch(g, k_rt, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, ar))
             return false;
 
         // Pull tiny routing table + canonical Q8 latent buffer to host
         if (!gpu_nc_sync_stream(g, 0) ||
             !gpu_nc_dtoh(g, rt->h_slots, rt->d_moe_slots, sizeof(uint16_t) * (size_t)total_picks) ||
-            !gpu_nc_dtoh(g, rt->h_zq, rt->d_moe_zq, zq_bytes))
+            ((eh + ex < E) && !gpu_nc_dtoh(g, rt->h_zq, rt->d_moe_zq, zq_bytes)))
             return false;
 
+        if (rt->fast_cuda && rt->pcie_frac <= 0.0f && rt->h_hot_tiles && rt->h_extra_tasks && rt->h_warm_dst) {
+            int n_hot0 = 0, n_hot1 = 0, n_warm_picks = 0;
+            for (int t = 0; t < T; t++) {
+                for (int k = 0; k < K_u; k++) {
+                    int sl = (int)rt->h_slots[t * K_u + k];
+                    if (sl < eh) {
+                        rt->h_extra_tasks[n_hot0++] = (nc_hot_task){ (uint16_t)t, (uint16_t)k, (uint16_t)sl, 0 };
+                    } else if (sl < eh + ex) {
+                        rt->h_hot_tasks[n_hot1++] = (nc_hot_task){ (uint16_t)t, (uint16_t)k, (uint16_t)(sl - eh), 0 };
+                    } else {
+                        warm_picks[n_warm_picks++] = (nc_warm_pick){ sl, t, k };
+                    }
+                }
+            }
+
+            // Sort primary & extra hot tasks by slot into h_hot_tasks[0 .. n_hot0 + n_hot1 - 1]
+            if (n_hot1 > 0) {
+                memmove(rt->h_extra_tasks + n_hot0, rt->h_hot_tasks, sizeof(nc_hot_task) * (size_t)n_hot1);
+            }
+            int n_tiles0 = nc_sort_and_tile_hot_tasks(rt->h_extra_tasks, rt->h_hot_tasks,
+                                                      n_hot0, eh, rt->h_hot_tiles);
+            int n_tiles1 = nc_sort_and_tile_hot_tasks(rt->h_extra_tasks + n_hot0, rt->h_hot_tasks + n_hot0,
+                                                      n_hot1, ex, rt->h_hot_tiles + n_tiles0);
+            int n_hot_tot = n_hot0 + n_hot1;
+            int n_tiles_tot = n_tiles0 + n_tiles1;
+            bool geom_tc = ((lat & 63) == 0 && (n_ff_e & 63) == 0 &&
+                            (size_t)n_tiles_tot * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes);
+            bool tc0 = geom_tc && n_tiles0 > 0 && n_hot0 >= 2 * n_tiles0;
+            bool tc1 = geom_tc && n_tiles1 > 0 && n_hot1 >= 2 * n_tiles1;
+
+            if (n_hot_tot > 0 &&
+                !gpu_nc_htod_async(g, rt->d_hot_tasks, rt->h_hot_tasks,
+                                   sizeof(nc_hot_task) * (size_t)n_hot_tot, 0))
+                return false;
+            if ((tc0 || tc1) &&
+                !gpu_nc_htod_async(g, rt->d_moe_logits, rt->h_hot_tiles,
+                                   sizeof(nc_hot_tile_host) * (size_t)n_tiles_tot, 0))
+                return false;
+
+            // Queue mixer + shared expert + ALL GPU hot W1 & W2 onto stream 0 BEFORE starting CPU warm pool!
+            if (!nc_gpu_run_mixer(rt, blk, pos, T))
+                return false;
+
+            int tot_sh = T * n_ff_e;
+            if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_ffn_read, &blk->ffn_norm, rt->d_x, D, T) ||
+                !nc_gpu_matvec(rt, &blk->ffn_up_shexp, rt->d_x, rt->d_ff_mid, D, n_ff_e, T) ||
+                !NC_DLORA(b, LW_UP, rt->d_x, rt->d_ff_mid, D, n_ff_e, T))
+                return false;
+            void *ash[] = { &rt->d_ff_mid, &rt->d_ff_mid, &tot_sh };
+            if (!gpu_nc_launch(g, GPU_NC_K_CRELU2_FAST, (unsigned)((tot_sh + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ash) ||
+                !nc_gpu_matvec(rt, &blk->ffn_down_shexp, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T) ||
+                !NC_DLORA(b, LW_DOWN, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T))
+                return false;
+
+            if (!nc_launch_hot_bank_cuda(rt, blk->d_w1_hot, blk->d_w2_hot,
+                                         rt->d_hot_tasks, rt->d_moe_logits,
+                                         rt->d_hot_h, rt->d_hot_hq,
+                                         n_hot0, n_tiles0, tc0, lat, n_ff_e, K_u))
+                return false;
+            if (n_hot1 > 0) {
+                uint64_t d_tk1 = rt->d_hot_tasks  + (uint64_t)((size_t)n_hot0 * sizeof(nc_hot_task));
+                uint64_t d_tl1 = rt->d_moe_logits + (uint64_t)((size_t)n_tiles0 * sizeof(nc_hot_tile_host));
+                uint64_t d_h1  = rt->d_hot_h      + (uint64_t)((size_t)n_hot0 * (size_t)n_ff_e * sizeof(float));
+                uint64_t d_hq1 = rt->d_hot_hq     + (uint64_t)((size_t)n_hot0 * (size_t)(n_ff_e >> 5) * sizeof(nc_q8_block));
+                if (!nc_launch_hot_bank_cuda(rt, blk->d_w1_extra, blk->d_w2_extra,
+                                             d_tk1, d_tl1, d_h1, d_hq1,
+                                             n_hot1, n_tiles1, tc1, lat, n_ff_e, K_u))
+                    return false;
+            }
+
+            if (n_warm_picks > 0) {
+                int n_groups = nc_build_warm_groups(warm_picks, n_warm_picks, warm_groups);
+                size_t warm_b = (size_t)n_warm_picks * (size_t)lat * sizeof(float);
+                bool can_compact = (total_picks <= 65535 && warm_b <= rt->hot_h_cap_bytes &&
+                                    (size_t)n_warm_picks * sizeof(uint16_t) <= rt->moe_slots_cap_bytes);
+                if (can_compact) {
+                    for (int wi = 0; wi < n_warm_picks; wi++) {
+                        rt->h_warm_dst[wi] = (uint16_t)(warm_picks[wi].tok_idx * K_u + warm_picks[wi].pick_k);
+                    }
+                    nc_run_warm_groups_ex(m->tp, rt, b, warm_picks, warm_groups,
+                                          0, n_groups, rt->h_zq, rt->h_exp_out, true);
+                    void *ascat[] = { &rt->d_hot_h, &rt->d_moe_slots, &rt->d_exp_out, &lat, &n_warm_picks };
+                    if (!gpu_nc_htod_async(g, rt->d_hot_h, rt->h_exp_out, warm_b, 0) ||
+                        !gpu_nc_htod_async(g, rt->d_moe_slots, rt->h_warm_dst,
+                                           sizeof(uint16_t) * (size_t)n_warm_picks, 0) ||
+                        !gpu_nc_launch(g, GPU_NC_K_SCATTER_WARM,
+                                       (unsigned)((lat + 255) / 256), (unsigned)n_warm_picks, 1,
+                                       256, 1, 1, 0, 0, ascat))
+                        return false;
+                } else {
+                    if (!gpu_nc_sync_stream(g, 0) ||
+                        !gpu_nc_dtoh(g, rt->h_exp_out, rt->d_exp_out,
+                                     (size_t)total_picks * (size_t)lat * sizeof(float)))
+                        return false;
+                    nc_run_warm_groups(m->tp, rt, b, warm_picks, warm_groups,
+                                       0, n_groups, rt->h_zq, rt->h_exp_out);
+                    if (!gpu_nc_htod_async(g, rt->d_exp_out, rt->h_exp_out,
+                                           (size_t)total_picks * (size_t)lat * sizeof(float), 0))
+                        return false;
+                }
+            }
+        } else {
         int n_hot_tasks = 0;
         int n_warm_picks = 0;
         for (int t = 0; t < T; t++) {
@@ -2978,6 +3633,7 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
             if (!gpu_nc_launch(g, GPU_NC_K_MXFP4_W2, (unsigned)((lat + 31) / 32), (unsigned)n_hot_tasks, 1, 256, 1, 1, 0, 0, ah2))
                 return false;
         }
+        }
 
         // Step 3: Deterministic top-K combination in k = 0..K_u-1 order -> norm -> latent_up -> add -> hc_write
         int tot_lat = T * lat;
@@ -2987,8 +3643,9 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
         void *arn[] = { &rt->d_moe_z, &drn, &rt->d_moe_z, &eps, &lat, &T };
         int tot_d = T * D;
         void *aad[] = { &rt->d_delta, &rt->d_delta2, &tot_d };
+        int k_rms = rt->fast_cuda ? GPU_NC_K_RMSNORM_FAST : GPU_NC_K_RMSNORM;
         if (!gpu_nc_launch(g, GPU_NC_K_MOE_COMB, (unsigned)((tot_lat + 255) / 256), 1, 1, 256, 1, 1, 0, 0, acb) ||
-            !gpu_nc_launch(g, GPU_NC_K_RMSNORM, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, arn) ||
+            !gpu_nc_launch(g, k_rms, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, arn) ||
             !nc_gpu_matvec(rt, &blk->ffn_latent_up, rt->d_moe_z, rt->d_delta2, lat, D, T) ||
             !gpu_nc_launch(g, GPU_NC_K_ADD, (unsigned)((tot_d + 255) / 256), 1, 1, 256, 1, 1, 0, 0, aad) ||
             !nc_gpu_hc_write(rt, rt->d_H, rt->d_delta, &blk->hc_ffn_mix, &blk->hc_ffn_write, D, T))
@@ -3504,7 +4161,7 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
                            x_buf, sh->rms_eps, D, T);
             nc_cpu_matvec(m->tp, blk->ffn_up.t, x_buf, ff_buf, D, n_ff, T);
             NC_LORA(b, LW_UP, ff_buf, n_ff, x_buf, D, T);
-            for (int i = 0; i < T * n_ff; i++) ff_buf[i] = nc_clamped_relu2_scalar(ff_buf[i]);
+            nc_clamped_relu2_inplace_cpu(ff_buf, T * n_ff);
             nc_cpu_matvec(m->tp, blk->ffn_down.t, ff_buf, delta, n_ff, D, T);
             NC_LORA(b, LW_DOWN, delta, D, ff_buf, n_ff, T);
             nc_cpu_hc_write(H, delta, (const float *)blk->hc_ffn_mix.t->data,
@@ -3516,7 +4173,7 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
                            x_buf, sh->rms_eps, D, T);
             nc_cpu_matvec(m->tp, blk->ffn_up_shexp.t, x_buf, ff_buf, D, n_ff_e, T);
             NC_LORA(b, LW_UP, ff_buf, n_ff_e, x_buf, D, T);   // the shared expert's (ffn_up_shexp)
-            for (int i = 0; i < T * n_ff_e; i++) ff_buf[i] = nc_clamped_relu2_scalar(ff_buf[i]);
+            nc_clamped_relu2_inplace_cpu(ff_buf, T * n_ff_e);
             nc_cpu_matvec(m->tp, blk->ffn_down_shexp.t, ff_buf, delta, n_ff_e, D, T);
             NC_LORA(b, LW_DOWN, delta, D, ff_buf, n_ff_e, T);
 
@@ -3638,11 +4295,16 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
     int E = sh->n_expert, K_u = sh->n_expert_used, lat = sh->moe_latent, n_ff_e = sh->n_ff_exp;
     int eh = (int)sh->eff_hot[bm];
     int total_picks = T * K_u;
+    int k_rms = rt->fast_cuda ? GPU_NC_K_RMSNORM_FAST : GPU_NC_K_RMSNORM;
+    int k_ln  = rt->fast_cuda ? GPU_NC_K_LAYERNORM_FAST : GPU_NC_K_LAYERNORM;
+    int k_cr  = rt->fast_cuda ? GPU_NC_K_CRELU2_FAST : GPU_NC_K_CRELU2;
+    int k_rt  = (rt->fast_cuda && E <= 512 && K_u <= 32) ? GPU_NC_K_MOE_ROUTE_FAST : GPU_NC_K_MOE_ROUTE;
     uint64_t dpn = blk->ffn_pre_exp_norm.dptr;
     void *apn[] = { &rt->d_H, &dpn, &rt->d_short, &eps, &D, &T };
-    if (!gpu_nc_launch(g, GPU_NC_K_RMSNORM, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, apn) ||
-        !nc_gpu_matvec(rt, &blk->ffn_gate_inp, rt->d_short, rt->d_moe_logits, D, E, T) ||
-        !nc_gpu_matvec(rt, &blk->ffn_latent_down, rt->d_short, rt->d_moe_z, D, lat, T))
+    if (!gpu_nc_launch(g, k_rms, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, apn) ||
+        !nc_gpu_matvec_ex(rt, &blk->ffn_gate_inp, rt->d_short, rt->d_moe_logits, D, E, T, false) ||
+        !nc_gpu_matvec_ex(rt, &blk->ffn_latent_down, rt->d_short, rt->d_moe_z, D, lat, T,
+                          blk->ffn_gate_inp.t->type == T_Q8_0))
         return false;
 
     uint64_t d_rb = blk->exp_probs_b.dptr, d_pm = blk->d_perm;
@@ -3650,7 +4312,7 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
     void *art[] = { &rt->d_moe_logits, &d_rb, &d_pm, &rt->d_moe_z,
                     &rt->d_moe_slots, &rt->d_moe_weights, &rt->d_moe_zq,
                     &rscale, &E, &K_u, &lat, &T };
-    if (!gpu_nc_launch(g, GPU_NC_K_MOE_ROUTE, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, art))
+    if (!gpu_nc_launch(g, k_rt, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, art))
         return false;
 
     size_t zq_bytes = sizeof(nc_q8_block) * (size_t)T * (size_t)(lat >> 5);
@@ -3663,12 +4325,23 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
     int n_hot_tasks = 0, n_warm_picks = 0;
     nc_warm_pick *warm_picks = (nc_warm_pick *)rt->warm_picks_buf;
     nc_warm_group warm_groups[NEMOCHONK_MAX_EXPERTS];
+    nc_hot_task *raw_hot = (rt->fast_cuda && rt->h_extra_tasks) ? rt->h_extra_tasks : rt->h_hot_tasks;
     for (int t = 0; t < T; t++) {
         for (int k = 0; k < K_u; k++) {
             int sl = (int)rt->h_slots[t * K_u + k];
-            if (sl < eh) rt->h_hot_tasks[n_hot_tasks++] = (nc_hot_task){ (uint16_t)t, (uint16_t)k, (uint16_t)sl, 0 };
+            if (sl < eh) raw_hot[n_hot_tasks++] = (nc_hot_task){ (uint16_t)t, (uint16_t)k, (uint16_t)sl, 0 };
             else         warm_picks[n_warm_picks++] = (nc_warm_pick){ sl, t, k };
         }
+    }
+    int n_mtp_tiles = 0;
+    bool mtp_tc = false;
+    if (rt->fast_cuda && rt->h_extra_tasks && rt->h_hot_tiles && n_hot_tasks > 0) {
+        n_mtp_tiles = nc_sort_and_tile_hot_tasks(raw_hot, rt->h_hot_tasks, n_hot_tasks, eh, rt->h_hot_tiles);
+        mtp_tc = ((lat & 63) == 0 && (n_ff_e & 63) == 0 && n_mtp_tiles > 0 && n_hot_tasks >= 2 * n_mtp_tiles &&
+                  (size_t)n_mtp_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes);
+        if (mtp_tc && !gpu_nc_htod_async(g, rt->d_moe_logits, rt->h_hot_tiles,
+                                         sizeof(nc_hot_tile_host) * (size_t)n_mtp_tiles, 0))
+            return false;
     }
     if (n_hot_tasks > 0 &&
         !gpu_nc_htod_async(g, rt->d_hot_tasks, rt->h_hot_tasks,
@@ -3679,12 +4352,13 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
     int nh = sh->n_head, hd = sh->head_dim, qdim = nh * hd;
     int ih = sh->idx_heads, id = sh->idx_dim, itop = sh->idx_topk;
     uint64_t dan = blk->attn_norm.dptr;
+    bool q8_x = (blk->attn_q.t->type == T_Q8_0);
     void *aan[] = { &rt->d_H, &dan, &rt->d_x, &eps, &D, &T };
-    if (!gpu_nc_launch(g, GPU_NC_K_RMSNORM, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, aan) ||
-        !nc_gpu_matvec(rt, &blk->attn_q, rt->d_x, rt->d_q, D, qdim, T) ||
-        !nc_gpu_matvec(rt, &blk->attn_k, rt->d_x, rt->d_k, D, hd,   T) ||
-        !nc_gpu_matvec(rt, &blk->attn_v, rt->d_x, rt->d_v, D, hd,   T) ||
-        !nc_gpu_matvec(rt, &blk->idx_wk, rt->d_x, rt->d_idx_k_raw, D, id, T))
+    if (!gpu_nc_launch(g, k_rms, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, aan) ||
+        !nc_gpu_matvec_ex(rt, &blk->attn_q, rt->d_x, rt->d_q, D, qdim, T, false) ||
+        !nc_gpu_matvec_ex(rt, &blk->attn_k, rt->d_x, rt->d_k, D, hd,   T, q8_x) ||
+        !nc_gpu_matvec_ex(rt, &blk->attn_v, rt->d_x, rt->d_v, D, hd,   T, q8_x) ||
+        !nc_gpu_matvec_ex(rt, &blk->idx_wk, rt->d_x, rt->d_idx_k_raw, D, id, T, q8_x))
         return false;
 
     uint64_t dikw = blk->idx_k_norm_w.dptr, dikb = blk->idx_k_norm_b.dptr;
@@ -3693,7 +4367,7 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
                      &rt->d_mtp_k_bf16, &rt->d_mtp_v_bf16,
                      &rt->d_mtp_idx_k_fp8, &rt->d_mtp_idx_k_scale,
                      &hd, &id, &mtp_pos, &T };
-    if (!gpu_nc_launch(g, GPU_NC_K_LAYERNORM, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, akln) ||
+    if (!gpu_nc_launch(g, k_ln, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, akln) ||
         !gpu_nc_launch(g, GPU_NC_K_MTP_STORE_BF16, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, ast))
         return false;
 
@@ -3704,7 +4378,7 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
         uint64_t diqw = blk->idx_q_norm_w.dptr, diqb = blk->idx_q_norm_b.dptr;
         void *aqln[] = { &dx_sp, &diqw, &diqb, &rt->d_idx_u_ln, &ln_eps, &D, &n_q };
         void *apq[]  = { &rt->d_idx_q_raw, &rt->d_idx_w_raw, &rt->d_idx_q_e4m3, &rt->d_idx_w_sc, &ih, &id, &n_q };
-        if (!gpu_nc_launch(g, GPU_NC_K_LAYERNORM, (unsigned)n_q, 1, 1, 256, 1, 1, 0, 0, aqln) ||
+        if (!gpu_nc_launch(g, k_ln, (unsigned)n_q, 1, 1, 256, 1, 1, 0, 0, aqln) ||
             !nc_gpu_matvec(rt, &blk->idx_wq_b, rt->d_idx_u_ln, rt->d_idx_q_raw, D, ih * id, n_q) ||
             !nc_gpu_matvec(rt, &blk->idx_proj, dx_sp, rt->d_idx_w_raw, D, ih, n_q) ||
             !gpu_nc_launch(g, GPU_NC_K_DSA_PREP_Q, (unsigned)n_q, 1, 1, 256, 1, 1, 0, 0, apq))
@@ -3744,34 +4418,40 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
     int tot_sh = T * n_ff_e;
     void *afn[] = { &rt->d_H, &dfn, &rt->d_x, &eps, &D, &T };
     void *ash[] = { &rt->d_ff_mid, &rt->d_ff_mid, &tot_sh };
-    if (!gpu_nc_launch(g, GPU_NC_K_RMSNORM, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, afn) ||
+    if (!gpu_nc_launch(g, k_rms, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, afn) ||
         !nc_gpu_matvec(rt, &blk->ffn_up_shexp, rt->d_x, rt->d_ff_mid, D, n_ff_e, T) ||
-        !gpu_nc_launch(g, GPU_NC_K_CRELU2, (unsigned)((tot_sh + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ash) ||
+        !gpu_nc_launch(g, k_cr, (unsigned)((tot_sh + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ash) ||
         !nc_gpu_matvec(rt, &blk->ffn_down_shexp, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T))
         return false;
 
-    if (n_hot_tasks > 0) {
-        uint64_t dw1 = blk->d_w1_hot;
-        int qblks = n_hot_tasks * (n_ff_e >> 5);
-        void *ah1[] = { &dw1, &rt->d_moe_zq, &rt->d_hot_tasks, &rt->d_hot_h, &lat, &n_ff_e, &n_hot_tasks };
-        void *ahq[] = { &rt->d_hot_h, &rt->d_hot_hq, &n_ff_e, &n_hot_tasks };
-        if (!gpu_nc_launch(g, GPU_NC_K_MXFP4_W1, (unsigned)((n_ff_e + 31) / 32), (unsigned)n_hot_tasks, 1, 256, 1, 1, 0, 0, ah1) ||
-            !gpu_nc_launch(g, GPU_NC_K_QUANT_Q8, (unsigned)((qblks + 63) / 64), 1, 1, 64, 1, 1, 0, 0, ahq))
+    if (n_warm_picks == 0) {
+        if (!nc_launch_hot_bank_cuda(rt, blk->d_w1_hot, blk->d_w2_hot,
+                                     rt->d_hot_tasks, rt->d_moe_logits,
+                                     rt->d_hot_h, rt->d_hot_hq,
+                                     n_hot_tasks, n_mtp_tiles, mtp_tc, lat, n_ff_e, K_u))
             return false;
-    }
-    if (n_warm_picks > 0) {
+    } else {
+        if (n_hot_tasks > 0) {
+            uint64_t dw1 = blk->d_w1_hot;
+            int qblks = n_hot_tasks * (n_ff_e >> 5);
+            void *ah1[] = { &dw1, &rt->d_moe_zq, &rt->d_hot_tasks, &rt->d_hot_h, &lat, &n_ff_e, &n_hot_tasks };
+            void *ahq[] = { &rt->d_hot_h, &rt->d_hot_hq, &n_ff_e, &n_hot_tasks };
+            if (!gpu_nc_launch(g, GPU_NC_K_MXFP4_W1, (unsigned)((n_ff_e + 31) / 32), (unsigned)n_hot_tasks, 1, 256, 1, 1, 0, 0, ah1) ||
+                !gpu_nc_launch(g, GPU_NC_K_QUANT_Q8, (unsigned)((qblks + 63) / 64), 1, 1, 64, 1, 1, 0, 0, ahq))
+                return false;
+        }
         int n_groups = nc_build_warm_groups(warm_picks, n_warm_picks, warm_groups);
         nc_run_warm_groups(m->tp, rt, bm, warm_picks, warm_groups,
                            0, n_groups, rt->h_zq, rt->h_exp_out);
         if (!gpu_nc_htod_async(g, rt->d_exp_out, rt->h_exp_out,
                                (size_t)total_picks * sizeof(float) * (size_t)lat, 0))
             return false;
-    }
-    if (n_hot_tasks > 0) {
-        uint64_t dw2 = blk->d_w2_hot;
-        void *ah2[] = { &dw2, &rt->d_hot_hq, &rt->d_hot_tasks, &rt->d_exp_out, &n_ff_e, &lat, &K_u, &n_hot_tasks };
-        if (!gpu_nc_launch(g, GPU_NC_K_MXFP4_W2, (unsigned)((lat + 31) / 32), (unsigned)n_hot_tasks, 1, 256, 1, 1, 0, 0, ah2))
-            return false;
+        if (n_hot_tasks > 0) {
+            uint64_t dw2 = blk->d_w2_hot;
+            void *ah2[] = { &dw2, &rt->d_hot_hq, &rt->d_hot_tasks, &rt->d_exp_out, &n_ff_e, &lat, &K_u, &n_hot_tasks };
+            if (!gpu_nc_launch(g, GPU_NC_K_MXFP4_W2, (unsigned)((lat + 31) / 32), (unsigned)n_hot_tasks, 1, 256, 1, 1, 0, 0, ah2))
+                return false;
+        }
     }
 
     int tot_lat = T * lat;
@@ -3781,7 +4461,7 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
     void *aadd2[] = { &rt->d_delta, &rt->d_delta2, &tot_d };
     void *aadd3[] = { &rt->d_H, &rt->d_delta, &tot_d };
     if (!gpu_nc_launch(g, GPU_NC_K_MOE_COMB, (unsigned)((tot_lat + 255) / 256), 1, 1, 256, 1, 1, 0, 0, acb) ||
-        !gpu_nc_launch(g, GPU_NC_K_RMSNORM, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, arn) ||
+        !gpu_nc_launch(g, k_rms, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, arn) ||
         !nc_gpu_matvec(rt, &blk->ffn_latent_up, rt->d_moe_z, rt->d_delta2, lat, D, T) ||
         !gpu_nc_launch(g, GPU_NC_K_ADD, (unsigned)((tot_d + 255) / 256), 1, 1, 256, 1, 1, 0, 0, aadd2) ||
         !gpu_nc_launch(g, GPU_NC_K_ADD, (unsigned)((tot_d + 255) / 256), 1, 1, 256, 1, 1, 0, 0, aadd3))
@@ -3794,7 +4474,7 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
     uint64_t dshn   = rt->mtp_head_norm.dptr;
     void *ahn[] = { &d_last, &dshn, &rt->d_mtp_chain_h, &eps, &D, &one };
     int draft_v = (rt->mtp_vocab > 0 && rt->mtp_vocab < sh->n_vocab) ? rt->mtp_vocab : sh->n_vocab;
-    return gpu_nc_launch(g, GPU_NC_K_RMSNORM, 1, 1, 1, 256, 1, 1, 0, 0, ahn) &&
+    return gpu_nc_launch(g, k_rms, 1, 1, 1, 256, 1, 1, 0, 0, ahn) &&
            nc_gpu_matvec(rt, &rt->output, rt->d_mtp_chain_h, rt->d_logits, D, draft_v, 1) &&
            gpu_nc_sync_stream(g, 0) &&
            gpu_nc_dtoh(g, rt->mtp_logits, rt->d_logits, sizeof(float) * (size_t)draft_v);
@@ -4004,7 +4684,7 @@ static bool nc_mtp_forward_cpu(nc_rt *rt, model_t *m, const int32_t *toks,
     // Shared expert on ffn_norm(x1)
     nc_cpu_rmsnorm(x0, (const uint16_t *)blk->ffn_norm.t->data, u_b, sh->rms_eps, D, T);
     nc_cpu_matvec(m->tp, blk->ffn_up_shexp.t, u_b, ff_b, D, n_ff_e, T);
-    for (int i = 0; i < T * n_ff_e; i++) ff_b[i] = nc_clamped_relu2_scalar(ff_b[i]);
+    nc_clamped_relu2_inplace_cpu(ff_b, T * n_ff_e);
     nc_cpu_matvec(m->tp, blk->ffn_down_shexp.t, ff_b, del, n_ff_e, D, T);
 
     // Routed shortcut experts on sh_b = ffn_pre_exp_norm(x0)
@@ -4216,8 +4896,12 @@ void model_nemochonk_free(model_t *m) {
     gpu_nc_host_free(rt->gpu, rt->h_pcie_w1, rt->p_pcie_w1);
     gpu_nc_host_free(rt->gpu, rt->h_pcie_w2, rt->p_pcie_w2);
     gpu_nc_host_free(rt->gpu, rt->h_pcie_tasks, rt->p_pcie_tasks);
+    gpu_nc_host_free(rt->gpu, rt->h_hot_tiles, rt->p_hot_tiles);
+    gpu_nc_host_free(rt->gpu, rt->h_extra_tasks, rt->p_extra_tasks);
+    gpu_nc_host_free(rt->gpu, rt->h_warm_dst, rt->p_warm_dst);
     if (rt->gpu) {
         nc_dev_lora_drop(rt);
+        gpu_nc_free_ptr(rt->gpu, rt->d_warm_cache);
         gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
         gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
         gpu_nc_free_ptr(rt->gpu, rt->d_gdp_arena);

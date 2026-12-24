@@ -1248,12 +1248,37 @@ enum {
     GPU_NC_K_MTP_PREP,
     GPU_NC_K_MTP_STORE_BF16,
     GPU_NC_K_MTP_ATTN_BF16,
-    GPU_NC_K_COUNT
+    GPU_NC_K_COUNT,
+    // CUDA-only sm_120 fast-path kernels (kept past GPU_NC_K_COUNT so Metal's launch table stays untouched)
+    GPU_NC_K_QUANT_Q8_FAST = GPU_NC_K_COUNT,
+    GPU_NC_K_GEMV_Q8_DP4A,
+    GPU_NC_K_GEMM_I8_Q8,
+    GPU_NC_K_GEMV_BF16_FAST,
+    GPU_NC_K_GEMM_BF16_FAST,
+    GPU_NC_K_HC_READ_FAST,
+    GPU_NC_K_RMSNORM_FAST,
+    GPU_NC_K_LAYERNORM_FAST,
+    GPU_NC_K_CRELU2_FAST,
+    GPU_NC_K_GDP_CONV_FAST,
+    GPU_NC_K_GDP_PREP_FAST,
+    GPU_NC_K_GDP_RECUR_FAST,
+    GPU_NC_K_MOE_ROUTE_FAST,
+    GPU_NC_K_MQA_SPARSE_FAST,
+    GPU_NC_K_MXFP4_W1_FAST,
+    GPU_NC_K_MXFP4_TC_W1,
+    GPU_NC_K_MXFP4_TC_W2,
+    GPU_NC_K_SCATTER_WARM,
+    GPU_NC_K_CUDA_COUNT
 };
 
 gpu_nc *gpu_nc_open(void);
 void    gpu_nc_close(gpu_nc *g);
 bool    gpu_nc_activate(gpu_nc *g);
+#ifdef RUNNER_GPU_CUDA
+bool    gpu_nc_fast_ok(const gpu_nc *g);
+#else
+static inline bool gpu_nc_fast_ok(const gpu_nc *g) { (void)g; return false; }
+#endif
 #ifdef RUNNER_GPU_METAL
 // the bytes of NemoChonk device memory live in this process, the Metal runtime's own buffers included (Metal tracks
 // them; -1 where not tracked), and the sizes of those runtime buffers, which fit charges with the arenas
