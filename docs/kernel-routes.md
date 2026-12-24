@@ -597,6 +597,11 @@ Around the matvec:
   the chunk width) so the grouped path's batched expert GEMMs are what the
   rows measure; `RUNNER_SPEC_BATCH` alone scores solo and runs none of them.
   Gates: `test-tc-tol`, `test-moe-tol`.
+- **Qwen4 Q2_K device MoE routing.** On `qwen4exp`, device-resident `Q2_K`
+  expert layers use the parallel softmax/top-k device router (`k_moe_route_fast`)
+  and grouped Tensor Core prefill by default (`RUNNER_CUDA_TC=0` or `--gpu-route
+  reference` restores the reference eager route); `RUNNER_QWEN4_Q2_HOST_ROUTE=1`
+  forces host-computed router top-k indices for `Q2_K` expert layers.
 - **What a record says about the tensor cores (R3.39.2).**
   - **The route detail's `tc=` token** names the route: `taken` where the default takes the tensor cores for one of
     the model's weight matrices, `off` where it does not, and `forced` under `RUNNER_CUDA_TC` (`moe-tc` for the MoE
