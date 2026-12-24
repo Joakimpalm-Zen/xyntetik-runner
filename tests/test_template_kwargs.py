@@ -12,7 +12,9 @@ template as a variable. So:
 switch. The others are places a name appears without being read: a comment, plain
 text, a string, an attribute of something else, and the template's own assignment.
 """
+import contextlib
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -22,10 +24,10 @@ import urllib.request
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-from server_probe import free_port  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests" / "conformance"))
+from _process import RunnerServer, scaled_timeout  # noqa: E402
 
-EXE = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
+EXE = pathlib.Path(os.environ.get("RUNNER_EXE", str(ROOT / ("runner.exe" if sys.platform == "win32" else "runner"))))
 TAIL = ("{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
         "<|im_start|>assistant\n")
 
@@ -62,51 +64,40 @@ def make_model(tmp, name, template):
 
 
 class Server:
-    def __init__(self, model, tmp, extra=()):
-        self.port = free_port()
-        self.log = open(tmp / "server.log", "wb")
-        self.p = subprocess.Popen([str(EXE), "-m", str(model), "--serve", "--port", str(self.port), "--gpu", "off",
-                                   "-c", "512", *extra], cwd=ROOT, stdout=self.log,
-                                  stderr=self.log)
-        import time
-        for _ in range(300):
-            if self.p.poll() is not None:
-                break
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=1).read()
-                return
-            except OSError:
-                time.sleep(0.05)
-        raise AssertionError((tmp / "server.log").read_text(errors="replace")[-600:])
+    def __init__(self, srv: RunnerServer):
+        self._srv = srv
 
     def post(self, path, body):
-        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=json.dumps(body).encode(),
+        r = urllib.request.Request(f"{self._srv.base_url}{path}", data=json.dumps(body).encode(),
                                    headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
         try:
-            with urllib.request.urlopen(r, timeout=60) as f:
+            with urllib.request.urlopen(r, timeout=scaled_timeout(60)) as f:
                 return f.status, json.loads(f.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
-
-    def close(self):
-        self.p.kill()
-        self.p.wait(timeout=30)
-        self.log.close()
 
 
 @pytest.fixture
 def serve(tmp_path):
     if not EXE.exists():
         pytest.skip("runner binary not built")
-    made = []
+    with contextlib.ExitStack() as stack:
+        n = 0
 
-    def start(template, extra=()):
-        s = Server(make_model(tmp_path, "m", template), tmp_path, extra)
-        made.append(s)
-        return s
-    yield start
-    for s in made:
-        s.close()
+        def start(template, extra=()):
+            nonlocal n
+            n += 1
+            sub = tmp_path / f"s{n}"
+            sub.mkdir()
+            model = make_model(sub, "m", template)
+            srv = stack.enter_context(
+                RunnerServer(EXE, model, ctx=512, parallel=1,
+                             start_timeout=scaled_timeout(60),
+                             extra_args=["--gpu", "off", "-t", "2", *extra])
+            )
+            return Server(srv)
+
+        yield start
 
 
 def chat(kwargs):

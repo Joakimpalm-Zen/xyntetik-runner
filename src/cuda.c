@@ -19612,6 +19612,17 @@ size_t gpu_ink2_lin_out_bytes(gpu_ink2 *h) {
     pthread_mutex_unlock(&h->mu);
     return b;
 }
+int gpu_ink2_lin_group(gpu_ink2 *h, const struct ink2_lin_ctx *parts, int n) {
+    (void)h; (void)parts; (void)n;
+    return 1;
+}
+
+int gpu_ink2_lin_chain(gpu_ink2 *h, const struct ink2_lin_ctx *a, int na,
+                       const struct ink2_lin_ctx *b, int nb) {
+    (void)h; (void)a; (void)na; (void)b; (void)nb;
+    return 1;
+}
+
 void gpu_ink2_free(gpu_ink2 *h) {
     if (!h) return;
     const char *report = getenv("RUNNER_INKLING2_CUDA_TEST_DENSE_COUNTS");
@@ -19759,6 +19770,15 @@ void gpu_nc_close(gpu_nc *g) {
 
 bool gpu_nc_activate(gpu_nc *g) {
     return g && cu.CtxSetCurrent(g->ctx) == 0;
+}
+
+bool gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot) {
+    (void)dst; (void)src; (void)dense; (void)hot;
+    return false;
+}
+
+void gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot) {
+    (void)g; (void)dense; (void)hot;
 }
 
 bool gpu_nc_fast_ok(const gpu_nc *g) {

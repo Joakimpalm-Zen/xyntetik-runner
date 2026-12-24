@@ -893,16 +893,17 @@ int        gpu_qwen4_metal_mm_parts(model_t *m, const qwen4_metal_mm_part *parts
 // computed another way.
 int        gpu_qwen4_metal_mm_ordered(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
                                      int ni, int no, const float *bias, int cols, bool batched);
-struct ink2_lin_ctx;
-int        gpu_ink2_lin_group(gpu_ink2 *h, const struct ink2_lin_ctx *parts, int n);
-int        gpu_ink2_lin_chain(gpu_ink2 *h, const struct ink2_lin_ctx *a, int na,
-                              const struct ink2_lin_ctx *b, int nb);
 struct gpu_ink2_lora_pair;
 // An adapter delta on the products route: y (T rows ys apart) += scale * B (A x) (x T rows xs apart) with the pair's
 // A and B, in lora_apply's chains output for output (k_ink2_lora_a / k_ink2_lora_b). False: nothing written.
 bool       gpu_qwen4_metal_lora(model_t *m, const struct gpu_ink2_lora_pair *p, int r, float scale, int n_out,
                                 int n_in, int T, const float *x, int xs, float *y, int ys);
 #endif
+
+struct ink2_lin_ctx;
+int        gpu_ink2_lin_group(gpu_ink2 *h, const struct ink2_lin_ctx *parts, int n);
+int        gpu_ink2_lin_chain(gpu_ink2 *h, const struct ink2_lin_ctx *a, int na,
+                              const struct ink2_lin_ctx *b, int nb);
 
 gpu_ink2  *gpu_ink2_bind(void);
 int        gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale, int n_scale);
@@ -1279,13 +1280,13 @@ gpu_nc *gpu_nc_open(void);
 void    gpu_nc_close(gpu_nc *g);
 bool    gpu_nc_activate(gpu_nc *g);
 bool    gpu_nc_fast_ok(const gpu_nc *g);
+// Startup and teardown only. The model's arena reference count owns both buffers.
+bool    gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot);
+void    gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot);
 #ifdef RUNNER_GPU_METAL
 // the bytes of NemoChonk device memory live in this process, the Metal runtime's own buffers included (Metal tracks
 // them; -1 where not tracked), and the sizes of those runtime buffers, which fit charges with the arenas
 long long gpu_nc_live_bytes(void);
-// Startup and teardown only. The model's arena reference count owns both buffers.
-bool gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot);
-void gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot);
 #define GPU_NC_METAL_ZERO_BYTES 65536u   // the zeroed stand-in bound for a NULL nullable argument
 #define GPU_NC_METAL_ERR_BYTES  16u      // the error word kernels report out-of-range data in
 #else
