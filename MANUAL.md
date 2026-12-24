@@ -139,7 +139,7 @@ $response.choices[0].message.content
 
 </details>
 
-> **Version `1.27.0`.** The command line, the HTTP API, the record formats and
+> **Version `1.28.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x; speed, generated
 > tokens across releases and the support matrix move with the evidence. The
 > [versioning policy](docs/versioning.md) lists exactly what is kept. CI builds
@@ -1426,7 +1426,7 @@ targets over longer windows, with [separate results for each input and KV format
   capacity and short generation. Scoring covered up to 32,773 predictions.
 - **Inkling 2 Mini, selective precision.** The [12.22 GB file](https://huggingface.co/Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF)
   is made to run whole on a 16 GB CUDA card at a 102,400-token context with
-  a q8 K/V ring (Runner 1.24.0 or later). It **passes the bar** against the
+  a q8 K/V ring (Runner's 1.24.0 release or later). It **passes the bar** against the
   publisher's float32 reference over 1,991 positions a corpus on the CPU
   route: 0.0326 mean KLD, 92.92% top-1 and 98.94% margin-qualified top-1 on
   raw text, and 0.0199 / 95.73% / 99.15% on chat
@@ -1895,7 +1895,7 @@ for Linux, macOS, or Windows, or build from source:
 git clone https://github.com/Joakimpalm-Zen/xyntetik-runner
 cd xyntetik-runner
 make
-./runner --version   # -> runner 1.27.0
+./runner --version   # -> runner 1.28.0
 ```
 
 CUDA builds and releases need only an NVIDIA driver at runtime. The CUDA
@@ -2037,7 +2037,7 @@ has: `runner --caps` and the server's build fields (`/health`,
 
 Each release publishes a CPU image - the same binary on a distroless glibc base,
 nothing else - to `ghcr.io/joakimpalm-zen/xyntetik-runner:v<version>` (the
-tag carries the `v`, e.g. `:v1.27.0`) and `:latest`. Build it yourself with `docker build -t runner .`.
+tag carries the `v`, e.g. `:v1.28.0`) and `:latest`. Build it yourself with `docker build -t runner .`.
 
 The server binds **loopback only** by design (there is no `--host`/`0.0.0.0`
 flag), so it never exposes itself to a network, even in a container - which

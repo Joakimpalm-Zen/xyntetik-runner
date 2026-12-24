@@ -10678,13 +10678,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -10695,67 +10695,65 @@
           "ran": "runner -m NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=400 stream=false enable_thinking=false reasoning_effort=\"low\"",
           "evidence": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
             "gpu_backend": "cuda",
             "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
           },
-          "output_sha256": "731fb5792e53f4f718d714c36aac868bdf37942ecc2568e6c7ebad510b8e3739",
+          "output_sha256": "d32bef9c88c7f978eb92ae5fb73702ba50e73e6c3039ef2c1945f47bd323aa27",
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=400 stream=false enable_thinking=false reasoning_effort=\"low\"",
           "evidence": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "metal": {
@@ -10797,8 +10795,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.27.0",
-        "date": "2026-12-21"
+        "runner_version": "1.28.0",
+        "date": "2026-12-24"
       },
       "transitions": [
         {
@@ -13669,13 +13667,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -13686,37 +13684,36 @@
           "ran": "runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -13727,26 +13724,25 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_INKLING2_CUDA=1 runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "metal": {
@@ -13788,8 +13784,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.27.0",
-        "date": "2026-12-21"
+        "runner_version": "1.28.0",
+        "date": "2026-12-24"
       },
       "transitions": [
         {
@@ -13862,13 +13858,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -13879,37 +13875,36 @@
           "ran": "runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -13920,26 +13915,25 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_INKLING2_CUDA=1 runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "metal": {
@@ -13981,8 +13975,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.27.0",
-        "date": "2026-12-21"
+        "runner_version": "1.28.0",
+        "date": "2026-12-24"
       },
       "transitions": [
         {
@@ -14817,13 +14811,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -14834,37 +14828,36 @@
           "ran": "runner -m Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -14875,26 +14868,25 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "metal": {
@@ -14936,8 +14928,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.27.0",
-        "date": "2026-12-23"
+        "runner_version": "1.28.0",
+        "date": "2026-12-24"
       },
       "transitions": [
         {
@@ -15209,13 +15201,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -15226,67 +15218,65 @@
           "ran": "runner -m Qwen4-35B-A3B-Q2_K.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
             "gpu_backend": "cuda",
             "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
           },
-          "output_sha256": "6e14354eb14ab927044eff4614739c7e9927987fe5076b88c1425d504078b21d",
+          "output_sha256": "03f033c6389f9545fb9fd6bfe7f684666ba5caf6262ef26b38bae5c27494ec51",
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Qwen4-35B-A3B-Q2_K.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "metal": {
@@ -15328,8 +15318,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.27.0",
-        "date": "2026-12-21"
+        "runner_version": "1.28.0",
+        "date": "2026-12-24"
       },
       "transitions": [
         {
@@ -15704,13 +15694,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -15721,37 +15711,36 @@
           "ran": "runner -m Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-ud-q5_k_xl.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.28.0",
+          "date": "2026-12-24",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.28.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -15762,26 +15751,25 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-ud-q5_k_xl.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "64298ef4fdbf866b651f86be53cd3fa81124edfdc776e849e396f3439eecc050",
+            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
             "compiler": "13.3.0",
-            "commit": "25d3cd8f1c0b8e24792b5f0c15a54fc1909acd8e",
+            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "tag": "v1.27.0",
+              "candidate": "not published",
               "runner_os": "ubuntu-24.04",
-              "arch_flags": "-march=x86-64-v3",
-              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
-              "libc": "glibc 2.39",
               "image": "ubuntu24 20261129.29.1",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "arch_flags": "-march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": true,
-            "provenance": "release binary",
-            "release_tag": "v1.27.0"
+            "release_asset": false,
+            "provenance": "release-recipe build"
           }
         },
         "metal": {
@@ -15823,8 +15811,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.27.0",
-        "date": "2026-12-21"
+        "runner_version": "1.28.0",
+        "date": "2026-12-24"
       },
       "transitions": [
         {

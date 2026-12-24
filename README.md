@@ -65,9 +65,9 @@ It takes about a minute to try: [quick start](#quick-start).
   <a href="docs/community-results.md">Community results</a>
 </p>
 
-> **Published release: 1.27.0.** Runner brings more model families and LoRA training to Metal on Apple silicon. Use `--info fit` to see which layers or operations can run on Metal and how much unified memory the model needs. Some operations still run on the CPU. See the [CHANGELOG](CHANGELOG.md) for per-model limits and a known Gemma 4 adapter precision issue.
+> **Published release: 1.28.0.** Runner accelerates CUDA, Metal and hybrid AVX-512 plus GPU inference across the six-file Tier 1 roster covering Inkling 2 Mini, Qwen4, NemoChonk Nano and Muse Glimmer 1.5, including CUDA Graph decode, grouped Tensor Core prefill, asynchronous host-layer prefill streaming and cross-expert Metal prefill. Inkling 2 CUDA remains opt-in with `RUNNER_INKLING2_CUDA=1`, and some model-specific operations and training steps still run on the CPU. See the [CHANGELOG](CHANGELOG.md) for behaviour changes, gate results and per-model limits.
 >
-> **Version `1.27.0`.** The command line, the HTTP API, the record formats and
+> **Version `1.28.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
 > ([versioning policy](docs/versioning.md)). This page is the short version;
 > every flag, endpoint, limit and measurement is in the [manual](MANUAL.md).
@@ -536,7 +536,7 @@ passing evaluation made for those exact bytes.
 git clone https://github.com/Joakimpalm-Zen/xyntetik-runner
 cd xyntetik-runner
 make
-./runner --version   # -> runner 1.27.0
+./runner --version   # -> runner 1.28.0
 ```
 
 Linux, macOS and Windows. NVIDIA GPUs need a driver with CUDA 13.0 support
