@@ -458,6 +458,11 @@ G2_MOE_80(k_gemm2_moe_80_iq4_xs, G2IQ4XS)
 G2_MOE_80(k_gemm2_moe_80_q8_0, G2Q80)
 G2_MOE_80(k_gemm2_moe_80_q4_K, G2Q4K)
 G2_MOE_80(k_gemm2_moe_80_q2_K, G2Q2K)
+G2_MOE_80(k_gemm2_moe_80_q5_K, G2Q5K)
+G2_MOE_80(k_gemm2_moe_80_q6_K, G2Q6K)
+G2_MOE_80(k_gemm2_moe_80_q4_0, G2Q40)
+G2_MOE_80(k_gemm2_moe_80_q3_K, G2Q3K)
+G2_MOE_80(k_gemm2_moe_80_iq2_s, G2IQ2S)
 
 // ---- Coalesced INT8 Tensor Core Grouped MoE (BM = 128, BN = 32, BK = 64, 256 threads = 8 warps) ----
 // Cooperative 256-thread row weight staging eliminates strided L1/L2 misses, unpacks integer quants

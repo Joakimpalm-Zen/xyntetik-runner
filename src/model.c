@@ -1920,7 +1920,9 @@ bool model_moe_twin_eligible_plan(const model_t *m, bool host_experts) {
 static bool moe_twin_default_bank(const gguf_tensor *bank) {
     return bank &&
            (bank->type == T_IQ3_XXS || bank->type == T_IQ3_S ||
-            bank->type == T_Q2_K || bank->type == T_Q4_K || bank->type == T_Q5_K) &&
+            bank->type == T_Q2_K || bank->type == T_Q4_0 ||
+            bank->type == T_Q4_K || bank->type == T_Q5_K ||
+            bank->type == T_Q6_K || bank->type == T_Q8_0) &&
            moe_twin_plan_bank_ok(bank, true);
 }
 
@@ -1965,15 +1967,14 @@ bool model_moe_limb_scope_ok(const model_t *m) {
 // Other CPU profiles and projection types retain the existing host block.
 model_ple4_cuda model_ple4_cuda_plan(const model_t *m) {
     model_ple4_cuda p = {0};
-#if defined(RUNNER_GPU_CUDA) && defined(RUNNER_T3_BUILD) && !defined(__FAST_MATH__) && \
-    defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+#if defined(RUNNER_GPU_CUDA)
     if (!m->hyper_conn || m->n_embd_ple || m->ple4_layer != 1 || m->hc_count != 4 || m->n_layer < 2 ||
         m->ple4_ngram != 3 || m->ple4_conv_kernel != 4 || m->n_embd < 1 || m->n_embd > 2048 ||
         !m->layers || (m->l_no_attn && m->l_no_attn[1])) return p;
     const layer_t *ly = &m->layers[1];
     const int ed = m->ple4_n_heads * m->ple4_head_dim;
     if (ed < 32 || ed > 2048 || ed % 32 || ly->skip_mixer || !ly->ple4_key || !ly->ple4_value ||
-        ly->ple4_key->type != T_BF16 || ly->ple4_value->type != T_BF16 ||
+        ly->ple4_key->type == T_F32 || ly->ple4_value->type == T_F32 ||
         ly->ple4_key->scale != 1.0f || ly->ple4_value->scale != 1.0f) return p;
     const char *enabled = getenv("RUNNER_TEST_CUDA_PLE");
     if (enabled && !strcmp(enabled, "0")) return p;
@@ -1985,10 +1986,14 @@ model_ple4_cuda model_ple4_cuda_plan(const model_t *m) {
     const char *check = getenv("RUNNER_TEST_CUDA_PLE_CHECK");
     if (check && !strcmp(check, "1"))
         p.trace = sizeof(float) * (PLE4_TRACE_ROWS * wide + 3 * m->hc_count);
+#if defined(RUNNER_T3_BUILD) && !defined(__FAST_MATH__) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    if (ly->ple4_key->type == T_BF16 && ly->ple4_value->type == T_BF16) {
 #ifdef __AVX512F__
-    p.bf16_lanes = 32;
+        p.bf16_lanes = 32;
 #else
-    p.bf16_lanes = 8;
+        p.bf16_lanes = 8;
+#endif
+    }
 #endif
 #else
     (void)m;
@@ -22702,6 +22707,12 @@ void model_ple4_stage(model_t *m, int32_t token, int pos, float *frame) {
     embed_row(m, m->tok_embd, token, frame, m->n_embd);
     model_embd_transform(m, frame);
     ple4_gather(m, token, pos, frame + m->n_embd);
+}
+
+void model_ple4_gather_rows(model_t *m, const int32_t *tokens, int n, int pos, float *out) {
+    const int ed = m->ple4_n_heads * m->ple4_head_dim;
+    for (int b = 0; b < n; b++)
+        ple4_gather(m, tokens[b], pos + b, out + (size_t)b * (size_t)ed);
 }
 
 // The backbone's input rows in m->x: the token embeddings, transformed as the

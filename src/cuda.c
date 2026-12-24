@@ -107,6 +107,7 @@ static struct {
     CUresult (*MemcpyHtoD)(CUdeviceptr, const void *, size_t);
     CUresult (*MemcpyHtoDAsync)(CUdeviceptr, const void *, size_t, CUstream);
     CUresult (*MemcpyDtoH)(void *, CUdeviceptr, size_t);
+    CUresult (*MemcpyDtoHAsync)(void *, CUdeviceptr, size_t, CUstream);
     CUresult (*MemcpyDtoD)(CUdeviceptr, CUdeviceptr, size_t);
     CUresult (*MemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
     CUresult (*Memcpy2D)(const cu_memcpy2d *);   // optional: the resident prompt's read packs (R4.48.47)
@@ -236,6 +237,7 @@ static bool cu_load_now(void) {
     cu.MemcpyDtoH        = sym2("cuMemcpyDtoH");
     cu.MemcpyDtoD        = sym2("cuMemcpyDtoD");
     cu.MemcpyHtoDAsync   = sym2("cuMemcpyHtoDAsync");
+    cu.MemcpyDtoHAsync   = sym2("cuMemcpyDtoHAsync");
     cu.MemcpyDtoDAsync   = sym2("cuMemcpyDtoDAsync");
     cu.Memcpy2D          = sym2("cuMemcpy2D");
     cu.MemsetD8          = sym2("cuMemsetD8");
@@ -290,6 +292,7 @@ static struct {
     CUresult (*MemFree)(CUdeviceptr);
     CUresult (*MemcpyHtoD)(CUdeviceptr, const void *, size_t);
     CUresult (*MemcpyDtoH)(void *, CUdeviceptr, size_t);
+    CUresult (*MemcpyDtoHAsync)(void *, CUdeviceptr, size_t, CUstream);
     CUresult (*MemcpyDtoD)(CUdeviceptr, CUdeviceptr, size_t);
     CUresult (*Memcpy2D)(const cu_memcpy2d *);
     CUresult (*MemsetD8)(CUdeviceptr, unsigned char, size_t);
@@ -548,6 +551,7 @@ typedef struct gpu_weights {
     CUfunction  f_attn_tcw_mla;             // and the absorbed MLA row's (R3.32)
     CUfunction  f_qsa_score, f_qsa_select, f_qsa_kgroup, f_attn_qsa, f_attn_qsa_paged; // Qwen4 sparse attention (R22.13, R22.16)
     CUfunction  f_qsa_stage_scatter;
+    CUfunction  f_qsa_prep_d1, f_qsa_score_d1, f_qsa_select_d1, f_qsa_gather_d1;
     CUfunction  f_kv_gather;                // one-copy decode KV write-back (X3)
     // Kernel tables indexed by ggml type id, sized past the highest type the
     // loader admits: a CPU-only type must land on a NULL slot and decline,
@@ -564,6 +568,7 @@ typedef struct gpu_weights {
     // its int8 GEMMs (R3.14, RUNNER_CUDA_I8=1) and their activation quantizer
     CUfunction  f_gemm_i8[KT_N], f_quant_i8;
     CUfunction  f_gemm2_80w[KT_N];      // the same at a 128-column tile
+    CUfunction  f_gemm2_moe_80[KT_N];   // device-compacted grouped MoE TC2 (m16n8k16)
     CUfunction  f_x_half;               // its scaled fp16 activations (k_x_half_scaled)
     CUfunction  f_gemv[KT_N];           // decode coalesced GEMV variants (Q8_0/Q4_K)
     // cross-sequence decode microbatch (Phase 6): per-column position and KV
@@ -581,10 +586,11 @@ typedef struct gpu_weights {
     // quantizer (RUNNER_CUDA_Q8X=1, experimental)
     CUfunction  f_q8x[9][KT_N], f_quant_q8x;
     // sparse-MoE device routing + indirect expert matvecs (fused-3D layout)
-    CUfunction  f_moe_route, f_moe_actmul, f_moe_sum;
+    CUfunction  f_moe_route, f_moe_route_fast, f_moe_actmul, f_moe_sum;
     CUfunction  f_moe_route_replay;     // RUNNER_MOE_REPLAY's router (R3.21.2)
     CUfunction  f_moe_sum_tile, f_moe_place;   // the by-expert prefill (moe_twin)
-    CUfunction  f_moe_mv[KT_N];         // indexed by expert tensor type
+    CUfunction  f_moe_build_tiles_16, f_moe_swiglu_half, f_moe_sum_cols;
+    CUfunction  f_moe_mv[KT_N], f_moe_mv_fast[KT_N]; // indexed by expert tensor type
     // moe-limb (R3.81): the limb quantizer and the Q4_0 decode (compute_75),
     // the Q4_0 prefill tile (compute_80; absent, the decode runs a column at
     // a time, the same bits)
@@ -628,7 +634,7 @@ typedef struct gpu_weights {
     bool        qsa_all_attn;           // every offloaded attention layer is QSA (compacts g->att)
     CUdeviceptr mtp_enorm, mtp_hnorm, mtp_head_norm;
     CUfunction  f_rmsnorm_grouped, f_hc_gate_mean, f_hc_combine, f_silu_scale, f_mtp_cat;
-    CUfunction  f_ple4_project, f_ple4_apply;
+    CUfunction  f_ple4_project, f_ple4_apply, f_ple4_apply_seq;
     CUdeviceptr ple4_weights;
     CUfunction  f_mv_bf16_splitk, f_splitk_reduce, f_mv_bf16_splitk_b, f_splitk_reduce_b, f_axpy_sigmoid;
     CUdeviceptr *pan, *pfn;             // gemma3 sandwich norms, may be 0
@@ -733,6 +739,7 @@ typedef struct {
     float      *h_moe_selw, *h_moe_gw;
     bool        moe_q2_slots;           // host router, slot-parallel expert products
     bool        moe_fused_ok;           // every MoE layer runs the indirect path
+    bool        moe_fast_ok;            // fast parallel router / fast decode indirect GEMV
     int         moe_renorm;             // k_moe_route's renorm: expert_weights_norm
     // RUNNER_MOE_REPLAY / RUNNER_MOE_TRACE on the device routers (R3.21.2):
     // the trace as [replay_npos][n_layer][used] ids, the three counters
@@ -829,6 +836,8 @@ typedef struct {
     int          lora_r;                // widest rank bound, 0 = no adapter
     uint64_t     lora_generation;       // changes before adapter device buffers are released
     float       *h_x, *h_logits, *h_moe_logits; // host staging
+    float       *qsa_gather_host;               // pinned 1-token QSA raw/group key staging
+    bool         h_x_pinned, h_logits_pinned, qsa_gather_pinned;
     float       *h_ple, *h_ple_tmp;             // E-series pre-pass staging
     // The leading KV rows [0, kv_rows) the device holds as the host does. A
     // forward leaves [0, pos + n) so, a host write lowers it (gpu_kv_host_wrote),
@@ -846,7 +855,7 @@ typedef struct {
     void        *ple4_frame;
     float       *ple4_ref, *ple4_actual;
     void        *ple4_copied;
-    bool         ple4_pending, ple4_live, ple4_step;
+    bool         ple4_pending, ple4_live, ple4_step, ple4_batch;
     int          ple4_half;
     uint64_t     ple4_device_rows, ple4_host_rows, ple4_barriers, ple4_checked;
     CUgraph      graph[2];
@@ -1276,7 +1285,7 @@ enum { MOE_ROUTE_MAX = 512, MOE_MAX_USED = 256 };
 static bool moe_indirect_type_ok(int type) {
     switch (type) {
         case T_F32: case T_F16: case T_Q8_0: case T_Q4_0:
-        case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_MXFP4:
+        case T_Q2_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_MXFP4:
         case T_NVFP4: case T_IQ3_XXS: case T_IQ4_NL: case T_Q2_0:
         case T_IQ2_S: case T_IQ3_S: case T_IQ4_XS:
         // 2026-10-21: llama-quantize's Q4_K_M of gemma-4-26B-A4B keeps some
@@ -1301,6 +1310,7 @@ static bool moe_indirect_type_ok(int type) {
 // defined with the arithmetic routes and the TC promotion below
 static int route_pinned(int bit);
 static bool moe_grouped_family(const model_t *m);
+static bool tc_on(const model_t *m, int type);
 
 static bool moe_grouped_type_ok(int type) {
     switch (type) {
@@ -2358,6 +2368,19 @@ static bool binding_add_range(uint64_t lo, uint64_t hi, void *ctx) {
 static bool binding_find(const gpu_weights *w, const model_t *m,
                          const gguf_tensor *t, CUdeviceptr *base,
                          uint64_t *relative_off) {
+    if (w->ple4_weights && m->ple4_layer >= 0 && m->ple4_layer < m->n_layer) {
+        const layer_t *ply = &m->layers[m->ple4_layer];
+        if (t == ply->ple4_key) {
+            *base = w->ple4_weights;
+            *relative_off = 0;
+            return true;
+        }
+        if (t == ply->ple4_value) {
+            *base = w->ple4_weights;
+            *relative_off = ply->ple4_key->nbytes;
+            return true;
+        }
+    }
     uint64_t off = tensor_file_off(m, t);
     if (!w->bound) {
         // the image starts at img_off: the first device tensor (shared_plan_upload)
@@ -3102,6 +3125,7 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_rmsnorm_grouped, "k_rmsnorm_grouped" }, { &w->f_mtp_cat, "k_mtp_cat" },
         { &w->f_hc_gate_mean, "k_hc_gate_mean" }, { &w->f_hc_combine, "k_hc_combine" },
         { &w->f_ple4_project, "k_ple4_project" }, { &w->f_ple4_apply, "k_ple4_apply" },
+        { &w->f_ple4_apply_seq, "k_ple4_apply_seq" },
         { &w->f_silu_scale, "k_silu_scale" },
         { &w->f_mv_bf16_splitk, "k_mv_bf16_splitk" }, { &w->f_splitk_reduce, "k_splitk_reduce" },
         { &w->f_mv_bf16_splitk_b, "k_mv_bf16_splitk_b" }, { &w->f_splitk_reduce_b, "k_splitk_reduce_b" },
@@ -3116,6 +3140,10 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_qsa_kgroup, "k_qsa_kgroup" }, { &w->f_attn_qsa,  "k_attn_qsa" },
         { &w->f_attn_qsa_paged, "k_attn_qsa_paged" },
         { &w->f_qsa_stage_scatter, "k_qsa_stage_scatter" },
+        { &w->f_qsa_prep_d1, "k_qsa_prep_d1" },
+        { &w->f_qsa_score_d1, "k_qsa_score_d1" },
+        { &w->f_qsa_select_d1, "k_qsa_select_d1" },
+        { &w->f_qsa_gather_d1, "k_qsa_gather_d1" },
         { &w->f_attn_dec,   "k_attn_dec" },  { &w->f_attn_merge, "k_attn_merge" },
         { &w->f_gelu,       "k_gelu_mul" },  { &w->f_add,    "k_add" },
         { &w->f_gelu_erf,   "k_gelu_erf_mul" },
@@ -3277,11 +3305,18 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_gemvx[8][T_IQ3_S], "k_gemvb_iq3_s_x8" },
         // sparse-MoE device routing + indirect expert matvecs
         { &w->f_moe_route,        "k_moe_route" },
+        { &w->f_moe_route_fast,   "k_moe_route_fast" },
         { &w->f_moe_route_replay, "k_moe_route_replay" },
         { &w->f_moe_actmul,       "k_moe_actmul" },
         { &w->f_moe_sum,          "k_moe_sum" },
         { &w->f_moe_sum_tile,     "k_moe_sum_tile" },
         { &w->f_moe_place,        "k_moe_place" },
+        { &w->f_moe_build_tiles_16, "k_moe_build_tiles_16" },
+        { &w->f_moe_swiglu_half,  "k_moe_swiglu_half" },
+        { &w->f_moe_sum_cols,     "k_moe_sum_cols" },
+        { &w->f_moe_mv_fast[T_Q2_K],    "k_moe_gemv_q2_K_mr4" },
+        { &w->f_moe_mv_fast[T_IQ3_XXS], "k_moe_mv_iq3_xxs_mr4" },
+        { &w->f_moe_mv_fast[T_IQ3_S],   "k_moe_mv_iq3_s_mr4" },
         { &w->f_moe_mv[T_F32],    "k_moe_mv_f32" },
         { &w->f_moe_mv[T_F16],    "k_moe_mv_f16" },
         { &w->f_moe_mv[T_Q8_0],   "k_moe_mv_q8_0" },
@@ -3415,6 +3450,26 @@ static bool shared_load_module(gpu_weights *w) {
                         cu.FuncSetAttribute(f, CU_FUNC_ATTR_MAX_DYN_SMEM, G2_SMEM_W) != 0)
                         f = NULL;
                     w->f_gemm2_80w[TC2_80W[i].type] = f;
+                }
+                static const struct { int type; const char *name; } TC2_MOE_80[] = {
+                    { T_NVFP4,   "k_gemm2_moe_80_nvfp4" },
+                    { T_IQ3_XXS, "k_gemm2_moe_80_iq3_xxs" },
+                    { T_IQ4_NL,  "k_gemm2_moe_80_iq4_nl" },
+                    { T_IQ3_S,   "k_gemm2_moe_80_iq3_s" },
+                    { T_IQ4_XS,  "k_gemm2_moe_80_iq4_xs" },
+                    { T_IQ2_S,   "k_gemm2_moe_80_iq2_s" },
+                    { T_Q8_0,    "k_gemm2_moe_80_q8_0" },
+                    { T_Q4_0,    "k_gemm2_moe_80_q4_0" },
+                    { T_Q4_K,    "k_gemm2_moe_80_q4_K" },
+                    { T_Q5_K,    "k_gemm2_moe_80_q5_K" },
+                    { T_Q6_K,    "k_gemm2_moe_80_q6_K" },
+                    { T_Q3_K,    "k_gemm2_moe_80_q3_K" },
+                    { T_Q2_K,    "k_gemm2_moe_80_q2_K" },
+                };
+                for (size_t i = 0; i < sizeof TC2_MOE_80 / sizeof *TC2_MOE_80; i++) {
+                    CUfunction f = NULL;
+                    if (cu.ModuleGetFunction(&f, w->mod80, TC2_MOE_80[i].name) != 0) f = NULL;
+                    w->f_gemm2_moe_80[TC2_MOE_80[i].type] = f;
                 }
                 // the int8 GEMMs (R3.14): resolved like the TC2 kernels, so a
                 // module without them leaves the route off
@@ -4379,15 +4434,19 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
         } else if (getenv("RUNNER_MOE_EAGER")) {
             g->moe_fused_ok = false;
         }
-        // Preserve the host softmax and expert order of Qwen4 Q2_K. Device
-        // expf can flip later picks on this file. Keep the explicit eager
-        // override as a control with the original per-expert launches.
-        if (!g->moe_fused_ok && eager < 0 && !getenv("RUNNER_MOE_EAGER") &&
-            m->ad->id == ARCH_QWEN4EXP) {
+        // Preserve the host softmax and expert order of Qwen4 Q2_K on the
+        // reference route, tiny test fixtures (cuda_qwen4_q2.py), or explicit
+        // RUNNER_QWEN4_Q2_HOST_ROUTE=1; full-scale device-routed Qwen4 Q2_K
+        // takes the Cody-Waite parallel device router + CUDA Graphs.
+        if (eager < 0 && !getenv("RUNNER_MOE_EAGER") && m->ad->id == ARCH_QWEN4EXP &&
+            (!tc_on(m, T_Q2_K) || m->n_expert < 32 || getenv("RUNNER_QWEN4_Q2_HOST_ROUTE"))) {
             for (int l = 0; l < m->n_layer; l++)
-                if (qwen4_q2_slots_has_q2(&m->layers[l]) && !moe_on_host(m, l))
+                if (qwen4_q2_slots_has_q2(&m->layers[l]) && !moe_on_host(m, l)) {
+                    g->moe_fused_ok = false;
                     g->moe_q2_slots = true;
+                }
         }
+        g->moe_fast_ok = g->moe_fused_ok && tc_on(m, T_Q4_K);
         g->moe_grouped_ok = moe_grouped_eligible(m);
         g->moe_twin_ok = (g->moe_fused_ok || g->moe_q2_slots) && moe_twin_eligible(m, g->sw);
         twin_on = g->moe_twin_ok;
@@ -4660,7 +4719,14 @@ static void cuda_plan_graphs(model_t *m, gpu_t *g) {
     // layers) and the Mamba-2 hybrids with experts stay eager.
     // RUNNER_CUDA_GRAPH_RECUR=0 keeps every recurrent family eager.
     bool mamba_dense = (m->granite_hybrid || m->nemotron_h) && m->n_expert == 0;
-    bool recur_graph = (m->qwen35 || mamba_dense) && !m->hyper_conn && cuda_graph_recur_on();
+    model_ple4_cuda ple4_p = model_ple4_cuda_plan(m);
+    bool qwen4_ple_graph = m->ple4_layer < 0 ||
+                           (g->ple4_work && g->sw->ple4_weights && ple4_p.bf16_lanes == 0 && !ple4_p.trace);
+    bool qwen4_qsa_graph = !m->qsa ||
+                           (!g->qsa_paged && !model_qsa_replay_on() && !model_qsa_trace_on() &&
+                            !(g->qsa_plan.score_sub > 0 && g->qsa_plan.score_sub < ATT_COLS));
+    bool hc_graph = !m->hyper_conn || (qwen4_ple_graph && qwen4_qsa_graph);
+    bool recur_graph = (m->qwen35 || mamba_dense) && hc_graph && cuda_graph_recur_on();
     // each rule names itself (graph_why), so a gate that requires the graph
     // (RUNNER_REQUIRE_GRAPH_CAPTURE) can tell eager by design from a failure
     // The three per-layer rules, the same union as before; which one names the
@@ -4693,8 +4759,10 @@ static void cuda_plan_graphs(model_t *m, gpu_t *g) {
     // RUNNER_MOE_REPLAY / RUNNER_MOE_TRACE: each routing takes its position
     // from the host, and a trace reads it back, so neither is captured
     if (!why && (g->replay_tab || g->route_trace)) why = "RUNNER_MOE_REPLAY or RUNNER_MOE_TRACE";
-    if (!why && g->ple4_work) why = "Qwen4 PLE history advances outside graph capture";
-    if (!why && m->qsa) why = "Qwen4 sparse attention (dynamic group boundary and keep-mask launches)";
+    if (!why && m->hyper_conn && !qwen4_ple_graph)
+        why = "Qwen4 PLE runs on the host or portable parity trace";
+    if (!why && m->qsa && !qwen4_qsa_graph)
+        why = "Qwen4 sparse attention uses host paging, replay, or trace";
     if (why) { g->graph_bad = true; g->graph_why = why; }
 }
 
@@ -4710,8 +4778,33 @@ static bool cuda_alloc_host_staging(model_t *m, gpu_t *g) {
             goto fail;
         }
     }
-    g->h_x      = malloc(sizeof(float) * (size_t)g->win * m->n_embd);
-    g->h_logits = malloc(sizeof(float) * (size_t)(m->spec_batch > 0 ? m->spec_batch : 1) * m->n_vocab);
+    {
+        size_t xb = sizeof(float) * (size_t)g->win * (size_t)m->n_embd;
+        size_t lb = sizeof(float) * (size_t)(m->spec_batch > 0 ? m->spec_batch : 1) * (size_t)m->n_vocab;
+        void *px = NULL, *pl = NULL;
+        if (cu.MemAllocHost && cu.MemAllocHost(&px, xb ? xb : 4) == 0) {
+            g->h_x = (float *)px;
+            g->h_x_pinned = true;
+        } else {
+            g->h_x = malloc(xb ? xb : 4);
+        }
+        if (cu.MemAllocHost && cu.MemAllocHost(&pl, lb ? lb : 4) == 0) {
+            g->h_logits = (float *)pl;
+            g->h_logits_pinned = true;
+        } else {
+            g->h_logits = malloc(lb ? lb : 4);
+        }
+        if (g->qsa_dev_slots > 0 && m->qwen4_index_dim > 0) {
+            size_t qb = 2 * (size_t)g->qsa_dev_slots * (size_t)m->qwen4_index_dim * sizeof(float);
+            void *pq = NULL;
+            if (cu.MemAllocHost && cu.MemAllocHost(&pq, qb) == 0) {
+                g->qsa_gather_host = (float *)pq;
+                g->qsa_gather_pinned = true;
+            } else {
+                g->qsa_gather_host = malloc(qb);
+            }
+        }
+    }
     if (m->n_expert > 0) {
         size_t r_rows = g->moe_q2_slots && g->win > GPU_SMALL_BATCH
                       ? (size_t)g->win
@@ -4889,6 +4982,10 @@ bool gpu_init(model_t *m) {
                 if (!g->ple4_ref || !g->ple4_actual) goto fail;
             }
         }
+    }
+    if (m->hyper_conn && m->ple4_layer >= 0 && !g->ple4_frame && !g->graph_bad) {
+        g->graph_bad = true;
+        g->graph_why = "Qwen4 PLE host staging unavailable";
     }
     if (!cuda_alloc_host_staging(m, g)) goto fail;
     if (m->kv_tap && m->kv_tap->buf) {
@@ -5132,10 +5229,6 @@ static bool tc_promoted(const model_t *m, int type) {
     // The tc_kq_type six (float32-reference rows, docs/tc-promotion-evidence.md):
     // their stagers equal dequant_row bit for bit on the host (test-kq-stage)
     // and test-cuda-tc-kq holds each on the TC, TC2 and compute_80 kernels.
-    // qwen4exp keeps them on the scalar GEMM: its admission covers what the TC
-    // prefill touched on its release file, which these types did not.
-    if (tc_kq_type(type) && strcmp(m->arch, "qwen4exp") == 0)
-        return false;
     // The trusted architectures: each joined on its own test_tc_tol rows, which
     // gate the whole model (teacher-forced and free-running), so whatever subset
     // of its projections the TC prefill reaches is inside the measured envelope.
@@ -5499,9 +5592,19 @@ static bool mv_route_q8x(const gpu_t *g, const gguf_tensor *w, int n_in, int bat
 // column of the twin is that call's arithmetic.
 static int splitk_splits(int n_in, int n_out) {
     int splits = 1;
-    while (splits < 64 && n_out * splits * 2 <= 4096 &&
-           (n_in % (splits * 2 * 32)) == 0 &&
+    if (g_tc_state == 0 || route_pinned(GR_TC2) == 0) {
+        while (splits < 64 && n_out * splits * 2 <= 4096 &&
+               (n_in % (splits * 2 * 32)) == 0 &&
+               (size_t)n_out * splits * 2 <= SPLITK_PARTIALS) splits *= 2;
+        return splits;
+    }
+    int min_elem = n_out <= 256 ? 256 : 128;
+    int max_blks = n_out <= 256 ? 1024 : 2048;
+    while (splits < 64 && n_out * splits * 2 <= max_blks &&
+           (n_in % (splits * 2 * min_elem)) == 0 &&
            (size_t)n_out * splits * 2 <= SPLITK_PARTIALS) splits *= 2;
+    if (splits == 1 && (n_in % 64) == 0 && n_out * 2 <= 4096 &&
+        (size_t)n_out * 2 <= SPLITK_PARTIALS) splits = 2;
     return splits;
 }
 static bool mv_route_splitk(const gpu_t *g, const gguf_tensor *w, int n_in, int n_out) {
@@ -6118,7 +6221,19 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
     free(g->h_qsa_keep);
     free(g->h_qsa_row_map); free(g->h_qsa_row_pos); free(g->h_qsa_row_len);
     free(g->h_qsa_grp_slot); free(g->h_qsa_touched);
-    free(g->h_x); free(g->h_logits); free(g->h_moe_logits);
+    if (g->h_x) {
+        if (g->h_x_pinned && cu.MemFreeHost) cu.MemFreeHost(g->h_x);
+        else free(g->h_x);
+    }
+    if (g->h_logits) {
+        if (g->h_logits_pinned && cu.MemFreeHost) cu.MemFreeHost(g->h_logits);
+        else free(g->h_logits);
+    }
+    if (g->qsa_gather_host) {
+        if (g->qsa_gather_pinned && cu.MemFreeHost) cu.MemFreeHost(g->qsa_gather_host);
+        else free(g->qsa_gather_host);
+    }
+    free(g->h_moe_logits);
     free(g->h_ple); free(g->h_ple_tmp);
     free(g->h_moe_sel); free(g->h_moe_selw);
     free(g->h_hot_sel); free(g->h_hot_x); free(g->h_hot_terms);
@@ -6734,8 +6849,7 @@ static bool qsa_state_move(gpu_t *g, model_t *m, int lo, int hi, bool upload) {
     return true;
 }
 
-static bool kv_gather_finish(gpu_t *g, model_t *m, int pos, int n) {
-    if (cu.MemcpyDtoH(g->kvg_host, g->kvg_dev, g->kvg_bytes * (size_t)n) != 0) return false;
+static void kv_gather_unpack_host(gpu_t *g, model_t *m, int pos, int n) {
     const kvg_entry *t = g->h_kvg_tab;
     for (int r = 0; r < n; r++) {
         const uint8_t *row = (const uint8_t *)g->kvg_host + (size_t)r * g->kvg_bytes;
@@ -6748,6 +6862,43 @@ static bool kv_gather_finish(gpu_t *g, model_t *m, int pos, int n) {
         }
     }
     g_kvg_tokens += (unsigned long)n;
+}
+
+static bool qsa_gather_d1_ok(const gpu_t *g, const model_t *m) {
+    int sub = (g->qsa_plan.score_sub > 0 && g->qsa_plan.score_sub < ATT_COLS)
+            ? g->qsa_plan.score_sub : ATT_COLS;
+    return m->qsa && g->qsa_kraw && m->qsa_kraw && g->qsa_sc && g->qsa_gather_host &&
+           g->sw->f_qsa_gather_d1 && g->qsa_dev_slots > 0 && m->qwen4_index_dim > 0 &&
+           2 * (size_t)g->qsa_dev_slots * (size_t)m->qwen4_index_dim <= (size_t)sub * (size_t)m->qsa_groups;
+}
+
+static bool qsa_gather_d1_launch(gpu_t *g, const model_t *m) {
+    int R = m->qsa_ratio, D = m->qwen4_index_dim, cap = m->qsa_kraw_cap, G = m->qsa_groups;
+    void *p[] = { &g->qsa_kraw, &g->qsa_kgrp, &g->qsa_sc, &g->pos_dev, &R, &D, &cap, &G };
+    KPARAMS_CHECK(k_qsa_gather_d1, p);
+    return launch(g, g->sw->f_qsa_gather_d1, (unsigned)g->qsa_dev_slots, 1, 1, 128, p);
+}
+
+static void qsa_gather_d1_unpack(gpu_t *g, model_t *m, int pos) {
+    const size_t D = (size_t)m->qwen4_index_dim, G = (size_t)m->qsa_groups;
+    const int R = m->qsa_ratio, cap = m->qsa_kraw_cap;
+    const int p0 = pos % cap, g0 = pos / R;
+    const bool has_grp = (pos + 1) / R > g0;
+    const size_t rb = D * sizeof(float);
+    for (int l = 0; l < m->gpu_layers && l < m->n_layer; l++) {
+        int slot = m->qsa_slot[l];
+        if (slot < 0 || slot >= g->qsa_dev_slots) continue;
+        memcpy((uint8_t *)m->qsa_kraw + ((size_t)slot * (size_t)cap + (size_t)p0) * rb,
+               g->qsa_gather_host + (size_t)slot * D, rb);
+        if (has_grp)
+            memcpy((uint8_t *)m->qsa_kgrp + ((size_t)slot * G + (size_t)g0) * rb,
+                   g->qsa_gather_host + (size_t)(g->qsa_dev_slots + slot) * D, rb);
+    }
+}
+
+static bool kv_gather_finish(gpu_t *g, model_t *m, int pos, int n) {
+    if (cu.MemcpyDtoH(g->kvg_host, g->kvg_dev, g->kvg_bytes * (size_t)n) != 0) return false;
+    kv_gather_unpack_host(g, m, pos, n);
     return qsa_state_move(g, m, pos, pos + n, false);
 }
 
@@ -6823,19 +6974,70 @@ static bool stage_ple(gpu_t *g, model_t *m, const int32_t *tokens, int tn) {
 }
 
 static bool ple4_prepare(gpu_t *g, model_t *m, int n) {
-    g->ple4_step = g->ple4_frame && n == 1 && !m->prefill_pass && m->spec_want_all == 0;
-    if (!g->ple4_step) {
+    bool partial = m->gpu_layers < m->n_layer;
+    int e = m->n_embd, ed = m->ple4_n_heads * m->ple4_head_dim;
+    int q35_cd = m->qwen35 ? 2 * m->ssm.state * m->ssm.groups + m->ssm.inner : 0;
+    int qd0 = m->n_layer > 0 ? model_q_dim(m, 0) : 0;
+    int mixd = q35_cd > 2 * qd0 ? q35_cd : 2 * qd0;
+    bool portable_1 = g->ple4.bf16_lanes > 0 || g->ple4_ref != NULL;
+    g->ple4_step = g->ple4_frame && n == 1 && !partial && m->spec_want_all == 0 &&
+                   (portable_1 ? !m->prefill_pass : true);
+    g->ple4_batch = g->ple4_frame && !portable_1 && n > 1 && !partial &&
+                    m->spec_want_all == 0 && !m->spec_exact &&
+                    g->q35_mix != 0 && g->sw->f_ple4_apply_seq != NULL &&
+                    ed > 0 && ed <= e && (size_t)5 * (size_t)e <= (size_t)mixd;
+    if (!g->ple4_step && !g->ple4_batch) {
         if (!g->ple4_live) return true;
         if (!ple4_download(g, m)) return false;
         memcpy(m->ple4_fwd_snap, m->ple4_conv_hist, g->ple4.history);
         g->ple4_live = false;
         return true;
     }
+    if (g->ple4_batch && n > g->win && g->ple4_live) {
+        // Multi-tile prefill flips ple4_half more than once: sync host backup first.
+        if (!ple4_download(g, m)) return false;
+        memcpy(m->ple4_fwd_snap, m->ple4_conv_hist, g->ple4.history);
+    }
     if (g->ple4_live) return true;
     if (cu.MemcpyHtoD(ple4_half(g, g->ple4_half), m->ple4_conv_hist, g->ple4.history) != 0)
         return false;
     g->ple4_live = true;
     return true;
+}
+
+static bool ple4_stage_engram_1(gpu_t *g, model_t *m, int32_t token, int pos) {
+    int ed = m->ple4_n_heads * m->ple4_head_dim;
+    if (g->ple4_pending && cu.EventSynchronize(g->ple4_copied) != 0) return false;
+    model_ple4_gather_rows(m, &token, 1, pos, (float *)g->ple4_frame);
+    if (cu.MemcpyHtoDAsync(g->ple4_work, g->ple4_frame, sizeof(float) * (size_t)ed, g->stream) != 0)
+        return false;
+    g->ple4_pending = true;
+    return cu.EventRecord(g->ple4_copied, g->stream) == 0;
+}
+
+static bool ple4_stage_batch(gpu_t *g, model_t *m, const int32_t *tokens, int tn, int pos) {
+    int ed = m->ple4_n_heads * m->ple4_head_dim;
+    model_ple4_gather_rows(m, tokens, tn, pos, m->ple4_emb);
+    return cu.MemcpyHtoD(g->x, m->ple4_emb, sizeof(float) * (size_t)tn * (size_t)ed) == 0;
+}
+
+static bool ple4_apply_seq_dev(gpu_t *g, model_t *m, int tn) {
+    const layer_t *ly = &m->layers[1];
+    int e = m->n_embd, ed = m->ple4_n_heads * m->ple4_head_dim;
+    CUdeviceptr norms = g->sw->ple4_weights + ly->ple4_key->nbytes + ly->ple4_value->nbytes;
+    CUdeviceptr emb_d = (tn == 1) ? g->ple4_work : g->x;
+    CUdeviceptr key_d = (tn == 1) ? (g->ple4_work + g->ple4.frame) : g->q35_mix;
+    CUdeviceptr val_d = key_d + sizeof(float) * (size_t)tn * 4 * (size_t)e;
+    if (!enc_mv(g, m, ly->ple4_key, emb_d, key_d, ed, 4 * e, 0, tn, ed, 4 * e))
+        return false;
+    g->xh_reuse = tn > 1;
+    bool ok_v = enc_mv(g, m, ly->ple4_value, emb_d, val_d, ed, e, 0, tn, ed, e);
+    g->xh_reuse = false;
+    if (!ok_v) return false;
+    CUdeviceptr history = ple4_half(g, g->ple4_half), next = ple4_half(g, 1 - g->ple4_half);
+    void *apply[] = { &g->x_hc, &key_d, &val_d, &norms, &history, &next, &e, &tn, &m->rms_eps };
+    KPARAMS_CHECK(k_ple4_apply_seq, apply);
+    return launch(g, g->sw->f_ple4_apply_seq, 4, 1, 1, 256, apply);
 }
 
 static bool ple4_stage(gpu_t *g, model_t *m, int32_t token, int pos) {
@@ -7073,6 +7275,11 @@ static bool enc_moe_route(gpu_t *g, CUdeviceptr logits, CUdeviceptr sel,
                       &g->moe_renorm };
                       KPARAMS_CHECK(k_moe_route_replay, p);
         ok = launch(g, g->sw->f_moe_route_replay, (unsigned)(tokens + 31) / 32, 1, 1, 32, p);
+    } else if (g->moe_fast_ok && !g->exact_rows && ne >= 32 && ne <= 512 &&
+               used <= 32 && g->sw->f_moe_route_fast) {
+        void *p[] = { &logits, &sel, &selw, &ne, &used, &tokens, &ls, &g->moe_renorm };
+        KPARAMS_CHECK(k_moe_route_fast, p);
+        ok = launch(g, g->sw->f_moe_route_fast, (unsigned)tokens, 1, 1, 256, p);
     } else {
         void *p[] = { &logits, &sel, &selw, &ne, &used, &tokens, &ls, &g->moe_renorm };
         KPARAMS_CHECK(k_moe_route, p);
@@ -7229,6 +7436,17 @@ static bool enc_moe_mv_at(gpu_t *g, gguf_tensor *base, CUdeviceptr weights,
     if (g->moe_limb_ok && base->type == T_Q4_0)
         return enc_moe_limb_mv(g, weights, w_off, estride, x, y, sel, n_in, n_out, nslots,
                                xs, ys, 0);
+    if ((base->type == T_IQ3_XXS || base->type == T_IQ3_S ||
+         (base->type == T_Q2_K && g->moe_fast_ok && !g->exact_rows)) &&
+        g->sw->f_moe_mv_fast[base->type] && (n_in % 256) == 0) {
+        moe_args af = { n_in, n_out, w_off, estride, xs, ys };
+        void *pf[] = { &weights, &x, &y, &af, &sel };
+        KPARAMS_CHECK(k_moe_gemv_q2_K_mr4, pf);
+        KPARAMS_CHECK(k_moe_mv_iq3_xxs_mr4, pf);
+        KPARAMS_CHECK(k_moe_mv_iq3_s_mr4, pf);
+        return launch(g, g->sw->f_moe_mv_fast[base->type],
+                      (unsigned)((n_out + 15) / 16), (unsigned)nslots, 1, 128, pf);
+    }
     CUfunction f = g->sw->f_moe_mv[base->type];
     if (!f) {
         gpu_first_error("no indirect MoE kernel for quant type %s",
@@ -8000,9 +8218,172 @@ static bool gpu_moe_ffn_twin(gpu_t *g, model_t *m, const layer_t *ly, int tn,
     return moe_twin_run_experts(g, m, ly, tn, xdim, used, e_start, e_cnt);
 }
 
+// Zero-sync device-compacted grouped Tensor Core MoE prefill (sm_80 m16n8k16):
+// routes on device, compacts all (token, slot) pairs into BN=16 expert tiles in
+// shared memory without any StreamSynchronize / DtoH, stages unique input columns
+// once into g->xh, runs gate / up / fused SwiGLU+half / down in one TC launch each,
+// and sums in deterministic slot order into g->xb.
+static bool moe_tc_grouped_ok(const gpu_t *g, const model_t *m, const layer_t *ly,
+                              int tn, int xdim, CUdeviceptr *mid_buf, CUdeviceptr *dout_buf) {
+    if (tn < 16 || g->exact_rows || g->route_trace || g->replay_tab) return false;
+    if (ly->moe_gemma || ly->moe_split ||
+        ly->ffn_gate_exps_b || ly->ffn_up_exps_b || ly->ffn_down_exps_b) return false;
+    if (!ly->ffn_gate_exps || !ly->ffn_up_exps || !ly->ffn_down_exps) return false;
+    if (ly->ffn_gate_exps->scale != 1.0f || ly->ffn_up_exps->scale != 1.0f ||
+        ly->ffn_down_exps->scale != 1.0f) return false;
+    if (!tc2_can_run(g) || !g->sw->mod80 || !g->xh || !g->xsc) return false;
+    if (!g->sw->f_moe_build_tiles_16 || !g->sw->f_moe_swiglu_half || !g->sw->f_moe_sum_cols)
+        return false;
+    int gt = ly->ffn_gate_exps->type, ut = ly->ffn_up_exps->type, dt = ly->ffn_down_exps->type;
+    if (!tc_on(m, gt) || !tc_on(m, ut) || !tc_on(m, dt)) return false;
+    if (!g->sw->f_gemm2_moe_80[gt] || !g->sw->f_gemm2_moe_80[ut] || !g->sw->f_gemm2_moe_80[dt])
+        return false;
+    int n_embd = m->n_embd, nff = m->n_ff_exp, ne = ly->n_expert, used = m->n_expert_used;
+    if (ne <= 0 || ne > 512 || used <= 0 || used > MOE_MAX_USED) return false;
+    if ((n_embd % G2_BK) != 0 || (nff % G2_BK) != 0 || n_embd > g->xh_cap) return false;
+    if (m->ffn_act < 0 || m->ffn_act > 2) return false;
+    int total = tn * used;
+    if (total > 4096) return false;
+    int q_dim = 0;
+    for (int l = 0; l < m->n_layer; l++)
+        if (model_q_dim(m, l) > q_dim) q_dim = model_q_dim(m, l);
+    if (!g->q || !g->xb2) return false;
+    if ((size_t)total * (size_t)nff > (size_t)g->win * (size_t)q_dim) return false;
+    if ((size_t)total * (size_t)nff > (size_t)g->win * (size_t)xdim) return false;
+    int max_tiles = (total + 15) / 16 + ne;
+    size_t mid_need = ((size_t)total * (size_t)nff * sizeof(uint16_t) + 255u) & ~255u;
+    mid_need += ((size_t)total * sizeof(float) + 255u) & ~255u;
+    mid_need += ((size_t)(3 * max_tiles + 4) * sizeof(int) + 255u) & ~255u;
+    mid_need += (size_t)(2 * total) * sizeof(int);
+    CUdeviceptr mb = 0;
+    if (m->qwen35 && g->q35_z &&
+        mid_need <= sizeof(float) * (size_t)g->win * (size_t)m->ssm.inner) {
+        mb = g->q35_z;
+    } else if (g->hb && m->n_ff > 0 &&
+               mid_need <= sizeof(float) * (size_t)g->win * (size_t)m->n_ff) {
+        mb = g->hb;
+    }
+    if (!mb) return false;
+    CUdeviceptr db = 0;
+    if (g->moe_slots && (size_t)total <= (size_t)g->win * (size_t)used) {
+        db = g->moe_slots;
+    } else if (m->qwen35 && g->q35_mix) {
+        int q35_cd = 2 * m->ssm.state * m->ssm.groups + m->ssm.inner;
+        int mixd = q35_cd > 2 * q_dim ? q35_cd : 2 * q_dim;
+        if ((size_t)total * (size_t)n_embd <= (size_t)g->win * (size_t)mixd)
+            db = g->q35_mix;
+    }
+    if (!db) return false;
+    *mid_buf = mb;
+    *dout_buf = db;
+    return true;
+}
+
+static bool gpu_moe_ffn_tc_grouped(gpu_t *g, model_t *m, const layer_t *ly,
+                                   int tn, int xdim, CUdeviceptr mid_buf, CUdeviceptr dout_buf) {
+    int n_embd = m->n_embd, ne = ly->n_expert, used = m->n_expert_used, nff = m->n_ff_exp;
+    int l = (int)(ly - m->layers);
+    int total = tn * used;
+    int max_tiles = (total + 15) / 16 + ne;
+
+    if (!enc_router(g, m, ly->ffn_gate_inp, g->xb, xdim, g->moe_logits, n_embd, ne,
+                    g->sw->gib[l], tn))
+        return false;
+    if (!enc_moe_route(g, g->moe_logits, g->moe_sel, g->moe_selw, ne, used, tn, ne, l, 0))
+        return false;
+
+    size_t off_xsc   = ((size_t)total * (size_t)nff * sizeof(uint16_t) + 255u) & ~255u;
+    size_t off_tiles = off_xsc + (((size_t)total * sizeof(float) + 255u) & ~255u);
+    size_t off_knd   = off_tiles + (size_t)(3 * max_tiles) * sizeof(int);
+    size_t off_idx   = off_tiles + (((size_t)(3 * max_tiles + 4) * sizeof(int) + 255u) & ~255u);
+    size_t off_col   = off_idx + (size_t)total * sizeof(int);
+
+    CUdeviceptr xh_mid  = mid_buf;
+    CUdeviceptr xsc_mid = mid_buf + off_xsc;
+    CUdeviceptr tiles_d = mid_buf + off_tiles;
+    CUdeviceptr knd_d   = mid_buf + off_knd;
+    CUdeviceptr d_idx   = mid_buf + off_idx;
+    CUdeviceptr d_col   = mid_buf + off_col;
+
+    {
+        void *pt[] = { &g->moe_sel, &tn, &used, &ne, &tiles_d, &knd_d, &d_idx, &d_col };
+        KPARAMS_CHECK(k_moe_build_tiles_16, pt);
+        if (!launch(g, g->sw->f_moe_build_tiles_16, 1, 1, 1, 512, pt)) return false;
+    }
+    {
+        void *pm[] = { &g->xb, &g->xsc, &n_embd, &xdim, &tn };
+        KPARAMS_CHECK(k_colabsmax, pm);
+        if (!launch(g, g->sw->f_colabsmax, (unsigned)tn, 1, 1, 256, pm)) return false;
+        void *ph[] = { &g->xb, &g->xsc, &g->xh, &n_embd, &xdim, &tn };
+        KPARAMS_CHECK(k_x_half_scaled, ph);
+        if (!launch(g, g->sw->f_x_half, (unsigned)((n_embd + 255) / 256), (unsigned)tn, 1, 256, ph))
+            return false;
+        g->xh_src = 0;
+    }
+
+    CUdeviceptr gw_base = 0, uw_base = 0, dw_base = 0, zero_ptr = 0;
+    uint64_t gw_off = 0, uw_off = 0, dw_off = 0;
+    if (!binding_find(g->sw, m, ly->ffn_gate_exps, &gw_base, &gw_off) ||
+        !binding_find(g->sw, m, ly->ffn_up_exps,   &uw_base, &uw_off) ||
+        !binding_find(g->sw, m, ly->ffn_down_exps, &dw_base, &dw_off)) {
+        gpu_first_error("MoE expert stack not resident on device");
+        return false;
+    }
+    uint64_t g_es = (uint64_t)nff * ggml_row_size(ly->ffn_gate_exps->type, n_embd);
+    uint64_t u_es = (uint64_t)nff * ggml_row_size(ly->ffn_up_exps->type, n_embd);
+    uint64_t d_es = (uint64_t)n_embd * ggml_row_size(ly->ffn_down_exps->type, nff);
+    int k0 = 0;
+
+    {
+        void *pg[] = { &gw_base, &gw_off, &n_embd, &nff, &g->xh, &g->q,
+                       &tiles_d, &g_es, &nff, &k0, &zero_ptr, &g->xsc, &d_idx, &knd_d };
+        KPARAMS_CHECK(k_gemm2_moe_80_q2_K, pg);
+        if (!launch(g, g->sw->f_gemm2_moe_80[ly->ffn_gate_exps->type],
+                    (unsigned)((nff + G2_BM - 1) / G2_BM), (unsigned)max_tiles, 1, 128, pg))
+            return false;
+        g_tc_dispatches++; g_tc2_dispatches++; g_tc2_80_dispatches++;
+        g_tc_dispatches_type[ly->ffn_gate_exps->type]++;
+    }
+    {
+        void *pu[] = { &uw_base, &uw_off, &n_embd, &nff, &g->xh, &g->xb2,
+                       &tiles_d, &u_es, &nff, &k0, &zero_ptr, &g->xsc, &d_idx, &knd_d };
+        KPARAMS_CHECK(k_gemm2_moe_80_q2_K, pu);
+        if (!launch(g, g->sw->f_gemm2_moe_80[ly->ffn_up_exps->type],
+                    (unsigned)((nff + G2_BM - 1) / G2_BM), (unsigned)max_tiles, 1, 128, pu))
+            return false;
+        g_tc_dispatches++; g_tc2_dispatches++; g_tc2_80_dispatches++;
+        g_tc_dispatches_type[ly->ffn_up_exps->type]++;
+    }
+    {
+        int act = m->ffn_act;
+        void *pa[] = { &g->q, &g->xb2, &xh_mid, &xsc_mid, &nff, &total, &act };
+        KPARAMS_CHECK(k_moe_swiglu_half, pa);
+        if (!launch(g, g->sw->f_moe_swiglu_half, (unsigned)total, 1, 1, 128, pa))
+            return false;
+    }
+    {
+        void *pd[] = { &dw_base, &dw_off, &nff, &n_embd, &xh_mid, &dout_buf,
+                       &tiles_d, &d_es, &n_embd, &k0, &zero_ptr, &xsc_mid, &zero_ptr, &knd_d };
+        KPARAMS_CHECK(k_gemm2_moe_80_q2_K, pd);
+        if (!launch(g, g->sw->f_gemm2_moe_80[ly->ffn_down_exps->type],
+                    (unsigned)((n_embd + G2_BM - 1) / G2_BM), (unsigned)max_tiles, 1, 128, pd))
+            return false;
+        g_tc_dispatches++; g_tc2_dispatches++; g_tc2_80_dispatches++;
+        g_tc_dispatches_type[ly->ffn_down_exps->type]++;
+    }
+    {
+        void *ps[] = { &g->xb, &dout_buf, &d_col, &g->moe_selw, &n_embd, &used, &xdim };
+        KPARAMS_CHECK(k_moe_sum_cols, ps);
+        return launch(g, g->sw->f_moe_sum_cols, (unsigned)((n_embd + 255) / 256), (unsigned)tn, 1, 256, ps);
+    }
+}
+
 static bool gpu_moe_ffn_path(gpu_t *g, model_t *m, const layer_t *ly, int tn,
                              int xdim) {
     if (g->moe_fused_ok) {
+        CUdeviceptr mid_buf = 0, dout_buf = 0;
+        if (moe_tc_grouped_ok(g, m, ly, tn, xdim, &mid_buf, &dout_buf))
+            return gpu_moe_ffn_tc_grouped(g, m, ly, tn, xdim, mid_buf, dout_buf);
         // grouped: tolerance arithmetic, never a verify round's rows
         if (tn > 1 && g->moe_grouped_ok && !g->exact_rows)
             return gpu_moe_ffn_grouped(g, m, ly, tn, xdim);
@@ -9550,6 +9931,15 @@ static bool tile_qsa_prep(gpu_t *g, model_t *m, layer_t *ly, int l, int tn, int 
     }
     int kraw_cap = m->qsa_kraw_cap;
     CUdeviceptr kraw_slot = g->qsa_kraw + (size_t)slot * (size_t)kraw_cap * (size_t)D * sizeof(float);
+    if (ok && tn == 1 && !model_qsa_trace_on() && g->sw->f_qsa_prep_d1) {
+        CUdeviceptr kgrp_slot = g->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D * sizeof(float);
+        rope_args ka = { D, 1, rd / 2, m->rope_neox, model_rope_mscale(m, l) };
+        float eps = m->rms_eps;
+        void *pk[] = { &g->qsa_k, &kraw_slot, &kgrp_slot, &g->sw->idx_kn[l],
+                       &fr, &ka, &eps, &g->pos_dev, &g->qsa_cg, &R, &D, &kraw_cap };
+        KPARAMS_CHECK(k_qsa_prep_d1, pk);
+        return launch(g, g->sw->f_qsa_prep_d1, 1, 1, 1, 64, pk);
+    }
     if (ok) {
         int p0 = pos % kraw_cap;
         int n1 = kraw_cap - p0;
@@ -9624,6 +10014,24 @@ static bool tile_attn_qsa(gpu_t *g, model_t *m, int l, int tn, int pos,
     const bool trace  = model_qsa_trace_on();
     CUdeviceptr kgrp_slot = g->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D * sizeof(float);
     attn_args a = *aa;
+    if (tn == 1 && !replay && !trace && !(sub < ATT_COLS) &&
+        g->sw->f_qsa_prep_d1 && g->sw->f_qsa_score_d1 && g->sw->f_qsa_select_d1) {
+        unsigned long long threads = (unsigned long long)G * 8ull;
+        unsigned sblocks = (unsigned)((threads + 255ull) / 256ull);
+        int Hi = H, Di = D, Gi = G, gbi = gb, Ri = R;
+        CUdeviceptr fault_acc = g->qsa_fault + sizeof(int);
+        void *p1[] = { &g->qsa_q, &kgrp_slot, &g->qsa_sc, &g->qsa_cg, &gbi, &Hi, &Di, &Gi };
+        KPARAMS_CHECK(k_qsa_score_d1, p1);
+        bool ok1 = launch(g, g->sw->f_qsa_score_d1, sblocks, 1, 1, 256, p1);
+        void *p2[] = { &g->qsa_sc, &g->qsa_cg, &gbi, &Gi, &g->qsa_keep,
+                       &g->qsa_cut, &g->qsa_gap, &g->qsa_masked, &g->qsa_fault, &fault_acc };
+        KPARAMS_CHECK(k_qsa_select_d1, p2);
+        ok1 = ok1 && launch(g, g->sw->f_qsa_select_d1, 1, 1, 1, 1024, p2);
+        void *pa[] = { &g->q, &g->kc, &g->vc, &g->att, &g->xb2, &a, &g->pos_dev, &sinks,
+                       &g->qsa_keep, &g->qsa_masked, &Gi, &Ri };
+        KPARAMS_CHECK(k_attn_qsa, pa);
+        return ok1 && launch(g, g->sw->f_attn_qsa, (unsigned)m->n_head, 1, 1, 256, pa);
+    }
     uint8_t *h_keep = NULL;
     float *h_sc = NULL, *h_q = NULL;
     if (replay || trace) {
@@ -10252,6 +10660,14 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
         if (model_q_dim(m, l) > xdim) xdim = model_q_dim(m, l);
 
     bool ok = true;
+    if (tn == 1 && m->qsa && g->qsa_kraw && !g->qsa_paged &&
+        !model_qsa_replay_on() && !model_qsa_trace_on() &&
+        !(g->qsa_plan.score_sub > 0 && g->qsa_plan.score_sub < ATT_COLS)) {
+        CUresult mr = cu.MemsetD8Async && g->stream
+                    ? cu.MemsetD8Async(g->qsa_fault + sizeof(int), 0, sizeof(int), g->stream)
+                    : cu.MemsetD8(g->qsa_fault + sizeof(int), 0, sizeof(int));
+        if (mr != 0) return false;
+    }
     prof_mark(g, -1);   // tile anchor: delta to the first group is charged below
     for (int l = l0; l < l1 && ok; l++) {
         layer_t *ly = &m->layers[l];
@@ -10279,7 +10695,14 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
             size_t hcd = (size_t)m->hc_count * n_embd;
             if (ly->ple4) {
                 if (g->ple4_step) {
-                    if (!ple4_apply(g, m, tokens[0], pos)) return false;
+                    bool portable_1 = g->ple4.bf16_lanes > 0 || g->ple4_ref != NULL;
+                    if (portable_1 ? !ple4_apply(g, m, tokens[0], pos)
+                                   : !ple4_apply_seq_dev(g, m, 1))
+                        return false;
+                } else if (g->ple4_batch) {
+                    if (!ple4_apply_seq_dev(g, m, tn)) return false;
+                    g->ple4_half = 1 - g->ple4_half;
+                    g->ple4_device_rows += (uint64_t)tn;
                 } else {
                     if (cu.StreamSynchronize(g->stream) != 0 ||
                         cu.MemcpyDtoH(m->x_hc, g->x_hc, sizeof(float) * tn * hcd) != 0 ||
@@ -14689,9 +15112,12 @@ static bool cuda_fwd_prepare(gpu_t *g, model_t *m, int n, int pos) {
                             (m->ssm.conv_kernel - 1) * convdim;
         size_t state_bytes = sizeof(float) * model_rec_count(m) *
                              m->ssm.v_heads * m->ssm.state * m->ssm.state;
-        if ((hist_bytes && cu.MemcpyDtoD(g->q35_hist_prev, g->q35_hist,
-                                        hist_bytes) != 0) ||
-            cu.MemcpyDtoD(g->q35_state_prev, g->q35_state, state_bytes) != 0)
+        if ((hist_bytes && (cu.MemcpyDtoDAsync && g->stream
+                            ? cu.MemcpyDtoDAsync(g->q35_hist_prev, g->q35_hist, hist_bytes, g->stream)
+                            : cu.MemcpyDtoD(g->q35_hist_prev, g->q35_hist, hist_bytes)) != 0) ||
+            (cu.MemcpyDtoDAsync && g->stream
+             ? cu.MemcpyDtoDAsync(g->q35_state_prev, g->q35_state, state_bytes, g->stream)
+             : cu.MemcpyDtoD(g->q35_state_prev, g->q35_state, state_bytes)) != 0)
             return false;
     }
     g->fwd_count++;
@@ -14729,11 +15155,15 @@ static bool cuda_fwd_prepare(gpu_t *g, model_t *m, int n, int pos) {
 static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
                                  int pos, float **logits, int m_, double t_fwd0) {
     double ts0 = prof.on ? prof_now() : 0;
-    if (!stage_x(g, m, tokens, 1) || !set_pos(g, pos, 1)) return -1;
+    if (!stage_x(g, m, tokens, 1) ||
+        (g->ple4_step && !ple4_stage_engram_1(g, m, tokens[0], pos)) ||
+        !set_pos(g, pos, 1))
+        return -1;
     if (prof.on) prof.t_stage[m_] += prof_now() - ts0;
-    // a double-buffered Mamba-2 state alternates halves every forward: one
-    // graph per parity (the half this forward writes)
-    int gi = (m->granite_hybrid || m->nemotron_h) && g->mamba_state ? g->rec_cur : 0;
+    // a double-buffered Mamba-2 or PLE4 state alternates halves every forward:
+    // one graph per parity (the half this forward writes)
+    int gi = ((m->granite_hybrid || m->nemotron_h) && g->mamba_state) ? g->rec_cur
+           : (g->ple4_step ? g->ple4_half : 0);
     // The attention temperature is a host value the graph holds:
     // enc_rope_or_temp computes it from pos and passes it to k_scale. It
     // steps every floor_scale positions, so a graph captured before a step
@@ -14767,6 +15197,7 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
         if ((r = capture_begin(g->stream)) != 0) stage = "the start";
         else if (!fwd_tile(g, m, tokens, 1, pos, true, 0, m->gpu_layers)) stage = "the forward";
         else if (g->kvg_dev && !kv_gather_launch(g, m)) stage = "the KV gather";
+        else if (qsa_gather_d1_ok(g, m) && !qsa_gather_d1_launch(g, m)) stage = "the QSA gather";
         else if ((r = capture_end(g->stream, &g->graph[gi])) != 0) stage = "the end";
         else if ((r = cu.GraphInstantiateWithFlags(&g->gexec[gi], g->graph[gi], 0)) != 0)
             stage = "instantiation";
@@ -14780,6 +15211,50 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
         prof.capturing = 0;
     }
     if (g->gexec[gi]) {
+        bool qsa_g = qsa_gather_d1_ok(g, m);
+        bool fast_async = !g->mtp_rows && !prof.on && cu.MemcpyDtoHAsync &&
+                          g->kvg_dev && g->kvg_pinned && g->h_logits_pinned &&
+                          (!m->qsa || !g->qsa_kraw || !m->qsa_kraw || (qsa_g && g->qsa_gather_pinned));
+        if (fast_async) {
+            bool has_grp = qsa_g && ((pos + 1) / m->qsa_ratio > pos / m->qsa_ratio);
+            size_t qb = qsa_g ? (size_t)(has_grp ? 2 : 1) * (size_t)g->qsa_dev_slots *
+                                (size_t)m->qwen4_index_dim * sizeof(float) : 0;
+            bool ok_a = cu.GraphLaunch(g->gexec[gi], g->stream) == 0 &&
+                        cu.MemcpyDtoHAsync(g->kvg_host, g->kvg_dev, g->kvg_bytes, g->stream) == 0 &&
+                        (!qsa_g || cu.MemcpyDtoHAsync(g->qsa_gather_host, g->qsa_sc, qb, g->stream) == 0) &&
+                        cu.MemcpyDtoHAsync(g->h_logits, g->logits, sizeof(float) * (size_t)m->n_vocab, g->stream) == 0 &&
+                        cu.StreamSynchronize(g->stream) == 0;
+            if (ok_a) {
+                kv_dirty_clamp_below(g, m, pos);
+                kv_gather_unpack_host(g, m, pos, 1);
+                if (qsa_g) qsa_gather_d1_unpack(g, m, pos);
+                g->kv_rows = pos + 1;
+                if (m->qsa && g->qsa_kraw && !g->qsa_paged &&
+                    (pos + 1) / m->qsa_ratio > m->qsa_budget / m->qsa_ratio) {
+                    int h_fault_acc = 0;
+                    if (cu.MemcpyDtoH(&h_fault_acc, g->qsa_fault + sizeof(int), sizeof(int)) != 0)
+                        return -1;
+                    if (h_fault_acc) {
+                        gpu_first_error("QSA selection fault (negative or NaN score) at position %d", pos);
+                        return -1;
+                    }
+                }
+                if (g->ple4_step) {
+                    g->ple4_half = 1 - g->ple4_half;
+                    g->ple4_device_rows++;
+                    g->ple4_step = false;
+                }
+                int ginj = inject_fail_ordinal();
+                if (ginj) {
+                    fprintf(stderr, "gpu: injected CUDA runtime failure at "
+                                    "device forward %d — falling back to CPU\n",
+                            ginj);
+                    return -1;
+                }
+                if (logits) *logits = g->h_logits;
+                return 1;
+            }
+        }
         double tg0 = prof.on ? prof_now() : 0;
         bool gl = cu.GraphLaunch(g->gexec[gi], g->stream) == 0 &&
                   cu.StreamSynchronize(g->stream) == 0;
@@ -14795,6 +15270,21 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
             double tl0 = prof.on ? prof_now() : 0;
             if (cu.MemcpyDtoH(g->h_logits, g->logits, sizeof(float) * m->n_vocab) != 0)
                 return -1;
+            if (m->qsa && g->qsa_kraw && !g->qsa_paged &&
+                (pos + 1) / m->qsa_ratio > m->qsa_budget / m->qsa_ratio) {
+                int h_fault_acc = 0;
+                if (cu.MemcpyDtoH(&h_fault_acc, g->qsa_fault + sizeof(int), sizeof(int)) != 0)
+                    return -1;
+                if (h_fault_acc) {
+                    gpu_first_error("QSA selection fault (negative or NaN score) at position %d", pos);
+                    return -1;
+                }
+            }
+            if (g->ple4_step) {
+                g->ple4_half = 1 - g->ple4_half;
+                g->ple4_device_rows++;
+                g->ple4_step = false;
+            }
             if (prof.on) {
                 prof.t_logitscp[m_] += prof_now() - tl0;
                 prof.n_tokens[m_] += 1; prof.n_tiles[m_] += 1;
@@ -14858,8 +15348,9 @@ static bool cuda_fwd_tiles(gpu_t *g, model_t *m, const int32_t *tokens, int n,
 
 static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int n,
                                int pos, bool want_logits, bool partial, int m_) {
+    bool portable_ple_1 = g->ple4_step && (g->ple4.bf16_lanes > 0 || g->ple4_ref != NULL);
     bool wide_tc = g->xh != 0 && g->sw && g->sw->mod80 != NULL &&
-                   gpu_tc2_wide_on() && !g->ple4_step && !g->exact_rows;
+                   gpu_tc2_wide_on() && !portable_ple_1 && !g->exact_rows;
     int tn = 0;
     for (int i = 0; i < n; i += tn) {
         tn = model_gpu_tile_step(g->win, n - i, wide_tc);
@@ -14869,9 +15360,13 @@ static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int 
         // device runs layers [0, gpu_layers); logits only when it owns the whole
         // model (partial hands the boundary activation back to the CPU)
         double ts0 = prof.on ? prof_now() : 0;
-        bool sok = g->ple4_step ? set_pos(g, p, tn) && ple4_stage(g, m, tokens[i], p)
-                                : stage_x(g, m, tokens + i, tn) && set_pos(g, p, tn) &&
-                                  (!g->exact_rows || set_rows(g, p, tn));
+        bool sok = portable_ple_1
+                 ? set_pos(g, p, tn) && ple4_stage(g, m, tokens[i], p)
+                 : stage_x(g, m, tokens + i, tn) &&
+                   (!g->ple4_step || ple4_stage_engram_1(g, m, tokens[i], p)) &&
+                   (!g->ple4_batch || ple4_stage_batch(g, m, tokens + i, tn, p)) &&
+                   set_pos(g, p, tn) &&
+                   (!g->exact_rows || set_rows(g, p, tn));
         if (sok && g->exact_rows) g_exact_verify_tiles++;
         if (prof.on) { prof.t_stage[m_] += prof_now() - ts0; prof.n_tiles[m_] += 1;
                        prof.n_tokens[m_] += tn; }
@@ -14966,11 +15461,24 @@ static bool cuda_fwd_finish(gpu_t *g, model_t *m, int n, int pos, bool want_logi
             return false;
     }
     if (prof.on) prof.wall_ms[m_] += prof_now() - t_fwd0;
+    if (n == 1 && m->qsa && g->qsa_kraw && !g->qsa_paged &&
+        !model_qsa_replay_on() && !model_qsa_trace_on() &&
+        !(g->qsa_plan.score_sub > 0 && g->qsa_plan.score_sub < ATT_COLS) &&
+        (pos + 1) / m->qsa_ratio > m->qsa_budget / m->qsa_ratio) {
+        int h_fault_acc = 0;
+        if (cu.MemcpyDtoH(&h_fault_acc, g->qsa_fault + sizeof(int), sizeof(int)) != 0)
+            return false;
+        if (h_fault_acc) {
+            gpu_first_error("QSA selection fault (negative or NaN score) at position %d", pos);
+            return false;
+        }
+    }
     if (g->ple4_step) {
         g->ple4_half = 1 - g->ple4_half;
         g->ple4_device_rows++;
         g->ple4_step = false;
     }
+    g->ple4_batch = false;
     return true;
 }
 
