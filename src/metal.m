@@ -10442,6 +10442,11 @@ bool gpu_nc_activate(gpu_nc *g) {
     return ok;
 }
 
+bool gpu_nc_fast_ok(const gpu_nc *g) {
+    (void)g;
+    return false;
+}
+
 // A fresh slot needs the same handles in its private table. Storage and
 // live-byte charges stay with the shared arenas until their last slot closes.
 bool gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot) {

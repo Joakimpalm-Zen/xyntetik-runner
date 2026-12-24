@@ -1278,11 +1278,7 @@ enum {
 gpu_nc *gpu_nc_open(void);
 void    gpu_nc_close(gpu_nc *g);
 bool    gpu_nc_activate(gpu_nc *g);
-#ifdef RUNNER_GPU_CUDA
 bool    gpu_nc_fast_ok(const gpu_nc *g);
-#else
-static inline bool gpu_nc_fast_ok(const gpu_nc *g) { (void)g; return false; }
-#endif
 #ifdef RUNNER_GPU_METAL
 // the bytes of NemoChonk device memory live in this process, the Metal runtime's own buffers included (Metal tracks
 // them; -1 where not tracked), and the sizes of those runtime buffers, which fit charges with the arenas

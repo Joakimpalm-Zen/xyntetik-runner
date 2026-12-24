@@ -542,12 +542,12 @@ NC_VNNI static void nc_mxfp4_matvec_q8_vnni(const uint8_t *W, const nc_q8_block 
 #endif
 
     __attribute__((aligned(64))) nc_q8_pack8 pk_stk[32];
-    nc_q8_pack8 *pk_heap = NULL;
+    void *pk_raw = NULL;
     nc_q8_pack8 *pk = pk_stk;
     if (n_sb > 32) {
-        size_t pkb = ((size_t)n_sb * sizeof(nc_q8_pack8) + 63u) & ~(size_t)63u;
-        pk_heap = aligned_alloc(64u, pkb);
-        pk = pk_heap;
+        size_t pkb = (size_t)n_sb * sizeof(nc_q8_pack8) + 64u;
+        pk_raw = malloc(pkb);
+        pk = pk_raw ? (nc_q8_pack8 *)(((uintptr_t)pk_raw + 63u) & ~(uintptr_t)63u) : NULL;
     }
     if (n_sb > 0 && pk) {
         nc_pack_xq_col(xq, pk, n_sb);
@@ -617,7 +617,7 @@ NC_VNNI static void nc_mxfp4_matvec_q8_vnni(const uint8_t *W, const nc_q8_block 
     if (apply_act) {
         nc_clamped_relu2_inplace_vnni(y, n_out);
     }
-    free(pk_heap);
+    free(pk_raw);
     nc_mxcsr_strict_leave(csr);
 }
 
@@ -653,18 +653,18 @@ NC_VNNI static void nc_mxfp4_matmm_q8_vnni(const uint8_t *W, const nc_q8_block *
     if (mb_cap > 32) mb_cap = 32;
 
     __attribute__((aligned(64))) nc_q8_pack8 pk_stk[128];
-    nc_q8_pack8 *pk_heap = NULL;
+    void *pk_raw = NULL;
     nc_q8_pack8 *pk_base = pk_stk;
     if ((size_t)mb_cap * (size_t)n_sb > 128u) {
-        size_t pkb = ((size_t)mb_cap * (size_t)n_sb * sizeof(nc_q8_pack8) + 63u) & ~(size_t)63u;
-        pk_heap = aligned_alloc(64u, pkb);
-        if (!pk_heap) {
+        size_t pkb = (size_t)mb_cap * (size_t)n_sb * sizeof(nc_q8_pack8) + 64u;
+        pk_raw = malloc(pkb);
+        if (!pk_raw) {
             nc_mxcsr_strict_leave(csr);
             for (int c = 0; c < n_cols; c++)
                 nc_mxfp4_matvec_q8_vnni(W, xq_cols[c], y_cols[c], n_in, n_out, apply_act);
             return;
         }
-        pk_base = pk_heap;
+        pk_base = (nc_q8_pack8 *)(((uintptr_t)pk_raw + 63u) & ~(uintptr_t)63u);
     }
 
     for (int c_mb = 0; c_mb < n_cols; c_mb += mb_cap) {
@@ -817,7 +817,7 @@ NC_VNNI static void nc_mxfp4_matmm_q8_vnni(const uint8_t *W, const nc_q8_block *
         }
     }
 
-    free(pk_heap);
+    free(pk_raw);
     nc_mxcsr_strict_leave(csr);
 }
 #endif
