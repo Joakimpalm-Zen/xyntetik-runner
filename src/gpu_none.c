@@ -199,6 +199,10 @@ bool gpu_kv_rows(const model_t *m, int *mapped, int *step) {
     (void)m; (void)mapped; (void)step;
     return false;
 }
+bool gpu_partial_ran_all(const model_t *m) {
+    (void)m;
+    return false;
+}
 const char *gpu_last_error(const model_t *m) {
     (void)m;
     return "";
@@ -722,6 +726,7 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
 gpu_nc *gpu_nc_open(void) { return NULL; }
 void    gpu_nc_close(gpu_nc *g) { (void)g; }
 bool    gpu_nc_activate(gpu_nc *g) { (void)g; return false; }
+bool    gpu_nc_fast_ok(const gpu_nc *g) { (void)g; return false; }
 #ifdef RUNNER_GPU_METAL
 long long gpu_nc_live_bytes(void) { return -1; }
 #endif

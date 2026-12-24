@@ -569,12 +569,12 @@ Around the matvec:
   load makes. The message step's buffers used to grow in the first prompt
   forward, outside the fit: 54.19 MiB on a 16 GB community file at `-b 256`.
   - Gate: `test-inkling2-cuda` (a) and (b) at `-b` 8, 256 and 2048.
-- **Inkling 2 Mini's CUDA decode.** The per-op route is the default
-  (`step=off`). Current paired reads found it faster on UD-Q8_K_XL. The
-  test-only switch `RUNNER_INKLING2_CUDA_TEST_STEP=1` requests the resident
-  program. It needs all weights on the device, an F32
-  router, quantized loop gates and NVFP4 or BF16 expert stacks. The fit
-  includes its buffers only when the program can run and the test requests it.
+- **Inkling 2 Mini's CUDA decode.** The resident decode step (+ per-slot CUDA Graph
+  capture) is the default (`step=on`) across all device-supported expert stack
+  formats whenever all weights fit on the device, with an F32 router and
+  quantized loop gates. `RUNNER_INKLING2_CUDA_TEST_STEP=0` selects the per-op
+  decode route (`step=off`), and the fit omits the resident step's buffers
+  when disabled or ineligible.
   - Among the validated files, only whole UD-Q8_K_XL on a 24 GB or larger
     card changes route. On a 24 GB slice with the 1.23.0 release pin `53d050a5` (binary sha256 `a8434611...`, the build named in the 1.23.0 release notes),
     the step added 5.469 ms/token at 4K and 5.290 at 64K. Per-op lowered
@@ -597,6 +597,11 @@ Around the matvec:
   the chunk width) so the grouped path's batched expert GEMMs are what the
   rows measure; `RUNNER_SPEC_BATCH` alone scores solo and runs none of them.
   Gates: `test-tc-tol`, `test-moe-tol`.
+- **Qwen4 Q2_K device MoE routing.** On `qwen4exp`, device-resident `Q2_K`
+  expert layers use the parallel softmax/top-k device router (`k_moe_route_fast`)
+  and grouped Tensor Core prefill by default (`RUNNER_CUDA_TC=0` or `--gpu-route
+  reference` restores the reference eager route); `RUNNER_QWEN4_Q2_HOST_ROUTE=1`
+  forces host-computed router top-k indices for `Q2_K` expert layers.
 - **What a record says about the tensor cores (R3.39.2).**
   - **The route detail's `tc=` token** names the route: `taken` where the default takes the tensor cores for one of
     the model's weight matrices, `off` where it does not, and `forced` under `RUNNER_CUDA_TC` (`moe-tc` for the MoE

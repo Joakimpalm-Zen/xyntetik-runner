@@ -1691,7 +1691,7 @@ static void test_qsa_paged_mtp_fit(void) {
     uint64_t shared;
     uint64_t charge = model_gpu_ple4_fit(m, &S, 2, UINT64_MAX, &shared);
     uint64_t raw_delta = model_gpu_inst_bytes(&S) - model_gpu_inst_bytes(&host);
-#if defined(RUNNER_GPU_CUDA) && defined(RUNNER_T3_BUILD) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+#if defined(RUNNER_GPU_CUDA)
     ck(p.frame == 16384 && p.scratch == 40960 && p.history == 294912 && p.weights == 42172416,
        "paged MTP: exact PLE frame, projection scratch, history and shared payload");
     ck(raw_delta == 647168 && gpu_plan_binding_bytes(p.weights, true) == 44040192,

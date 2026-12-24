@@ -716,6 +716,10 @@ bool   gpu_kv_reserve(model_t *m, int rows, char *why, size_t cap);
 // R3.68: the KV rows the device maps now and its grow step, for the route
 // record; false where the cache is allocated whole.
 bool   gpu_kv_rows(const model_t *m, int *mapped, int *step);
+// True when the last partial-split gpu_forward_batch streamed the trailing
+// host layers on the device as well, leaving the post-(n_layer-1) last row in
+// m->x and all n_layer KV rows synced to host caches.
+bool   gpu_partial_ran_all(const model_t *m);
 // R6.98: last runtime failure detail on the active backend (command buffer
 // NSError, scratch allocation, weight-wrap, or KV-map failure), or "" when
 // none. Read by gpu_runtime_failure() before gpu_disable() releases the handle.
@@ -1248,12 +1252,33 @@ enum {
     GPU_NC_K_MTP_PREP,
     GPU_NC_K_MTP_STORE_BF16,
     GPU_NC_K_MTP_ATTN_BF16,
-    GPU_NC_K_COUNT
+    GPU_NC_K_COUNT,
+    // CUDA-only sm_120 fast-path kernels (kept past GPU_NC_K_COUNT so Metal's launch table stays untouched)
+    GPU_NC_K_QUANT_Q8_FAST = GPU_NC_K_COUNT,
+    GPU_NC_K_GEMV_Q8_DP4A,
+    GPU_NC_K_GEMM_I8_Q8,
+    GPU_NC_K_GEMV_BF16_FAST,
+    GPU_NC_K_GEMM_BF16_FAST,
+    GPU_NC_K_HC_READ_FAST,
+    GPU_NC_K_RMSNORM_FAST,
+    GPU_NC_K_LAYERNORM_FAST,
+    GPU_NC_K_CRELU2_FAST,
+    GPU_NC_K_GDP_CONV_FAST,
+    GPU_NC_K_GDP_PREP_FAST,
+    GPU_NC_K_GDP_RECUR_FAST,
+    GPU_NC_K_MOE_ROUTE_FAST,
+    GPU_NC_K_MQA_SPARSE_FAST,
+    GPU_NC_K_MXFP4_W1_FAST,
+    GPU_NC_K_MXFP4_TC_W1,
+    GPU_NC_K_MXFP4_TC_W2,
+    GPU_NC_K_SCATTER_WARM,
+    GPU_NC_K_CUDA_COUNT
 };
 
 gpu_nc *gpu_nc_open(void);
 void    gpu_nc_close(gpu_nc *g);
 bool    gpu_nc_activate(gpu_nc *g);
+bool    gpu_nc_fast_ok(const gpu_nc *g);
 #ifdef RUNNER_GPU_METAL
 // the bytes of NemoChonk device memory live in this process, the Metal runtime's own buffers included (Metal tracks
 // them; -1 where not tracked), and the sizes of those runtime buffers, which fit charges with the arenas

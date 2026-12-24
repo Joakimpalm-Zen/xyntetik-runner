@@ -282,8 +282,12 @@ static bool dev_wanted(const dev_walk *c, const ink2_tensor *t) { return view_wa
 // out, and for every application its loop gates quantized (not act8) and on the device, its router F32 on the
 // device, and both stacks on the device in a type with a bounded kernel (step_stack_type). The block's views are
 // block_desc's, checked where the descriptor is built.
-// the stack types the step's bounded expert kernels take (k_mvseg_bf16_n, k_mvseg_nvfp4_n): the one place the list is
-static bool step_stack_type(int type) { return type == T_NVFP4 || type == T_BF16; }
+// the stack types the step's bounded expert kernels take (every expert stack type gpu_ink2_seg_runs supports)
+static bool step_stack_type(int type) {
+    return type == T_NVFP4 || type == T_BF16 || type == T_F32 || type == T_Q8_0 ||
+           type == T_Q4_K || type == T_Q5_0 || type == T_IQ3_XXS || type == T_IQ3_S ||
+           type == T_IQ4_NL || type == T_IQ4_XS;
+}
 static bool step_view_up(const ink2_rt *r, gpu_ink2 *h, const ink2_tensor *t, bool placed) {
     return t && (placed ? t->dev == r : view_wanted(r, h, false, t));
 }
@@ -316,17 +320,39 @@ static bool step_can_run(ink2_rt *r, gpu_ink2 *h, ink2_step_mode mode) {
     free(apps);
     return ok;
 }
+#ifndef RUNNER_GPU_METAL
 static pthread_once_t retired_step_warning_once = PTHREAD_ONCE_INIT;
 static void warn_retired_step_switch(void) {
-    fprintf(stderr, "note: RUNNER_INKLING2_CUDA_TEST_NO_STEP retired: per-op decode is the default; "
-                    "RUNNER_INKLING2_CUDA_TEST_STEP=1 requests the step\n");
+    fprintf(stderr, "note: RUNNER_INKLING2_CUDA_TEST_NO_STEP=1 selects per-op decode; "
+                    "RUNNER_INKLING2_CUDA_TEST_STEP=0 is the current switch\n");
 }
-// R4.48.64.18: paired reads on b98 and UD-Q8_K_XL found lower per-token decode time on the per-op route.
+#endif
+// Resident decode step (+ CUDA Graph on CUDA) is the default whenever all views run on the device;
+// RUNNER_INKLING2_CUDA_TEST_STEP=0 (or legacy RUNNER_INKLING2_CUDA_TEST_NO_STEP=1) selects per-op decode.
 static bool step_requested(void) {
-    const char *retired = getenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP");
-    if (retired && !strcmp(retired, "1")) pthread_once(&retired_step_warning_once, warn_retired_step_switch);
+#ifdef RUNNER_GPU_METAL
     const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_STEP");
     return v && !strcmp(v, "1");
+#else
+    const char *retired = getenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP");
+    if (retired && !strcmp(retired, "1")) {
+        pthread_once(&retired_step_warning_once, warn_retired_step_switch);
+        return false;
+    }
+    const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_STEP");
+    if (v && *v) return strcmp(v, "0") != 0;
+    static const char *const per_op_inj[] = {
+        "RUNNER_INKLING2_CUDA_TEST_LIN_FAIL",
+        "RUNNER_INKLING2_CUDA_TEST_EXP_FAIL",
+        "RUNNER_INKLING2_CUDA_TEST_ATTN_FAIL",
+        "RUNNER_INKLING2_CUDA_TEST_MSG_FAIL",
+    };
+    for (size_t k = 0; k < sizeof per_op_inj / sizeof *per_op_inj; k++) {
+        const char *iv = getenv(per_op_inj[k]);
+        if (iv && *iv) return false;
+    }
+    return true;
+#endif
 }
 // R4.48.64.22.6: an Inkling CUDA switch's effective state for the share key, "1" (on, the default) or "0" (the value
 // "0" turns it off), as src/cuda.c reads it when the handle binds
@@ -1793,9 +1819,17 @@ static size_t env_bytes(const char *k, size_t dflt) {
     return (size_t)(x * (double)mul);
 }
 
-// R4.48.20: runtime and --info fit share the house CPU batch default (clamped to n_ctx) so they cannot disagree.
-static int ink2_batch_default(int n_batch, int n_ctx) {
-    if (n_batch <= 0) n_batch = model_batch_default(GPU_OFF, plat_ram_bytes());
+// R4.48.20: runtime and --info fit share the batch default (clamped to n_ctx) so they cannot disagree;
+// on CUDA with full-scale MoE (>= 32 experts) the default takes the GPU rule (512 on >= 12 GB RAM), else 256.
+static int ink2_batch_default(int n_batch, int n_ctx, int n_expert, const model_params *p) {
+    if (n_batch <= 0) {
+#ifdef RUNNER_GPU_CUDA
+        const bool dev = n_expert >= 32 && route_of_env() == 'F' && p && p->gpu_mode != GPU_OFF && ink2_device_requested();
+#else
+        const bool dev = false; (void)n_expert; (void)p;
+#endif
+        n_batch = dev ? model_batch_default(GPU_AUTO, plat_ram_bytes()) : 256;
+    }
     if (n_batch > n_ctx) n_batch = n_ctx;
     return n_batch;
 }
@@ -1842,7 +1876,7 @@ bool model_inkling2_runtime(model_t *m, const model_params *p) {
         return false;
     }
     m->n_ctx = n_ctx;
-    m->n_batch = ink2_batch_default(p->n_batch, n_ctx);
+    m->n_batch = ink2_batch_default(p->n_batch, n_ctx, r->s.n_expert, p);
     m->spec_batch = m->n_batch;
     r->n_threads = p->n_threads > 0 ? p->n_threads : 1;
     char note[256];
@@ -2883,7 +2917,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     }
     int train = (int)gguf_get_u32(g, "inkling2_loop.context_length", 4096);
     int n_ctx = n_ctx_want > 0 ? n_ctx_want : (train < 4096 ? train : 4096);
-    n_batch = ink2_batch_default(n_batch, n_ctx);
+    n_batch = ink2_batch_default(n_batch, n_ctx, s.n_expert, mp);
     // the dense float32 tensors the load decodes: every tensor but the expert stacks and their factors, the head at
     // its unpadded rows
     const char route = route_of_env();

@@ -23,9 +23,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 # instance buffers released by their own path rather than the table, and where
 OWN_RELEASE = {
-    "lora_a": "lora_dev_release (the adapter tables, rebound per adapter)",
-    "lora_b": "lora_dev_release",
-    "lora_t": "lora_dev_release",
+    "lora_a": ("static void lora_dev_release(gpu_t *g) {", "lora_dev_release (the adapter tables, rebound per adapter)"),
+    "lora_b": ("static void lora_dev_release(gpu_t *g) {", "lora_dev_release"),
+    "lora_t": ("static void lora_dev_release(gpu_t *g) {", "lora_dev_release"),
+    "stream_w": ("static void cuda_stream_free(gpu_t *g) {", "cuda_stream_free (partial-split prefill staging buffers)"),
 }
 
 
@@ -80,9 +81,9 @@ def test_every_instance_buffer_is_freed_with_the_instance():
     missing = sorted(by_hand - table - set(OWN_RELEASE))
     assert not missing, ("allocated by hand but neither an MGB_OFF field nor released on its own path: %s"
                          % ", ".join(missing))
-    release = _body(src, "static void lora_dev_release(gpu_t *g) {")
-    for name in OWN_RELEASE:
-        assert "g->" + name in release, name + " is no longer released by lora_dev_release"
+    for name, (fn_head, fn_label) in OWN_RELEASE.items():
+        release = _body(src, fn_head)
+        assert "g->" + name in release, name + " is no longer released by " + fn_label
 
 
 def test_every_shared_buffer_is_freed_with_the_upload():

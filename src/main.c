@@ -1294,7 +1294,7 @@ static void usage_to(FILE *f, const char *prog) {
         "                 leaves after the weights)\n"
         "  -b N           prompt batch size (default by total RAM: 64 below 6 GB,\n"
         "                 256 below 12 GB, else 512; --gpu off, and an inkling2_loop\n"
-        "                 file on every route, cap it at 256)\n"
+        "                 file outside its CUDA route, cap it at 256)\n"
         "  -t N           threads (default: physical cores, capped at 32)\n"
         "  -s N           RNG seed (default: time)\n"
         "  --think [on|off|auto]  in -i chat, request the family's thinking\n"

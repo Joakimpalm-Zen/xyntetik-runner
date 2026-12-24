@@ -1922,6 +1922,7 @@ bool   model_moe_hot_terms(model_t *m, int layer, int n, const float *x, int xs,
 bool   model_ple4_block_host(model_t *m, int layer, const int32_t *tokens, int n, int pos,
                             float *trace);
 void   model_ple4_stage(model_t *m, int32_t token, int pos, float *frame);
+void   model_ple4_gather_rows(model_t *m, const int32_t *tokens, int n, int pos, float *out);
 // byte cost of one layer's expert half (router + experts + gemma shared branch)
 uint64_t model_layer_expert_bytes(const layer_t *ly, int n_expert);
 // bytes a single token actually touches: the whole file for a dense model

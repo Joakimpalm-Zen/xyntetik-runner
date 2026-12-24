@@ -182,8 +182,8 @@ def test_retired_no_step_switch_warns_once_across_slots(runner_bin, tiny, tmp_pa
     assert code == 200, body
     output = log.read_text(errors="replace")
     assert "inkling2_loop: the weights on CUDA" in output, output
-    warning = ("RUNNER_INKLING2_CUDA_TEST_NO_STEP retired: per-op decode is the default; "
-               "RUNNER_INKLING2_CUDA_TEST_STEP=1 requests the step")
+    warning = ("RUNNER_INKLING2_CUDA_TEST_NO_STEP=1 selects per-op decode; "
+               "RUNNER_INKLING2_CUDA_TEST_STEP=0 is the current switch")
     assert output.count(warning) == 1, output
 
 
@@ -193,7 +193,7 @@ def test_after_the_load_the_route_asks_for_no_device_memory(runner_bin, tiny, tm
     extra = {
         "default": {},
         "resident": {"RUNNER_INKLING2_CUDA_TEST_STEP": "1"},
-        "per-product": PER_PRODUCT,
+        "per-product": {**PER_PRODUCT, "RUNNER_INKLING2_CUDA_TEST_STEP": "0"},
     }[route]
     plain, log_p = _scenario(runner_bin, tiny, extra, tmp_path / "plain.log")
     refused, log_r = _scenario(runner_bin, tiny, {**extra, "RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL": "1"},
