@@ -11,7 +11,7 @@ Verifies:
       (width >= 2); solo fallbacks advance batch_solo_fallbacks /
       runner_batch_solo_fallbacks_total instead.
   (e) the missing-twin decline names EVERY distinct tensor type lacking a
-      batched kernel (e.g. 'Q2_K, IQ1_M').
+      batched kernel (e.g. 'IQ4_NL, IQ1_M').
 """
 import contextlib
 import json
@@ -154,10 +154,9 @@ def _run_server(runner_bin, model, extra_args, env=None):
         banner_lines.append(proc.stderr.read().decode(errors="replace"))
 
 
-def _make_mixed_q2k_iq1m_gguf(base_wide_path, out_path):
-    """Rewrite blk.0.ffn_down.weight -> Q2_K and blk.1.ffn_down.weight -> IQ1_M
-    from a 256-wide F32 GGUF so CUDA's batch_eligible sees two distinct tensor
-    types lacking batched kernels while every other tensor (F32) has twins."""
+def _make_rewritten_wide_gguf(base_wide_path, out_path, layer0_type, layer1_type=None):
+    """Rewrite blk.0.ffn_down.weight (and optionally blk.1.ffn_down.weight) from
+    a 256-wide F32 GGUF to the given tensor types."""
     raw = pathlib.Path(base_wide_path).read_bytes()
     pos = 0
     magic, version, n_tensors, n_kv = struct.unpack_from("<IIQQ", raw, pos)
@@ -199,7 +198,7 @@ def _make_mixed_q2k_iq1m_gguf(base_wide_path, out_path):
         tinfo.append((name, dims, ttype, off))
     data_start = (pos + gf.ALIGN - 1) & ~(gf.ALIGN - 1)
 
-    T_Q2_K, T_IQ1_M = 10, 29
+    T_Q2_K, T_IQ4_NL, T_IQ1_M = 10, 20, 29
     rng = random.Random(3821)
 
     def zero_q2k(n_elems):
@@ -207,6 +206,12 @@ def _make_mixed_q2k_iq1m_gguf(base_wide_path, out_path):
         assert n_elems % 256 == 0
         blk = bytes([0x11] * 16) + bytes([0x55] * 64) + struct.pack("<ee", 0.01, 0.005)
         return blk * (n_elems // 256)
+
+    def zero_iq4nl(n_elems):
+        # 18 bytes per 32 elements: f16 d, qs[16]
+        assert n_elems % 32 == 0
+        blk = struct.pack("<e", 0.01) + bytes([0x88] * 16)
+        return blk * (n_elems // 32)
 
     def zero_iq1m(n_elems):
         # 56 bytes per 256 elements: qs[32], qh[16], scales[8] (scattered f16 d = 0.01)
@@ -216,6 +221,8 @@ def _make_mixed_q2k_iq1m_gguf(base_wide_path, out_path):
         blk = rng.randbytes(48) + struct.pack("<4H", *sc)
         return blk * (n_elems // 256)
 
+    encoders = {T_Q2_K: zero_q2k, T_IQ4_NL: zero_iq4nl, T_IQ1_M: zero_iq1m}
+
     out_tensors = []
     for name, dims, ttype, off in tinfo:
         n_elems = 1
@@ -223,10 +230,10 @@ def _make_mixed_q2k_iq1m_gguf(base_wide_path, out_path):
             n_elems *= d
         assert ttype == gf.T_F32
         payload = raw[data_start + off:data_start + off + n_elems * 4]
-        if name == "blk.0.ffn_down.weight":
-            out_tensors.append((name, dims, zero_q2k(n_elems), T_Q2_K))
-        elif name == "blk.1.ffn_down.weight":
-            out_tensors.append((name, dims, zero_iq1m(n_elems), T_IQ1_M))
+        if name == "blk.0.ffn_down.weight" and layer0_type is not None:
+            out_tensors.append((name, dims, encoders[layer0_type](n_elems), layer0_type))
+        elif name == "blk.1.ffn_down.weight" and layer1_type is not None:
+            out_tensors.append((name, dims, encoders[layer1_type](n_elems), layer1_type))
         else:
             out_tensors.append((name, dims, payload, ttype))
 
@@ -280,8 +287,10 @@ def fixtures(tmp_path_factory):
     wide = d / "wide.gguf"
     subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--wide", str(wide)],
                    cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
-    mixed = d / "mixed-q2k-iq1m.gguf"
-    _make_mixed_q2k_iq1m_gguf(wide, mixed)
+    mixed = d / "mixed-iq4nl-iq1m.gguf"
+    _make_rewritten_wide_gguf(wide, mixed, 20, 29)
+    q2k = d / "dense-q2k.gguf"
+    _make_rewritten_wide_gguf(wide, q2k, 10)
     return {
         "dense": dense,
         "lora": d / "lora.adapter.gguf",
@@ -292,6 +301,7 @@ def fixtures(tmp_path_factory):
         "ornith": ornith,
         "ink2": ink2,
         "mixed": mixed,
+        "q2k": q2k,
     }
 
 
@@ -426,6 +436,7 @@ def _require_gpu(runner_bin):
 def test_gpu_eligible_dense_engages_and_counts_real_batched_steps(runner_bin, fixtures):
     _require_gpu(runner_bin)
     _assert_engaged(runner_bin, fixtures["dense"])
+    _assert_engaged(runner_bin, fixtures["q2k"])
 
 
 @pytest.mark.parametrize("case", [
@@ -485,7 +496,7 @@ def test_gpu_flat_rows_report_route_and_counts_truthfully(runner_bin, fixtures, 
     elif case == "backend_specific_decline":
         if backend == "cuda":
             model, args, conc = fixtures["mixed"], [], True
-            expected = ["tensor types lack batched kernels:", "Q2_K", "IQ1_M"]
+            expected = ["tensor types lack batched kernels:", "IQ4_NL", "IQ1_M"]
         else:
             model, args, conc = fixtures["ornith"], [], True
             expected = ["recurrent/hybrid architecture has no Metal microbatch path"]
@@ -498,6 +509,6 @@ def test_gpu_flat_rows_report_route_and_counts_truthfully(runner_bin, fixtures, 
 def test_gpu_backend_specific_eligible_model_engages(runner_bin, fixtures):
     backend = _require_gpu(runner_bin)
     # CUDA batches Qwen3.5 hybrids (ornith); Metal has identity matvec kernels
-    # for both Q2_K and IQ1_M so mixed-q2k-iq1m engages on Metal.
+    # for both IQ4_NL and IQ1_M so mixed-iq4nl-iq1m engages on Metal.
     model = fixtures["ornith"] if backend == "cuda" else fixtures["mixed"]
     _assert_engaged(runner_bin, model)
