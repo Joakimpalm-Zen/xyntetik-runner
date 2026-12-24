@@ -320,11 +320,13 @@ static bool step_can_run(ink2_rt *r, gpu_ink2 *h, ink2_step_mode mode) {
     free(apps);
     return ok;
 }
+#ifndef RUNNER_GPU_METAL
 static pthread_once_t retired_step_warning_once = PTHREAD_ONCE_INIT;
 static void warn_retired_step_switch(void) {
     fprintf(stderr, "note: RUNNER_INKLING2_CUDA_TEST_NO_STEP=1 selects per-op decode; "
                     "RUNNER_INKLING2_CUDA_TEST_STEP=0 is the current switch\n");
 }
+#endif
 // Resident decode step (+ CUDA Graph on CUDA) is the default whenever all views run on the device;
 // RUNNER_INKLING2_CUDA_TEST_STEP=0 (or legacy RUNNER_INKLING2_CUDA_TEST_NO_STEP=1) selects per-op decode.
 static bool step_requested(void) {
