@@ -538,6 +538,15 @@ bool gpu_ink2_seg_scaled(const gpu_ink2 *h, int type) { (void)h; (void)type; ret
 bool gpu_ink2_reserve(gpu_ink2 *h, size_t x_bytes, size_t y_bytes) { (void)h; (void)x_bytes; (void)y_bytes; return false; }
 size_t gpu_ink2_lin_out_bytes(gpu_ink2 *h) { (void)h; return 0; }
 void gpu_ink2_free(gpu_ink2 *h) { (void)h; }
+int gpu_ink2_lin_group(gpu_ink2 *h, const struct ink2_lin_ctx *parts, int n) {
+    (void)h; (void)parts; (void)n;
+    return 1;
+}
+int gpu_ink2_lin_chain(gpu_ink2 *h, const struct ink2_lin_ctx *a, int na,
+                       const struct ink2_lin_ctx *b, int nb) {
+    (void)h; (void)a; (void)na; (void)b; (void)nb;
+    return 1;
+}
 bool gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, int n_out, int n_in, int T,
                   const float *x, float *y, float scale) {
     (void)h; (void)i; (void)type; (void)row_bytes; (void)row0; (void)n_out; (void)n_in; (void)T; (void)x; (void)y;
@@ -727,6 +736,13 @@ gpu_nc *gpu_nc_open(void) { return NULL; }
 void    gpu_nc_close(gpu_nc *g) { (void)g; }
 bool    gpu_nc_activate(gpu_nc *g) { (void)g; return false; }
 bool    gpu_nc_fast_ok(const gpu_nc *g) { (void)g; return false; }
+bool    gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot) {
+    (void)dst; (void)src; (void)dense; (void)hot;
+    return false;
+}
+void    gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot) {
+    (void)g; (void)dense; (void)hot;
+}
 #ifdef RUNNER_GPU_METAL
 long long gpu_nc_live_bytes(void) { return -1; }
 #endif
