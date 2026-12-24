@@ -678,7 +678,7 @@ def test_the_moe_note_on_cuda_counts_the_stacks_on_the_host(runner_bin, tiny, tm
     assert f"this is a sparse-MoE model and {n_host} of its {n_host} expert stacks run on the CPU" in off, off[-3000:]
     assert GENERIC_NOTE not in off, off[-3000:]
 def test_the_fit_charges_the_step_only_where_it_runs(runner_bin, tiny, tmp_path):
-    """Default CUDA fit omits the resident step. Explicit opt-in is the live control on NVFP4."""
+    """Default CUDA fit includes the resident step when all views run on the device; TEST_STEP=0 omits it."""
     import os
     env = dict(os.environ, RUNNER_INKLING2_CUDA="1")
     env.pop("RUNNER_INKLING2_CUDA_TEST_STEP", None)
@@ -687,7 +687,7 @@ def test_the_fit_charges_the_step_only_where_it_runs(runner_bin, tiny, tmp_path)
 
     def terms(model, step, hold=False):
         e0 = envh if hold else env
-        e = dict(e0, RUNNER_INKLING2_CUDA_TEST_STEP="1") if step else e0
+        e = e0 if step else dict(e0, RUNNER_INKLING2_CUDA_TEST_STEP="0")
         out = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(CTX), "-b", "8", "--kv", "q8",
                               "--info", "fit"], capture_output=True, encoding="utf-8", errors="replace", env=e,
                              timeout=600).stdout

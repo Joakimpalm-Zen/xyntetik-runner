@@ -59,7 +59,7 @@ def tiny(tmp_path_factory):
 @pytest.mark.parametrize("step", ["on", "off"])
 @pytest.mark.parametrize("batch", [1, 8])
 def test_the_decode_core_keeps_the_pairs_rows(runner_bin, tiny, tmp_path, kv, step, batch):
-    base = {"RUNNER_INKLING2_CUDA_TEST_STEP": "1"} if step == "on" else {}   # R4.48.64.18: the step is opt-in
+    base = {"RUNNER_INKLING2_CUDA_TEST_STEP": "1" if step == "on" else "0"}
     new, rows_new, new_route = _rows(runner_bin, tiny, tmp_path, "new", kv, batch, base)
     if "inkling2_loop: the weights on CUDA" not in new.stderr:
         pytest.skip("no CUDA device here: the decode's attention by K/V head is a CUDA host's")

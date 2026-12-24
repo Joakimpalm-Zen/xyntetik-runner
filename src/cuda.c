@@ -15161,9 +15161,25 @@ struct gpu_ink2 {
     int attn_ref;
     // G2b step 2b, the block's glue: its kernels and the chunk's inputs, K/V linear and dynamic rows, K, V, the
     // relative states, the gate rows and the output
-    CUfunction f_sclip, f_kvconv, f_kvnorm, f_bank, f_gate;
+    CUfunction f_sclip, f_kvconv, f_kvnorm, f_bank, f_bank_t, f_gate;
     CUdeviceptr bxq, bxk, bxv, blin, bdyn, bk, bv, brs, bga, bout;
     size_t bxq_cap, bxk_cap, bxv_cap, blin_cap, bdyn_cap, bk_cap, bv_cap, brs_cap, bga_cap, bout_cap;
+    // Stream-ordered execution, CUDA graph decode helpers, and compute_80 Tensor Core prefill
+    CUstream stream, cur_stream;
+    CUmodule mod80;
+    CUfunction f_q6k_mr4, f_copy, f_sconv_d1, f_kv_prep_d1, f_kvst_f32_p, f_kvst_q8_p, f_dattn_ix_t;
+    CUfunction f_colabsmax, f_x_half, f_swiglu_xh_n, f_scatter_pos_z;
+    CUfunction f_rms_fast, f_msgnorm_fast, f_msgcomb_fast, f_softcap_fast;
+    CUfunction f_msg_wd_d1, f_msg_fg_d1, f_dattn_d1_fast, f_dattn_ix_t_fast;
+    CUfunction f_route_d1_fast, f_rscores_fast, f_rtop_tab_d1, f_rtables_tw, f_swiglu_i8_n, f_quant_i8;
+    CUfunction f_gemm2_80[KT_N], f_gemm2_80w[KT_N], f_gemm_80_bf16, f_gemm_80_bf16_s, f_gemm_i8w_q6k, f_moe_80[KT_N], f_gu_n[KT_N];
+    CUfunction f_mvseg_d1_fast[KT_N], f_gu_fast_n[KT_N], f_gemm_i8[KT_N], f_moe_i8_80[KT_N];
+    CUdeviceptr tc_xh, tc_xsc;
+    size_t tc_xh_cap, tc_xsc_cap;
+    CUdeviceptr tc_xh_src, tc_i8_src;
+    int tc_xh_n_in, tc_xh_xs, tc_xh_cols;
+    int tc_i8_n_in, tc_i8_xs, tc_i8_cols;
+    bool tc_prompt_active, step_bucket_nks, fast_mode;
     pthread_mutex_t mu;
 };
 
@@ -15252,11 +15268,36 @@ gpu_ink2 *gpu_ink2_bind(void) {
     }
     {   // D1d.3a: the bounded twins (absent: the bounded body refuses)
         const struct { CUfunction *f; const char *name; } bn[] = {
-            { &h->mvseg_n[T_BF16], "k_mvseg_bf16_n" }, { &h->mvseg_n[T_NVFP4], "k_mvseg_nvfp4_n" },
+            { &h->mvseg_n[T_BF16], "k_mvseg_bf16_n" }, { &h->mvseg_n[T_NVFP4], "k_mvseg_nvfp4_fast_n" },
+            { &h->mvseg_n[T_F32], "k_mvseg_f32_n" }, { &h->mvseg_n[T_Q8_0], "k_mvseg_q8_0_n" },
+            { &h->mvseg_n[T_Q4_K], "k_mvseg_q4_K_n" }, { &h->mvseg_n[T_Q5_0], "k_mvseg_q5_0_n" },
+            { &h->mvseg_n[T_IQ3_XXS], "k_mvseg_iq3_xxs_n" }, { &h->mvseg_n[T_IQ3_S], "k_mvseg_iq3_s_n" },
+            { &h->mvseg_n[T_IQ4_NL], "k_mvseg_iq4_nl_n" }, { &h->mvseg_n[T_IQ4_XS], "k_mvseg_iq4_xs_n" },
             { &h->mvsegb_nvfp4_n, "k_mvsegb_nvfp4_n" }, { &h->f_gather_n, "k_ink2_gather_n" },
-            { &h->f_swiglu_n, "k_ink2_swiglu_n" }, { &h->f_dattn_ix, "k_ink2_depth_attn_ix" } };
+            { &h->f_swiglu_n, "k_ink2_swiglu_n" }, { &h->f_dattn_ix, "k_ink2_depth_attn_ix" },
+            { &h->f_q6k_mr4, "k_gemv_q6_K_mr4" }, { &h->f_copy, "k_ink2_copy" },
+            { &h->f_sconv_d1, "k_ink2_short_conv_d1" }, { &h->f_kv_prep_d1, "k_ink2_kv_prep_d1" },
+            { &h->f_kvst_f32_p, "k_ink2_kv_store_f32_p" }, { &h->f_kvst_q8_p, "k_ink2_kv_store_q8_p" },
+            { &h->f_dattn_ix_t, "k_ink2_depth_attn_ix_t" }, { &h->f_colabsmax, "k_colabsmax" },
+            { &h->f_x_half, "k_x_half_scaled" }, { &h->f_swiglu_xh_n, "k_ink2_swiglu_xh_n" },
+            { &h->f_scatter_pos_z, "k_moe_scatter_pos_z" },
+            { &h->f_gu_n[T_NVFP4], "k_ink2_gu_nvfp4_n" }, { &h->f_gu_n[T_IQ4_NL], "k_ink2_gu_iq4_nl_n" },
+            { &h->f_gu_n[T_IQ3_XXS], "k_ink2_gu_iq3_xxs_n" },
+            { &h->f_rms_fast, "k_ink2_rms_rows_fast" }, { &h->f_msgnorm_fast, "k_ink2_msg_norm_fast" },
+            { &h->f_msgcomb_fast, "k_ink2_msg_comb_fast" }, { &h->f_softcap_fast, "k_ink2_softcap_fast" },
+            { &h->f_msg_wd_d1, "k_ink2_msg_bf16_wd_d1" }, { &h->f_msg_fg_d1, "k_ink2_msg_bf16_fg_d1" },
+            { &h->f_dattn_d1_fast, "k_ink2_depth_attn_d1_fast" }, { &h->f_dattn_ix_t_fast, "k_ink2_depth_attn_ix_t_fast" },
+            { &h->f_route_d1_fast, "k_ink2_route_d1_fast" }, { &h->f_rscores_fast, "k_ink2_route_scores_fast" },
+            { &h->f_rtop_tab_d1, "k_ink2_route_top_tables_d1" }, { &h->f_rtables_tw, "k_ink2_route_tables_tw" },
+            { &h->f_swiglu_i8_n, "k_ink2_swiglu_i8_n" },
+            { &h->f_mvseg_d1_fast[T_NVFP4], "k_mvseg_nvfp4_d1_fast" },
+            { &h->f_mvseg_d1_fast[T_IQ4_NL], "k_mvseg_iq4_nl_d1_fast" },
+            { &h->f_gu_fast_n[T_NVFP4], "k_ink2_gu_nvfp4_fast_n" },
+            { &h->f_gu_fast_n[T_IQ4_NL], "k_ink2_gu_iq4_nl_fast_n" } };
         for (size_t k = 0; k < sizeof bn / sizeof *bn; k++)
             if (cu.ModuleGetFunction(bn[k].f, h->mod, bn[k].name) != 0) *bn[k].f = NULL;
+        if (!h->mvseg_n[T_NVFP4] && cu.ModuleGetFunction(&h->mvseg_n[T_NVFP4], h->mod, "k_mvseg_nvfp4_n") != 0)
+            h->mvseg_n[T_NVFP4] = NULL;
     }
     {
         const char *df = getenv("RUNNER_INKLING2_CUDA_TEST_DEVFORM");
@@ -15319,11 +15360,84 @@ gpu_ink2 *gpu_ink2_bind(void) {
     static const struct { size_t off; const char *name; } gl[] = {
         { offsetof(gpu_ink2, f_sclip), "k_ink2_scaled_clip" }, { offsetof(gpu_ink2, f_kvconv), "k_ink2_kv_conv" },
         { offsetof(gpu_ink2, f_kvnorm), "k_ink2_kv_norm" }, { offsetof(gpu_ink2, f_bank), "k_ink2_bank" },
-        { offsetof(gpu_ink2, f_gate), "k_ink2_gate" },
+        { offsetof(gpu_ink2, f_bank_t), "k_ink2_bank_t" }, { offsetof(gpu_ink2, f_gate), "k_ink2_gate" },
     };
     for (size_t k = 0; k < sizeof gl / sizeof *gl; k++) {
         CUfunction *f = (CUfunction *)((char *)h + gl[k].off);
         if (cu.ModuleGetFunction(f, h->mod, gl[k].name) != 0) *f = NULL;
+    }
+    if (cu.StreamCreate && cu.StreamCreate(&h->stream, 1) != 0) h->stream = NULL;
+    {
+        int ccmaj = 0;
+        const bool want80 = gpu_tc2_on() && gpu_sm80_on() && cu.DeviceGetAttribute &&
+                            cu.DeviceGetAttribute(&ccmaj, CU_DEV_ATTR_CC_MAJOR, h->dev) == 0 && ccmaj >= 8 &&
+                            h->f_colabsmax && h->f_x_half && cu.FuncSetAttribute;
+        if (want80 && module_load_noted(&h->mod80, k_ptx80_src, "k_ptx80_src (compute_80)") == 0) {
+            static const struct { int type; const char *n80, *n80w; } tc80[] = {
+                { T_Q4_K, "k_gemm2_80_q4_K", "k_gemm2_80w_q4_K" },
+                { T_Q5_K, "k_gemm2_80_q5_K", "k_gemm2_80w_q5_K" },
+                { T_Q6_K, "k_gemm2_80_q6_K", "k_gemm2_80w_q6_K" },
+                { T_Q8_0, "k_gemm2_80_q8_0", "k_gemm2_80w_q8_0" },
+                { T_Q2_K, "k_gemm2_80_q2_K", "k_gemm2_80w_q2_K" },
+                { T_Q3_K, "k_gemm2_80_q3_K", "k_gemm2_80w_q3_K" },
+                { T_Q4_0, "k_gemm2_80_q4_0", "k_gemm2_80w_q4_0" },
+                { T_Q4_1, "k_gemm2_80_q4_1", "k_gemm2_80w_q4_1" },
+                { T_Q5_0, "k_gemm2_80_q5_0", "k_gemm2_80w_q5_0" },
+                { T_Q5_1, "k_gemm2_80_q5_1", "k_gemm2_80w_q5_1" },
+                { T_IQ3_XXS, "k_gemm2_80_iq3_xxs", "k_gemm2_80w_iq3_xxs" },
+                { T_IQ3_S, "k_gemm2_80_iq3_s", "k_gemm2_80w_iq3_s" },
+                { T_IQ4_NL, "k_gemm2_80_iq4_nl", "k_gemm2_80w_iq4_nl" },
+                { T_IQ4_XS, "k_gemm2_80_iq4_xs", "k_gemm2_80w_iq4_xs" },
+                { T_NVFP4, "k_gemm2_80_nvfp4", "k_gemm2_80w_nvfp4" },
+            };
+            for (size_t i = 0; i < sizeof tc80 / sizeof *tc80; i++) {
+                CUfunction f = NULL, fw = NULL;
+                if (cu.ModuleGetFunction(&f, h->mod80, tc80[i].n80) != 0 ||
+                    cu.FuncSetAttribute(f, CU_FUNC_ATTR_MAX_DYN_SMEM, G2_SMEM) != 0)
+                    f = NULL;
+                h->f_gemm2_80[tc80[i].type] = f;
+                if (f && cu.ModuleGetFunction(&fw, h->mod80, tc80[i].n80w) == 0 &&
+                    cu.FuncSetAttribute(fw, CU_FUNC_ATTR_MAX_DYN_SMEM, G2_SMEM_W) == 0)
+                    h->f_gemm2_80w[tc80[i].type] = fw;
+            }
+            if (cu.ModuleGetFunction(&h->f_gemm_80_bf16, h->mod80, "k_ink2_gemm_80_bf16") != 0)
+                h->f_gemm_80_bf16 = NULL;
+            if (cu.ModuleGetFunction(&h->f_gemm_80_bf16_s, h->mod80, "k_ink2_gemm_80_bf16_s") != 0)
+                h->f_gemm_80_bf16_s = NULL;
+            if (cu.ModuleGetFunction(&h->f_gemm_i8w_q6k, h->mod80, "k_ink2_gemm_i8w_q6_K") != 0)
+                h->f_gemm_i8w_q6k = NULL;
+            if (cu.ModuleGetFunction(&h->f_quant_i8, h->mod80, "k_quant_i8") != 0)
+                h->f_quant_i8 = NULL;
+            static const struct { int type; const char *name; } moe80[] = {
+                { T_NVFP4, "k_gemm2_moe_80_nvfp4" }, { T_IQ3_XXS, "k_gemm2_moe_80_iq3_xxs" },
+                { T_IQ4_NL, "k_gemm2_moe_80_iq4_nl" }, { T_IQ3_S, "k_gemm2_moe_80_iq3_s" },
+                { T_IQ4_XS, "k_gemm2_moe_80_iq4_xs" }, { T_Q8_0, "k_gemm2_moe_80_q8_0" },
+                { T_Q4_K, "k_gemm2_moe_80_q4_K" }, { T_Q2_K, "k_gemm2_moe_80_q2_K" },
+            };
+            for (size_t i = 0; i < sizeof moe80 / sizeof *moe80; i++)
+                if (cu.ModuleGetFunction(&h->f_moe_80[moe80[i].type], h->mod80, moe80[i].name) != 0)
+                    h->f_moe_80[moe80[i].type] = NULL;
+            static const struct { int type; const char *name; } i8d[] = {
+                { T_Q6_K, "k_gemm_i8_q6_K" }, { T_Q4_K, "k_gemm_i8_q4_K" }, { T_Q8_0, "k_gemm_i8_q8_0" },
+            };
+            for (size_t i = 0; i < sizeof i8d / sizeof *i8d; i++) {
+                CUfunction fi8 = NULL;
+                if (cu.ModuleGetFunction(&fi8, h->mod80, i8d[i].name) != 0 ||
+                    cu.FuncSetAttribute(fi8, CU_FUNC_ATTR_MAX_DYN_SMEM, I8_SMEM) != 0)
+                    fi8 = NULL;
+                h->f_gemm_i8[i8d[i].type] = fi8;
+            }
+            static const struct { int type; const char *name; } moei8[] = {
+                { T_NVFP4, "k_gemm_i8_moe_80_nvfp4" }, { T_IQ3_XXS, "k_gemm_i8_moe_80_iq3_xxs" },
+                { T_IQ4_NL, "k_gemm_i8_moe_80_iq4_nl" }, { T_IQ4_XS, "k_gemm_i8_moe_80_iq4_xs" },
+                { T_Q8_0, "k_gemm_i8_moe_80_q8_0" },
+            };
+            for (size_t i = 0; i < sizeof moei8 / sizeof *moei8; i++)
+                if (cu.ModuleGetFunction(&h->f_moe_i8_80[moei8[i].type], h->mod80, moei8[i].name) != 0)
+                    h->f_moe_i8_80[moei8[i].type] = NULL;
+        } else {
+            h->mod80 = NULL;
+        }
     }
     pthread_mutex_init(&h->mu, NULL);
     return h;
@@ -15387,9 +15501,102 @@ static void ink2_scratch_free(CUdeviceptr *d, int n) {
 // one column (a decode step) or under the per-column reference (mv_ref), else its width-classed twins in chunks of 16
 // columns (k_gemvb_*_x4 / x8 / x16 by the chunk's width, enc_mv_batch's launch shapes: Q8_0 DQ_TWR rows a warp and
 // GEMM_WARPS warps, the K rungs KQ_DBR / KQ_DBW), every column the GEMV's bits. One batched dispatch a call.
+static bool ink2_fast_mode_wanted(const gpu_ink2 *h, int E) {
+    if (!h || h->mv_ref || E < 32) return false;
+    if (route_pinned(GR_TC2) == 0 || route_pinned(GR_SM80) == 0) return false;
+    const char *e = getenv("RUNNER_CUDA_TC");
+    if (e && *e && (strcmp(e, "0") == 0 || strcmp(e, "off") == 0)) return false;
+    return tc2_mode() != TC2_OFF;
+}
+static bool ink2_tc_prompt_wanted(const gpu_ink2 *h, int T) {
+    if (!h || !h->mod80 || h->mv_ref || T < 64 || !h->f_colabsmax || !h->f_x_half) return false;
+    if (route_pinned(GR_TC2) == 0 || route_pinned(GR_SM80) == 0) return false;
+    const char *e = getenv("RUNNER_CUDA_TC");
+    if (e && *e && (strcmp(e, "0") == 0 || strcmp(e, "off") == 0)) return false;
+    return tc2_mode() != TC2_OFF && gpu_sm80_on();
+}
+static bool ink2_stage_tc_i8(gpu_ink2 *h, CUdeviceptr x, int n_in, int xs, int n,
+                             CUdeviceptr *out_xq, CUdeviceptr *out_xd, CUdeviceptr *out_xs) {
+    if (!h->f_quant_i8 || n_in % 32 != 0) return false;
+    const int nbk = n_in / 32;
+    const size_t xq_b = (size_t)n * (size_t)n_in;
+    const size_t aligned_xq = (xq_b + 15u) & ~(size_t)15u;
+    const size_t sc_b = sizeof(float) * (size_t)n * (size_t)nbk;
+    if (aligned_xq + 2 * sc_b > h->tc_xh_cap) return false;
+    CUdeviceptr d_xq = h->tc_xh, d_xd = h->tc_xh + aligned_xq, d_xs = d_xd + sc_b;
+    *out_xq = d_xq;
+    *out_xd = d_xd;
+    *out_xs = d_xs;
+    if (xh_reuse_on() && h->tc_i8_src == x && h->tc_i8_n_in == n_in && h->tc_i8_xs == xs && h->tc_i8_cols == n)
+        return true;
+    void *pq[] = { &x, &d_xq, &d_xd, &d_xs, &n_in, &n, &xs };
+    KPARAMS_CHECK(k_quant_i8, pq);
+    const unsigned nwarps = (unsigned)nbk * (unsigned)n;
+    if (cu.LaunchKernel(h->f_quant_i8, (nwarps + 7u) / 8u, 1, 1, 256, 1, 1, 0, h->cur_stream, pq, NULL) != 0)
+        return false;
+    h->tc_i8_src = x;
+    h->tc_i8_n_in = n_in;
+    h->tc_i8_xs = xs;
+    h->tc_i8_cols = n;
+    h->tc_xh_src = 0;
+    return true;
+}
+static bool ink2_stage_tc_xh(gpu_ink2 *h, CUdeviceptr x, int n_in, int xs, int n) {
+    if (xh_reuse_on() && h->tc_xh_src == x && h->tc_xh_n_in == n_in && h->tc_xh_xs == xs && h->tc_xh_cols == n)
+        return true;
+    void *pm[] = { &x, &h->tc_xsc, &n_in, &xs, &n };
+    KPARAMS_CHECK(k_colabsmax, pm);
+    void *ph[] = { &x, &h->tc_xsc, &h->tc_xh, &n_in, &xs, &n };
+    KPARAMS_CHECK(k_x_half_scaled, ph);
+    if (cu.LaunchKernel(h->f_colabsmax, (unsigned)n, 1, 1, 256, 1, 1, 0, h->cur_stream, pm, NULL) != 0 ||
+        cu.LaunchKernel(h->f_x_half, (unsigned)((n_in + 255) / 256), (unsigned)n, 1, 256, 1, 1, 0, h->cur_stream,
+                        ph, NULL) != 0)
+        return false;
+    h->tc_xh_src = x;
+    h->tc_xh_n_in = n_in;
+    h->tc_xh_xs = xs;
+    h->tc_xh_cols = n;
+    h->tc_i8_src = 0;
+    return true;
+}
 static bool ink2_mv_dense(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, int n_in, int n_out, int n,
                           CUdeviceptr x, int xs, CUdeviceptr y) {
     bool ok = true;
+    if (h->tc_prompt_active && n >= 16 && !h->mv_ref && h->f_gemm_i8[type] && n_in % I8_BK == 0) {
+        CUdeviceptr d_xq = 0, d_xd = 0, d_xs = 0, nul = 0;
+        if (ink2_stage_tc_i8(h, x, n_in, xs, n, &d_xq, &d_xd, &d_xs)) {
+            mv_args a = { n_in, n_out, w_off, 0, n, xs, n_out };
+            if (type == T_Q6_K && n > I8_BN && (n_in & 127) == 0 && h->f_gemm_i8w_q6k) {
+                void *pw[] = { &w, &d_xq, &d_xd, &y, &a };
+                KPARAMS_CHECK(k_ink2_gemm_i8w_q6_K, pw);
+                return cu.LaunchKernel(h->f_gemm_i8w_q6k, ((unsigned)n_out + I8_BM - 1) / I8_BM,
+                                       ((unsigned)n + 127) / 128, 1, 512, 1, 1, 0,
+                                       h->cur_stream, pw, NULL) == 0;
+            }
+            void *pg[] = { &w, &d_xq, &d_xd, &d_xs, &y, &a, &nul };
+            KPARAMS_CHECK(k_gemm_i8_q6_K, pg);
+            return cu.LaunchKernel(h->f_gemm_i8[type], ((unsigned)n_out + I8_BM - 1) / I8_BM,
+                                   ((unsigned)n + I8_BN - 1) / I8_BN, 1, 256, 1, 1, I8_SMEM,
+                                   h->cur_stream, pg, NULL) == 0;
+        }
+    }
+    if (h->tc_prompt_active && n >= 64 && !h->mv_ref && h->f_gemm2_80[type] && n_in % G2_BK == 0 &&
+        sizeof(uint16_t) * (size_t)n * (size_t)n_in <= h->tc_xh_cap && sizeof(float) * (size_t)n <= h->tc_xsc_cap) {
+        if (!ink2_stage_tc_xh(h, x, n_in, xs, n)) return false;
+        CUfunction f2 = h->f_gemm2_80[type];
+        int bn = G2_BN;
+        unsigned smem = G2_SMEM;
+        if (n > G2_BN && h->f_gemm2_80w[type] && gpu_tc2_wide_on()) {
+            f2 = h->f_gemm2_80w[type];
+            bn = G2_BN_W;
+            smem = G2_SMEM_W;
+        }
+        mv_args a = { n_in, n_out, w_off, 0, n, xs, n_out };
+        CUdeviceptr nul = 0;
+        void *pg[] = { &w, &h->tc_xh, &y, &a, &nul, &h->tc_xsc };
+        return cu.LaunchKernel(f2, ((unsigned)n_out + G2_BM - 1) / G2_BM, ((unsigned)n + (unsigned)bn - 1) / (unsigned)bn,
+                               1, 256, 1, 1, smem, h->cur_stream, pg, NULL) == 0;
+    }
     // R4.48.64.22.5: with RUNNER_INKLING2_CUDA_DENSE_RB on (the default) a dense Q6_K product of two or more columns is ONE launch of the
     // row-blocked twin (16 columns a block over grid.y, 4 rows a warp, 8 warps a block); each column is the GEMV's bits as
     // below. "0": the 16-column twins below
@@ -15400,7 +15607,7 @@ static bool ink2_mv_dense(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, 
         mv_args a = { n_in, n_out, w_off, 0, n, xs, n_out };
         void *p[] = { &w, &x, &y, &a, &x };
         return cu.LaunchKernel(h->mvdb_rb_q6k, ((unsigned)n_out + 31) / 32, (unsigned)((n + 15) / 16), 1, 256, 1, 1, 0,
-                               NULL, p, NULL) == 0;
+                               h->cur_stream, p, NULL) == 0;
     }
     if (n >= 2 && !h->mv_ref) {
         h->n_mvb++;
@@ -15415,16 +15622,21 @@ static bool ink2_mv_dense(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, 
             CUdeviceptr yc = y + sizeof(float) * (size_t)c0 * (size_t)n_out;
             mv_args a = { n_in, n_out, w_off, 0, cn, xs, n_out };
             void *p[] = { &w, &xc, &yc, &a, &x };
-            ok = f && cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, 1, 1, wpb * 32, 1, 1, 0, NULL, p,
+            ok = f && cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, 1, 1, wpb * 32, 1, 1, 0, h->cur_stream, p,
                                       NULL) == 0;
         }
         return ok;
     }
-    for (int t = 0; ok && t < n; t++) {   // k_gemv_*: a warp a row, 4 rows a 128-thread block, as enc_mv
+    for (int t = 0; ok && t < n; t++) {   // k_gemv_*: a warp a row (4 rows/warp for Q6_K mr4), 128-thread block
         CUdeviceptr xc = x + sizeof(float) * (size_t)t * (size_t)xs, yc = y + sizeof(float) * (size_t)t * (size_t)n_out;
         mv_args a = { n_in, n_out, w_off, 0, 1, n_in, n_out };
         void *p[] = { &w, &xc, &yc, &a, &x };
-        ok = cu.LaunchKernel(h->mvd[type], ((unsigned)n_out + 3) / 4, 1, 1, 128, 1, 1, 0, NULL, p, NULL) == 0;
+        if (type == T_Q6_K && h->f_q6k_mr4 && !h->mv_ref) {
+            KPARAMS_CHECK(k_gemv_q6_K_mr4, p);
+            ok = cu.LaunchKernel(h->f_q6k_mr4, ((unsigned)n_out + 15) / 16, 1, 1, 128, 1, 1, 0, h->cur_stream, p, NULL) == 0;
+        } else {
+            ok = cu.LaunchKernel(h->mvd[type], ((unsigned)n_out + 3) / 4, 1, 1, 128, 1, 1, 0, h->cur_stream, p, NULL) == 0;
+        }
     }
     return ok;
 }
@@ -15433,6 +15645,19 @@ static bool ink2_mv_dense(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, 
 static bool ink2_mv_cols_xs2(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, int n_in, int n_out, int n,
                              CUdeviceptr x, int xs, CUdeviceptr y, float scale, bool dense) {
     if (dense && h->mvd[type]) return ink2_mv_dense(h, type, w, w_off, n_in, n_out, n, x, xs, y);   // no factor
+    if (dense && h->tc_prompt_active && n >= 64 && !h->mv_ref && type == T_BF16 && scale == 1.0f &&
+        h->f_gemm_80_bf16 && n_in % G2_BK == 0) {
+        int ys = n_out;
+        void *pb[] = { &w, &w_off, &x, &y, &n_in, &n_out, &n, &xs, &ys };
+        if (n_out <= 32 && h->f_gemm_80_bf16_s) {
+            KPARAMS_CHECK(k_ink2_gemm_80_bf16_s, pb);
+            return cu.LaunchKernel(h->f_gemm_80_bf16_s, ((unsigned)n_out + 15) / 16, ((unsigned)n + 31) / 32, 1, 64,
+                                   1, 1, 0, h->cur_stream, pb, NULL) == 0;
+        }
+        KPARAMS_CHECK(k_ink2_gemm_80_bf16, pb);
+        return cu.LaunchKernel(h->f_gemm_80_bf16, ((unsigned)n_out + 63) / 64, ((unsigned)n + 63) / 64, 1, 128, 1, 1, 0,
+                               h->cur_stream, pb, NULL) == 0;
+    }
     // R4.48.39.1: and F32 (mainstream's k_mv_f32_b, the same 16-column tiles and launch shape): each column is
     // k_mv_f32's own sums, lane by lane over the row and the same warp tree, so its bits are the per-column launch's
     const CUfunction fb_ = type == T_BF16 ? h->mvb_bf16 : type == T_F32 ? h->mvb_f32 : NULL;
@@ -15446,7 +15671,7 @@ static bool ink2_mv_cols_xs2(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_of
             CUdeviceptr xc = x + sizeof(float) * (size_t)t0 * (size_t)xs, yc = y + sizeof(float) * (size_t)t0 * (size_t)n_out;
             a.batch = nt;
             p[1] = &xc; p[2] = &yc;
-            ok = cu.LaunchKernel(fb_, ((unsigned)n_out + 3) / 4, (unsigned)((nt + 15) / 16), 1, 128, 1, 1, 0, NULL, p,
+            ok = cu.LaunchKernel(fb_, ((unsigned)n_out + 3) / 4, (unsigned)((nt + 15) / 16), 1, 128, 1, 1, 0, h->cur_stream, p,
                                  NULL) == 0;
         }
         (void)scale;   // BF16 and F32 take no factor (gpu_ink2_lin refuses one)
@@ -15463,8 +15688,8 @@ static bool ink2_mv_cols_xs2(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_of
             CUdeviceptr xc = x + sizeof(float) * (size_t)t0 * (size_t)xs, yc = y + sizeof(float) * (size_t)t0 * (size_t)n_out;
             a.batch = nt;
             p[1] = &xc; p[2] = &yc;
-            ok = cu.LaunchKernel(h->mvb_nvfp4, ((unsigned)n_out + 7) / 8, (unsigned)((nt + 15) / 16), 1, 256, 1, 1, 0, NULL, p,
-                                 NULL) == 0;
+            ok = cu.LaunchKernel(h->mvb_nvfp4, ((unsigned)n_out + 7) / 8, (unsigned)((nt + 15) / 16), 1, 256, 1, 1, 0,
+                                 h->cur_stream, p, NULL) == 0;
         }
         return ok;
     }
@@ -15476,7 +15701,7 @@ static bool ink2_mv_cols_xs2(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_of
         CUdeviceptr xc = x + sizeof(float) * (size_t)t * (size_t)xs, yc = y + sizeof(float) * (size_t)t * (size_t)n_out;
         mv_args a = { n_in, n_out, w_off, 0, 1, n_in, n_out };
         void *p[] = { &w, &xc, &yc, &a, &x, &scale };
-        ok = cu.LaunchKernel(h->mv[type], ((unsigned)n_out + rpb - 1) / rpb, 1, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
+        ok = cu.LaunchKernel(h->mv[type], ((unsigned)n_out + rpb - 1) / rpb, 1, 1, block, 1, 1, 0, h->cur_stream, p, NULL) == 0;
     }
     return ok;
 }
@@ -15538,7 +15763,7 @@ static bool ink2_mvseg(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out
     for (int j0 = jb; ok && j0 < nc; j0 += 65535) {
         const unsigned g = (unsigned)(nc - j0 < 65535 ? nc - j0 : 65535);
         void *p[] = { &w, &x, &y, &a, &x, &d_ex, &w_es, &xcs, &ycs, &j0, &esc };
-        ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
+        ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, h->cur_stream, p, NULL) == 0;
     }
     return ok;
 }
@@ -15547,16 +15772,21 @@ static bool ink2_mvseg(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out
 static bool ink2_mvseg_n(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int nb, CUdeviceptr x, int xcs,
                          CUdeviceptr y, int ycs, CUdeviceptr d_ex, uint64_t w_es, CUdeviceptr esc, CUdeviceptr jsd,
                          CUdeviceptr jed) {
-    if ((type != T_BF16 && type != T_NVFP4) || !h->mvseg_n[type]) return false;
-    const unsigned rpb = type == T_NVFP4 ? 8 : 4, block = type == T_NVFP4 ? 256 : 128;
+    if (type < 0 || type >= KT_N || !h->mvseg_n[type]) return false;
+    unsigned rpb = 4, block = 128;
+    if (type == T_NVFP4 || type == T_IQ4_NL || type == T_Q5_0) { rpb = 8; block = 256; }
+    else if (type == T_IQ3_XXS || type == T_IQ3_S) rpb = 8;
+    const bool takes_esc = type == T_NVFP4 || type == T_IQ3_XXS || type == T_IQ3_S || type == T_IQ4_NL || type == T_IQ4_XS;
+    if (esc && !takes_esc) return false;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
+    const CUfunction fseg = (h->fast_mode && h->f_mvseg_d1_fast[type]) ? h->f_mvseg_d1_fast[type] : h->mvseg_n[type];
     bool ok = true;
     for (int j0 = 0; ok && j0 < nb; j0 += 65535) {
         const unsigned g = (unsigned)(nb - j0 < 65535 ? nb - j0 : 65535);
-        void *pn[] = { &w, &x, &y, &a, &x, &d_ex, &w_es, &xcs, &ycs, &j0, &esc, &jsd, &jed };   // NVFP4: esc
-        void *pb[] = { &w, &x, &y, &a, &x, &d_ex, &w_es, &xcs, &ycs, &j0, &jsd, &jed };         // BF16: none
-        ok = cu.LaunchKernel(h->mvseg_n[type], ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL,
-                             type == T_NVFP4 ? pn : pb, NULL) == 0;
+        void *pn[] = { &w, &x, &y, &a, &x, &d_ex, &w_es, &xcs, &ycs, &j0, &esc, &jsd, &jed };   // scaled types: esc
+        void *pb[] = { &w, &x, &y, &a, &x, &d_ex, &w_es, &xcs, &ycs, &j0, &jsd, &jed };         // unscaled: none
+        ok = cu.LaunchKernel(fseg, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, h->cur_stream,
+                             takes_esc ? pn : pb, NULL) == 0;
     }
     return ok;
 }
@@ -15594,7 +15824,7 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
     for (int k0 = 0; ok && k0 < ntile; k0 += 65535) {
         const unsigned g = (unsigned)(ntile - k0 < 65535 ? ntile - k0 : 65535);
         void *p[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
-        ok = cu.LaunchKernel(ink2_segb_fn(h, type), ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
+        ok = cu.LaunchKernel(ink2_segb_fn(h, type), ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, h->cur_stream, p, NULL) == 0;
     }
     return ok;
 }
@@ -15627,7 +15857,7 @@ static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
         const unsigned g = (unsigned)(ntile - k0 < 65535 ? ntile - k0 : 65535);
         void *pn[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
         void *pi[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &h->test_segt_work };   // 0 but in a test
-        ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL,
+        ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, h->cur_stream,
                              nvt ? pn : pi, NULL) == 0;
     }
     return ok;
@@ -15642,7 +15872,7 @@ static bool ink2_mvsegb_n(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_
     for (int k0 = 0; ok && k0 < ntb; k0 += 65535) {
         const unsigned g = (unsigned)(ntb - k0 < 65535 ? ntb - k0 : 65535);
         void *p[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc, &knd };
-        ok = cu.LaunchKernel(h->mvsegb_nvfp4_n, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
+        ok = cu.LaunchKernel(h->mvsegb_nvfp4_n, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, h->cur_stream, p, NULL) == 0;
     }
     return ok;
 }
@@ -15768,34 +15998,49 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
         const bool t13 = nbig && ink2_segb_fn(h, type13), t2 = nbig && ink2_segb_fn(h, type2);
         if (!h->f_gather_n || !h->f_swiglu_n || nall <= 0) return false;
         int nh = H, ss = H, ds = H, f2 = 2 * F, nf = F;
-        for (int j0 = 0; ok && j0 < nall; j0 += 65535) {
-            const unsigned g = (unsigned)(nall - j0 < 65535 ? nall - j0 : 65535);
-            CUdeviceptr dst = h->exe + fb * (size_t)j0 * H, di = d_idx + fi * (size_t)j0;
-            void *pg[] = { &dst, &dx, &di, &nh, &ss, &ds, &j0, &dn };
-            KPARAMS_CHECK(k_ink2_gather_n, pg);
-            ok = cu.LaunchKernel(h->f_gather_n, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, NULL, pg, NULL) == 0;
+        const CUfunction fgu = (h->fast_mode && h->f_gu_fast_n[type13]) ? h->f_gu_fast_n[type13] : h->f_gu_n[type13];
+        const bool gu_ok = T == 1 && !ntile && nall <= 65535 && type13 >= 0 && type13 < KT_N && fgu &&
+                           (type13 == T_IQ3_XXS ? H % 256 == 0 : type13 == T_NVFP4 ? H % 64 == 0 : H % 32 == 0);
+        int down_xcs = f2;
+        if (gu_ok) {
+            down_xcs = F;
+            uint64_t wes13 = (uint64_t)2 * (uint64_t)F * rb13;
+            const unsigned gu_blk = (type13 == T_IQ3_XXS || (h->fast_mode && h->f_gu_fast_n[type13])) ? 128 : 256;
+            void *pgu[] = { &h->t[i13].rows, &dx, &h->eact, &nh, &nf, &d_ex, &wes13, &down_xcs, &esc13, &gate_cap, &up_cap, &dn };
+            KPARAMS_CHECK(k_ink2_gu_nvfp4_n, pgu);
+            ok = cu.LaunchKernel(fgu, ((unsigned)F + 7) / 8, (unsigned)nall, 1, gu_blk, 1, 1, 0,
+                                 h->cur_stream, pgu, NULL) == 0;
+        } else {
+            for (int j0 = 0; ok && j0 < nall; j0 += 65535) {
+                const unsigned g = (unsigned)(nall - j0 < 65535 ? nall - j0 : 65535);
+                CUdeviceptr dst = h->exe + fb * (size_t)j0 * H, di = d_idx + fi * (size_t)j0;
+                void *pg[] = { &dst, &dx, &di, &nh, &ss, &ds, &j0, &dn };
+                KPARAMS_CHECK(k_ink2_gather_n, pg);
+                ok = cu.LaunchKernel(h->f_gather_n, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, h->cur_stream, pg, NULL) == 0;
+            }
+            ok = ok && (!t13 || !ntile || ink2_mvsegb_n(h, type13, h->t[i13].rows, H, 2 * F, ntile, h->exe, H, h->eact,
+                                                         2 * F, d_tl, (uint64_t)2 * F * rb13, esc13, dnt));
+            ok = ok && ink2_mvseg_n(h, type13, h->t[i13].rows, H, 2 * F, nall, h->exe, H, h->eact, 2 * F, d_ex,
+                                    (uint64_t)2 * F * rb13, esc13, t13 ? dnb : 0, dn);
+            for (int j0 = 0; ok && j0 < nall; j0 += 65535) {
+                const unsigned g = (unsigned)(nall - j0 < 65535 ? nall - j0 : 65535);
+                CUdeviceptr act = h->eact + fb * (size_t)j0 * 2 * F;
+                void *ps[] = { &act, &nf, &f2, &gate_cap, &up_cap, &j0, &dn };
+                KPARAMS_CHECK(k_ink2_swiglu_n, ps);
+                ok = cu.LaunchKernel(h->f_swiglu_n, ((unsigned)F + 255) / 256, g, 1, 256, 1, 1, 0, h->cur_stream, ps, NULL) == 0;
+            }
         }
-        ok = ok && (!t13 || !ntile || ink2_mvsegb_n(h, type13, h->t[i13].rows, H, 2 * F, ntile, h->exe, H, h->eact,
-                                                     2 * F, d_tl, (uint64_t)2 * F * rb13, esc13, dnt));
-        ok = ok && ink2_mvseg_n(h, type13, h->t[i13].rows, H, 2 * F, nall, h->exe, H, h->eact, 2 * F, d_ex,
-                                (uint64_t)2 * F * rb13, esc13, t13 ? dnb : 0, dn);
-        for (int j0 = 0; ok && j0 < nall; j0 += 65535) {
-            const unsigned g = (unsigned)(nall - j0 < 65535 ? nall - j0 : 65535);
-            CUdeviceptr act = h->eact + fb * (size_t)j0 * 2 * F;
-            void *ps[] = { &act, &nf, &f2, &gate_cap, &up_cap, &j0, &dn };
-            KPARAMS_CHECK(k_ink2_swiglu_n, ps);
-            ok = cu.LaunchKernel(h->f_swiglu_n, ((unsigned)F + 255) / 256, g, 1, 256, 1, 1, 0, NULL, ps, NULL) == 0;
-        }
-        ok = ok && (!t2 || !ntile || ink2_mvsegb_n(h, type2, h->t[i2].rows, F, H, ntile, h->eact, 2 * F, h->edn, H,
+        ok = ok && (!t2 || !ntile || ink2_mvsegb_n(h, type2, h->t[i2].rows, F, H, ntile, h->eact, down_xcs, h->edn, H,
                                                     d_tl, (uint64_t)H * rb2, esc2, dnt));
-        ok = ok && ink2_mvseg_n(h, type2, h->t[i2].rows, F, H, nall, h->eact, 2 * F, h->edn, H, d_ex,
+        ok = ok && ink2_mvseg_n(h, type2, h->t[i2].rows, F, H, nall, h->eact, down_xcs, h->edn, H, d_ex,
                                 (uint64_t)H * rb2, esc2, t2 ? dnb : 0, dn);
+        const CUfunction fsc = h->f_scatter_pos_z ? h->f_scatter_pos_z : h->f_scatter_pos;
         for (int p0 = 0; ok && p0 < T; p0 += 65535) {   // the weighted sum: per position, its lists on the device already
             const unsigned g = (unsigned)(T - p0 < 65535 ? T - p0 : 65535);
             CUdeviceptr o = dout + fb * (size_t)p0 * H, po = d_po + fi * (size_t)p0;
             void *pa[] = { &o, &h->edn, &po, &d_pl, &d_ew, &nh, &ss, &ds };
             KPARAMS_CHECK(k_moe_scatter_pos, pa);
-            ok = cu.LaunchKernel(h->f_scatter_pos, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, NULL, pa, NULL) == 0;
+            ok = cu.LaunchKernel(fsc, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, h->cur_stream, pa, NULL) == 0;
         }
         return ok;
     }
@@ -15807,7 +16052,7 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
         CUdeviceptr dst = h->exe + fb * (size_t)j0 * H, di = d_idx + fi * (size_t)j0;
         void *pg[] = { &dst, &dx, &di, &nh, &ss, &ds };
         KPARAMS_CHECK(k_moe_gather, pg);
-        ok = cu.LaunchKernel(h->f_gather, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, NULL, pg, NULL) == 0;
+        ok = cu.LaunchKernel(h->f_gather, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, h->cur_stream, pg, NULL) == 0;
     }
     ok = ok && (!jb13 || ink2_mvsegb(h, type13, h->t[i13].rows, H, 2 * F, ntile, h->exe, H, h->eact, 2 * F, d_tl,
                                      (uint64_t)2 * F * rb13, esc13));
@@ -15818,19 +16063,20 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
         CUdeviceptr act = h->eact + fb * (size_t)j0 * 2 * F;
         void *ps[] = { &act, &nf, &f2, &gate_cap, &up_cap };
         KPARAMS_CHECK(k_ink2_swiglu, ps);
-        ok = cu.LaunchKernel(h->f_swiglu, ((unsigned)F + 255) / 256, g, 1, 256, 1, 1, 0, NULL, ps, NULL) == 0;
+        ok = cu.LaunchKernel(h->f_swiglu, ((unsigned)F + 255) / 256, g, 1, 256, 1, 1, 0, h->cur_stream, ps, NULL) == 0;
     }
     // down reads each column's first F values of its 2F-wide row
     ok = ok && (!jb2 || ink2_mvsegb(h, type2, h->t[i2].rows, F, H, ntile, h->eact, 2 * F, h->edn, H, d_tl,
                                     (uint64_t)H * rb2, esc2));
     ok = ok && (!nall || ink2_mvseg(h, type2, h->t[i2].rows, F, H, jb2, nall, h->eact, 2 * F, h->edn, H, d_ex,
                                     (uint64_t)H * rb2, esc2));
-    for (int p0 = 0; ok && nall && p0 < T; p0 += 65535) {   // positions p0.., their offsets from d_po + p0
+    const CUfunction fsc = h->f_scatter_pos_z ? h->f_scatter_pos_z : h->f_scatter_pos;
+    for (int p0 = 0; ok && (h->f_scatter_pos_z || nall) && p0 < T; p0 += 65535) {   // positions p0.., their offsets from d_po + p0
         const unsigned g = (unsigned)(T - p0 < 65535 ? T - p0 : 65535);
         CUdeviceptr o = dout + fb * (size_t)p0 * H, po = d_po + fi * (size_t)p0;
         void *pa[] = { &o, &h->edn, &po, &d_pl, &d_ew, &nh, &ss, &ds };
         KPARAMS_CHECK(k_moe_scatter_pos, pa);
-        ok = cu.LaunchKernel(h->f_scatter_pos, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, NULL, pa, NULL) == 0;
+        ok = cu.LaunchKernel(fsc, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, h->cur_stream, pa, NULL) == 0;
     }
     return ok;
 }
@@ -15939,11 +16185,35 @@ static bool ink2_msg_core(gpu_ink2 *h, int n_roles, int T, int H, int r, float e
     const size_t fb = sizeof(float), rows = (size_t)n_roles * T, TH = (size_t)T * H;
     bool ok = dx && dm && dout && h->mgh_cap >= ink2_msg_need(0, rows, H, r) && h->md_cap >= ink2_msg_need(1, rows, H, r) &&
               h->mfa_cap >= ink2_msg_need(2, rows, H, r) && h->mga_cap >= ink2_msg_need(2, rows, H, r);
+    h->tc_xh_src = 0;
+    h->tc_i8_src = 0;
     int nr = (int)rows, hh = H;
     float e = eps;
+    const CUfunction fmn = (h->fast_mode && h->f_msgnorm_fast) ? h->f_msgnorm_fast : h->f_msgnorm;
     void *pn[] = { &dx, &dm, &h->mgh, &nr, &hh, &e };
     KPARAMS_CHECK(k_ink2_msg_norm, pn);
-    ok = ok && cu.LaunchKernel(h->f_msgnorm, (unsigned)(2 * rows), 1, 1, INK2_NORM_THREADS, 1, 1, 0, NULL, pn, NULL) == 0;
+    ok = ok && cu.LaunchKernel(fmn, (unsigned)(2 * rows), 1, 1, INK2_NORM_THREADS, 1, 1, 0, h->cur_stream, pn, NULL) == 0;
+    bool bf16_d1 = ok && h->fast_mode && T == 1 && n_roles >= 1 && n_roles <= 3 && r > 0 && r <= 64 &&
+                   h->f_msg_wd_d1 && h->f_msg_fg_d1;
+    for (int k = 0; bf16_d1 && k < n_roles; k++)
+        bf16_d1 = roles[k].t_d == T_BF16 && roles[k].t_f == T_BF16 && roles[k].t_g == T_BF16;
+    if (bf16_d1) {
+        const gpu_ink2_msg_role *r0 = &roles[0], *r1 = n_roles > 1 ? &roles[1] : r0, *r2 = n_roles > 2 ? &roles[2] : r0;
+        CUdeviceptr wd0 = h->t[r0->i_d].rows, wd1 = h->t[r1->i_d].rows, wd2 = h->t[r2->i_d].rows;
+        CUdeviceptr wf0 = h->t[r0->i_f].rows, wf1 = h->t[r1->i_f].rows, wf2 = h->t[r2->i_f].rows;
+        CUdeviceptr wg0 = h->t[r0->i_g].rows, wg1 = h->t[r1->i_g].rows, wg2 = h->t[r2->i_g].rows;
+        int twoH = 2 * H, rr = r;
+        float sd0 = r0->s_d, sd1 = r1->s_d, sd2 = r2->s_d;
+        float sf0 = r0->s_f, sf1 = r1->s_f, sf2 = r2->s_f;
+        float sg0 = r0->s_g, sg1 = r1->s_g, sg2 = r2->s_g;
+        void *pwd[] = { &wd0, &wd1, &wd2, &h->mgh, &h->md, &twoH, &rr, &sd0, &sd1, &sd2 };
+        KPARAMS_CHECK(k_ink2_msg_bf16_wd_d1, pwd);
+        void *pfg[] = { &wf0, &wf1, &wf2, &wg0, &wg1, &wg2, &h->md, &dx, &dm, &dout, &hh, &rr,
+                        &sf0, &sf1, &sf2, &sg0, &sg1, &sg2 };
+        KPARAMS_CHECK(k_ink2_msg_bf16_fg_d1, pfg);
+        return cu.LaunchKernel(h->f_msg_wd_d1, (unsigned)r, (unsigned)n_roles, 1, 128, 1, 1, 0, h->cur_stream, pwd, NULL) == 0 &&
+               cu.LaunchKernel(h->f_msg_fg_d1, ((unsigned)H + 255) / 256, (unsigned)n_roles, 1, 256, 1, 1, 0, h->cur_stream, pfg, NULL) == 0;
+    }
     for (int k = 0; ok && k < n_roles; k++) {   // per role: d = wd gh, fa = wf d, ga = wg d (the products' own kernels)
         const gpu_ink2_msg_role *ro = &roles[k];
         CUdeviceptr gh = h->mgh + fb * (size_t)k * T * 2 * H, d = h->md + fb * (size_t)k * T * r;
@@ -15952,9 +16222,10 @@ static bool ink2_msg_core(gpu_ink2 *h, int n_roles, int T, int H, int r, float e
              ink2_mv_cols(h, ro->t_g, h->t[ro->i_g].rows, 0, r, H, T, d, h->mga + fb * (size_t)k * TH, ro->s_g);
     }
     int n = (int)(rows * H);
+    const CUfunction fmc = (h->fast_mode && h->f_msgcomb_fast) ? h->f_msgcomb_fast : h->f_msgcomb;
     void *pc[] = { &h->mfa, &h->mga, &dx, &dm, &dout, &n };
     KPARAMS_CHECK(k_ink2_msg_comb, pc);
-    ok = ok && cu.LaunchKernel(h->f_msgcomb, (unsigned)((rows * H + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, pc, NULL) == 0;
+    ok = ok && cu.LaunchKernel(fmc, (unsigned)((rows * H + 255) / 256), 1, 1, 256, 1, 1, 0, h->cur_stream, pc, NULL) == 0;
     return ok;
 }
 bool gpu_ink2_msg_steps(gpu_ink2 *h, int n_roles, int T, int H, int r, float eps, const gpu_ink2_msg_role *roles,
@@ -16021,8 +16292,9 @@ static bool ink2_route_launch(gpu_ink2 *h, int ir, int E, int H, int K, int T, f
     // top-k a warp a position, 4 a block
     const unsigned long long nsb = (unsigned long long)((E + 31) / 32) * (unsigned long long)((T + 7) / 8);
     if (nsb > 0x7fffffffull) return false;
-    return cu.LaunchKernel(h->f_rscores, (unsigned)nsb, 1, 1, 256, 1, 1, 0, NULL, ps, NULL) == 0 &&
-           cu.LaunchKernel(h->f_rtopk, ((unsigned)T + 3) / 4, 1, 1, 128, 1, 1, 0, NULL, pt, NULL) == 0;
+    const CUfunction frs = (h->fast_mode && h->f_rscores_fast) ? h->f_rscores_fast : h->f_rscores;
+    return cu.LaunchKernel(frs, (unsigned)nsb, 1, 1, 256, 1, 1, 0, h->cur_stream, ps, NULL) == 0 &&
+           cu.LaunchKernel(h->f_rtopk, ((unsigned)T + 3) / 4, 1, 1, 128, 1, 1, 0, h->cur_stream, pt, NULL) == 0;
 }
 static bool ink2_route_grow(gpu_ink2 *h, int E, int T) {
     const size_t te = (size_t)T * E;
@@ -16050,7 +16322,113 @@ static bool ink2_route_experts_core(gpu_ink2 *h, int ir, float scale, int K, int
         h->rcol_cap < fi * te || h->exe_cap < fb * (NC + INK2_XPAD) * H || h->eact_cap < fb * (NC + INK2_XPAD) * 2 * F ||
         h->edn_cap < fb * NC * H || h->ew_cap < fb * (NC + 1) || h->eint_cap < fi * ni)
         return false;
-    bool ok = cu.MemsetD8(dout, 0, fb * (size_t)T * H) == 0 &&
+    CUdeviceptr d_po = h->eint + fi * 2 * NC, d_pl = d_po + fi * ((size_t)T + 1), d_tl = d_pl + fi * NC;
+    const size_t ntb_i8 = NC / 64 + (size_t)E;
+    if (h->tc_prompt_active && T >= 64 && !h->mv_ref && type13 >= 0 && type13 < KT_N && type2 >= 0 && type2 < KT_N &&
+        h->f_moe_i8_80[type13] && h->f_moe_i8_80[type2] && h->f_swiglu_i8_n && h->f_rtables_tw &&
+        h->f_quant_i8 && h->f_scatter_pos_z && H % I8_BK == 0 && F % I8_BK == 0 && ntb_i8 <= 65535) {
+        const size_t sw_xq_b = NC * (size_t)F, sw_al = (sw_xq_b + 15u) & ~(size_t)15u;
+        const size_t sw_xd_b = sizeof(float) * NC * (size_t)(F / 32);
+        CUdeviceptr d_xq = 0, d_xd = 0, d_xs = 0;
+        if (sw_al + sw_xd_b <= h->tc_xh_cap) {
+            int e_ = E, t_ = T, k_ = K, tw_ = 64;
+            CUdeviceptr cnt = h->rsm, offp = h->rsm + fi * (size_t)E, toff = h->rsm + fi * 2 * (size_t)E,
+                        hdr = h->rsm + fi * 3 * (size_t)E, knd = hdr + fi;
+            void *pb[] = { &h->rch, &h->rwt, &h->rpc, &h->eint, &h->ew, &cnt, &offp, &toff, &hdr, &h->rcol, &e_, &t_, &k_, &tw_ };
+            KPARAMS_CHECK(k_ink2_route_tables_tw, pb);
+            bool ok = ink2_route_launch(h, ir, E, H, K, T, scale, want_mg, dx, dbr) &&
+                      cu.LaunchKernel(h->f_rtables_tw, 1, 1, 1, 256, 1, 1, 0, h->cur_stream, pb, NULL) == 0 &&
+                      ink2_stage_tc_i8(h, dx, H, H, T, &d_xq, &d_xd, &d_xs);
+            uint64_t woff0 = 0, wes13 = (uint64_t)2 * (uint64_t)F * rb13, wes2 = (uint64_t)H * rb2;
+            int nin13 = H, nout13 = 2 * F, ycs13 = 2 * F, k0 = 0;
+            CUdeviceptr didx13 = h->eint, didx2 = 0;
+            void *pm13[] = { &h->t[i13].rows, &woff0, &nin13, &nout13, &d_xq, &h->eact, &d_tl, &wes13, &ycs13, &k0,
+                             &d13, &d_xd, &didx13, &knd };
+            KPARAMS_CHECK(k_gemm_i8_moe_80_nvfp4, pm13);
+            ok = ok && cu.LaunchKernel(h->f_moe_i8_80[type13], ((unsigned)nout13 + I8_BM - 1) / I8_BM,
+                                       (unsigned)ntb_i8, 1, 512, 1, 1, 0, h->cur_stream, pm13, NULL) == 0;
+            CUdeviceptr d_xq2 = h->tc_xh, d_xd2 = h->tc_xh + sw_al;
+            int nf = F, cs = 2 * F;
+            void *psw[] = { &h->eact, &d_xq2, &d_xd2, &nf, &cs, &gate_cap, &up_cap, &hdr };
+            KPARAMS_CHECK(k_ink2_swiglu_i8_n, psw);
+            h->tc_xh_src = 0;
+            h->tc_i8_src = 0;
+            ok = ok && cu.LaunchKernel(h->f_swiglu_i8_n, (unsigned)NC, 1, 1, 256, 1, 1, 0, h->cur_stream, psw, NULL) == 0;
+            int nin2 = F, nout2 = H, ycs2 = H;
+            void *pm2[] = { &h->t[i2].rows, &woff0, &nin2, &nout2, &d_xq2, &h->edn, &d_tl, &wes2, &ycs2, &k0,
+                            &d2, &d_xd2, &didx2, &knd };
+            KPARAMS_CHECK(k_gemm_i8_moe_80_nvfp4, pm2);
+            ok = ok && cu.LaunchKernel(h->f_moe_i8_80[type2], ((unsigned)nout2 + I8_BM - 1) / I8_BM,
+                                       (unsigned)ntb_i8, 1, 512, 1, 1, 0, h->cur_stream, pm2, NULL) == 0;
+            int nh = H, os = H, ss = H;
+            for (int p0 = 0; ok && p0 < T; p0 += 65535) {
+                const unsigned g = (unsigned)(T - p0 < 65535 ? T - p0 : 65535);
+                CUdeviceptr o = dout + fb * (size_t)p0 * H, po = d_po + fi * (size_t)p0;
+                void *pa[] = { &o, &h->edn, &po, &d_pl, &h->ew, &nh, &os, &ss };
+                KPARAMS_CHECK(k_moe_scatter_pos_z, pa);
+                ok = cu.LaunchKernel(h->f_scatter_pos_z, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, h->cur_stream, pa, NULL) == 0;
+            }
+            return ok;
+        }
+    }
+    if (bounded && T == 1 && h->fast_mode && !want_mg && h->f_route_d1_fast && h->f_rtop_tab_d1 && h->f_scatter_pos_z) {
+        int e_ = E, h_ = H, k_ = K;
+        CUdeviceptr wr = h->t[ir].rows, hdr = h->rsm + fi * 3 * (size_t)E;
+        void *pr1[] = { &wr, &dx, &h->rsc, &e_, &h_ };
+        KPARAMS_CHECK(k_ink2_route_d1_fast, pr1);
+        void *pr2[] = { &h->rsc, &dbr, &h->rch, &h->rwt, &h->rpc, &h->eint, &h->ew, &hdr, &e_, &k_, &scale };
+        KPARAMS_CHECK(k_ink2_route_top_tables_d1, pr2);
+        return cu.LaunchKernel(h->f_route_d1_fast, ((unsigned)E + 7) / 8, 1, 1, 256, 1, 1, 0, h->cur_stream, pr1, NULL) == 0 &&
+               cu.LaunchKernel(h->f_rtop_tab_d1, 1, 1, 1, 32, 1, 1, 0, h->cur_stream, pr2, NULL) == 0 &&
+               ink2_experts_launch(h, i13, i2, type13, type2, rb13, rb2, H, F, E, 1, (int)NC, 0, 0,
+                                   h->eint, h->eint + fi * NC, d_po, d_pl, d_tl, d13, d2, gate_cap,
+                                   up_cap, dx, dout, hdr, h->ew);
+    }
+    const size_t ntb_tc = NC / 16 + (size_t)E;
+    if (h->tc_prompt_active && T >= 64 && !h->mv_ref && type13 >= 0 && type13 < KT_N && type2 >= 0 && type2 < KT_N &&
+        h->f_moe_80[type13] && h->f_moe_80[type2] && h->f_swiglu_xh_n && h->f_scatter_pos_z &&
+        H % G2_BK == 0 && F % G2_BK == 0 && ntb_tc <= 65535 &&
+        sizeof(uint16_t) * (size_t)T * (size_t)H <= h->tc_xh_cap &&
+        sizeof(uint16_t) * NC * (size_t)F <= h->tc_xh_cap &&
+        sizeof(float) * (NC > (size_t)T ? NC : (size_t)T) <= h->tc_xsc_cap) {
+        int e_ = E, t_ = T, k_ = K, tl_ = 1, mvb = 1;
+        CUdeviceptr cnt = h->rsm, offp = h->rsm + fi * (size_t)E, toff = h->rsm + fi * 2 * (size_t)E,
+                    hdr = h->rsm + fi * 3 * (size_t)E, knd = hdr + fi;
+        void *pb[] = { &h->rch, &h->rwt, &h->rpc, &h->eint, &h->ew, &cnt, &offp, &toff, &hdr, &h->rcol, &e_, &t_, &k_, &tl_, &mvb };
+        KPARAMS_CHECK(k_ink2_route_tables, pb);
+        bool ok = ink2_route_launch(h, ir, E, H, K, T, scale, want_mg, dx, dbr) &&
+                  cu.LaunchKernel(h->f_rtables, 1, 1, 1, 256, 1, 1, 0, h->cur_stream, pb, NULL) == 0 &&
+                  ink2_stage_tc_xh(h, dx, H, H, T);
+        uint64_t woff0 = 0, wes13 = (uint64_t)2 * (uint64_t)F * rb13, wes2 = (uint64_t)H * rb2;
+        int nin13 = H, nout13 = 2 * F, ycs13 = 2 * F, k0 = 0;
+        CUdeviceptr didx13 = h->eint, didx2 = 0;
+        void *pm13[] = { &h->t[i13].rows, &woff0, &nin13, &nout13, &h->tc_xh, &h->eact, &d_tl, &wes13, &ycs13, &k0,
+                         &d13, &h->tc_xsc, &didx13, &knd };
+        KPARAMS_CHECK(k_gemm2_moe_80_nvfp4, pm13);
+        ok = ok && cu.LaunchKernel(h->f_moe_80[type13], ((unsigned)nout13 + G2_BM - 1) / G2_BM, (unsigned)ntb_tc, 1, 128,
+                                   1, 1, 0, h->cur_stream, pm13, NULL) == 0;
+        int nf = F, cs = 2 * F;
+        void *psw[] = { &h->eact, &h->tc_xh, &h->tc_xsc, &nf, &cs, &gate_cap, &up_cap, &hdr };
+        KPARAMS_CHECK(k_ink2_swiglu_xh_n, psw);
+        h->tc_xh_src = 0;
+        ok = ok && cu.LaunchKernel(h->f_swiglu_xh_n, (unsigned)NC, 1, 1, 256, 1, 1, 0, h->cur_stream, psw, NULL) == 0;
+        int nin2 = F, nout2 = H, ycs2 = H;
+        void *pm2[] = { &h->t[i2].rows, &woff0, &nin2, &nout2, &h->tc_xh, &h->edn, &d_tl, &wes2, &ycs2, &k0,
+                        &d2, &h->tc_xsc, &didx2, &knd };
+        KPARAMS_CHECK(k_gemm2_moe_80_nvfp4, pm2);
+        ok = ok && cu.LaunchKernel(h->f_moe_80[type2], ((unsigned)nout2 + G2_BM - 1) / G2_BM, (unsigned)ntb_tc, 1, 128,
+                                   1, 1, 0, h->cur_stream, pm2, NULL) == 0;
+        int nh = H, os = H, ss = H;
+        for (int p0 = 0; ok && p0 < T; p0 += 65535) {
+            const unsigned g = (unsigned)(T - p0 < 65535 ? T - p0 : 65535);
+            CUdeviceptr o = dout + fb * (size_t)p0 * H, po = d_po + fi * (size_t)p0;
+            void *pa[] = { &o, &h->edn, &po, &d_pl, &h->ew, &nh, &os, &ss };
+            KPARAMS_CHECK(k_moe_scatter_pos_z, pa);
+            ok = cu.LaunchKernel(h->f_scatter_pos_z, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, h->cur_stream, pa, NULL) == 0;
+        }
+        return ok;
+    }
+    bool ok = (h->f_scatter_pos_z || cu.MemsetD8(dout, 0, fb * (size_t)T * H) == 0) &&
               ink2_route_launch(h, ir, E, H, K, T, scale, want_mg, dx, dbr);
     // the expert body's tables from the choices (k_ink2_route_tables, ink2_experts_fused's host loops' order)
     const int tiled = !h->mv_ref && (ink2_segt_fn_f(h, type13, d13) || ink2_segt_fn_f(h, type2, d2));   // the tables
@@ -16060,23 +16438,23 @@ static bool ink2_route_experts_core(gpu_ink2 *h, int ir, float scale, int K, int
     CUdeviceptr cnt = h->rsm, offp = h->rsm + fi * (size_t)E, toff = h->rsm + fi * 2 * (size_t)E, hdr = h->rsm + fi * 3 * (size_t)E;
     void *pb[] = { &h->rch, &h->rwt, &h->rpc, &h->eint, &h->ew, &cnt, &offp, &toff, &hdr, &h->rcol, &e_, &t_, &k_, &tl_, &mvb };
     KPARAMS_CHECK(k_ink2_route_tables, pb);
-    ok = ok && cu.LaunchKernel(h->f_rtables, 1, 1, 1, 256, 1, 1, 0, NULL, pb, NULL) == 0;
-    const CUdeviceptr d_po = h->eint + fi * 2 * NC, d_pl = d_po + fi * ((size_t)T + 1);
+    ok = ok && cu.LaunchKernel(h->f_rtables, 1, 1, 1, 256, 1, 1, 0, h->cur_stream, pb, NULL) == 0;
     if (bounded) {
         // D1d.3a: no count back to the host. The bounds: NC columns, and the tile bound NC / 16 + E only when the
         // tables can tile (tiled, and T >= INK2_MVB_MIN: below it no expert reaches a tile's minimum, a fact of the
         // shape, not of the data)
         const int tb = tiled && T >= INK2_MVB_MIN ? (int)(NC / 16 + (size_t)E) : 0;
         return ok && ink2_experts_launch(h, i13, i2, type13, type2, rb13, rb2, H, F, E, T, (int)NC, tb, tiled,
-                                         h->eint, h->eint + fi * NC, d_po, d_pl, d_pl + fi * NC, d13, d2, gate_cap,
+                                         h->eint, h->eint + fi * NC, d_po, d_pl, d_tl, d13, d2, gate_cap,
                                          up_cap, dx, dout, hdr, h->ew);
     }
+    if (ok && h->cur_stream && cu.StreamSynchronize) ok = cu.StreamSynchronize(h->cur_stream) == 0;
     int hd[3] = { 0, 0, 0 };
     ok = ok && cu.MemcpyDtoH(hd, hdr, sizeof hd) == 0;   // the counts that size the launches (the one sync before them)
     h->n_body_readback++;
     return ok && hd[0] >= 0 && (size_t)hd[0] <= NC &&
            ink2_experts_launch(h, i13, i2, type13, type2, rb13, rb2, H, F, E, T, hd[0], hd[1], hd[2], h->eint,
-                               h->eint + fi * NC, d_po, d_pl, d_pl + fi * NC, d13, d2, gate_cap, up_cap, dx, dout, 0,
+                               h->eint + fi * NC, d_po, d_pl, d_tl, d13, d2, gate_cap, up_cap, dx, dout, 0,
                                h->ew);
 }
 // D1b (gpu.h): the router on the device, then the expert body from its choices, one call
@@ -16521,8 +16899,11 @@ struct gpu_ink2_kv { gpu_ink2 *h; int n_app; int *rows, *C; CUdeviceptr *k, *v, 
                      // side (packed[a]: a's ring is at an offset in kpack / vpack, not its own allocation)
                      int kind; CUdeviceptr kpack, vpack; unsigned char *packed;
                      // D1d.3b: the post convolutions' device copies, [n_app][2][post_rows][post_H] (0 until
-                     // gpu_ink2_kv_post_init)
-                     CUdeviceptr post; int post_rows, post_H; size_t post_bytes; };
+                     // gpu_ink2_kv_post_init), plus per-slot decode CUDA graph state
+                     CUdeviceptr post; int post_rows, post_H; size_t post_bytes;
+                     CUgraph graph; CUgraphExec gexec; uint64_t graph_key;
+                     bool graph_valid, graph_bad;
+                     long graph_dense_apps, graph_grouped_apps, graph_dgroups, graph_dcores, graph_dcws; };
 // D1d.3b: application app's post convolution k (0 post_attention, 1 post_mlp) history on the device
 static CUdeviceptr ink2_kv_post(const gpu_ink2_kv *kv, int app, int k) {
     return kv->post + sizeof(float) * ((size_t)app * 2 + (size_t)k) * (size_t)kv->post_rows * (size_t)kv->post_H;
@@ -16681,6 +17062,8 @@ void gpu_ink2_kv_free(gpu_ink2_kv *kv) {
             if (kv->hv && kv->hv[a]) cu.MemFree(kv->hv[a]);
         }
     if (kv->h && cu.CtxSetCurrent(kv->h->ctx) == 0) {
+        if (kv->gexec && cu.GraphExecDestroy) cu.GraphExecDestroy(kv->gexec);
+        if (kv->graph && cu.GraphDestroy) cu.GraphDestroy(kv->graph);
         if (kv->post) cu.MemFree(kv->post);
         if (kv->kpack) cu.MemFree(kv->kpack);
         if (kv->vpack) cu.MemFree(kv->vpack);
@@ -16793,8 +17176,8 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
         void *p[] = { &h->aq, &kv->k[app], &kv->v[app], &h->arl, &h->ask, &h->apos, &h->aatt, &a };
         KPARAMS_CHECK(k_ink2_attn_ref, p);
         KPARAMS_CHECK(k_ink2_attn_ref_q8, p);
-        return cu.LaunchKernel(q8 ? h->f_attn_ref_q8 : h->f_attn_ref, (unsigned)T, (unsigned)nh, 1, 32, 1, 1, 0, NULL, p,
-                               NULL) == 0;
+        return cu.LaunchKernel(q8 ? h->f_attn_ref_q8 : h->f_attn_ref, (unsigned)T, (unsigned)nh, 1, 32, 1, 1, 0,
+                               h->cur_stream, p, NULL) == 0;
     }
     // R4.48.64.21: T > 1 at Inkling 2 Mini's shape (head_dim 128, 3 heads a K/V head): the core in two passes and no
     // stored logits, the whole chunk one launch each (src/kernels.cu). A block of INK2_PQ_HOST queries reads its keys
@@ -16815,12 +17198,16 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
             void *p2[] = { &h->aq, &kv->k[app], &kv->v[app], &h->arl, &h->ask, &h->apos, &h->apm, &h->aatt, &tt, &ns, &a };
             const unsigned nqt = (unsigned)((T + INK2_PQ_HOST - 1) / INK2_PQ_HOST);
             __atomic_add_fetch(&g_ink2_attn_pcores, 1, __ATOMIC_RELAXED);
-            return cu.LaunchKernel(fpm, nqt, (unsigned)nkv, (unsigned)ns, INK2_PT_HOST, 1, 1, INK2_PM_SMEM_HOST, NULL, p1,
-                                   NULL) == 0 &&
-                   cu.LaunchKernel(fpc, nqt, (unsigned)nkv, 1, INK2_PT_HOST, 1, 1, INK2_PC_SMEM_HOST, NULL, p2, NULL) == 0;
+            return cu.LaunchKernel(fpm, nqt, (unsigned)nkv, (unsigned)ns, INK2_PT_HOST, 1, 1, INK2_PM_SMEM_HOST,
+                                   h->cur_stream, p1, NULL) == 0 &&
+                   cu.LaunchKernel(fpc, nqt, (unsigned)nkv, 1, INK2_PT_HOST, 1, 1, INK2_PC_SMEM_HOST, h->cur_stream,
+                                   p2, NULL) == 0;
         }
     }
-    int nks = global ? p0 + T : (window < p0 + T ? window : p0 + T);   // the most keys a query of the call admits
+    const int nks_lim = (T == 1 && h->step_bucket_nks)
+                      ? (((p0 / 256) + 1) * 256 < a.R ? ((p0 / 256) + 1) * 256 : a.R)
+                      : (p0 + T);
+    int nks = global ? nks_lim : (window < nks_lim ? window : nks_lim);   // the most keys a query of the call admits
     const size_t fb = sizeof(float), per_q = fb * (size_t)nh * (size_t)nks;
     // the queries in groups the buffer holds; a buffer not reserved for this many keys (a direct caller, or keys past
     // the reservation's nk_max) grows to INK2_LOGITS_CAP's bound, not to all T queries (at least one query)
@@ -16842,9 +17229,9 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
         __atomic_add_fetch(&g_ink2_attn_dcores, 1, __ATOMIC_RELAXED);
         if (wide) __atomic_add_fetch(&g_ink2_attn_dcws, 1, __ATOMIC_RELAXED);
         return cu.LaunchKernel(fdl, ((unsigned)nks + INK2_DL_K_HOST - 1) / INK2_DL_K_HOST, (unsigned)nkv, 1, 128, 1, 1, 0,
-                               NULL, pl, NULL) == 0 &&
+                               h->cur_stream, pl, NULL) == 0 &&
                cu.LaunchKernel(wide ? h->f_attn_dcore_w_q8 : fdc, (unsigned)hd / 32, (unsigned)nkv, 1,
-                               wide ? INK2_DW_T_HOST : INK2_DC_T_HOST, 1, 1, 0, NULL, pc, NULL) == 0;
+                               wide ? INK2_DW_T_HOST : INK2_DC_T_HOST, 1, 1, 0, h->cur_stream, pc, NULL) == 0;
     }
     const unsigned nt = (unsigned)((hd + 31) / 32 * 32);
     bool ok = true;
@@ -16864,14 +17251,15 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
         if (g >= 2 && hd <= 128 && ft && !h->attn_tile_off) {
             int gg = g;
             void *plt[] = { &q, &kv->k[app], &rl, &ps, &h->alg, &nks, &gg, &a };
-            ok = cu.LaunchKernel(ft, ((unsigned)nks + 15 + 63) / 64, (unsigned)nh, ((unsigned)g + 15) / 16, 256, 1, 1, 0, NULL,
-                                 plt, NULL) == 0;
+            ok = cu.LaunchKernel(ft, ((unsigned)nks + 15 + 63) / 64, (unsigned)nh, ((unsigned)g + 15) / 16, 256, 1, 1, 0,
+                                 h->cur_stream, plt, NULL) == 0;
             __atomic_add_fetch(&g_ink2_attn_tiles, 1, __ATOMIC_RELAXED);
         } else {
             ok = cu.LaunchKernel(q8 ? h->f_attn_lg_q8 : h->f_attn_lg, ((unsigned)nks + 127) / 128, (unsigned)nh, (unsigned)g,
-                                 128, 1, 1, 0, NULL, pl, NULL) == 0;
+                                 128, 1, 1, 0, h->cur_stream, pl, NULL) == 0;
         }
-        ok = ok && cu.LaunchKernel(q8 ? h->f_attn_q8 : h->f_attn, (unsigned)g, (unsigned)nh, 1, nt, 1, 1, 0, NULL, pc, NULL) == 0;
+        ok = ok && cu.LaunchKernel(q8 ? h->f_attn_q8 : h->f_attn, (unsigned)g, (unsigned)nh, 1, nt, 1, 1, 0,
+                                   h->cur_stream, pc, NULL) == 0;
     }
     return ok;
 }
@@ -16922,11 +17310,13 @@ void gpu_ink2_release_experts(gpu_ink2 *h) {
     if (!h || cu.CtxSetCurrent(h->ctx) != 0) return;
     pthread_mutex_lock(&h->mu);
     CUdeviceptr *b[] = { &h->ex, &h->eo, &h->exe, &h->eact, &h->edn, &h->eidx, &h->ew, &h->eint, &h->esc,
-                         &h->rsc, &h->rwt, &h->rch, &h->rpc, &h->rmg, &h->rsm, &h->rbr, &h->rcol };
+                         &h->rsc, &h->rwt, &h->rch, &h->rpc, &h->rmg, &h->rsm, &h->rbr, &h->rcol,
+                         &h->tc_xh, &h->tc_xsc };
     size_t *c[] = { &h->ex_cap, &h->eo_cap, &h->exe_cap, &h->eact_cap, &h->edn_cap, &h->eidx_cap, &h->ew_cap,
                     &h->eint_cap, &h->esc_cap, &h->rsc_cap, &h->rwt_cap, &h->rch_cap, &h->rpc_cap, &h->rmg_cap,
-                    &h->rsm_cap, &h->rbr_cap, &h->rcol_cap };
+                    &h->rsm_cap, &h->rbr_cap, &h->rcol_cap, &h->tc_xh_cap, &h->tc_xsc_cap };
     for (size_t k = 0; k < sizeof b / sizeof *b; k++) { if (*b[k]) cu.MemFree(*b[k]); *b[k] = 0; *c[k] = 0; }
+    h->tc_xh_src = 0;
     pthread_mutex_unlock(&h->mu);
 }
 bool gpu_ink2_block_ok(const gpu_ink2 *h) {
@@ -16942,12 +17332,13 @@ static bool ink2_block_mv(gpu_ink2 *h, const gpu_ink2_block *b, int role, int n_
 static bool ink2_launch_dense_group(gpu_ink2 *h, ink2_dense_group *group) {
     unsigned blocks = 0;
     for (int j = 0; j < INK2_DENSE_PRODUCTS; j++) {
-        const unsigned needed = ((unsigned)group->products[j].n_out + 3) / 4;
+        const unsigned rpb = group->products[j].type == T_Q6_K ? 16 : 4;
+        const unsigned needed = ((unsigned)group->products[j].n_out + rpb - 1) / rpb;
         if (needed > blocks) blocks = needed;
     }
     void *args[] = { group };
     KPARAMS_CHECK(k_ink2_dense_group, args);
-    return cu.LaunchKernel(h->f_dense_group, blocks, INK2_DENSE_PRODUCTS, 1, 128, 1, 1, 0, NULL, args, NULL) == 0;
+    return cu.LaunchKernel(h->f_dense_group, blocks, INK2_DENSE_PRODUCTS, 1, 128, 1, 1, 0, h->cur_stream, args, NULL) == 0;
 }
 bool gpu_ink2_test_dense_group(gpu_ink2 *h, const int *views, const int *types, const int *n_in,
                                const int *n_out, const float *const *inputs, long *diffs) {
@@ -16977,17 +17368,17 @@ bool gpu_ink2_test_dense_group(gpu_ink2 *h, const int *views, const int *types, 
     ink2_scratch_free(sc, 3 * INK2_DENSE_PRODUCTS);
     return ok;
 }
-// The five inputs have independent outputs. The second linear scratch row
-// keeps V live while the existing K convolution and history store run.
+// The five inputs have independent outputs. The second linear scratch row (or bv when T == 1 and kv_prep_d1 runs)
+// keeps V live while the K convolution and history store run.
 static bool ink2_block_dense_group(gpu_ink2 *h, const gpu_ink2_block *b, int H, int Q, int C, int rel,
-                                  CUdeviceptr xq, CUdeviceptr xk, CUdeviceptr xv, bool *grouped) {
+                                  CUdeviceptr xq, CUdeviceptr xk, CUdeviceptr xv, CUdeviceptr vlin_out, bool *grouped) {
     *grouped = false;
-    if (!h->dense_group || h->mv_ref || h->blin_cap < 2 * sizeof(float) * (size_t)C)
+    if (!h->dense_group || h->mv_ref || !vlin_out)
         return true;
     const int roles[] = { GI2_Q, GI2_K, GI2_V, GI2_R, GI2_G };
     const int widths[] = { Q, C, C, rel, Q };
     const CUdeviceptr inputs[] = { xq, xk, xv, xq, xq };
-    const CUdeviceptr outputs[] = { h->aq, h->blin, h->blin + sizeof(float) * (size_t)C, h->brs, h->bga };
+    const CUdeviceptr outputs[] = { h->aq, h->blin, vlin_out, h->brs, h->bga };
     ink2_dense_group group = {0};
     for (int j = 0; j < INK2_DENSE_PRODUCTS; j++) {
         const int i = b->vi[roles[j]], type = b->vtype[roles[j]];
@@ -17000,8 +17391,8 @@ static bool ink2_block_dense_group(gpu_ink2 *h, const gpu_ink2_block *b, int H, 
     __atomic_add_fetch(&g_ink2_dense_groups, 1, __ATOMIC_RELAXED);
     return ink2_launch_dense_group(h, &group);
 }
-static bool ink2_launch1(CUfunction f, unsigned gx, unsigned gy, void **p) {
-    return cu.LaunchKernel(f, gx, gy, 1, 128, 1, 1, 0, NULL, p, NULL) == 0;
+static bool ink2_launch1(gpu_ink2 *h, CUfunction f, unsigned gx, unsigned gy, void **p) {
+    return cu.LaunchKernel(f, gx, gy, 1, 128, 1, 1, 0, h->cur_stream, p, NULL) == 0;
 }
 // the block's shape and the instance's ring, as both forms check them
 static bool ink2_block_args_ok(const gpu_ink2 *h, const gpu_ink2_kv *kv, int app, const gpu_ink2_block *b, int T) {
@@ -17020,6 +17411,7 @@ static bool ink2_block_args_ok(const gpu_ink2 *h, const gpu_ink2_kv *kv, int app
 // ink2_core_launch). The resident step's form; the host form gpu_ink2_attn_block wraps it.
 static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_block *b, int T, int p0,
                             CUdeviceptr dxq, CUdeviceptr dxk, CUdeviceptr dxv, CUdeviceptr dout, bool per_op) {
+    (void)per_op;
     if (!ink2_block_args_ok(h, kv, app, b, T) || p0 < 0 || !dxq || !dxk || !dxv || !dout) return false;
     const int H = b->H, nh = b->nh, nkv = b->nkv, hd = b->hd, K = b->K, C = nkv * hd, Q = nh * hd, dr = b->dr,
               ext = b->ext, R = nkv * K;
@@ -17029,66 +17421,113 @@ static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink
         h->aatt_cap < fb * (t + INK2_XPAD) * Q || h->arl_cap < fb * t * nh * ext || h->ask_cap < fb * t * nh ||
         h->apos_cap < sizeof(int) * t)
         return false;
-    bool grouped = false;
-    bool ok = !per_op || T != 1 || ink2_block_dense_group(h, b, H, Q, C, nh * dr, dxq, dxk, dxv, &grouped);
     int full = b->global ? 1 : 0;
+    const bool use_prep_d1 = T == 1 && h->f_kv_prep_d1 && hd <= 256 && (!kv->kind || hd % 32 == 0) &&
+                             (!full || h->bk_cap >= fb * (size_t)R);
+    const CUdeviceptr vlin_grp = T != 1 ? 0
+                               : h->blin_cap >= 2 * fb * (size_t)C ? h->blin + fb * (size_t)C
+                               : use_prep_d1 ? h->bv : 0;
+    bool grouped = false;
+    bool ok = T != 1 || ink2_block_dense_group(h, b, H, Q, C, nh * dr, dxq, dxk, dxv, vlin_grp, &grouped);
     float alpha = b->log_alpha, floor_ = b->log_floor, thr = b->qk_clip, rthr = b->rel_clip, eps = b->eps;
     // Q: the product, then per head the scale, the clip, tau
     ok = ok && (grouped || ink2_block_mv(h, b, GI2_Q, H, Q, T, dxq, h->aq));
     {
         int n = nh, d = hd, rs = Q;
         void *p[] = { &h->aq, &h->t[b->fi[GI2_QS]].rows, &n, &d, &rs, &thr, &full, &alpha, &floor_, &h->apos };
-        ok = ok && cu.LaunchKernel(h->f_sclip, (unsigned)nh, (unsigned)T, 1, 32, 1, 1, 0, NULL, p, NULL) == 0;
+        ok = ok && cu.LaunchKernel(h->f_sclip, (unsigned)nh, (unsigned)T, 1, 32, 1, 1, 0, h->cur_stream, p, NULL) == 0;
     }
     // K and V: linear, (full) the dynamic taps, the convolution over the history, the norm, the history stored
     const float div = (float)sqrt((double)(full ? 2 * K + 1 : K + 1));
-    for (int kvi = 0; ok && kvi < 2; kvi++) {
-        CUdeviceptr x = kvi ? dxv : dxk, z = kvi ? h->bv : h->bk, hist = kvi ? kv->hv[app] : kv->hk[app];
-        CUdeviceptr taps = h->t[b->fi[kvi ? GI2_VC : GI2_KC]].rows;
-        CUdeviceptr linear = h->blin + (grouped && kvi ? fb * (size_t)C : 0);
-        ok = grouped || ink2_block_mv(h, b, kvi ? GI2_V : GI2_K, H, C, T, x, linear);
-        if (ok && full) ok = ink2_block_mv(h, b, kvi ? GI2_VD : GI2_KD, H, R, T, x, h->bdyn);
-        int c = C, k = K, hdd = hd, nk = nkv, pp = p0, fu = full;
+    const int Rr = kv->rows[app];
+    if (use_prep_d1) {
+        CUdeviceptr lin0 = h->blin, lin1 = grouped ? vlin_grp : h->bv;
+        CUdeviceptr dyn0 = h->bdyn, dyn1 = h->bk;
+        ok = ok && (grouped || (ink2_block_mv(h, b, GI2_K, H, C, 1, dxk, lin0) &&
+                                ink2_block_mv(h, b, GI2_V, H, C, 1, dxv, lin1)));
+        if (ok && full)
+            ok = ink2_block_mv(h, b, GI2_KD, H, R, 1, dxk, dyn0) &&
+                 ink2_block_mv(h, b, GI2_VD, H, R, 1, dxv, dyn1);
+        int c = C, k = K, hdd = hd, nk = nkv, rr = Rr, fu = full, q8 = kv->kind == 1 ? 1 : 0;
         float dv = div;
-        void *pc[] = { &linear, &hist, &h->bdyn, &taps, &z, &c, &k, &hdd, &nk, &pp, &fu, &dv };
-        ok = ok && ink2_launch1(h->f_kvconv, ((unsigned)C + 127) / 128, (unsigned)T, pc);
-        int kind = kvi;
-        void *pn[] = { &z, &nk, &hdd, &c, &thr, &eps, &kind };
-        ok = ok && ink2_launch1(h->f_kvnorm, ((unsigned)nkv + 127) / 128, (unsigned)T, pn);
-        // ink2_conv_hist_store: the chunk's last K - 1 linear rows into the ring (after the conv read it)
-        for (int u = T - (K - 1) < 0 ? 0 : T - (K - 1); ok && u < T; u++)
-            ok = cu.MemcpyDtoD(hist + fb * (size_t)C * (size_t)((p0 + u) % (K - 1)), linear + fb * (size_t)C * (size_t)u,
-                               fb * (size_t)C) == 0;
+        void *pp[] = { &lin0, &lin1, &kv->hk[app], &kv->hv[app], &dyn0, &dyn1,
+                       &h->t[b->fi[GI2_KC]].rows, &h->t[b->fi[GI2_VC]].rows,
+                       &kv->k[app], &kv->v[app], &c, &k, &hdd, &nk, &rr, &h->apos, &fu, &q8, &dv, &thr, &eps };
+        KPARAMS_CHECK(k_ink2_kv_prep_d1, pp);
+        ok = ok && cu.LaunchKernel(h->f_kv_prep_d1, (unsigned)nkv, 2, 1, 256, 1, 1, 0, h->cur_stream, pp, NULL) == 0;
+    } else {
+        for (int kvi = 0; ok && kvi < 2; kvi++) {
+            CUdeviceptr x = kvi ? dxv : dxk, z = kvi ? h->bv : h->bk, hist = kvi ? kv->hv[app] : kv->hk[app];
+            CUdeviceptr taps = h->t[b->fi[kvi ? GI2_VC : GI2_KC]].rows;
+            CUdeviceptr linear = grouped && kvi ? vlin_grp : h->blin;
+            ok = grouped || ink2_block_mv(h, b, kvi ? GI2_V : GI2_K, H, C, T, x, linear);
+            if (ok && full) ok = ink2_block_mv(h, b, kvi ? GI2_VD : GI2_KD, H, R, T, x, h->bdyn);
+            int c = C, k = K, hdd = hd, nk = nkv, pp = p0, fu = full;
+            float dv = div;
+            void *pc[] = { &linear, &hist, &h->bdyn, &taps, &z, &c, &k, &hdd, &nk, &pp, &fu, &dv };
+            ok = ok && ink2_launch1(h, h->f_kvconv, ((unsigned)C + 127) / 128, (unsigned)T, pc);
+            int kind = kvi;
+            void *pn[] = { &z, &nk, &hdd, &c, &thr, &eps, &kind };
+            ok = ok && ink2_launch1(h, h->f_kvnorm, ((unsigned)nkv + 127) / 128, (unsigned)T, pn);
+            // ink2_conv_hist_store: the chunk's last K - 1 linear rows into the ring (after the conv read it)
+            if (ok && K > 1 && h->f_cstore) {
+                const int ns = T < K - 1 ? T : K - 1;
+                void *pt[] = { &hist, &linear, &c, &k, &T, &pp };
+                KPARAMS_CHECK(k_ink2_conv_store, pt);
+                ok = cu.LaunchKernel(h->f_cstore, ((unsigned)C + 127) / 128, (unsigned)ns, 1, 128, 1, 1, 0,
+                                     h->cur_stream, pt, NULL) == 0;
+            } else {
+                for (int u = T - (K - 1) < 0 ? 0 : T - (K - 1); ok && u < T; u++)
+                    ok = cu.MemcpyDtoD(hist + fb * (size_t)C * (size_t)((p0 + u) % (K - 1)), linear + fb * (size_t)C * (size_t)u,
+                                       fb * (size_t)C) == 0;
+            }
+        }
     }
     // the bank: the relative states' product, their scaled clip, rl = rs . proj
     ok = ok && (grouped || ink2_block_mv(h, b, GI2_R, H, nh * dr, T, dxq, h->brs));
     {
         int n = nh, d = dr, rs = nh * dr;
         void *p[] = { &h->brs, &h->t[b->fi[GI2_RS]].rows, &n, &d, &rs, &rthr, &full, &alpha, &floor_, &h->apos };
-        ok = ok && cu.LaunchKernel(h->f_sclip, (unsigned)nh, (unsigned)T, 1, 32, 1, 1, 0, NULL, p, NULL) == 0;
+        ok = ok && cu.LaunchKernel(h->f_sclip, (unsigned)nh, (unsigned)T, 1, 32, 1, 1, 0, h->cur_stream, p, NULL) == 0;
         int e = ext;
-        void *pb[] = { &h->brs, &h->t[b->fi[GI2_RP]].rows, &h->arl, &n, &d, &e };
-        ok = ok && ink2_launch1(h->f_bank, ((unsigned)(nh * ext) + 127) / 128, (unsigned)T, pb);
+        if (T >= 4 && dr > 0 && dr <= 64 && h->f_bank_t) {
+            int tot = T * nh;
+            void *pbt[] = { &h->brs, &h->t[b->fi[GI2_RP]].rows, &h->arl, &tot, &d, &e };
+            KPARAMS_CHECK(k_ink2_bank_t, pbt);
+            ok = ok && ink2_launch1(h, h->f_bank_t, ((unsigned)ext + 127) / 128, ((unsigned)tot + 7) / 8, pbt);
+        } else {
+            void *pb[] = { &h->brs, &h->t[b->fi[GI2_RP]].rows, &h->arl, &n, &d, &e };
+            ok = ok && ink2_launch1(h, h->f_bank, ((unsigned)(nh * ext) + 127) / 128, (unsigned)T, pb);
+        }
     }
     // the sinks, the ring, the core
     ok = ok && ink2_block_mv(h, b, GI2_S, H, nh, T, dxq, h->ask);
-    const int Rr = kv->rows[app], s0 = p0 % Rr, n1 = T < Rr - s0 ? T : Rr - s0;
-    if (kv->kind == 1) {
-        // R4.48.8.5: the chunk's rows quantized into the q8 ring by k_ink2_kv_store_q8 (the wrap in the kernel)
-        int cc = C, tt = T, rr = Rr, ss = s0;
-        void *pk[] = { &h->bk, &kv->k[app], &tt, &cc, &rr, &ss }, *pv[] = { &h->bv, &kv->v[app], &tt, &cc, &rr, &ss };
-        KPARAMS_CHECK(k_ink2_kv_store_q8, pv);
-        KPARAMS_CHECK(k_ink2_kv_store_q8, pk);
-        const unsigned gx = (unsigned)((C / 32 + 127) / 128);
-        ok = ok && cu.LaunchKernel(h->f_kvst_q8, gx, (unsigned)T, 1, 128, 1, 1, 0, NULL, pk, NULL) == 0 &&
-             cu.LaunchKernel(h->f_kvst_q8, gx, (unsigned)T, 1, 128, 1, 1, 0, NULL, pv, NULL) == 0;
-    } else {
-        const size_t row = fb * (size_t)C;
-        ok = ok && cu.MemcpyDtoD(kv->k[app] + row * (size_t)s0, h->bk, row * (size_t)n1) == 0 &&
-             cu.MemcpyDtoD(kv->v[app] + row * (size_t)s0, h->bv, row * (size_t)n1) == 0;
-        if (ok && n1 < T)
-            ok = cu.MemcpyDtoD(kv->k[app], h->bk + row * (size_t)n1, row * (size_t)(T - n1)) == 0 &&
-                 cu.MemcpyDtoD(kv->v[app], h->bv + row * (size_t)n1, row * (size_t)(T - n1)) == 0;
+    if (!use_prep_d1) {
+        const int s0 = p0 % Rr, n1 = T < Rr - s0 ? T : Rr - s0;
+        if (kv->kind == 1) {
+            int cc = C, tt = T, rr = Rr, ss = s0;
+            void *pk[] = { &h->bk, &kv->k[app], &tt, &cc, &rr, &ss }, *pv[] = { &h->bv, &kv->v[app], &tt, &cc, &rr, &ss };
+            KPARAMS_CHECK(k_ink2_kv_store_q8, pv);
+            KPARAMS_CHECK(k_ink2_kv_store_q8, pk);
+            const unsigned gx = (unsigned)((C / 32 + 127) / 128);
+            ok = ok && cu.LaunchKernel(h->f_kvst_q8, gx, (unsigned)T, 1, 128, 1, 1, 0, h->cur_stream, pk, NULL) == 0 &&
+                 cu.LaunchKernel(h->f_kvst_q8, gx, (unsigned)T, 1, 128, 1, 1, 0, h->cur_stream, pv, NULL) == 0;
+        } else if (h->f_kvst_f32_p) {
+            int cc = C, tt = T, rr = Rr;
+            void *pk[] = { &h->bk, &kv->k[app], &tt, &cc, &rr, &h->apos };
+            void *pv[] = { &h->bv, &kv->v[app], &tt, &cc, &rr, &h->apos };
+            KPARAMS_CHECK(k_ink2_kv_store_f32_p, pk);
+            const unsigned gx = (unsigned)((C + 255) / 256);
+            ok = ok && cu.LaunchKernel(h->f_kvst_f32_p, gx, (unsigned)T, 1, 256, 1, 1, 0, h->cur_stream, pk, NULL) == 0 &&
+                 cu.LaunchKernel(h->f_kvst_f32_p, gx, (unsigned)T, 1, 256, 1, 1, 0, h->cur_stream, pv, NULL) == 0;
+        } else {
+            const size_t row = fb * (size_t)C;
+            ok = ok && cu.MemcpyDtoD(kv->k[app] + row * (size_t)s0, h->bk, row * (size_t)n1) == 0 &&
+                 cu.MemcpyDtoD(kv->v[app] + row * (size_t)s0, h->bv, row * (size_t)n1) == 0;
+            if (ok && n1 < T)
+                ok = cu.MemcpyDtoD(kv->k[app], h->bk + row * (size_t)n1, row * (size_t)(T - n1)) == 0 &&
+                     cu.MemcpyDtoD(kv->v[app], h->bv + row * (size_t)n1, row * (size_t)(T - n1)) == 0;
+        }
     }
     ok = ok && ink2_core_launch(h, kv, app, T, p0, nh, nkv, hd, b->window, full, ext, b->scale);
     // o_proj: att times sigmoid(gate_proj(xq)), then the product
@@ -17096,10 +17535,11 @@ static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink
     {
         int n = T * Q;
         void *p[] = { &h->aatt, &h->bga, &n };
-        ok = ok && ink2_launch1(h->f_gate, ((unsigned)n + 127) / 128, 1, p);
+        ok = ok && ink2_launch1(h, h->f_gate, ((unsigned)n + 127) / 128, 1, p);
     }
+    h->tc_xh_src = 0;
     ok = ok && ink2_block_mv(h, b, GI2_O, Q, H, T, h->aatt, dout);
-    if (ok && per_op && T == 1) {
+    if (ok && T == 1) {
         h->n_dense_apps++;
         h->n_grouped_apps += grouped;
     }
@@ -17411,21 +17851,22 @@ static bool ink2_prompt_layout_of(const gpu_ink2 *h, const gpu_ink2_step_app *ap
         if (ap[a].mlp_n > ml) ml = ap[a].mlp_n;
         if (ap[a].msg_n > ml) ml = ap[a].msg_n;
     }
-    const size_t tp = (size_t)Tp, hh = (size_t)H, xp = (size_t)INK2_XPAD;
+    const size_t tp = (size_t)Tp, hh = (size_t)H, xp = (size_t)INK2_XPAD, nix_f = ((size_t)nix + 3) & ~(size_t)3;
     L->nix = nix; L->n_rows = n_rows; L->max_list = ml; L->head_cols = ink2_prompt_head_cols(Tp);
     L->raw = (size_t)INK2_PROMPT_RAW * tp * hh;
-    L->normed = ((size_t)n_rows + 1) * tp * hh;
+    L->normed = ((size_t)n_rows + 1) * tp * hh + (h && h->f_dattn_ix_t ? nix_f : 0);
     const size_t act_app = (5 * tp + xp) * hh, act_head = (2 * tp + xp) * hh + (size_t)L->head_cols * (size_t)V;
     L->act = act_app > act_head ? act_app : act_head;
-    L->rdp = ((size_t)ml + 1) * tp * hh;
+    L->rdp = (h && h->f_dattn_ix_t ? 1 : ((size_t)ml + 1)) * tp * hh;
     L->act_own = !h || h->arl_cap < sizeof(float) * L->act;
     L->rdp_own = !h || h->exe_cap < sizeof(float) * L->rdp;
     return true;
 }
-// the kernels and the driver entry the resident prompt's program takes (the step's, at T, and the 2-D copy)
+// the kernels and the driver entry the resident prompt's program takes (the step's, at T, and indexed depth read or 2-D copy)
 bool gpu_ink2_prompt_ok(const gpu_ink2 *h) {
-    return h && cu.Memcpy2D && h->f_rms && h->f_dattn && h->f_sconv && h->f_cstore && h->f_add && h->f_softcap &&
-           gpu_ink2_block_ok(h) && gpu_ink2_route_ok(h) && h->f_msgnorm && h->f_msgcomb && gpu_ink2_experts_ok(h);
+    return h && (h->f_dattn_ix_t || cu.Memcpy2D) && h->f_rms && h->f_dattn && h->f_sconv && h->f_cstore && h->f_add &&
+           h->f_softcap && gpu_ink2_block_ok(h) && gpu_ink2_route_ok(h) && h->f_msgnorm && h->f_msgcomb &&
+           gpu_ink2_experts_ok(h);
 }
 int gpu_ink2_prompt_sizes(const gpu_ink2 *h, const gpu_ink2_step_app *app, int n_app, int loop_start, int H, int V, int Tp,
                           size_t out[4]) {
@@ -17461,6 +17902,7 @@ size_t gpu_ink2_test_tensor_bytes(gpu_ink2 *h, int i) {
 // one host transfer of the step, counted (in_app: inside the applications' loop, the bar's per-application count)
 static bool st_htod(gpu_ink2 *h, CUdeviceptr d, const void *s, size_t b, bool in_app) {
     h->n_step_xfer++; if (in_app) h->n_step_app_xfer++;
+    if (h->cur_stream && cu.MemcpyHtoDAsync) return cu.MemcpyHtoDAsync(d, s, b, h->cur_stream) == 0;
     return cu.MemcpyHtoD(d, s, b) == 0;
 }
 static bool st_dtoh(gpu_ink2 *h, void *d, CUdeviceptr s, size_t b, bool in_app) {
@@ -17469,9 +17911,10 @@ static bool st_dtoh(gpu_ink2 *h, void *d, CUdeviceptr s, size_t b, bool in_app) 
 }
 static bool st_rms(gpu_ink2 *h, CUdeviceptr x, CUdeviceptr wt, CUdeviceptr y, int H, float eps) {
     int one = 1;
+    const CUfunction f = (h->fast_mode && h->f_rms_fast) ? h->f_rms_fast : h->f_rms;
     void *p[] = { &x, &wt, &y, &one, &H, &eps };
     KPARAMS_CHECK(k_ink2_rms_rows, p);
-    return cu.LaunchKernel(h->f_rms, 1, 1, 1, INK2_NORM_THREADS, 1, 1, 0, NULL, p, NULL) == 0;
+    return cu.LaunchKernel(f, 1, 1, 1, INK2_NORM_THREADS, 1, 1, 0, h->cur_stream, p, NULL) == 0;
 }
 // R4.48.9.3: k_ink2_depth_attn_ix's tile for n_kv states: the largest multiple of 32 (at most 1024, at least 32) whose
 // shared memory (n_kv scores, a tile of q, n_kv padded tiles) stays within 12,000 floats, under the 48 KiB a launch
@@ -17487,14 +17930,22 @@ static size_t ink2_dattn_smem(int nkv, int tile) {
 static bool st_read(gpu_ink2 *h, const struct ink2_step_prog *S, CUdeviceptr q, int nq, CUdeviceptr partial, int off,
                     int nkv, CUdeviceptr out) {
     const size_t fb = sizeof(float);
-    int H = S->P.H, ois = S->P.H, tile = ink2_dattn_tile(nkv);
-    CUdeviceptr nrm = S->normed, part = S->normed + fb * (size_t)(S->n_norm - 1) * H, lst = S->ix + sizeof(int) * (size_t)off;
+    int H = S->P.H, ois = S->P.H;
+    CUdeviceptr nrm = S->normed, lst = S->ix + sizeof(int) * (size_t)off;
     float sc = S->P.read_scale;
+    if (h->fast_mode && h->f_dattn_d1_fast && nq >= 1 && nq <= 4 && nkv >= 1 && nkv <= 64) {
+        int prow = S->n_norm - 1;
+        void *pf[] = { &partial, &nrm, &prow, &q, &lst, &out, &nq, &nkv, &H, &sc, &ois };
+        KPARAMS_CHECK(k_ink2_depth_attn_d1_fast, pf);
+        return cu.LaunchKernel(h->f_dattn_d1_fast, 1, 1, 1, 256, 1, 1, 0, h->cur_stream, pf, NULL) == 0;
+    }
+    int tile = ink2_dattn_tile(nkv);
+    CUdeviceptr part = S->normed + fb * (size_t)(S->n_norm - 1) * H;
     void *pa[] = { &q, &nrm, &lst, &out, &nq, &nkv, &H, &sc, &ois, &tile };
     KPARAMS_CHECK(k_ink2_depth_attn_ix, pa);
     return st_rms(h, partial, 0, part, H, 1e-6f) &&
-           cu.LaunchKernel(h->f_dattn_ix, (unsigned)nq, 1, 1, 256, 1, 1, (unsigned)ink2_dattn_smem(nkv, tile), NULL, pa,
-                           NULL) == 0;
+           cu.LaunchKernel(h->f_dattn_ix, (unsigned)nq, 1, 1, 256, 1, 1, (unsigned)ink2_dattn_smem(nkv, tile),
+                           h->cur_stream, pa, NULL) == 0;
 }
 // R4.48.9.3 TEST-ONLY (gpu.h): the step's indexed depth read over host arrays: the n_pool states normed on the device
 // (k_ink2_rms_rows, unweighted, eps 1e-6, as the step norms each when written), then k_ink2_depth_attn_ix at its tile
@@ -17531,55 +17982,60 @@ bool gpu_ink2_test_depth_attn_ix(gpu_ink2 *h, const float *q, int nq, const floa
 static bool st_conv(gpu_ink2 *h, gpu_ink2_kv *kv, const struct ink2_step_prog *S, int a, int k, int p0, CUdeviceptr x,
                     CUdeviceptr y) {
     CUdeviceptr cw = h->t[S->app[a].i_conv[k]].rows, hist = ink2_kv_post(kv, a, k);
-    int C = S->P.H, K = S->P.conv_k, T = 1, pp = p0;
+    int C = S->P.H, K = S->P.conv_k;
     float div = (float)sqrt((double)(K + 1));   // the host's ink2_short_conv
+    if (h->f_sconv_d1) {
+        void *pd[] = { &cw, &x, &y, &hist, &C, &K, &h->apos, &div };
+        KPARAMS_CHECK(k_ink2_short_conv_d1, pd);
+        return cu.LaunchKernel(h->f_sconv_d1, (unsigned)((C + 127) / 128), 1, 1, 128, 1, 1, 0, h->cur_stream, pd, NULL) == 0;
+    }
+    int T = 1, pp = p0;
     void *ps[] = { &cw, &x, &y, &hist, &C, &K, &T, &pp, &div };
     KPARAMS_CHECK(k_ink2_short_conv, ps);
     void *pt[] = { &hist, &x, &C, &K, &T, &pp };
     KPARAMS_CHECK(k_ink2_conv_store, pt);
-    return cu.LaunchKernel(h->f_sconv, (unsigned)((C + 127) / 128), 1, 1, 128, 1, 1, 0, NULL, ps, NULL) == 0 &&
-           cu.LaunchKernel(h->f_cstore, (unsigned)((C + 127) / 128), 1, 1, 128, 1, 1, 0, NULL, pt, NULL) == 0;
+    return cu.LaunchKernel(h->f_sconv, (unsigned)((C + 127) / 128), 1, 1, 128, 1, 1, 0, h->cur_stream, ps, NULL) == 0 &&
+           cu.LaunchKernel(h->f_cstore, (unsigned)((C + 127) / 128), 1, 1, 128, 1, 1, 0, h->cur_stream, pt, NULL) == 0;
 }
 static bool st_add(gpu_ink2 *h, CUdeviceptr a, CUdeviceptr b, CUdeviceptr out, int n) {
     void *p[] = { &a, &b, &out, &n };
     KPARAMS_CHECK(k_ink2_add, p);
-    return cu.LaunchKernel(h->f_add, (unsigned)((n + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, p, NULL) == 0;
+    return cu.LaunchKernel(h->f_add, (unsigned)((n + 255) / 256), 1, 1, 256, 1, 1, 0, h->cur_stream, p, NULL) == 0;
 }
-static bool st_copy(CUdeviceptr d, CUdeviceptr s, size_t floats) { return cu.MemcpyDtoD(d, s, sizeof(float) * floats) == 0; }
-bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, float *logits) {
-    if (!h || !h->step || !kv || kv->h != h || !kv->post || p0 < 0 || !emb_row || !logits) return false;
-    const struct ink2_step_prog *S = h->step;
+static bool st_copy(gpu_ink2 *h, CUdeviceptr d, CUdeviceptr s, size_t floats) {
+    if (h->f_copy && floats <= (size_t)INT_MAX) {
+        int n = (int)floats;
+        void *p[] = { &d, &s, &n };
+        KPARAMS_CHECK(k_ink2_copy, p);
+        return cu.LaunchKernel(h->f_copy, (unsigned)((n + 255) / 256), 1, 1, 256, 1, 1, 0, h->cur_stream, p, NULL) == 0;
+    }
+    if (h->cur_stream && cu.MemcpyDtoDAsync) return cu.MemcpyDtoDAsync(d, s, sizeof(float) * floats, h->cur_stream) == 0;
+    return cu.MemcpyDtoD(d, s, sizeof(float) * floats) == 0;
+}
+static bool ink2_step_body(gpu_ink2 *h, gpu_ink2_kv *kv, const struct ink2_step_prog *S, int p0) {
     const gpu_ink2_step_plan *P = &S->P;
     const int H = P->H, n = P->n_app;
-    if (kv->n_app != n || kv->post_H != H || kv->post_rows != P->conv_k - 1) return false;
     const size_t fb = sizeof(float);
 #define RAW(s_) (S->raw + fb * S->SR * (size_t)(s_))
 #define TEN(i_) (h->t[(i_)].rows)
-    // F1: ONE lock for the whole step (the cores use the handle's scratch, which every slot shares)
-    pthread_mutex_lock(&h->mu);
-    bool ok = cu.CtxSetCurrent(h->ctx) == 0;
-    // the step's inputs: the embedding row (host-dequantized, as the engine) and the position (the cores' apos)
-    h->apos_n = 0;   // (a2): the step writes h->apos itself
-    ok = ok && st_htod(h, RAW(ST_H0), emb_row, fb * (size_t)H, false) && st_htod(h, h->apos, &p0, sizeof(int), false);
-    ok = ok && st_rms(h, RAW(ST_H0), TEN(P->i_embed_norm), RAW(ST_H1), H, P->eps) && st_copy(RAW(ST_PRE2), RAW(ST_H1), (size_t)H);
+    bool ok = st_rms(h, RAW(ST_H0), TEN(P->i_embed_norm), RAW(ST_H1), H, P->eps) &&
+              st_copy(h, RAW(ST_PRE2), RAW(ST_H1), (size_t)H);
     for (int a = 0; ok && a < n; a++) {
         const gpu_ink2_step_app *A = &S->app[a];
         const ink2_step_app_prog *Q = &S->ap[a];
-        if (Q->restart == 1) ok = st_copy(RAW(ST_PRE), RAW(Q->x), (size_t)H);
+        if (Q->restart == 1) ok = st_copy(h, RAW(ST_PRE), RAW(Q->x), (size_t)H);
         else if (Q->restart == 2)
-            ok = st_copy(RAW(ST_LAST), RAW(Q->x), (size_t)H) &&
-                 st_copy(RAW(Q->x), RAW(ST_PRE), (size_t)H);   // (the INK2_MISWIRE_RESTART control is not taken here)
+            ok = st_copy(h, RAW(ST_LAST), RAW(Q->x), (size_t)H) &&
+                 st_copy(h, RAW(Q->x), RAW(ST_PRE), (size_t)H);
         const bool msg = A->loop && A->pass > 0;
-        if (ok && msg)   // the message input: 4 queries of this loop layer over the previous pass's states + last_h
+        if (ok && msg)
             ok = st_read(h, S, TEN(P->i_msg_q) + fb * (size_t)(A->block - P->loop_start) * 4 * H, 4, RAW(ST_LAST),
                          Q->msg_off, Q->msg_n, S->msgs);
         const CUdeviceptr x = RAW(Q->x), y = RAW(Q->y);
-        // 1. the attention inputs: attention_input (1 or 3 queries), or at layer 0 x itself (q = k = v = x)
         if (ok && A->block > 0) ok = st_read(h, S, TEN(A->i_read_q), A->n_read, x, Q->attn_off, Q->attn_n, S->rd);
-        else for (int r = 0; ok && r < A->n_read; r++) ok = st_copy(S->rd + fb * (size_t)r * H, x, (size_t)H);
-        // 2. the q / k / v message gates (the sliding layer's one read for all three), then the input norms
+        else for (int r = 0; ok && r < A->n_read; r++) ok = st_copy(h, S->rd + fb * (size_t)r * H, x, (size_t)H);
         if (ok && msg) {
-            for (int r = A->n_read; ok && r < 3; r++) ok = st_copy(S->rd + fb * (size_t)r * H, S->rd, (size_t)H);
+            for (int r = A->n_read; ok && r < 3; r++) ok = st_copy(h, S->rd + fb * (size_t)r * H, S->rd, (size_t)H);
             ok = ok && ink2_msg_core(h, 3, 1, H, P->rank, P->eps, A->gate, S->rd, S->msgs, S->gt);
             for (int r = 0; ok && r < 3; r++)
                 ok = st_rms(h, S->gt + fb * (size_t)r * H, TEN(A->i_norm[A->global ? r : 0]), S->qkv + fb * S->SR * (size_t)r,
@@ -17588,15 +18044,12 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
             for (int r = 0; ok && r < (A->global ? 3 : 1); r++)
                 ok = st_rms(h, S->rd + fb * (size_t)r * H, TEN(A->i_norm[r]), S->qkv + fb * S->SR * (size_t)r, H, P->eps);
         }
-        // 3. the attention block (a sliding layer without messages: one input for q, k and v), post_attention_conv
         const bool three = A->global || msg;
         ok = ok && ink2_block_core(h, kv, a, &A->blk, 1, p0, S->qkv, three ? S->qkv + fb * S->SR : S->qkv,
                                    three ? S->qkv + fb * 2 * S->SR : S->qkv, S->att, false) &&
              st_conv(h, kv, S, a, 0, p0, S->att, S->res);
-        // 4. the residual, or at a block boundary x appended to the block states (its normed row)
         if (ok && Q->append >= 0) ok = st_rms(h, x, 0, S->normed + fb * (size_t)Q->append * H, H, 1e-6f);
         else if (ok) ok = st_add(h, x, S->res, S->res, H);
-        // 5. mlp_input, (later passes) the mlp gate, post_attention_layernorm, the experts, post_mlp_conv, the out
         ok = ok && st_read(h, S, TEN(A->i_mlp_q), 1, S->res, Q->mlp_off, Q->mlp_n, S->mi);
         CUdeviceptr mi = S->mi;
         if (ok && msg) { ok = ink2_msg_core(h, 1, 1, H, P->rank, P->eps, &A->gate[3], S->mi, S->msgs + fb * 3 * (size_t)H, S->gt); mi = S->gt; }
@@ -17605,9 +18058,8 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
                                      P->F, P->E, 1, S->g2, TEN(A->i_br), A->f13 ? h->t[A->i13].scale : 0,
                                      A->f2 ? h->t[A->i2].scale : 0, P->gate_cap, P->up_cap, false, S->mo, true) &&
              st_conv(h, kv, S, a, 1, p0, S->mo, S->g3) && st_add(h, S->res, S->g3, y, H);
-        if (ok && Q->pre2_after) ok = st_copy(RAW(ST_PRE2), y, (size_t)H);
+        if (ok && Q->pre2_after) ok = st_copy(h, RAW(ST_PRE2), y, (size_t)H);
     }
-    // final_input over the block states and the last hidden state, model.norm, the head, the softcap; the row down
     ok = ok && st_read(h, S, TEN(P->i_final_q), 1, RAW(S->final_x), S->final_off, S->final_n, S->fin) &&
          st_rms(h, S->fin, TEN(P->i_norm), S->hn, H, P->eps) &&
          ink2_mv_cols(h, P->t_head, TEN(P->i_head), 0, H, P->V, 1, S->hn, S->logits, 1.0f);
@@ -17615,15 +18067,126 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
         int V = P->V;
         float cap = P->final_cap;
         CUdeviceptr lg = S->logits;
+        const CUfunction fsc = (h->fast_mode && h->f_softcap_fast) ? h->f_softcap_fast : h->f_softcap;
         void *p[] = { &lg, &V, &cap };
         KPARAMS_CHECK(k_ink2_softcap, p);
-        ok = cu.LaunchKernel(h->f_softcap, (unsigned)((V + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, p, NULL) == 0 &&
-             st_dtoh(h, logits, S->logits, fb * (size_t)P->V, false);   // the null stream: after every launch above
+        ok = cu.LaunchKernel(fsc, (unsigned)((V + 255) / 256), 1, 1, 256, 1, 1, 0, h->cur_stream, p, NULL) == 0;
     }
-    if (ok) h->n_steps++;
-    pthread_mutex_unlock(&h->mu);
 #undef RAW
 #undef TEN
+    return ok;
+}
+bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, float *logits) {
+    if (!h || !h->step || !kv || kv->h != h || !kv->post || p0 < 0 || !emb_row || !logits) return false;
+    const struct ink2_step_prog *S = h->step;
+    const gpu_ink2_step_plan *P = &S->P;
+    const int H = P->H, n = P->n_app;
+    if (kv->n_app != n || kv->post_H != H || kv->post_rows != P->conv_k - 1) return false;
+    const size_t fb = sizeof(float);
+    const CUdeviceptr raw_h0 = S->raw + fb * S->SR * (size_t)ST_H0;
+    // F1: ONE lock for the whole step (the cores use the handle's scratch, which every slot shares)
+    pthread_mutex_lock(&h->mu);
+    bool ok = cu.CtxSetCurrent(h->ctx) == 0;
+    // Pre-size stored logits scratch before any graph capture so ink2_core_launch never calls cuMemAlloc mid-capture.
+    if (ok) {
+        size_t max_alg = 0;
+        for (int a = 0; a < n; a++) {
+            const size_t one = fb * (size_t)S->app[a].blk.nh * (size_t)kv->rows[a];
+            if (one > max_alg) max_alg = one;
+        }
+        if (max_alg > h->alg_cap) ok = ink2_grow(&h->alg, &h->alg_cap, max_alg);
+    }
+    bool graph_ok = ok && h->stream && cu.StreamBeginCapture && cu.StreamEndCapture &&
+                    cu.GraphInstantiateWithFlags && cu.GraphLaunch && cu.StreamSynchronize &&
+                    !kv->graph_bad && !prof.on && !getenv("RUNNER_CUDA_GRAPH_OFF") &&
+                    h->f_copy && h->f_sconv_d1 && h->f_kv_prep_d1 && h->f_scatter_pos_z;
+    for (int a = 0; graph_ok && a < n; a++) {
+        const gpu_ink2_block *b = &S->app[a].blk;
+        const int R = b->nkv * b->K;
+        graph_ok = b->hd <= 256 && (!kv->kind || b->hd % 32 == 0) && (!b->global || h->bk_cap >= fb * (size_t)R);
+    }
+    h->apos_n = 0;   // (a2): the step writes h->apos itself
+    h->cur_stream = h->stream;
+    h->fast_mode = ink2_fast_mode_wanted(h, P->E);
+    ok = ok && st_htod(h, raw_h0, emb_row, fb * (size_t)H, false) && st_htod(h, h->apos, &p0, sizeof(int), false);
+    bool served_graph = false;
+    if (ok && graph_ok) {
+        const int bucket = p0 / 256;
+        const uint64_t gkey = ((uint64_t)(unsigned)bucket) |
+                              ((uint64_t)(h->mv_ref != 0) << 32) |
+                              ((uint64_t)(h->attn_ref != 0) << 33) |
+                              ((uint64_t)(h->attn_dcw_on != 0) << 34) |
+                              ((uint64_t)(h->dense_group != 0) << 35) |
+                              ((uint64_t)(h->attn_dcore_off != 0) << 36) |
+                              ((uint64_t)(h->fast_mode != 0) << 37);
+        if (kv->graph_valid && kv->graph_key != gkey) {
+            if (kv->gexec) cu.GraphExecDestroy(kv->gexec);
+            if (kv->graph) cu.GraphDestroy(kv->graph);
+            kv->gexec = NULL;
+            kv->graph = NULL;
+            kv->graph_valid = false;
+        }
+        if (!kv->graph_valid) {
+            const long da0 = h->n_dense_apps, ga0 = h->n_grouped_apps;
+            const long dg0 = __atomic_load_n(&g_ink2_dense_groups, __ATOMIC_RELAXED);
+            const long dc0 = __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED);
+            const long dw0 = __atomic_load_n(&g_ink2_attn_dcws, __ATOMIC_RELAXED);
+            h->step_bucket_nks = true;
+            prof.capturing = 1;
+            bool cap_ok = capture_begin(h->stream) == 0;
+            bool body_ok = cap_ok && ink2_step_body(h, kv, S, p0);
+            if (cap_ok) {
+                CUresult re = capture_end(h->stream, &kv->graph);
+                if (!body_ok || re != 0 || cu.GraphInstantiateWithFlags(&kv->gexec, kv->graph, 0) != 0) {
+                    if (kv->gexec) { cu.GraphExecDestroy(kv->gexec); kv->gexec = NULL; }
+                    if (kv->graph) { cu.GraphDestroy(kv->graph); kv->graph = NULL; }
+                    kv->graph_bad = true;
+                } else {
+                    kv->graph_valid = true;
+                    kv->graph_key = gkey;
+                    kv->graph_dense_apps = h->n_dense_apps - da0;
+                    kv->graph_grouped_apps = h->n_grouped_apps - ga0;
+                    kv->graph_dgroups = __atomic_load_n(&g_ink2_dense_groups, __ATOMIC_RELAXED) - dg0;
+                    kv->graph_dcores = __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED) - dc0;
+                    kv->graph_dcws = __atomic_load_n(&g_ink2_attn_dcws, __ATOMIC_RELAXED) - dw0;
+                }
+            } else {
+                kv->graph_bad = true;
+            }
+            prof.capturing = 0;
+            h->step_bucket_nks = false;
+            // Restore pre-capture counters so GraphLaunch (or eager fallback) increments them once per step.
+            h->n_dense_apps = da0;
+            h->n_grouped_apps = ga0;
+            __atomic_sub_fetch(&g_ink2_dense_groups, __atomic_load_n(&g_ink2_dense_groups, __ATOMIC_RELAXED) - dg0, __ATOMIC_RELAXED);
+            __atomic_sub_fetch(&g_ink2_attn_dcores, __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED) - dc0, __ATOMIC_RELAXED);
+            __atomic_sub_fetch(&g_ink2_attn_dcws, __atomic_load_n(&g_ink2_attn_dcws, __ATOMIC_RELAXED) - dw0, __ATOMIC_RELAXED);
+        }
+        if (kv->graph_valid && kv->gexec) {
+            if (cu.GraphLaunch(kv->gexec, h->stream) == 0 && cu.StreamSynchronize(h->stream) == 0) {
+                h->n_dense_apps += kv->graph_dense_apps;
+                h->n_grouped_apps += kv->graph_grouped_apps;
+                if (kv->graph_dgroups) __atomic_add_fetch(&g_ink2_dense_groups, kv->graph_dgroups, __ATOMIC_RELAXED);
+                if (kv->graph_dcores) __atomic_add_fetch(&g_ink2_attn_dcores, kv->graph_dcores, __ATOMIC_RELAXED);
+                if (kv->graph_dcws) __atomic_add_fetch(&g_ink2_attn_dcws, kv->graph_dcws, __ATOMIC_RELAXED);
+                served_graph = true;
+            } else {
+                if (kv->gexec) { cu.GraphExecDestroy(kv->gexec); kv->gexec = NULL; }
+                if (kv->graph) { cu.GraphDestroy(kv->graph); kv->graph = NULL; }
+                kv->graph_valid = false;
+                kv->graph_bad = true;
+            }
+        }
+    }
+    if (ok && !served_graph) {
+        ok = ink2_step_body(h, kv, S, p0) &&
+             (!h->cur_stream || !cu.StreamSynchronize || cu.StreamSynchronize(h->cur_stream) == 0);
+    }
+    h->fast_mode = false;
+    h->cur_stream = NULL;
+    ok = ok && st_dtoh(h, logits, S->logits, fb * (size_t)P->V, false);
+    if (ok) h->n_steps++;
+    pthread_mutex_unlock(&h->mu);
     return ok;
 }
 // TEST-ONLY (gpu.h): the steps run, their host transfers, and those inside the applications' loop (want 0)
@@ -17643,10 +18206,10 @@ struct ink2_prompt_prog {
     gpu_ink2_step_plan P;
     gpu_ink2_step_app *app;            // the plan's copy
     ink2_step_app_prog *ap;            // [n_app]
-    int *hix;                          // the reads' lists, on the host: a read's pack is host-issued copies
+    int *hix;                          // the reads' lists, on the host
     int Tp, fin[3];                    // the width; the final read (offset, length, raw slot)
     ink2_prompt_layout L;
-    CUdeviceptr raw, normed, act, rdp; // act / rdp in the handle's arl / exe unless L.act_own / L.rdp_own
+    CUdeviceptr raw, normed, act, rdp, dix; // act / rdp in the handle's arl / exe unless L.act_own / L.rdp_own; dix at tail of normed
     size_t alloc[4];                   // the program's allocations as made
     int n_alloc;
     bool poison;                       // TEST-ONLY RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON=1 (gpu_ink2_prompt_set)
@@ -17699,6 +18262,10 @@ bool gpu_ink2_prompt_set(gpu_ink2 *h, const gpu_ink2_step_plan *P, int Tp) {
          h->bout_cap >= fb * tp * hh && h->mx_cap >= fb * 3 * tp * hh && h->mm_cap >= fb * 3 * tp * hh &&
          h->mout_cap >= fb * 3 * tp * hh && h->apos_cap >= sizeof(int) * tp;
     ok = ok && pr_alloc(S, &S->raw, fb * S->L.raw) && pr_alloc(S, &S->normed, fb * S->L.normed);
+    if (ok && h->f_dattn_ix_t && S->L.nix > 0) {
+        S->dix = S->normed + fb * ((size_t)S->L.n_rows + 1) * tp * hh;
+        ok = cu.MemcpyHtoD(S->dix, S->hix, sizeof(int) * (size_t)S->L.nix) == 0;
+    }
     ok = ok && (S->L.act_own ? pr_alloc(S, &S->act, fb * S->L.act) : (S->act = h->arl) != 0);
     ok = ok && (S->L.rdp_own ? pr_alloc(S, &S->rdp, fb * S->L.rdp) : (S->rdp = h->exe) != 0);
     if (S) {
@@ -17736,15 +18303,20 @@ void gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]) {
     pthread_mutex_unlock(&h->mu);
 }
 static bool pr_rms(gpu_ink2 *h, CUdeviceptr x, CUdeviceptr wt, CUdeviceptr y, int rows, int H, float eps) {
+    h->tc_xh_src = 0;
+    h->tc_i8_src = 0;
+    const CUfunction f = (h->fast_mode && h->f_rms_fast) ? h->f_rms_fast : h->f_rms;
     void *p[] = { &x, &wt, &y, &rows, &H, &eps };
     KPARAMS_CHECK(k_ink2_rms_rows, p);
-    return cu.LaunchKernel(h->f_rms, (unsigned)rows, 1, 1, INK2_NORM_THREADS, 1, 1, 0, NULL, p, NULL) == 0;
+    return cu.LaunchKernel(f, (unsigned)rows, 1, 1, INK2_NORM_THREADS, 1, 1, 0, h->cur_stream, p, NULL) == 0;
 }
-// a read's states: the partial's T rows normed (unweighted, eps 1e-6) into the partial's slab, then the n listed slabs'
-// first T rows into the pack as [T][n][H], one 2-D copy a listed slab
+// a read's states: the partial's T rows normed (unweighted, eps 1e-6) into the partial's slab; when f_dattn_ix_t is
+// present, pr_attend_ix reads S->normed directly through S->dix with zero cuMemcpy2D calls!
 static bool pr_pack(gpu_ink2 *h, struct ink2_prompt_prog *S, int T, CUdeviceptr partial, int off, int nkv) {
     const size_t fb = sizeof(float), H = (size_t)S->P.H, slab = (size_t)S->Tp * H;
     bool ok = pr_rms(h, partial, 0, S->normed + fb * slab * (size_t)S->L.n_rows, T, (int)H, 1e-6f);
+    if (h->f_dattn_ix_t && S->dix) return ok;
+    if (ok && h->cur_stream && cu.StreamSynchronize) ok = cu.StreamSynchronize(h->cur_stream) == 0;
     for (int j = 0; ok && j < nkv; j++) {
         cu_memcpy2d c;
         memset(&c, 0, sizeof c);
@@ -17756,16 +18328,34 @@ static bool pr_pack(gpu_ink2 *h, struct ink2_prompt_prog *S, int T, CUdeviceptr 
     }
     return ok;
 }
-// the nq queries over the pack (n states) at T positions; out[i * ois + t * H + h]
-static bool pr_attend(gpu_ink2 *h, const struct ink2_prompt_prog *S, int T, CUdeviceptr q, int nq, int nkv,
+// the nq queries over the listed slabs (or pack) at T positions; out[i * ois + t * H + h]
+static bool pr_attend(gpu_ink2 *h, const struct ink2_prompt_prog *S, int T, CUdeviceptr q, int nq, int off, int nkv,
                       CUdeviceptr out, int ois) {
+    if (h->fast_mode && h->f_dattn_ix_t_fast && S->dix && nkv <= 64) {
+        CUdeviceptr nrm = S->normed, lst = S->dix + sizeof(int) * (size_t)off;
+        int H = S->P.H, nq_ = nq, nk = nkv, tt = T, sl = S->Tp * H, oi = ois;
+        float sc = S->P.read_scale;
+        void *paf[] = { &q, &nrm, &lst, &out, &nq_, &nk, &H, &tt, &sl, &sc, &oi };
+        KPARAMS_CHECK(k_ink2_depth_attn_ix_t_fast, paf);
+        return cu.LaunchKernel(h->f_dattn_ix_t_fast, (unsigned)nq, (unsigned)T, 1, 256, 1, 1, 0,
+                               h->cur_stream, paf, NULL) == 0;
+    }
+    if (h->f_dattn_ix_t && S->dix) {
+        CUdeviceptr nrm = S->normed, lst = S->dix + sizeof(int) * (size_t)off;
+        int H = S->P.H, nq_ = nq, nk = nkv, tt = T, sl = S->Tp * H, oi = ois, tile = ink2_dattn_tile(nkv);
+        float sc = S->P.read_scale;
+        void *pa[] = { &q, &nrm, &lst, &out, &nq_, &nk, &H, &tt, &sl, &sc, &oi, &tile };
+        KPARAMS_CHECK(k_ink2_depth_attn_ix_t, pa);
+        return cu.LaunchKernel(h->f_dattn_ix_t, (unsigned)nq, (unsigned)T, 1, 256, 1, 1,
+                               (unsigned)ink2_dattn_smem(nkv, tile), h->cur_stream, pa, NULL) == 0;
+    }
     CUdeviceptr pk = S->rdp;
     int H = S->P.H, nq_ = nq, nk = nkv, oi = ois, ot = S->P.H;
     float sc = S->P.read_scale;
     void *pa[] = { &q, &pk, &out, &nq_, &nk, &H, &sc, &oi, &ot };
     KPARAMS_CHECK(k_ink2_depth_attn, pa);
     return cu.LaunchKernel(h->f_dattn, (unsigned)nq, (unsigned)T, 1, 256, 1, 1, (unsigned)(sizeof(float) * (size_t)nkv),
-                           NULL, pa, NULL) == 0;
+                           h->cur_stream, pa, NULL) == 0;
 }
 // the post convolution k of application a at T positions: y = conv(x) over its device history, then the store
 static bool pr_conv(gpu_ink2 *h, gpu_ink2_kv *kv, const struct ink2_prompt_prog *S, int a, int k, int p0, int T,
@@ -17778,12 +18368,20 @@ static bool pr_conv(gpu_ink2 *h, gpu_ink2_kv *kv, const struct ink2_prompt_prog 
     KPARAMS_CHECK(k_ink2_short_conv, ps);
     void *pt[] = { &hist, &x, &C, &K, &TT, &pp };
     KPARAMS_CHECK(k_ink2_conv_store, pt);
-    return cu.LaunchKernel(h->f_sconv, (unsigned)((C + 127) / 128), (unsigned)T, 1, 128, 1, 1, 0, NULL, ps, NULL) == 0 &&
-           cu.LaunchKernel(h->f_cstore, (unsigned)((C + 127) / 128), (unsigned)ns, 1, 128, 1, 1, 0, NULL, pt, NULL) == 0;
+    return cu.LaunchKernel(h->f_sconv, (unsigned)((C + 127) / 128), (unsigned)T, 1, 128, 1, 1, 0, h->cur_stream, ps, NULL) == 0 &&
+           cu.LaunchKernel(h->f_cstore, (unsigned)((C + 127) / 128), (unsigned)ns, 1, 128, 1, 1, 0, h->cur_stream, pt, NULL) == 0;
 }
 // TEST-ONLY (the extra aliases' proof): a scratch region overwritten (NaN bytes) when its owning core returns
-static bool pr_poison(const struct ink2_prompt_prog *S, CUdeviceptr d, size_t bytes) {
-    return !S->poison || !d || cu.MemsetD8(d, 0xFF, bytes) == 0;
+static bool pr_poison(gpu_ink2 *h, const struct ink2_prompt_prog *S, CUdeviceptr d, size_t bytes) {
+    if (!S->poison || !d) return true;
+    if (h->cur_stream && cu.MemsetD8Async) return cu.MemsetD8Async(d, 0xFF, bytes, h->cur_stream) == 0;
+    if (h->cur_stream && cu.StreamSynchronize && cu.StreamSynchronize(h->cur_stream) != 0) return false;
+    return cu.MemsetD8(d, 0xFF, bytes) == 0;
+}
+static bool pr_zero(gpu_ink2 *h, CUdeviceptr d, size_t bytes) {
+    if (h->cur_stream && cu.MemsetD8Async) return cu.MemsetD8Async(d, 0, bytes, h->cur_stream) == 0;
+    if (h->cur_stream && cu.StreamSynchronize && cu.StreamSynchronize(h->cur_stream) != 0) return false;
+    return cu.MemsetD8(d, 0, bytes) == 0;
 }
 bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *emb_rows, float *logits, int last_only) {
     if (!h || !h->prompt || !kv || kv->h != h || !kv->post || p0 < 0 || T < 2 || !emb_rows) return false;
@@ -17800,36 +18398,48 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
 #define PTEN(i_) (h->t[(i_)].rows)
     const CUdeviceptr res = S->act, mi = S->act + fb * slab, mo = S->act + fb * 2 * slab, g3 = S->act + fb * 3 * slab,
                       g2 = S->act + fb * 4 * slab;
-    const CUdeviceptr m3 = S->rdp + fb * slab * (size_t)S->L.max_list;   // the fourth message role
+    const CUdeviceptr m3 = (h->f_dattn_ix_t && S->dix) ? S->rdp : S->rdp + fb * slab * (size_t)S->L.max_list;
     const CUdeviceptr qkv[3] = { h->bxq, h->bxk, h->bxv };
     // ONE lock for the whole prompt (the cores use the handle's scratch, which every slot shares)
     pthread_mutex_lock(&h->mu);
     bool ok = cu.CtxSetCurrent(h->ctx) == 0;
     h->apos_n = 0;   // (a2): the resident prompt writes h->apos itself
-    ok = ok && cu.MemcpyHtoD(PRAW(ST_H0), emb_rows, fb * TH) == 0 &&
-         cu.MemcpyHtoD(h->apos, pos, sizeof(int) * (size_t)T) == 0;
+    h->cur_stream = h->stream;
+    h->fast_mode = ink2_fast_mode_wanted(h, P->E);
+    h->tc_prompt_active = ink2_tc_prompt_wanted(h, T);
+    h->tc_xh_src = 0;
+    h->tc_i8_src = 0;
+    if (ok && h->cur_stream && cu.MemcpyHtoDAsync) {
+        ok = cu.MemcpyHtoDAsync(PRAW(ST_H0), emb_rows, fb * TH, h->cur_stream) == 0 &&
+             cu.MemcpyHtoDAsync(h->apos, pos, sizeof(int) * (size_t)T, h->cur_stream) == 0;
+    } else if (ok) {
+        ok = cu.MemcpyHtoD(PRAW(ST_H0), emb_rows, fb * TH) == 0 &&
+             cu.MemcpyHtoD(h->apos, pos, sizeof(int) * (size_t)T) == 0;
+    }
     ok = ok && pr_rms(h, PRAW(ST_H0), PTEN(P->i_embed_norm), PRAW(ST_H1), T, H, P->eps);
     for (int a = 0; ok && a < n; a++) {
+        h->tc_xh_src = 0;
+        h->tc_i8_src = 0;
         const gpu_ink2_step_app *A = &S->app[a];
         const ink2_step_app_prog *Q = &S->ap[a];
-        if (Q->restart == 1) ok = st_copy(PRAW(ST_PRE), PRAW(Q->x), TH);
-        else if (Q->restart == 2) ok = st_copy(PRAW(ST_LAST), PRAW(Q->x), TH) && st_copy(PRAW(Q->x), PRAW(ST_PRE), TH);
+        if (Q->restart == 1) ok = st_copy(h, PRAW(ST_PRE), PRAW(Q->x), TH);
+        else if (Q->restart == 2) ok = st_copy(h, PRAW(ST_LAST), PRAW(Q->x), TH) && st_copy(h, PRAW(Q->x), PRAW(ST_PRE), TH);
         const bool msg = A->loop && A->pass > 0;
         if (ok && msg) {   // the message input: 4 queries over the previous pass's states + last_h (roles 0-2, then 3)
             const CUdeviceptr q = PTEN(P->i_msg_q) + fb * (size_t)(A->block - P->loop_start) * 4 * H;
             ok = pr_pack(h, S, T, PRAW(ST_LAST), Q->msg_off, Q->msg_n) &&
-                 pr_attend(h, S, T, q, 3, Q->msg_n, h->mm, (int)TH) &&
-                 pr_attend(h, S, T, q + fb * 3 * (size_t)H, 1, Q->msg_n, m3, (int)TH);
+                 pr_attend(h, S, T, q, 3, Q->msg_off, Q->msg_n, h->mm, (int)TH) &&
+                 pr_attend(h, S, T, q + fb * 3 * (size_t)H, 1, Q->msg_off, Q->msg_n, m3, (int)TH);
         }
         const CUdeviceptr x = PRAW(Q->x), y = PRAW(Q->y), rd = h->mx;
         // 1. the attention inputs: attention_input (1 or 3 queries), or at layer 0 x itself
         if (ok && A->block > 0)
             ok = pr_pack(h, S, T, x, Q->attn_off, Q->attn_n) &&
-                 pr_attend(h, S, T, PTEN(A->i_read_q), A->n_read, Q->attn_n, rd, (int)TH);
-        else for (int r = 0; ok && r < A->n_read; r++) ok = st_copy(rd + fb * (size_t)r * TH, x, TH);
+                 pr_attend(h, S, T, PTEN(A->i_read_q), A->n_read, Q->attn_off, Q->attn_n, rd, (int)TH);
+        else for (int r = 0; ok && r < A->n_read; r++) ok = st_copy(h, rd + fb * (size_t)r * TH, x, TH);
         // 2. the q / k / v message gates (the sliding layer's one read for all three), then the input norms
         if (ok && msg) {
-            for (int r = A->n_read; ok && r < 3; r++) ok = st_copy(rd + fb * (size_t)r * TH, rd, TH);
+            for (int r = A->n_read; ok && r < 3; r++) ok = st_copy(h, rd + fb * (size_t)r * TH, rd, TH);
             ok = ok && ink2_msg_core(h, 3, T, H, P->rank, P->eps, A->gate, rd, h->mm, h->mout);
             for (int r = 0; ok && r < 3; r++)
                 ok = pr_rms(h, h->mout + fb * (size_t)r * TH, PTEN(A->i_norm[A->global ? r : 0]), qkv[r], T, H, P->eps);
@@ -17841,43 +18451,56 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
         const bool three = A->global || msg;
         ok = ok && ink2_block_core(h, kv, a, &A->blk, T, p0, qkv[0], three ? qkv[1] : qkv[0], three ? qkv[2] : qkv[0],
                                    h->bout, false) &&
-             pr_poison(S, h->arl, h->arl_cap) && pr_conv(h, kv, S, a, 0, p0, T, h->bout, res);
+             pr_poison(h, S, h->arl, h->arl_cap) && pr_conv(h, kv, S, a, 0, p0, T, h->bout, res);
         // 4. the residual, or at a block boundary x appended to the block states (its normed slab)
         if (ok && Q->append >= 0) ok = pr_rms(h, x, 0, S->normed + fb * slab * (size_t)Q->append, T, H, 1e-6f);
         else if (ok) ok = st_add(h, x, res, res, (int)TH);
         // 5. mlp_input, (later passes) the mlp gate, post_attention_layernorm, the experts, post_mlp_conv, the out
-        ok = ok && pr_pack(h, S, T, res, Q->mlp_off, Q->mlp_n) && pr_attend(h, S, T, PTEN(A->i_mlp_q), 1, Q->mlp_n, mi, (int)TH);
+        ok = ok && pr_pack(h, S, T, res, Q->mlp_off, Q->mlp_n) &&
+             pr_attend(h, S, T, PTEN(A->i_mlp_q), 1, Q->mlp_off, Q->mlp_n, mi, (int)TH);
         CUdeviceptr mx2 = mi;
         if (ok && msg) { ok = ink2_msg_core(h, 1, T, H, P->rank, P->eps, &A->gate[3], mi, m3, h->mout); mx2 = h->mout; }
         ok = ok && pr_rms(h, mx2, PTEN(A->i_post_norm), g2, T, H, P->eps) &&
-             cu.MemsetD8(g2 + fb * TH, 0, fb * xp * (size_t)H) == 0 &&   // the padding the router's product reads
              ink2_route_experts_core(h, A->ir, P->route_scale, P->K, A->i13, A->i2, A->t13, A->t2, A->rb13, A->rb2, H,
                                      P->F, P->E, T, g2, PTEN(A->i_br), A->f13 ? h->t[A->i13].scale : 0,
-                                     A->f2 ? h->t[A->i2].scale : 0, P->gate_cap, P->up_cap, false, mo, false) &&
-             pr_poison(S, h->exe, h->exe_cap) && pr_conv(h, kv, S, a, 1, p0, T, mo, g3) && st_add(h, res, g3, y, (int)TH);
+                                     A->f2 ? h->t[A->i2].scale : 0, P->gate_cap, P->up_cap, false, mo,
+                                     !S->poison && !h->mv_ref && T >= 16 &&
+                                     (A->t13 == T_NVFP4 || A->t13 == T_BF16) && (A->t2 == T_NVFP4 || A->t2 == T_BF16)) &&
+             pr_poison(h, S, h->exe, h->exe_cap) && pr_conv(h, kv, S, a, 1, p0, T, mo, g3) && st_add(h, res, g3, y, (int)TH);
     }
     // final_input over the block states and the last hidden state, then (logits wanted) model.norm, the head in
     // pieces of head_cols columns (each column its own product: the pieces change no bit), the softcap, the rows down
     const CUdeviceptr fin = S->act, hn = S->act + fb * slab, lg = S->act + fb * (2 * slab + xp * (size_t)H);
     ok = ok && pr_pack(h, S, T, PRAW(S->fin[2]), S->fin[0], S->fin[1]) &&
-         pr_attend(h, S, T, PTEN(P->i_final_q), 1, S->fin[1], fin, (int)TH);
+         pr_attend(h, S, T, PTEN(P->i_final_q), 1, S->fin[0], S->fin[1], fin, (int)TH);
     if (ok && logits) {
         const int rows = last_only ? 1 : T;
         int V = P->V;
         float cap = P->final_cap;
         ok = pr_rms(h, last_only ? fin + fb * (TH - (size_t)H) : fin, PTEN(P->i_norm), hn, rows, H, P->eps) &&
-             cu.MemsetD8(hn + fb * (size_t)rows * H, 0, fb * xp * (size_t)H) == 0;
+             pr_zero(h, hn + fb * (size_t)rows * H, fb * xp * (size_t)H);
+        const CUfunction fsc = (h->fast_mode && h->f_softcap_fast) ? h->f_softcap_fast : h->f_softcap;
         for (int c0 = 0; ok && c0 < rows; c0 += S->L.head_cols) {
             const int nc = rows - c0 < S->L.head_cols ? rows - c0 : S->L.head_cols;
             int nv = nc * V;
             CUdeviceptr lgc = lg;
             void *pc[] = { &lgc, &nv, &cap };
             KPARAMS_CHECK(k_ink2_softcap, pc);
+            h->tc_xh_src = 0;
+            h->tc_i8_src = 0;
             ok = ink2_mv_cols(h, P->t_head, PTEN(P->i_head), 0, H, V, nc, hn + fb * (size_t)c0 * H, lg, 1.0f) &&
-                 cu.LaunchKernel(h->f_softcap, (unsigned)((nv + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, pc, NULL) == 0 &&
-                 cu.MemcpyDtoH(logits + (size_t)c0 * V, lg, fb * (size_t)nv) == 0;   // the null stream: after its launches
+                 cu.LaunchKernel(fsc, (unsigned)((nv + 255) / 256), 1, 1, 256, 1, 1, 0, h->cur_stream, pc, NULL) == 0 &&
+                 (!h->cur_stream || !cu.StreamSynchronize || cu.StreamSynchronize(h->cur_stream) == 0) &&
+                 cu.MemcpyDtoH(logits + (size_t)c0 * V, lg, fb * (size_t)nv) == 0;
         }
+    } else if (ok && h->cur_stream && cu.StreamSynchronize) {
+        ok = cu.StreamSynchronize(h->cur_stream) == 0;
     }
+    h->fast_mode = false;
+    h->tc_prompt_active = false;
+    h->tc_xh_src = 0;
+    h->tc_i8_src = 0;
+    h->cur_stream = NULL;
     if (ok) h->n_prompts++;
     pthread_mutex_unlock(&h->mu);
     free(pos);
@@ -17889,17 +18512,24 @@ bool gpu_ink2_reserve_experts(gpu_ink2 *h, int T, int H, int F, int E, int U) {
     if (!h || T <= 0 || H <= 0 || F <= 0 || E <= 0 || U <= 0 || U > E || cu.CtxSetCurrent(h->ctx) != 0) return false;
     const size_t fb = sizeof(float), th = fb * (size_t)T * (size_t)H, te = (size_t)T * (size_t)E + 1;
     const size_t nc = (size_t)T * (size_t)U;   // the fused body's columns: every position's U experts at once
+    const size_t tc_cols = nc * (size_t)F > ((size_t)T + INK2_XPAD) * (size_t)H
+                         ? nc * (size_t)F : ((size_t)T + INK2_XPAD) * (size_t)H;
+    const size_t tc_n = nc > (size_t)T + INK2_XPAD ? nc : (size_t)T + INK2_XPAD;
     pthread_mutex_lock(&h->mu);
     // the position lists and weights at their most (every position choosing every expert): T * E + 1 of each; the
     // fused body's int tables (positions, experts, per-position lists and their offsets) and the experts' factors
-    const bool ok = ink2_grow(&h->ex, &h->ex_cap, th) && ink2_grow(&h->eo, &h->eo_cap, th) &&
-                    ink2_grow(&h->exe, &h->exe_cap, fb * (nc + INK2_XPAD) * (size_t)H) &&
-                    ink2_grow(&h->eact, &h->eact_cap, fb * (nc + INK2_XPAD) * 2 * (size_t)F) &&
-                    ink2_grow(&h->edn, &h->edn_cap, fb * nc * (size_t)H) && ink2_grow(&h->eidx, &h->eidx_cap, sizeof(int) * te) &&
-                    ink2_grow(&h->ew, &h->ew_cap, fb * te) &&
-                    ink2_grow(&h->eint, &h->eint_cap, sizeof(int) * (3 * te + (size_t)T + 1 + 3 * (nc / 16 + (size_t)E))) &&
-                    ink2_route_grow(h, E, T) &&   // D1b: the router's buffers, counted with the body's
-                    ink2_grow(&h->esc, &h->esc_cap, fb * 2 * (size_t)E);
+    bool ok = ink2_grow(&h->ex, &h->ex_cap, th) && ink2_grow(&h->eo, &h->eo_cap, th) &&
+              ink2_grow(&h->exe, &h->exe_cap, fb * (nc + INK2_XPAD) * (size_t)H) &&
+              ink2_grow(&h->eact, &h->eact_cap, fb * (nc + INK2_XPAD) * 2 * (size_t)F) &&
+              ink2_grow(&h->edn, &h->edn_cap, fb * nc * (size_t)H) && ink2_grow(&h->eidx, &h->eidx_cap, sizeof(int) * te) &&
+              ink2_grow(&h->ew, &h->ew_cap, fb * te) &&
+              ink2_grow(&h->eint, &h->eint_cap, sizeof(int) * (3 * te + (size_t)T + 1 + 3 * (nc / 16 + (size_t)E))) &&
+              ink2_route_grow(h, E, T) &&   // D1b: the router's buffers, counted with the body's
+              ink2_grow(&h->esc, &h->esc_cap, fb * 2 * (size_t)E);
+    if (ok && h->mod80) {
+        if (sizeof(uint16_t) * tc_cols > h->tc_xh_cap) ok = ink2_grow(&h->tc_xh, &h->tc_xh_cap, sizeof(uint16_t) * tc_cols);
+        if (ok && fb * tc_n > h->tc_xsc_cap) ok = ink2_grow(&h->tc_xsc, &h->tc_xsc_cap, fb * tc_n);
+    }
     pthread_mutex_unlock(&h->mu);
     return ok;
 }
@@ -17950,7 +18580,13 @@ bool gpu_ink2_runs(const gpu_ink2 *h, int type) {
 bool gpu_ink2_reserve(gpu_ink2 *h, size_t x_bytes, size_t y_bytes) {
     if (!h || cu.CtxSetCurrent(h->ctx) != 0) return false;
     pthread_mutex_lock(&h->mu);
-    const bool ok = ink2_grow(&h->dx, &h->dx_cap, x_bytes) && ink2_grow(&h->dy, &h->dy_cap, y_bytes);
+    bool ok = ink2_grow(&h->dx, &h->dx_cap, x_bytes) && ink2_grow(&h->dy, &h->dy_cap, y_bytes);
+    if (ok && h->mod80) {
+        const size_t xh_b = x_bytes / 2 > 16 ? x_bytes / 2 : 16;
+        const size_t xsc_b = sizeof(float) * (x_bytes / (sizeof(float) * 64) + 64);
+        if (xh_b > h->tc_xh_cap) ok = ink2_grow(&h->tc_xh, &h->tc_xh_cap, xh_b);
+        if (ok && xsc_b > h->tc_xsc_cap) ok = ink2_grow(&h->tc_xsc, &h->tc_xsc_cap, xsc_b);
+    }
     pthread_mutex_unlock(&h->mu);
     return ok;
 }
@@ -17968,10 +18604,10 @@ int gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max) {
                          h->mga_cap, h->mout_cap, h->rsc_cap, h->rwt_cap, h->rch_cap, h->rpc_cap, h->rmg_cap, h->rsm_cap,
                          h->rbr_cap, h->rcol_cap, h->aq_cap, h->arl_cap, h->ask_cap, h->apos_cap, h->aatt_cap, h->alg_cap,
                          h->apm_cap, h->bxq_cap, h->bxk_cap, h->bxv_cap, h->blin_cap, h->bdyn_cap, h->bk_cap, h->bv_cap, h->brs_cap,
-                         h->bga_cap, h->bout_cap };
+                         h->bga_cap, h->bout_cap, h->tc_xh_cap, h->tc_xsc_cap };
     pthread_mutex_unlock(&h->mu);
     int n = 0;
-    for (size_t k = 0; k < sizeof c / sizeof *c && n < max; k++) caps[n++] = c[k];
+    for (size_t k = 0; k < sizeof c / sizeof *c && n < max; k++) if (c[k] > 0 || k < 43) caps[n++] = c[k];
     return n;
 }
 size_t gpu_ink2_lin_out_bytes(gpu_ink2 *h) {
@@ -17999,9 +18635,12 @@ void gpu_ink2_free(gpu_ink2 *h) {
         const CUdeviceptr eb[] = { h->ex, h->eo, h->exe, h->eact, h->edn, h->eidx, h->ew, h->eint, h->esc,
                                    h->aq, h->arl, h->ask, h->apos, h->aatt, h->alg, h->apm, h->bxq, h->bxk, h->bxv, h->blin,
                                    h->bdyn, h->bk, h->bv, h->brs, h->bga, h->bout, h->mx, h->mm, h->mgh, h->md,
-                                   h->mfa, h->mga, h->mout, h->rsc, h->rwt, h->rch, h->rpc, h->rmg, h->rsm, h->rbr, h->rcol };
+                                   h->mfa, h->mga, h->mout, h->rsc, h->rwt, h->rch, h->rpc, h->rmg, h->rsm, h->rbr, h->rcol,
+                                   h->tc_xh, h->tc_xsc };
         for (size_t k = 0; k < sizeof eb / sizeof *eb; k++)
             if (eb[k]) cu.MemFree(eb[k]);
+        if (h->stream && cu.StreamDestroy) cu.StreamDestroy(h->stream);
+        if (h->mod80) cu.ModuleUnload(h->mod80);
         if (h->mod) cu.ModuleUnload(h->mod);
     }
     pthread_mutex_destroy(&h->mu);

@@ -2911,7 +2911,7 @@ int main(int argc, char **argv) {
             for (int f = 1; f <= 2; f++)
                 for (int q8 = 0; q8 < 2; q8++)
                     for (int st = 0; st < 2; st++) {
-                        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", st ? "1" : "");
+                        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", st ? "1" : "0");
                         kv_q8_on = q8;
                         model_t *dc = load(argv[f], true, false, 1);
                         plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE", "1");

@@ -89,17 +89,18 @@ embeddings, orchestrates the loop and block states, and runs input norms,
 post convolutions and residual work. LoRA attention terms are added on the
 host, and an adapter declines the resident step.
 
-CUDA decode uses the per-op route by default. The route report shows `step=off`,
-and `--info fit` omits resident decode buffers. For equivalence tests,
-`RUNNER_INKLING2_CUDA_TEST_STEP=1` lets an eligible single-position forward run
+CUDA decode runs the resident decode step (+ CUDA Graph capture) by default whenever
+every view runs on the device (`step=on`), charging its small tensors and scratch in `--info fit`.
+`RUNNER_INKLING2_CUDA_TEST_STEP=0` selects the per-op decode route (`step=off`).
+On the resident decode step, an eligible single-position forward runs
 the whole decode step on the device: all 48 layer applications, block-state reads, message gates,
 norms, attention, post convolutions, routing, experts, final read, head and
 softcap. Only the embedding row and position go up and the logits row comes
 back: three transfers a step, none inside the layer loop. Diagnostic
 per-application outputs and expert-selection observers use the
 non-resident path. Histories are synchronized when execution switches paths.
-The test-enabled resident decode step requires all expert stacks to be NVFP4
-or BF16. CUDA decode uses the per-op device route by default for all files.
+The resident decode step supports all device-runnable expert stack formats
+(including NVFP4, BF16, F32, Q8_0, Q4_K, Q5_0, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS).
 A prompt chunk of two or more positions runs the same program at T
 positions (the resident prompt, R4.48.47 stage A): the embedding rows and the
 positions go up, the wanted logits rows come back, and nothing moves to or
@@ -215,8 +216,8 @@ prove that a missing factor, declined path or device failure is detected.
 | `RUNNER_INKLING2_CUDA_TEST_NO_BLOCK=1` | Keep host attention glue with the device core. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_MSG=1` | Keep the message-step host path. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_ROUTER=1` | Keep the non-resident router on the host. |
-| `RUNNER_INKLING2_CUDA_TEST_STEP=1` | Enable the resident decode step when placement and stack types permit it. |
-| `RUNNER_INKLING2_CUDA_TEST_NO_STEP` | Retired. Per-op decode is the default. Setting it to `1` prints a note once. Use `RUNNER_INKLING2_CUDA_TEST_STEP=1` for the resident step. |
+| `RUNNER_INKLING2_CUDA_TEST_STEP=0` | Select per-op decode (`step=off`); default (unset or `1`) runs the resident decode step when placement permits it. |
+| `RUNNER_INKLING2_CUDA_TEST_NO_STEP` | Legacy alias (`=1`) for `RUNNER_INKLING2_CUDA_TEST_STEP=0`; prints a note once. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE=1` | Keep the attention logits' per-key kernels at T > 1 instead of the query tiles (the tiles' bits are the per-key kernels'). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1` | Keep the per-(query, head) attention pair at one query (decode) instead of the core by K/V head (the latter's bits are the pair's). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1` | Keep the non-resident prompt rather than the resident prompt (independent of `TEST_STEP`). |
