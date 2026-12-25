@@ -56,14 +56,6 @@ static inline id<MTLLibrary> ink2_library(id<MTLDevice> dev, bool control, char 
     return precise_library(dev, src, "Inkling", why, why_cap);
 }
 
-static inline id<MTLLibrary> nc_library(id<MTLDevice> dev, char *why, size_t why_cap) {
-    if (strncmp(k_metal_nc_src, INK2_PRAGMA, strlen(INK2_PRAGMA)) != 0) {
-        if (why) snprintf(why, why_cap, "kernels_nc.metal does not open with #pragma METAL fp contract(off)");
-        return nil;
-    }
-    return precise_library(dev, [NSString stringWithUTF8String:k_metal_nc_src], "NemoChonk", why, why_cap);
-}
-
 // Metal 4 MPP TensorOps library: compiled only on Apple10 / Apple M5+ GPUs supporting
 // both MTLGPUFamilyApple10 (1010) and MTLGPUFamilyMetal4 (5002).
 // RUNNER_TEST_METAL_NO_MPP=1 forces the Metal 3 fallback path (prior to Apple M5) for A/B tests.
@@ -74,6 +66,27 @@ static inline NSString *iq_codebook_src(void) {
     const char *e = b ? strstr(b, IQ_CODEBOOK_END) : NULL;
     if (!b || !e) return nil;
     return [[[NSString alloc] initWithBytes:b length:(NSUInteger)(e - b) encoding:NSUTF8StringEncoding] autorelease];
+}
+
+static inline id<MTLLibrary> nc_library(id<MTLDevice> dev, char *why, size_t why_cap) {
+    if (strncmp(k_metal_nc_src, INK2_PRAGMA, strlen(INK2_PRAGMA)) != 0) {
+        if (why) snprintf(why, why_cap, "kernels_nc.metal does not open with #pragma METAL fp contract(off)");
+        return nil;
+    }
+    NSString *iq = iq_codebook_src();
+    if (!iq) {
+        if (why) snprintf(why, why_cap, "kernels.metal has lost its iq codebook markers");
+        return nil;
+    }
+    const char *ns = strstr(k_metal_nc_src, "using namespace metal;\n");
+    if (!ns) {
+        if (why) snprintf(why, why_cap, "kernels_nc.metal has no metal namespace directive");
+        return nil;
+    }
+    size_t head_len = (size_t)(ns - k_metal_nc_src) + strlen("using namespace metal;\n");
+    NSString *head = [[[NSString alloc] initWithBytes:k_metal_nc_src length:head_len encoding:NSUTF8StringEncoding] autorelease];
+    NSString *src = [NSString stringWithFormat:@"%@\n%@\n%s", head, iq, k_metal_nc_src + head_len];
+    return precise_library(dev, src, "NemoChonk", why, why_cap);
 }
 
 static inline bool metal_device_supports_mpp(id<MTLDevice> dev) {

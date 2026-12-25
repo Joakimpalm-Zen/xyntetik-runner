@@ -636,25 +636,80 @@ static inline nc_f64 nc_bcast_d(nc_f64 v, ushort l) { return as_type<ulong>(simd
 #define NC_IDS uint3 tgp [[threadgroup_position_in_grid]], uint3 tpt [[thread_position_in_threadgroup]], \
                uint3 ntg [[threads_per_threadgroup]]
 
+static inline void nc_get_scale_min_k4(int j, device const uchar *q, thread uchar &d, thread uchar &m) {
+    if (j < 4) {
+        d = q[j] & 63u;
+        m = q[j + 4] & 63u;
+    } else {
+        d = uchar((q[j + 4] & 0xFu) | ((q[j - 4] >> 6) << 4));
+        m = uchar((q[j + 4] >> 4)   | ((q[j]     >> 6) << 4));
+    }
+}
+
+static inline float nc_deq_q4k_elem(device const uchar *blk, int ib, int l) {
+    const float dall = nc_f16_to_f32(ushort(blk[0]) | ushort(ushort(blk[1]) << 8));
+    const float dmin = nc_f16_to_f32(ushort(blk[2]) | ushort(ushort(blk[3]) << 8));
+    uchar sc = 0, mn = 0;
+    nc_get_scale_min_k4(ib, blk + 4, sc, mn);
+    const uchar qb = blk[16 + (ib >> 1) * 32 + l];
+    const uint qv = (ib & 1) ? uint(qb >> 4) : uint(qb & 0xFu);
+    return nc_fsub_mv(nc_fmul_mv(nc_fmul_mv(dall, float(sc)), float(qv)), nc_fmul_mv(dmin, float(mn)));
+}
+
+static inline float nc_deq_q5k_elem(device const uchar *blk, int ib, int l) {
+    const float dall = nc_f16_to_f32(ushort(blk[0]) | ushort(ushort(blk[1]) << 8));
+    const float dmin = nc_f16_to_f32(ushort(blk[2]) | ushort(ushort(blk[3]) << 8));
+    uchar sc = 0, mn = 0;
+    nc_get_scale_min_k4(ib, blk + 4, sc, mn);
+    const uchar qb = blk[48 + (ib >> 1) * 32 + l];
+    const uint qv = ((ib & 1) ? uint(qb >> 4) : uint(qb & 0xFu)) + ((blk[16 + l] & uchar(1u << ib)) ? 16u : 0u);
+    return nc_fsub_mv(nc_fmul_mv(nc_fmul_mv(dall, float(sc)), float(qv)), nc_fmul_mv(dmin, float(mn)));
+}
+
+static inline float nc_deq_q6k_elem(device const uchar *blk, int ib, int l) {
+    const float dall = nc_f16_to_f32(ushort(blk[208]) | ushort(ushort(blk[209]) << 8));
+    const int half_i = ib >> 2, sub4 = ib & 3;
+    const uchar qlb = blk[half_i * 64 + ((sub4 & 1) ? 32 : 0) + l];
+    const uchar qhb = blk[128 + half_i * 32 + l];
+    const uint qlo = (sub4 >= 2) ? uint(qlb >> 4) : uint(qlb & 0xFu);
+    const uint qhi = uint(qhb >> (2 * sub4)) & 3u;
+    const int qv = int(qlo | (qhi << 4)) - 32;
+    const int sc = int(as_type<char>(blk[192 + ib * 2 + (l >> 4)]));
+    return nc_fmul_mv(nc_fmul_mv(dall, float(sc)), float(qv));
+}
+
+static inline float nc_emb_elem_val(device const uchar *emb, int emb_type, int tok, int D, int d) {
+    if (emb_type == 8) {
+        const ulong row_bytes = ulong(D / 32) * 34ul;
+        device const uchar *blk = emb + ulong(tok) * row_bytes + ulong(d >> 5) * 34ul;
+        const ushort dh = ushort(blk[0]) | ushort(ushort(blk[1]) << 8);
+        return nc_fmul(nc_f16_to_f32(dh), float(as_type<char>(blk[2 + (d & 31)])));
+    }
+    if (emb_type == 12) {
+        const ulong row_bytes = ulong(D >> 8) * 144ul;
+        const int sb = d >> 8, rem = d & 255;
+        return nc_deq_q4k_elem(emb + ulong(tok) * row_bytes + ulong(sb) * 144ul, rem >> 5, rem & 31);
+    }
+    if (emb_type == 13) {
+        const ulong row_bytes = ulong(D >> 8) * 176ul;
+        const int sb = d >> 8, rem = d & 255;
+        return nc_deq_q5k_elem(emb + ulong(tok) * row_bytes + ulong(sb) * 176ul, rem >> 5, rem & 31);
+    }
+    if (emb_type == 14) {
+        const ulong row_bytes = ulong(D >> 8) * 210ul;
+        const int sb = d >> 8, rem = d & 255;
+        return nc_deq_q6k_elem(emb + ulong(tok) * row_bytes + ulong(sb) * 210ul, rem >> 5, rem & 31);
+    }
+    if (emb_type == 30) return nc_bf16_to_f32(((device const ushort *)(emb + ulong(tok) * ulong(D) * 2ul))[d]);
+    return ((device const float *)(emb + ulong(tok) * ulong(D) * 4ul))[d];
+}
+
 kernel void nc_embed_init_streams(device const int *tokens [[buffer(0)]], device const uchar *emb [[buffer(1)]],
                                   constant int &emb_type [[buffer(2)]], device float *H_out [[buffer(3)]],
                                   constant int &D [[buffer(4)]], constant int &T [[buffer(5)]], NC_IDS) {
     const int t = int(tgp.y), d = int(tgp.x * ntg.x + tpt.x);
     if (t >= T || d >= D) return;
-    const int tok = tokens[t];
-    float val;
-    if (emb_type == 8) {
-        const ulong row_bytes = ulong(D / 32) * 34ul;
-        device const uchar *blk = emb + ulong(tok) * row_bytes + ulong(d >> 5) * 34ul;
-        const ushort dh = ushort(blk[0]) | ushort(ushort(blk[1]) << 8);
-        val = nc_fmul(nc_f16_to_f32(dh), float(as_type<char>(blk[2 + (d & 31)])));
-    } else if (emb_type == 30) {
-        device const ushort *row = (device const ushort *)(emb + ulong(tok) * ulong(D) * 2ul);
-        val = nc_bf16_to_f32(row[d]);
-    } else {
-        device const float *row = (device const float *)(emb + ulong(tok) * ulong(D) * 4ul);
-        val = row[d];
-    }
+    const float val = nc_emb_elem_val(emb, emb_type, tokens[t], D, d);
     const ulong base = ulong(t) * 3ul * ulong(D) + ulong(d);
     H_out[base] = val;
     H_out[base + ulong(D)] = val;
@@ -1099,6 +1154,63 @@ kernel void nc_matvec_bf16(device const ushort *W [[buffer(0)]], device const fl
         a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
         if (lane8 == 0) Y[ulong(t0 + 7) * out_s + ulong(row)] = a;
     }
+}
+
+template <int KT>
+static inline void nc_matvec_kquant_core(device const uchar *W, device const float *X, device float *Y,
+                                         int n_in, int n_out, int T, uint3 tgp, uint3 tpt) {
+    const int lane8 = int(tpt.x & 7u), row = int(tgp.x) * 32 + int(tpt.x >> 3), t0 = int(tgp.y) * 8;
+    if (row >= n_out || t0 >= T) return;
+    const int n_blocks = n_in >> 5;
+    const int n_sb = n_in >> 8;
+    const ulong sb_bytes = (KT == 12) ? 144ul : (KT == 13 ? 176ul : 210ul);
+    device const uchar *wrow = W + ulong(row) * ulong(n_sb) * sb_bytes;
+    const int nc = min(T - t0, 8);
+    const ulong in_s = ulong(n_in);
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int b = lane8; b < n_blocks; b += 8) {
+        const int sb = b >> 3, ib = b & 7;
+        device const uchar *blk = wrow + ulong(sb) * sb_bytes;
+        device const float *x_base = X + ulong(t0) * in_s + ulong(b) * 32ul;
+        float s[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int j = 0; j < 32; j++) {
+            const float wv = (KT == 12) ? nc_deq_q4k_elem(blk, ib, j)
+                           : (KT == 13) ? nc_deq_q5k_elem(blk, ib, j)
+                                        : nc_deq_q6k_elem(blk, ib, j);
+            for (int c = 0; c < nc; c++)
+                s[c] = nc_fadd_mv(s[c], nc_fmul_mv(wv, x_base[ulong(c) * in_s + ulong(j)]));
+        }
+        for (int c = 0; c < nc; c++) acc[c] = nc_fadd_mv(acc[c], s[c]);
+    }
+    const ulong out_s = ulong(n_out);
+    for (int c = 0; c < nc; c++) {
+        float a = acc[c];
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 4));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 2));
+        a = nc_fadd_mv(a, nc_shfl_down_f(a, 1));
+        if (lane8 == 0) Y[ulong(t0 + c) * out_s + ulong(row)] = a;
+    }
+}
+
+kernel void nc_matvec_q4_K(device const uchar *W [[buffer(0)]], device const float *X [[buffer(1)]],
+                           device float *Y [[buffer(2)]], constant int &n_in [[buffer(3)]],
+                           constant int &n_out [[buffer(4)]], constant int &T [[buffer(5)]], NC_IDS) {
+    (void)ntg;
+    nc_matvec_kquant_core<12>(W, X, Y, n_in, n_out, T, tgp, tpt);
+}
+
+kernel void nc_matvec_q5_K(device const uchar *W [[buffer(0)]], device const float *X [[buffer(1)]],
+                           device float *Y [[buffer(2)]], constant int &n_in [[buffer(3)]],
+                           constant int &n_out [[buffer(4)]], constant int &T [[buffer(5)]], NC_IDS) {
+    (void)ntg;
+    nc_matvec_kquant_core<13>(W, X, Y, n_in, n_out, T, tgp, tpt);
+}
+
+kernel void nc_matvec_q6_K(device const uchar *W [[buffer(0)]], device const float *X [[buffer(1)]],
+                           device float *Y [[buffer(2)]], constant int &n_in [[buffer(3)]],
+                           constant int &n_out [[buffer(4)]], constant int &T [[buffer(5)]], NC_IDS) {
+    (void)ntg;
+    nc_matvec_kquant_core<14>(W, X, Y, n_in, n_out, T, tgp, tpt);
 }
 
 kernel void nc_gdp_conv_silu(device const float *q_raw [[buffer(0)]], device const float *k_raw [[buffer(1)]],
@@ -1851,18 +1963,157 @@ kernel void nc_mxfp4_hot_w2(device const uchar *w2_hot [[buffer(0)]], device con
         exp_out[(ulong(tk.tok_idx) * ulong(K_used) + ulong(tk.pick_k)) * ulong(moe_latent) + ulong(row)] = acc;
 }
 
+static inline int nc_iq3_xxs_subblock_dot_i32(device const uchar *blk, int ib, device const nc_q8_block *xb,
+                                              thread float &db_out) {
+    const float d = nc_f16_to_f32(ushort(blk[0]) | ushort(ushort(blk[1]) << 8));
+    const uint aux = iq_ld32(blk + 66 + 4 * ib);
+    db_out = nc_fmul_mv(nc_fmul_mv(d, nc_fadd_mv(0.5f, float(aux >> 28))), 0.5f);
+    device const uchar *qs = blk + 2 + 8 * ib;
+    int acc = 0;
+    #pragma unroll
+    for (int l = 0; l < 4; l++) {
+        const uint g1 = kiq3xxs_grid[qs[2 * l]];
+        const uint g2 = kiq3xxs_grid[qs[2 * l + 1]];
+        const uint signs = iq_signs7((aux >> (7 * l)) & 127u);
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int m0 = int((g1 >> (8 * j)) & 0xFFu);
+            int m1 = int((g2 >> (8 * j)) & 0xFFu);
+            if ((signs >> j) & 1u) m0 = -m0;
+            if ((signs >> (4 + j)) & 1u) m1 = -m1;
+            acc += m0 * int(xb->qs[8 * l + j]) + m1 * int(xb->qs[8 * l + 4 + j]);
+        }
+    }
+    return acc;
+}
+
+static inline int nc_iq3_s_subblock_dot_i32(device const uchar *blk, int ib, device const nc_q8_block *xb,
+                                            thread float &db_out) {
+    const float d = nc_f16_to_f32(ushort(blk[0]) | ushort(ushort(blk[1]) << 8));
+    const int p = ib >> 1, h = ib & 1;
+    const uint scb = blk[106 + p];
+    db_out = nc_fmul_mv(d, float(1 + 2 * int(h ? (scb >> 4) : (scb & 0xFu))));
+    const uint hb = blk[66 + 2 * p + h];
+    device const uchar *q = blk + 2 + 16 * p + 8 * h;
+    device const uchar *sgn = blk + 74 + 8 * p + 4 * h;
+    int acc = 0;
+    #pragma unroll
+    for (int l = 0; l < 4; l++) {
+        const uint g1 = kiq3s_grid[uint(q[2 * l])     | ((hb << (8 - 2 * l)) & 256u)];
+        const uint g2 = kiq3s_grid[uint(q[2 * l + 1]) | ((hb << (7 - 2 * l)) & 256u)];
+        const uint signs = sgn[l];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int m0 = int((g1 >> (8 * j)) & 0xFFu);
+            int m1 = int((g2 >> (8 * j)) & 0xFFu);
+            if ((signs >> j) & 1u) m0 = -m0;
+            if ((signs >> (4 + j)) & 1u) m1 = -m1;
+            acc += m0 * int(xb->qs[8 * l + j]) + m1 * int(xb->qs[8 * l + 4 + j]);
+        }
+    }
+    return acc;
+}
+
+kernel void nc_iq3_xxs_hot_w1_act(device const uchar *w1_hot [[buffer(0)]], device const nc_q8_block *zq [[buffer(1)]],
+                                  device const nc_hot_task *tasks [[buffer(2)]], device float *hot_h_out [[buffer(3)]],
+                                  constant int &moe_latent [[buffer(4)]], constant int &n_ff_exp [[buffer(5)]],
+                                  constant int &n_tasks [[buffer(6)]], NC_IDS) {
+    (void)ntg;
+    const int lane8 = int(tpt.x & 7u), row = int(tgp.x) * 32 + int(tpt.x >> 3), task_id = int(tgp.y);
+    if (row >= n_ff_exp || task_id >= n_tasks) return;
+    const nc_hot_task tk = tasks[task_id];
+    const int n_blocks = moe_latent >> 5, n_sb = moe_latent >> 8;
+    const ulong row_bytes = ulong(n_sb) * 98ul, slice_bytes = ulong(n_ff_exp) * row_bytes;
+    device const uchar *wrow = w1_hot + ulong(tk.slot) * slice_bytes + ulong(row) * row_bytes;
+    device const nc_q8_block *xb_row = zq + ulong(tk.tok_idx) * ulong(n_blocks);
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        float db = 0.0f;
+        const int ib = nc_iq3_xxs_subblock_dot_i32(wrow + ulong(b >> 3) * 98ul, b & 7, &xb_row[b], db);
+        acc = nc_fadd_mv(acc, nc_fmul_mv(float(ib), nc_fmul_mv(db, xb_row[b].d)));
+    }
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 4));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 2));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 1));
+    if (lane8 == 0) hot_h_out[ulong(task_id) * ulong(n_ff_exp) + ulong(row)] = nc_clamped_relu2_val(acc);
+}
+
+kernel void nc_iq3_xxs_hot_w2(device const uchar *w2_hot [[buffer(0)]], device const nc_q8_block *hot_hq [[buffer(1)]],
+                              device const nc_hot_task *tasks [[buffer(2)]], device float *exp_out [[buffer(3)]],
+                              constant int &n_ff_exp [[buffer(4)]], constant int &moe_latent [[buffer(5)]],
+                              constant int &K_used [[buffer(6)]], constant int &n_tasks [[buffer(7)]], NC_IDS) {
+    (void)ntg;
+    const int lane8 = int(tpt.x & 7u), row = int(tgp.x) * 32 + int(tpt.x >> 3), task_id = int(tgp.y);
+    if (row >= moe_latent || task_id >= n_tasks) return;
+    const nc_hot_task tk = tasks[task_id];
+    const int n_blocks = n_ff_exp >> 5, n_sb = n_ff_exp >> 8;
+    const ulong row_bytes = ulong(n_sb) * 98ul, slice_bytes = ulong(moe_latent) * row_bytes;
+    device const uchar *wrow = w2_hot + ulong(tk.slot) * slice_bytes + ulong(row) * row_bytes;
+    device const nc_q8_block *xb_row = hot_hq + ulong(task_id) * ulong(n_blocks);
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        float db = 0.0f;
+        const int ib = nc_iq3_xxs_subblock_dot_i32(wrow + ulong(b >> 3) * 98ul, b & 7, &xb_row[b], db);
+        acc = nc_fadd_mv(acc, nc_fmul_mv(float(ib), nc_fmul_mv(db, xb_row[b].d)));
+    }
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 4));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 2));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 1));
+    if (lane8 == 0)
+        exp_out[(ulong(tk.tok_idx) * ulong(K_used) + ulong(tk.pick_k)) * ulong(moe_latent) + ulong(row)] = acc;
+}
+
+kernel void nc_iq3_s_hot_w1_act(device const uchar *w1_hot [[buffer(0)]], device const nc_q8_block *zq [[buffer(1)]],
+                                device const nc_hot_task *tasks [[buffer(2)]], device float *hot_h_out [[buffer(3)]],
+                                constant int &moe_latent [[buffer(4)]], constant int &n_ff_exp [[buffer(5)]],
+                                constant int &n_tasks [[buffer(6)]], NC_IDS) {
+    (void)ntg;
+    const int lane8 = int(tpt.x & 7u), row = int(tgp.x) * 32 + int(tpt.x >> 3), task_id = int(tgp.y);
+    if (row >= n_ff_exp || task_id >= n_tasks) return;
+    const nc_hot_task tk = tasks[task_id];
+    const int n_blocks = moe_latent >> 5, n_sb = moe_latent >> 8;
+    const ulong row_bytes = ulong(n_sb) * 110ul, slice_bytes = ulong(n_ff_exp) * row_bytes;
+    device const uchar *wrow = w1_hot + ulong(tk.slot) * slice_bytes + ulong(row) * row_bytes;
+    device const nc_q8_block *xb_row = zq + ulong(tk.tok_idx) * ulong(n_blocks);
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        float db = 0.0f;
+        const int ib = nc_iq3_s_subblock_dot_i32(wrow + ulong(b >> 3) * 110ul, b & 7, &xb_row[b], db);
+        acc = nc_fadd_mv(acc, nc_fmul_mv(float(ib), nc_fmul_mv(db, xb_row[b].d)));
+    }
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 4));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 2));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 1));
+    if (lane8 == 0) hot_h_out[ulong(task_id) * ulong(n_ff_exp) + ulong(row)] = nc_clamped_relu2_val(acc);
+}
+
+kernel void nc_iq3_s_hot_w2(device const uchar *w2_hot [[buffer(0)]], device const nc_q8_block *hot_hq [[buffer(1)]],
+                            device const nc_hot_task *tasks [[buffer(2)]], device float *exp_out [[buffer(3)]],
+                            constant int &n_ff_exp [[buffer(4)]], constant int &moe_latent [[buffer(5)]],
+                            constant int &K_used [[buffer(6)]], constant int &n_tasks [[buffer(7)]], NC_IDS) {
+    (void)ntg;
+    const int lane8 = int(tpt.x & 7u), row = int(tgp.x) * 32 + int(tpt.x >> 3), task_id = int(tgp.y);
+    if (row >= moe_latent || task_id >= n_tasks) return;
+    const nc_hot_task tk = tasks[task_id];
+    const int n_blocks = n_ff_exp >> 5, n_sb = n_ff_exp >> 8;
+    const ulong row_bytes = ulong(n_sb) * 110ul, slice_bytes = ulong(moe_latent) * row_bytes;
+    device const uchar *wrow = w2_hot + ulong(tk.slot) * slice_bytes + ulong(row) * row_bytes;
+    device const nc_q8_block *xb_row = hot_hq + ulong(task_id) * ulong(n_blocks);
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        float db = 0.0f;
+        const int ib = nc_iq3_s_subblock_dot_i32(wrow + ulong(b >> 3) * 110ul, b & 7, &xb_row[b], db);
+        acc = nc_fadd_mv(acc, nc_fmul_mv(float(ib), nc_fmul_mv(db, xb_row[b].d)));
+    }
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 4));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 2));
+    acc = nc_fadd_mv(acc, nc_shfl_down_f(acc, 1));
+    if (lane8 == 0)
+        exp_out[(ulong(tk.tok_idx) * ulong(K_used) + ulong(tk.pick_k)) * ulong(moe_latent) + ulong(row)] = acc;
+}
+
 // The Depth-3 MTP block's own kernels (its experts and projections use the trunk's). The embedding row and the hidden
 // source are RMS-normed in CUDA's order (binary64 squares per thread, thread 0 sums the 256 partials), embedding first
-static inline float nc_emb_elem_val(device const uchar *emb, int emb_type, int tok, int D, int d) {
-    if (emb_type == 8) {
-        const ulong row_bytes = ulong(D / 32) * 34ul;
-        device const uchar *blk = emb + ulong(tok) * row_bytes + ulong(d >> 5) * 34ul;
-        const ushort dh = ushort(blk[0]) | ushort(ushort(blk[1]) << 8);
-        return nc_fmul(nc_f16_to_f32(dh), float(as_type<char>(blk[2 + (d & 31)])));
-    }
-    if (emb_type == 30) return nc_bf16_to_f32(((device const ushort *)(emb + ulong(tok) * ulong(D) * 2ul))[d]);
-    return ((device const float *)(emb + ulong(tok) * ulong(D) * 4ul))[d];
-}
 static inline ushort nc_f32_to_bf16_rne(float x) {
     uint u = as_type<uint>(x);
     if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort((u >> 16) | 0x0040u);
@@ -2141,4 +2392,28 @@ kernel void nc_tr_mxfp4_q8(device const uchar *wb [[buffer(0)]], device const nc
     acc = nc_fadd(acc, nc_shfl_down_f(acc, 2));
     acc = nc_fadd(acc, nc_shfl_down_f(acc, 1));
     if (lane8 == 0) y[ulong(r) * ulong(a.n_out) + ulong(row)] = a.act ? nc_clamped_relu2_val(acc) : acc;
+}
+
+// Qwen4 3D Interleaved Multimodal RoPE ([11, 11, 10] across half_dim = 32, axis = j % 3)
+struct nc_mrope_args { int head_dim, n_heads, half_dim, pos, neox; float mscale; int stride; };
+static inline float2 nc_mrope_rot(float x0, float x1, float ang, float mscale) {
+#pragma clang fp contract(off)
+    float c = precise::cos(ang) * mscale, s = precise::sin(ang) * mscale;
+    return float2(x0 * c - x1 * s, x0 * s + x1 * c);
+}
+kernel void nc_q4_mrope_3d(device float       *v_all [[buffer(0)]],
+                           device const float *fr    [[buffer(1)]],
+                           device const int   *pos3  [[buffer(2)]],
+                           constant nc_mrope_args &a [[buffer(3)]],
+                           uint3 gid [[thread_position_in_grid]]) {
+    int j = int(gid.x), h = int(gid.y), col = int(gid.z);
+    if (j >= a.half_dim || h >= a.n_heads) return;
+    int rpos = pos3[3 * col + (j % 3)];
+    float ang = float(rpos) * fr[j];
+    device float *p = v_all + ulong(col) * ulong(a.stride) + ulong(h * a.head_dim);
+    int i0 = a.neox ? j : 2 * j;
+    int i1 = a.neox ? j + a.half_dim : i0 + 1;
+    float2 y = nc_mrope_rot(p[i0], p[i1], ang, a.mscale);
+    p[i0] = y.x;
+    p[i1] = y.y;
 }

@@ -10,6 +10,10 @@
 #include "metal_admission.h"
 #include "dn_eps.h"
 #include "micro_sched.h"   // MICRO_SCHED_TILES_MIN: the tiles' floor, one value for the recorder and the replay
+#if __has_include("vision.h")
+#include "vision.h"
+#define METAL_HAS_VISION 1
+#endif
 
 #include <mach/mach.h>   // vm_allocate: the KV cache's host allocation (R3.68)
 #include <pthread.h>
@@ -5925,11 +5929,19 @@ static int metal_timing_on(void) {
 
 // The batch's embeddings into the device's x buffer, and the E-series
 // per-layer embedding table beside them.
-static void metal_fwd_embed(model_t *m, gpu_t *g, const int32_t *tokens, int n) {
+static void metal_fwd_embed(model_t *m, gpu_t *g, const int32_t *tokens, int n, int pos) {
+    (void)pos;
     int n_embd = m->n_embd;
     size_t ers = ggml_row_size(m->tok_embd->type, n_embd);
     for (int b = 0; b < n; b++) {
         float *xp = (float *)g->x.contents + (size_t)b * n_embd;
+#ifdef METAL_HAS_VISION
+        const float *mm_e = runner_mm_emb_at(m->mm_turn, pos + b);
+        if (mm_e) {
+            memcpy(xp, mm_e, sizeof(float) * (size_t)n_embd);
+            continue;
+        }
+#endif
         dequant_row(m->tok_embd->type,
                     (uint8_t *)m->tok_embd->data + (size_t)tokens[b] * ers,
                     xp, n_embd);
@@ -7198,7 +7210,7 @@ static float *gpu_forward_native_batch(model_t *m, const int32_t *tokens,
     int kv_dim = m->n_head_kv * m->head_dim;
     int xdim   = q_dim > n_embd ? q_dim : n_embd;
 
-    metal_fwd_embed(m, g, tokens, n);
+    metal_fwd_embed(m, g, tokens, n, pos);
 
     bool nantrace = metal_nan_trace();
     int  nanstage = metal_nan_stage() >= 2;
@@ -7781,6 +7793,13 @@ bool gpu_batch_decode(gpu_batch *b, const int *idx, const int32_t *tok,
     for (int c = 0; c < n; c++) {
         model_t *ms = b->seqs[idx[c]];
         float *xp = (float *)g->x.contents + (size_t)c * n_embd;
+#ifdef METAL_HAS_VISION
+        const float *mm_e = runner_mm_emb_at(ms->mm_turn, pos[c]);
+        if (mm_e) {
+            memcpy(xp, mm_e, sizeof(float) * (size_t)n_embd);
+            continue;
+        }
+#endif
         dequant_row(ms->tok_embd->type,
                     (uint8_t *)ms->tok_embd->data + (size_t)tok[c] * ers,
                     xp, n_embd);
@@ -9064,6 +9083,9 @@ struct qwen4_fast_graph {
     id<MTLBuffer> hc_xn, hc_lo, hc_gate;
     id<MTLBuffer> ple4_emb, ple4_key, ple4_qry, ple4_gated, ple4_val;
     id<MTLBuffer> qsa_q, qsa_k, qsa_sc, qsa_keep, qsa_masked;
+    id<MTLComputePipelineState> p_mrope_3d;
+    id<MTLBuffer> mrope_pos3, mrope_gpos3;
+    int           pos_base, g0_base;
     id<MTLBuffer> head_out;
     size_t        head_out_cap;
 };
@@ -9078,12 +9100,14 @@ static void qwen4_fast_graph_free(struct qwen4_fast_graph *q4) {
     }
     free(q4->hc_anorm); free(q4->hc_fnorm);
     free(q4->idx_qn);   free(q4->idx_kn);
+    [q4->p_mrope_3d release];
     id<MTLBuffer> bufs[] = {
         q4->x_hc, q4->dn_conv, q4->ple4_hist, q4->qsa_kraw, q4->qsa_kgrp, q4->logits_view,
         q4->hc_hnorm, q4->ple4_nk, q4->ple4_nq, q4->ple4_nc, q4->ple4_cw,
         q4->hc_xn, q4->hc_lo, q4->hc_gate,
         q4->ple4_emb, q4->ple4_key, q4->ple4_qry, q4->ple4_gated, q4->ple4_val,
-        q4->qsa_q, q4->qsa_k, q4->qsa_sc, q4->qsa_keep, q4->qsa_masked, q4->head_out
+        q4->qsa_q, q4->qsa_k, q4->qsa_sc, q4->qsa_keep, q4->qsa_masked,
+        q4->mrope_pos3, q4->mrope_gpos3, q4->head_out
     };
     for (size_t i = 0; i < sizeof bufs / sizeof *bufs; i++) [bufs[i] release];
     if (q4->g) gpu_release_state(q4->g, q4->n_layer);
@@ -9214,8 +9238,19 @@ static bool q4_ensure_batch(struct qwen4_fast_graph *q4, model_t *m, int n) {
             return false;
         }
     }
+    id<MTLBuffer> mp3  = new_shared_buf(dev, nb * 3u * sizeof(int32_t));
+    id<MTLBuffer> mgp3 = new_shared_buf(dev, (nb + 4u) * 3u * sizeof(int32_t));
+    if (!metal_buffer_ok(mp3) || !metal_buffer_ok(mgp3)) {
+        release_buf(xn); release_buf(lo); release_buf(gate);
+        release_buf(pemb); release_buf(pkey); release_buf(pqry); release_buf(pgat); release_buf(pval);
+        release_buf(qq); release_buf(qk); release_buf(qsc); release_buf(qkp); release_buf(qmk);
+        release_buf(mp3); release_buf(mgp3);
+        return false;
+    }
     release_buf(q4->hc_xn); release_buf(q4->hc_lo); release_buf(q4->hc_gate);
+    release_buf(q4->mrope_pos3); release_buf(q4->mrope_gpos3);
     q4->hc_xn = xn; q4->hc_lo = lo; q4->hc_gate = gate;
+    q4->mrope_pos3 = mp3; q4->mrope_gpos3 = mgp3;
     if (m->ple4_layer >= 0) {
         release_buf(q4->ple4_emb); release_buf(q4->ple4_key); release_buf(q4->ple4_qry);
         release_buf(q4->ple4_gated); release_buf(q4->ple4_val);
@@ -9265,6 +9300,15 @@ static struct qwen4_fast_graph *q4_fast_get(model_t *m) {
         !g->p_ple4_gate || !g->p_ple4_conv || !g->p_ple4_slide ||
         !g->p_qsa_store || !g->p_qsa_kgroup || !g->p_qsa_score || !g->p_qsa_select || !g->p_attn_qsa)
         return NULL;
+
+    {
+        char ncwhy[256] = "";
+        id<MTLLibrary> nclib = nc_library(dev, ncwhy, sizeof ncwhy);
+        if (!nclib) return NULL;
+        q4->p_mrope_3d = mk_pipeline(dev, nclib, @"nc_q4_mrope_3d");
+        [nclib release];
+        if (!q4->p_mrope_3d) return NULL;
+    }
 
     for (int i = 0; i < h->wraps->n_wbuf; i++) {
         g->wbuf[i] = [h->wraps->wbuf[i] retain];
@@ -9680,6 +9724,29 @@ static void q4_enc_dn(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder> 
     enc_mem_barrier(g, e);
 }
 
+static void q4_enc_mrope_n(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder> e,
+                           model_t *m, id<MTLBuffer> buf, NSUInteger buf_off,
+                           id<MTLBuffer> pos3_buf, NSUInteger pos3_off,
+                           int n_heads, int head_dim, int rope_dim, int layer,
+                           int cols, int stride) {
+    gpu_t *g = q4->g;
+    int half = rope_dim / 2;
+    if (half <= 0 || cols <= 0 || n_heads <= 0) return;
+    bool local = model_is_swa(m, layer);
+    id<MTLBuffer> fr = (local && g->inv_freq_local) ? g->inv_freq_local : g->inv_freq;
+    rope_args a = { head_dim, n_heads, half, 0, m->rope_neox, model_rope_mscale(m, layer), stride };
+    [e setComputePipelineState:q4->p_mrope_3d];
+    [e setBuffer:buf offset:buf_off atIndex:0];
+    [e setBuffer:fr offset:0 atIndex:1];
+    [e setBuffer:pos3_buf offset:pos3_off atIndex:2];
+    [e setBytes:&a length:sizeof(a) atIndex:3];
+    NSUInteger tg = half < 32 ? (NSUInteger)half : 32;
+    [e dispatchThreads:MTLSizeMake((NSUInteger)half, (NSUInteger)n_heads, (NSUInteger)cols)
+      threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    if (g->xh_src == buf) g->xh_src = nil;
+    g_disp.rope++;
+}
+
 static void q4_enc_attn(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder> e,
                         model_t *m, layer_t *ly, int l, int n, int pos, int xdim,
                         unsigned long *n_proj, unsigned long *n_attn) {
@@ -9757,25 +9824,40 @@ static void q4_enc_attn(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder
 
     // Wave 3: Q norm + K RoPE (or KV store if !ropes) + QSA Q RoPE + QSA kgroup (disjoint buffers!)
     bool ropes = model_layer_ropes(m, l);
+    bool mrope_on = false;
+#ifdef METAL_HAS_VISION
+    mrope_on = (m->mm_turn != NULL && m->mm_turn->mrope_active);
+#endif
+    NSUInteger pos3_off = (NSUInteger)(pos - q4->pos_base) * 3u * sizeof(int32_t);
     if (g->qn[l]) {
         int qng = m->qk_norm_full ? 1 : m->n_head, qnw = m->qk_norm_full ? q_dim : hd;
         enc_qknorm_n(g, e, m, g->q, 0, g->qn[l], qng, qnw, n, q_dim);
     }
-    if (owns_kv && ropes)
-        enc_rope_n(g, e, m, g->kt, 0, n_kv, pos, l, n, kv_dim);
+    if (owns_kv && ropes) {
+        if (mrope_on)
+            q4_enc_mrope_n(q4, e, m, g->kt, 0, q4->mrope_pos3, pos3_off,
+                           n_kv, hd, model_rope_dim(m, l), l, n, kv_dim);
+        else
+            enc_rope_n(g, e, m, g->kt, 0, n_kv, pos, l, n, kv_dim);
+    }
     if (qsa_live) {
         if (rd > 0) {
-            rope_args qra = { D_idx, H_idx, rd / 2, pos, m->rope_neox,
-                              model_rope_mscale(m, l), H_idx * D_idx };
-            [e setComputePipelineState:g->p_rope];
-            [e setBuffer:q4->qsa_q offset:0 atIndex:0];
-            [e setBuffer:fr offset:0 atIndex:1];
-            [e setBytes:&qra length:sizeof(qra) atIndex:2];
-            [e dispatchThreads:MTLSizeMake((NSUInteger)qra.half_dim, (NSUInteger)H_idx, (NSUInteger)n)
-              threadsPerThreadgroup:MTLSizeMake(qra.half_dim < 32 ? (NSUInteger)qra.half_dim : 32, 1, 1)];
+            if (mrope_on) {
+                q4_enc_mrope_n(q4, e, m, q4->qsa_q, 0, q4->mrope_pos3, pos3_off,
+                               H_idx, D_idx, rd, l, n, H_idx * D_idx);
+            } else {
+                rope_args qra = { D_idx, H_idx, rd / 2, pos, m->rope_neox,
+                                  model_rope_mscale(m, l), H_idx * D_idx };
+                [e setComputePipelineState:g->p_rope];
+                [e setBuffer:q4->qsa_q offset:0 atIndex:0];
+                [e setBuffer:fr offset:0 atIndex:1];
+                [e setBytes:&qra length:sizeof(qra) atIndex:2];
+                [e dispatchThreads:MTLSizeMake((NSUInteger)qra.half_dim, (NSUInteger)H_idx, (NSUInteger)n)
+                  threadsPerThreadgroup:MTLSizeMake(qra.half_dim < 32 ? (NSUInteger)qra.half_dim : 32, 1, 1)];
+            }
         }
         if (g1 > g0) {
-            rope_args kra = { D_idx, 1, rd > 0 ? rd / 2 : 0, 0, m->rope_neox,
+            rope_args kra = { D_idx, 1, (!mrope_on && rd > 0) ? rd / 2 : 0, 0, m->rope_neox,
                               model_rope_mscale(m, l), D_idx };
             [e setComputePipelineState:g->p_qsa_kgroup];
             [e setBuffer:q4->qsa_kraw offset:kraw_off atIndex:0];
@@ -9789,10 +9871,22 @@ static void q4_enc_attn(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder
         }
     }
     enc_mem_barrier(g, e);
+    if (qsa_live && mrope_on && rd > 0 && g1 > g0) {
+        NSUInteger kg_off  = kgrp_off + (NSUInteger)g0 * (NSUInteger)D_idx * sizeof(float);
+        NSUInteger gp3_off = (NSUInteger)(g0 - q4->g0_base) * 3u * sizeof(int32_t);
+        q4_enc_mrope_n(q4, e, m, q4->qsa_kgrp, kg_off, q4->mrope_gpos3, gp3_off,
+                       1, D_idx, rd, l, g1 - g0, D_idx);
+        enc_mem_barrier(g, e);
+    }
 
     // Wave 4: Q RoPE + KV Store + QSA Score (disjoint buffers!)
-    if (ropes)
-        enc_rope_n(g, e, m, g->q, 0, m->n_head, pos, l, n, q_dim);
+    if (ropes) {
+        if (mrope_on)
+            q4_enc_mrope_n(q4, e, m, g->q, 0, q4->mrope_pos3, pos3_off,
+                           m->n_head, hd, model_rope_dim(m, l), l, n, q_dim);
+        else
+            enc_rope_n(g, e, m, g->q, 0, m->n_head, pos, l, n, q_dim);
+    }
     if (owns_kv) {
         int q8 = model_kv_kind_k(m), vq8 = model_kv_kind_v(m);
         size_t row_b = model_k_row_bytes(m, l), vrow_b = model_v_row_bytes(m, l);
@@ -9968,14 +10062,45 @@ int gpu_qwen4_metal_forward_batch(model_t *m, const int32_t *tokens, int n, int 
     float *xin = (float *)g->x.contents;
     size_t ers = ggml_row_size(m->tok_embd->type, E);
     for (int b = 0; b < n; b++) {
+        float *dst = xin + (size_t)b * (size_t)E;
+#ifdef METAL_HAS_VISION
+        const float *mm_e = runner_mm_emb_at(m->mm_turn, pos + b);
+        if (mm_e) {
+            memcpy(dst, mm_e, sizeof(float) * (size_t)E);
+            continue;
+        }
+#endif
         int32_t id = tokens[b];
         if (id < 0 || id >= m->n_vocab) id = 0;
-        float *dst = xin + (size_t)b * (size_t)E;
         dequant_row(m->tok_embd->type, (const uint8_t *)m->tok_embd->data + (size_t)id * ers, dst, E);
         if (m->tok_embd->scale != 1.0f)
             for (int i = 0; i < E; i++) dst[i] *= m->tok_embd->scale;
         model_embd_transform(m, dst);
     }
+    q4->pos_base = pos;
+    q4->g0_base  = (m->qsa_ratio > 0) ? (pos / m->qsa_ratio) : 0;
+#ifdef METAL_HAS_VISION
+    if (m->mm_turn && m->mm_turn->mrope_active) {
+        const runner_mm_turn *mm = m->mm_turn;
+        int32_t *p3 = (int32_t *)q4->mrope_pos3.contents;
+        for (int b = 0; b < n; b++) {
+            int p = pos + b;
+            for (int ax = 0; ax < 3; ax++)
+                p3[3 * b + ax] = (p < mm->mrope_n) ? mm->mrope_pos[3 * p + ax] : (p + mm->mrope_delta);
+        }
+        if (m->qsa_ratio > 0) {
+            int R = m->qsa_ratio;
+            int g0_all = pos / R, g1_all = (pos + n) / R;
+            int32_t *gp3 = (int32_t *)q4->mrope_gpos3.contents;
+            for (int gi = g0_all; gi < g1_all; gi++) {
+                int p_grp = gi * R;
+                int c = gi - g0_all;
+                for (int ax = 0; ax < 3; ax++)
+                    gp3[3 * c + ax] = (p_grp < mm->mrope_n) ? mm->mrope_pos[3 * p_grp + ax] : (p_grp + mm->mrope_delta);
+            }
+        }
+    }
+#endif
     int ed = m->ple4_n_heads * m->ple4_head_dim;
     if (m->ple4_layer >= 0)
         model_ple4_gather_rows(m, tokens, n, pos, (float *)q4->ple4_emb.contents);
@@ -14379,6 +14504,7 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
 // device address is ever formed. Launches queue in one serial compute encoder; any copy, memset, free or sync first
 // commits and waits for the queued work (both streams share that order, which is stricter than CUDA's).
 typedef struct { uint64_t base; size_t len; id<MTLBuffer> buf; } nc_mbuf;
+typedef struct { uint64_t lo, hi; } nc_span;
 enum { GPU_NC_FAST_COUNT = GPU_NC_K_CUDA_COUNT - GPU_NC_K_COUNT };
 struct gpu_nc {
     id<MTLDevice> dev;
@@ -14387,8 +14513,18 @@ struct gpu_nc {
     id<MTLLibrary> mpp_lib;
     id<MTLComputePipelineState> ps[GPU_NC_K_COUNT];
     id<MTLComputePipelineState> ps_fast[GPU_NC_FAST_COUNT];
+    id<MTLComputePipelineState> ps_fast_aux[GPU_NC_K_COUNT];
+    id<MTLComputePipelineState> ps_fast_q8_t1, ps_fast_q8_t4;
+    id<MTLComputePipelineState> ps_fast_mxfp4_grp_w1, ps_fast_mxfp4_grp_w2;
     id<MTLComputePipelineState> ps_lora_t, ps_lora_y;   // an adapter's delta (gpu_nc_lora_apply)
     bool fast_ok;
+    bool fast_active;                        // engaged once the fast Metal 4 route dispatches
+    bool enc_concurrent;                     // current command encoder uses MTLDispatchTypeConcurrent
+    bool need_post_barrier;                  // previous launch had conservative spans and needs a buffer barrier
+    int moe_grp_tasks, moe_grp_tiles;        // T < 16 device-tiled MoE redirect to 4-col grouped subwarp GEMV
+    nc_span conc_r[64];                      // read spans since the last buffer barrier on enc_concurrent
+    nc_span conc_w[32];                      // write spans since the last buffer barrier on enc_concurrent
+    int n_conc_r, n_conc_w;
     id<MTLBuffer> zero;                      // bound for a NULL nullable pointer argument
     id<MTLBuffer> err;                       // a kernel's report of data outside its range (read at each drain)
     bool runtime_counted;                    // zero and err are in g_nc_live_bytes
@@ -14401,6 +14537,17 @@ struct gpu_nc {
     bool dirty_all;                          // more spans than recorded: any host read drains first
     bool failed;
     pthread_mutex_t mu;
+};
+
+static const char * const NC_MTL_FAST_AUX_K[GPU_NC_K_COUNT] = {
+    [GPU_NC_K_EMBED]          = "k_mpp_nc_embed_fast",
+    [GPU_NC_K_HC_WRITE]       = "k_mpp_nc_hc_write_fast",
+    [GPU_NC_K_ADD]            = "k_mpp_nc_add_fast",
+    [GPU_NC_K_MOE_COMB]       = "k_mpp_nc_moe_comb_fast",
+    [GPU_NC_K_MQA_STORE_FP8]  = "k_mpp_nc_mqa_store_fp8_fast",
+    [GPU_NC_K_MTP_PREP]       = "k_mpp_nc_mtp_prep_fast",
+    [GPU_NC_K_MTP_STORE_BF16] = "k_mpp_nc_mtp_store_bf16_fast",
+    [GPU_NC_K_MTP_ATTN_BF16]  = "k_mpp_nc_mtp_attn_bf16_fast",
 };
 
 static const struct { const char *name, *args; } NC_MTL_FAST_K[GPU_NC_FAST_COUNT] = {
@@ -14424,6 +14571,22 @@ static const struct { const char *name, *args; } NC_MTL_FAST_K[GPU_NC_FAST_COUNT
     [GPU_NC_K_MXFP4_TC_W2    - GPU_NC_K_COUNT] = { "k_mpp_nc_mxfp4_tc_w2",    "ppppwiiii" },
     [GPU_NC_K_SCATTER_WARM   - GPU_NC_K_COUNT] = { "k_mpp_nc_scatter_warm",   "ppwii" },
     [GPU_NC_K_MOE_TILE_DEV   - GPU_NC_K_COUNT] = { "k_mpp_nc_moe_tile_dev",   "pwwiiii" },
+#ifdef GPU_NC_HAS_MIXED_QUANTS
+    [GPU_NC_K_GEMV_Q4K_FAST  - GPU_NC_K_COUNT] = { "k_mpp_nc_gemv_q4k_fast",  "ppwiii" },
+    [GPU_NC_K_GEMM_Q4K_FAST  - GPU_NC_K_COUNT] = { "k_mpp_nc_gemm_q4k_fast",  "ppwiii" },
+    [GPU_NC_K_GEMV_Q5K_FAST  - GPU_NC_K_COUNT] = { "k_mpp_nc_gemv_q5k_fast",  "ppwiii" },
+    [GPU_NC_K_GEMM_Q5K_FAST  - GPU_NC_K_COUNT] = { "k_mpp_nc_gemm_q5k_fast",  "ppwiii" },
+    [GPU_NC_K_GEMV_Q6K_FAST  - GPU_NC_K_COUNT] = { "k_mpp_nc_gemv_q6k_fast",  "ppwiii" },
+    [GPU_NC_K_GEMM_Q6K_FAST  - GPU_NC_K_COUNT] = { "k_mpp_nc_gemm_q6k_fast",  "ppwiii" },
+    [GPU_NC_K_IQ3XXS_W1_FAST - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_xxs_w1_fast","pppwiii" },
+    [GPU_NC_K_IQ3XXS_W2_FAST - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_xxs_w2_fast","pppwiiii" },
+    [GPU_NC_K_IQ3XXS_TC_W1   - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_xxs_tc_w1",  "ppppwiii" },
+    [GPU_NC_K_IQ3XXS_TC_W2   - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_xxs_tc_w2",  "ppppwiiii" },
+    [GPU_NC_K_IQ3S_W1_FAST   - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_s_w1_fast",  "pppwiii" },
+    [GPU_NC_K_IQ3S_W2_FAST   - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_s_w2_fast",  "pppwiiii" },
+    [GPU_NC_K_IQ3S_TC_W1     - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_s_tc_w1",    "ppppwiii" },
+    [GPU_NC_K_IQ3S_TC_W2     - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_s_tc_w2",    "ppppwiiii" },
+#endif
 };
 
 size_t gpu_nc_max_buffer_bytes(void) {
@@ -14468,6 +14631,15 @@ static const struct { const char *name, *args; } NC_MTL_K[GPU_NC_K_COUNT] = {
     [GPU_NC_K_MTP_PREP]       = { "nc_mtp_prep_concat", "pppipppppwfii" },
     [GPU_NC_K_MTP_STORE_BF16] = { "nc_mtp_mqa_store_bf16", "pppwwwwiiii" },
     [GPU_NC_K_MTP_ATTN_BF16]  = { "nc_mtp_mqa_attn_bf16", "ppppwiiiiie" },
+#ifdef GPU_NC_HAS_MIXED_QUANTS
+    [GPU_NC_K_MV_Q4K]         = { "nc_matvec_q4_K", "ppwiii" },
+    [GPU_NC_K_MV_Q5K]         = { "nc_matvec_q5_K", "ppwiii" },
+    [GPU_NC_K_MV_Q6K]         = { "nc_matvec_q6_K", "ppwiii" },
+    [GPU_NC_K_IQ3XXS_W1]      = { "nc_iq3_xxs_hot_w1_act", "pppwiii" },
+    [GPU_NC_K_IQ3XXS_W2]      = { "nc_iq3_xxs_hot_w2", "pppwiiii" },
+    [GPU_NC_K_IQ3S_W1]        = { "nc_iq3_s_hot_w1_act", "pppwiii" },
+    [GPU_NC_K_IQ3S_W2]        = { "nc_iq3_s_hot_w2", "pppwiiii" },
+#endif
 };
 
 // All contexts share one monotonically increasing handle space. This
@@ -14554,10 +14726,17 @@ static bool nc_launch_contract(gpu_nc *g, int kid, void **args, unsigned gx, uns
     case GPU_NC_K_EMBED: {   // tokens, emb, emb_type, H_out, D, T
         const int64_t et = NC_I(2), D = NC_I(4), T = NC_I(5);
         NC_POS(D, T);
-        if (et != 0 && et != 8 && et != 30) nc_fail(&c, "expected F32, Q8_0 or BF16 embeddings");
+        if (et != 0 && et != 8 && et != 12 && et != 13 && et != 14 && et != 30)
+            nc_fail(&c, "expected F32, Q8_0, Q4_K, Q5_K, Q6_K or BF16 embeddings");
         if (et == 8 && D % 32) nc_fail(&c, "a Q8_0 embedding row is not whole blocks");
+        if ((et == 12 || et == 13 || et == 14) && D % 256)
+            nc_fail(&c, "a K-quant embedding row is not whole 256-blocks");
         if (c.bad) break;
-        const uint64_t row = et == 8 ? nc_m(&c, (uint64_t)D / 32, 34) : nc_m(&c, (uint64_t)D, et == 30 ? B16 : F);
+        const uint64_t row = et == 8  ? nc_m(&c, (uint64_t)D / 32, 34)
+                           : et == 12 ? nc_m(&c, (uint64_t)D / 256, 144)
+                           : et == 13 ? nc_m(&c, (uint64_t)D / 256, 176)
+                           : et == 14 ? nc_m(&c, (uint64_t)D / 256, 210)
+                                      : nc_m(&c, (uint64_t)D, et == 30 ? B16 : F);
         need[0] = nc_m(&c, (uint64_t)T, F);
         need[3] = nc_m(&c, nc_m(&c, (uint64_t)T, 3), nc_m(&c, (uint64_t)D, F));
         int64_t max_tok = -1;
@@ -14619,6 +14798,20 @@ static bool nc_launch_contract(gpu_nc *g, int kid, void **args, unsigned gx, uns
         ydim = true;
         break;
     }
+#ifdef GPU_NC_HAS_MIXED_QUANTS
+    case GPU_NC_K_MV_Q4K: case GPU_NC_K_MV_Q5K: case GPU_NC_K_MV_Q6K: {   // W, X, Y, n_in, n_out, T
+        const int64_t ni = NC_I(3), no = NC_I(4), T = NC_I(5);
+        NC_POS(ni, no, T);
+        if (ni % 256) nc_fail(&c, "the input width is not whole 256-blocks");
+        const uint64_t sbb = kid == GPU_NC_K_MV_Q4K ? 144 : (kid == GPU_NC_K_MV_Q5K ? 176 : 210);
+        need[0] = nc_m(&c, (uint64_t)no, nc_m(&c, (uint64_t)ni / 256, sbb));
+        need[1] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)ni, F));
+        need[2] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)no, F));
+        cover_x = (uint64_t)no; cover_per_x = 32; cover_y = (uint64_t)T; cover_per_y = 8;
+        ydim = true;
+        break;
+    }
+#endif
     case GPU_NC_K_GDP_CONV: {   // q, k, v, conv_w, ring, stride, slot_in, verify, conv_out, qdim, kdim, vdim, T, reset
         const int64_t slot = NC_I(6), qd = NC_I(9), kd = NC_I(10), vd = NC_I(11), T = NC_I(12);
         const uint64_t stride = NC_U(5);
@@ -14708,17 +14901,32 @@ static bool nc_launch_contract(gpu_nc *g, int kid, void **args, unsigned gx, uns
         cover_x = nc_m(&c, (uint64_t)nr, (uint64_t)nc / 32); cover_per_x = 64;
         break;
     }
-    case GPU_NC_K_MXFP4_W1: case GPU_NC_K_MXFP4_W2: {
+    case GPU_NC_K_MXFP4_W1: case GPU_NC_K_MXFP4_W2:
+#ifdef GPU_NC_HAS_MIXED_QUANTS
+    case GPU_NC_K_IQ3XXS_W1: case GPU_NC_K_IQ3XXS_W2:
+    case GPU_NC_K_IQ3S_W1:   case GPU_NC_K_IQ3S_W2:
+#endif
+    {
         // W1: w1, zq, tasks, h_out, lat, n_ff, n_tasks; W2: w2, hq, tasks, exp_out, n_ff, lat, K_used, n_tasks
-        const bool w1 = kid == GPU_NC_K_MXFP4_W1;
+        const bool is_mxfp4 = (kid == GPU_NC_K_MXFP4_W1 || kid == GPU_NC_K_MXFP4_W2);
+#ifdef GPU_NC_HAS_MIXED_QUANTS
+        const bool w1 = (kid == GPU_NC_K_MXFP4_W1 || kid == GPU_NC_K_IQ3XXS_W1 || kid == GPU_NC_K_IQ3S_W1);
+        const bool is_iq3xxs = (kid == GPU_NC_K_IQ3XXS_W1 || kid == GPU_NC_K_IQ3XXS_W2);
+#else
+        const bool w1 = (kid == GPU_NC_K_MXFP4_W1);
+        const bool is_iq3xxs = false;
+#endif
         const int64_t width = NC_I(4), rows = NC_I(5), nt = w1 ? NC_I(6) : NC_I(7);
         const int64_t Ku = w1 ? 0 : NC_I(6);
         NC_POS(width, rows, nt);
         if (!w1) NC_POS(Ku);
         // W1 reads lat-wide rows into n_ff outputs; W2 reads n_ff-wide rows into lat outputs
-        if (width % 32) nc_fail(&c, "the input width is not whole 32-blocks");
+        if (is_mxfp4 ? (width % 32 != 0) : (width % 256 != 0))
+            nc_fail(&c, is_mxfp4 ? "the input width is not whole 32-blocks" : "the input width is not whole 256-blocks");
         if (c.bad) break;
-        const uint64_t row_b = nc_m(&c, (uint64_t)width / 32, 17), slice_b = nc_m(&c, (uint64_t)rows, row_b);
+        const uint64_t row_b = is_mxfp4 ? nc_m(&c, (uint64_t)width / 32, 17)
+                                        : nc_m(&c, (uint64_t)width / 256, is_iq3xxs ? 98 : 110);
+        const uint64_t slice_b = nc_m(&c, (uint64_t)rows, row_b);
         need[2] = nc_m(&c, (uint64_t)nt, 16);
         const int32_t *tk = nt > 0 ? nc_host_words(g, NC_U(2), (uint64_t)nt * 4) : NULL;
         if (nt > 0 && !tk) nc_fail(&c, "the expert tasks are not in a live buffer");
@@ -14832,10 +15040,17 @@ static bool nc_launch_contract(gpu_nc *g, int kid, void **args, unsigned gx, uns
     case GPU_NC_K_MTP_PREP: {   // toks, h_rows, emb, emb_type, target_h, pend_h, chain_h, enorm, hnorm, cat, eps, D, T
         const int64_t et = NC_I(3), D = NC_I(11), T = NC_I(12);
         NC_POS(D, T);
-        if (et != 0 && et != 8 && et != 30) nc_fail(&c, "expected F32, Q8_0 or BF16 embeddings");
+        if (et != 0 && et != 8 && et != 12 && et != 13 && et != 14 && et != 30)
+            nc_fail(&c, "expected F32, Q8_0, Q4_K, Q5_K, Q6_K or BF16 embeddings");
         if (et == 8 && D % 32) nc_fail(&c, "a Q8_0 embedding row is not whole blocks");
+        if ((et == 12 || et == 13 || et == 14) && D % 256)
+            nc_fail(&c, "a K-quant embedding row is not whole 256-blocks");
         if (c.bad) break;
-        const uint64_t row = et == 8 ? nc_m(&c, (uint64_t)D / 32, 34) : nc_m(&c, (uint64_t)D, et == 30 ? B16 : F);
+        const uint64_t row = et == 8  ? nc_m(&c, (uint64_t)D / 32, 34)
+                           : et == 12 ? nc_m(&c, (uint64_t)D / 256, 144)
+                           : et == 13 ? nc_m(&c, (uint64_t)D / 256, 176)
+                           : et == 14 ? nc_m(&c, (uint64_t)D / 256, 210)
+                                      : nc_m(&c, (uint64_t)D, et == 30 ? B16 : F);
         const uint64_t hrow = nc_m(&c, (uint64_t)D, F);
         need[0] = need[1] = nc_m(&c, (uint64_t)T, F);
         need[7] = need[8] = nc_m(&c, (uint64_t)D, B16);
@@ -14940,6 +15155,10 @@ static bool nc_flush(gpu_nc *g) {
     [g->cb release];
     g->enc = nil;
     g->cb = nil;
+    g->enc_concurrent = false;
+    g->need_post_barrier = false;
+    g->n_conc_r = g->n_conc_w = 0;
+    g->moe_grp_tasks = g->moe_grp_tiles = 0;
     g->n_dirty = 0;
     g->dirty_all = false;
     return !g->failed;
@@ -15022,6 +15241,29 @@ gpu_nc *gpu_nc_open(void) {
                 [fn release];
                 if (!g->ps_fast[k]) fok = false;
             }
+            for (int k = 0; fok && k < GPU_NC_K_COUNT; k++) {
+                if (!NC_MTL_FAST_AUX_K[k]) continue;
+                NSError *err = nil;
+                id<MTLFunction> fn = [g->mpp_lib newFunctionWithName:
+                                          [NSString stringWithUTF8String:NC_MTL_FAST_AUX_K[k]]];
+                g->ps_fast_aux[k] = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+                [fn release];
+                if (!g->ps_fast_aux[k]) fok = false;
+            }
+            const struct { const char *fn; id<MTLComputePipelineState> *dst; } spec_ps[4] = {
+                { "k_mpp_nc_gemv_q8_t1",         &g->ps_fast_q8_t1 },
+                { "k_mpp_nc_gemv_q8_t4",         &g->ps_fast_q8_t4 },
+                { "k_mpp_nc_mxfp4_grp_w1_fast",  &g->ps_fast_mxfp4_grp_w1 },
+                { "k_mpp_nc_mxfp4_grp_w2_fast",  &g->ps_fast_mxfp4_grp_w2 },
+            };
+            for (int k = 0; fok && k < 4; k++) {
+                NSError *err = nil;
+                id<MTLFunction> fn = [g->mpp_lib newFunctionWithName:
+                                          [NSString stringWithUTF8String:spec_ps[k].fn]];
+                *spec_ps[k].dst = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+                [fn release];
+                if (!*spec_ps[k].dst) fok = false;
+            }
             g->fast_ok = fok;
         }
     }
@@ -15048,6 +15290,11 @@ void gpu_nc_close(gpu_nc *g) {
     free(g->dirty);
     for (int k = 0; k < GPU_NC_K_COUNT; k++) [g->ps[k] release];
     for (int k = 0; k < GPU_NC_FAST_COUNT; k++) [g->ps_fast[k] release];
+    for (int k = 0; k < GPU_NC_K_COUNT; k++) [g->ps_fast_aux[k] release];
+    [g->ps_fast_q8_t1 release];
+    [g->ps_fast_q8_t4 release];
+    [g->ps_fast_mxfp4_grp_w1 release];
+    [g->ps_fast_mxfp4_grp_w2 release];
     [g->ps_lora_t release];
     [g->ps_lora_y release];
     if (g->zero) { [g->zero release]; g_nc_live--; }
@@ -15273,11 +15520,19 @@ bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_
         }
     if (ok && !g->cb) {
         g->cb = [[g->q commandBuffer] retain];
-        g->enc = [[g->cb computeCommandEncoder] retain];
+        g->enc_concurrent = g->fast_active;
+        g->enc = g->enc_concurrent
+               ? [[g->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain]
+               : [[g->cb computeCommandEncoder] retain];
         ok = g->cb && g->enc;
-        if (!ok) { [g->cb release]; g->cb = nil; g->failed = true; }
+        if (!ok) { [g->cb release]; g->cb = nil; g->enc_concurrent = false; g->failed = true; }
     }
     if (ok) {
+        if (g->enc_concurrent && (g->need_post_barrier || g->n_conc_r > 0 || g->n_conc_w > 0)) {
+            [g->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            g->n_conc_r = g->n_conc_w = 0;
+            g->need_post_barrier = false;
+        }
         [g->enc setComputePipelineState:g->ps_lora_t];
         [g->enc setBuffer:b[0] offset:off[0] atIndex:0];
         [g->enc setBuffer:b[1] offset:off[1] atIndex:1];
@@ -15286,6 +15541,7 @@ bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_
         [g->enc setBytes:&r length:4 atIndex:4];
         [g->enc setBytes:&T length:4 atIndex:5];
         [g->enc dispatchThreads:MTLSizeMake((NSUInteger)r, (NSUInteger)T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        if (g->enc_concurrent) [g->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [g->enc setComputePipelineState:g->ps_lora_y];
         [g->enc setBuffer:b[2] offset:off[2] atIndex:0];
         [g->enc setBuffer:b[3] offset:off[3] atIndex:1];
@@ -15295,6 +15551,7 @@ bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_
         [g->enc setBytes:&T length:4 atIndex:5];
         [g->enc setBytes:&s length:4 atIndex:6];
         [g->enc dispatchThreads:MTLSizeMake((NSUInteger)n_out, (NSUInteger)T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        if (g->enc_concurrent) g->need_post_barrier = true;
         nc_mark_written(g, dt, len[2]);
         nc_mark_written(g, dy, len[4]);
     }
@@ -15309,18 +15566,145 @@ bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
     @autoreleasepool {
     (void)stream_id;
     if (!g || kid < 0 || kid >= GPU_NC_K_CUDA_COUNT || !args) return false;
-    const bool is_fast = kid >= GPU_NC_K_COUNT;
-    id<MTLComputePipelineState> ps = is_fast ? g->ps_fast[kid - GPU_NC_K_COUNT] : g->ps[kid];
-    if (!ps) {
-        fprintf(stderr, "gpu: NemoChonk kernel %d has no Metal kernel yet\n", kid);
-        return false;
-    }
     if (gx == 0 || gy == 0 || gz == 0) return true;   // an empty grid launches nothing, as on CUDA
     pthread_mutex_lock(&g->mu);
     bool ok = !g->failed;
+    bool use_grp_moe = false;
+    int32_t zero_tile = 0, redir_tasks = 0;
+    void *redir_args[16];
+    if (ok && kid >= GPU_NC_K_COUNT) {
+        if (kid == GPU_NC_K_MOE_TILE_DEV && args[4] && args[5] && args[6]) {
+            const int32_t K_u = *(const int32_t *)args[4];
+            const int32_t T   = *(const int32_t *)args[5];
+            const int32_t mt  = *(const int32_t *)args[6];
+            if (mt > 0 && T > 0 && T < 32 && K_u > 0) {
+                g->moe_grp_tasks = T * K_u;
+                g->moe_grp_tiles = mt;
+                for (int i = 0; i < 6; i++) redir_args[i] = args[i];
+                redir_args[6] = &zero_tile;
+                args = redir_args;
+            } else {
+                g->moe_grp_tasks = g->moe_grp_tiles = 0;
+            }
+        } else if (kid == GPU_NC_K_MXFP4_TC_W1 && args[6] && args[7]) {
+            const int32_t n_ff_e = *(const int32_t *)args[6];
+            const int32_t nt_arg = *(const int32_t *)args[7];
+            if (g->moe_grp_tasks > 0 && nt_arg == g->moe_grp_tiles) {
+                redir_tasks = g->moe_grp_tasks;
+                redir_args[0] = args[0]; redir_args[1] = args[1]; redir_args[2] = args[2];
+                redir_args[3] = args[4]; redir_args[4] = args[5]; redir_args[5] = args[6];
+                redir_args[6] = &redir_tasks;
+                args = redir_args;
+                kid = GPU_NC_K_MXFP4_W1_FAST;
+                gx = (unsigned)((n_ff_e + 31) / 32);
+                gy = (unsigned)redir_tasks;
+                bx = 64;
+            } else if (g->ps_fast_mxfp4_grp_w1 && nt_arg > 0 && nt_arg <= 96) {
+                use_grp_moe = true;
+                gx = (unsigned)((n_ff_e + 31) / 32);
+                gy = (unsigned)nt_arg;
+                bx = 64;
+            }
+        } else if (kid == GPU_NC_K_MXFP4_TC_W2 && args[6] && args[8]) {
+            const int32_t lat    = *(const int32_t *)args[6];
+            const int32_t nt_arg = *(const int32_t *)args[8];
+            if (g->moe_grp_tasks > 0 && nt_arg == g->moe_grp_tiles) {
+                redir_tasks = g->moe_grp_tasks;
+                redir_args[0] = args[0]; redir_args[1] = args[1]; redir_args[2] = args[2];
+                redir_args[3] = args[4]; redir_args[4] = args[5]; redir_args[5] = args[6];
+                redir_args[6] = args[7]; redir_args[7] = &redir_tasks;
+                args = redir_args;
+                kid = GPU_NC_K_MXFP4_W2_FAST;
+                gx = (unsigned)((lat + 31) / 32);
+                gy = (unsigned)redir_tasks;
+                bx = 64;
+                g->moe_grp_tasks = g->moe_grp_tiles = 0;
+            } else if (g->ps_fast_mxfp4_grp_w2 && nt_arg > 0 && nt_arg <= 96) {
+                use_grp_moe = true;
+                gx = (unsigned)((lat + 31) / 32);
+                gy = (unsigned)nt_arg;
+                bx = 64;
+            }
+        }
+#ifdef GPU_NC_HAS_MIXED_QUANTS
+        else if ((kid == GPU_NC_K_IQ3XXS_TC_W1 || kid == GPU_NC_K_IQ3S_TC_W1) && args[6] && args[7]) {
+            const int32_t n_ff_e = *(const int32_t *)args[6];
+            const int32_t nt_arg = *(const int32_t *)args[7];
+            if (g->moe_grp_tasks > 0 && nt_arg == g->moe_grp_tiles) {
+                redir_tasks = g->moe_grp_tasks;
+                redir_args[0] = args[0]; redir_args[1] = args[1]; redir_args[2] = args[2];
+                redir_args[3] = args[4]; redir_args[4] = args[5]; redir_args[5] = args[6];
+                redir_args[6] = &redir_tasks;
+                args = redir_args;
+                kid = (kid == GPU_NC_K_IQ3XXS_TC_W1) ? GPU_NC_K_IQ3XXS_W1_FAST : GPU_NC_K_IQ3S_W1_FAST;
+                gx = (unsigned)((n_ff_e + 31) / 32);
+                gy = (unsigned)redir_tasks;
+                bx = 64;
+            }
+        } else if ((kid == GPU_NC_K_IQ3XXS_TC_W2 || kid == GPU_NC_K_IQ3S_TC_W2) && args[6] && args[8]) {
+            const int32_t lat    = *(const int32_t *)args[6];
+            const int32_t nt_arg = *(const int32_t *)args[8];
+            if (g->moe_grp_tasks > 0 && nt_arg == g->moe_grp_tiles) {
+                redir_tasks = g->moe_grp_tasks;
+                redir_args[0] = args[0]; redir_args[1] = args[1]; redir_args[2] = args[2];
+                redir_args[3] = args[4]; redir_args[4] = args[5]; redir_args[5] = args[6];
+                redir_args[6] = args[7]; redir_args[7] = &redir_tasks;
+                args = redir_args;
+                kid = (kid == GPU_NC_K_IQ3XXS_TC_W2) ? GPU_NC_K_IQ3XXS_W2_FAST : GPU_NC_K_IQ3S_W2_FAST;
+                gx = (unsigned)((lat + 31) / 32);
+                gy = (unsigned)redir_tasks;
+                bx = 64;
+                g->moe_grp_tasks = g->moe_grp_tiles = 0;
+            }
+        } else if ((kid == GPU_NC_K_GEMV_Q4K_FAST || kid == GPU_NC_K_GEMV_Q5K_FAST ||
+                    kid == GPU_NC_K_GEMV_Q6K_FAST) && args[5]) {
+            const int32_t T_kq = *(const int32_t *)args[5];
+            if (T_kq > 8) {
+                kid = (kid == GPU_NC_K_GEMV_Q4K_FAST) ? GPU_NC_K_GEMM_Q4K_FAST
+                    : (kid == GPU_NC_K_GEMV_Q5K_FAST) ? GPU_NC_K_GEMM_Q5K_FAST
+                                                      : GPU_NC_K_GEMM_Q6K_FAST;
+            }
+        }
+#endif
+    }
+    const bool is_fast = kid >= GPU_NC_K_COUNT;
+    if (ok && is_fast && g->fast_ok) g->fast_active = true;
+    const bool use_aux_fast = !is_fast && g->fast_active && g->ps_fast_aux[kid] != nil;
+    id<MTLComputePipelineState> ps = is_fast ? g->ps_fast[kid - GPU_NC_K_COUNT]
+                                   : (use_aux_fast ? g->ps_fast_aux[kid] : g->ps[kid]);
+    const char *spec_kname = NULL;
+    if (ok && is_fast) {
+        if (use_grp_moe) {
+            if (kid == GPU_NC_K_MXFP4_TC_W1) {
+                ps = g->ps_fast_mxfp4_grp_w1;
+                spec_kname = "k_mpp_nc_mxfp4_grp_w1_fast";
+            } else {
+                ps = g->ps_fast_mxfp4_grp_w2;
+                spec_kname = "k_mpp_nc_mxfp4_grp_w2_fast";
+            }
+        } else if (kid == GPU_NC_K_GEMV_Q8_DP4A && args[5]) {
+            const int32_t T_q8 = *(const int32_t *)args[5];
+            if (T_q8 == 1 && g->ps_fast_q8_t1) {
+                ps = g->ps_fast_q8_t1;
+                spec_kname = "k_mpp_nc_gemv_q8_t1";
+            } else if (T_q8 == 4 && g->ps_fast_q8_t4) {
+                ps = g->ps_fast_q8_t4;
+                spec_kname = "k_mpp_nc_gemv_q8_t4";
+            }
+        }
+    }
+    if (!ps) {
+        pthread_mutex_unlock(&g->mu);
+        fprintf(stderr, "gpu: NemoChonk kernel %d has no Metal kernel yet\n", kid);
+        return false;
+    }
     uint64_t need[32] = { 0 };
+    uint64_t hspan[32] = { 0 };
+    bool exact_spans = false;
     char why[200] = "";
-    const char *kname = is_fast ? NC_MTL_FAST_K[kid - GPU_NC_K_COUNT].name : NC_MTL_K[kid].name;
+    const char *kname = spec_kname ? spec_kname
+                      : (is_fast ? NC_MTL_FAST_K[kid - GPU_NC_K_COUNT].name
+                                 : (use_aux_fast ? NC_MTL_FAST_AUX_K[kid] : NC_MTL_K[kid].name));
     const char *a     = is_fast ? NC_MTL_FAST_K[kid - GPU_NC_K_COUNT].args : NC_MTL_K[kid].args;
     if (ok && strlen(a) > 32) ok = false;
     for (int i = 0; ok && a[i]; i++)
@@ -15339,10 +15723,343 @@ bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
             gy = (unsigned)((T + 31) / 32);
             bx = 128;
         }
+#ifdef GPU_NC_HAS_MIXED_QUANTS
+        else if (kid == GPU_NC_K_IQ3XXS_W1_FAST || kid == GPU_NC_K_IQ3XXS_W2_FAST ||
+                 kid == GPU_NC_K_IQ3S_W1_FAST   || kid == GPU_NC_K_IQ3S_W2_FAST) {
+            bx = 64;
+        } else if (kid == GPU_NC_K_GEMV_Q4K_FAST || kid == GPU_NC_K_GEMV_Q5K_FAST ||
+                   kid == GPU_NC_K_GEMV_Q6K_FAST) {
+            int32_t n_out = *(const int32_t *)args[4];
+            gx = (unsigned)((n_out + 3) / 4);
+            gy = 1;
+            bx = 64;
+        } else if (kid == GPU_NC_K_GEMM_Q4K_FAST || kid == GPU_NC_K_GEMM_Q5K_FAST ||
+                   kid == GPU_NC_K_GEMM_Q6K_FAST) {
+            int32_t n_out = *(const int32_t *)args[4];
+            int32_t T     = *(const int32_t *)args[5];
+            gx = (unsigned)((n_out + 63) / 64);
+            gy = (unsigned)((T + 31) / 32);
+            bx = 128;
+        } else if (kid == GPU_NC_K_IQ3XXS_TC_W1 || kid == GPU_NC_K_IQ3S_TC_W1) {
+            int32_t n_ff_e = *(const int32_t *)args[6];
+            int32_t n_tl   = *(const int32_t *)args[7];
+            gx = (unsigned)((n_ff_e + 63) / 64);
+            gy = (unsigned)n_tl;
+            bx = 128;
+        } else if (kid == GPU_NC_K_IQ3XXS_TC_W2 || kid == GPU_NC_K_IQ3S_TC_W2) {
+            int32_t lat  = *(const int32_t *)args[6];
+            int32_t n_tl = *(const int32_t *)args[8];
+            gx = (unsigned)((lat + 63) / 64);
+            gy = (unsigned)n_tl;
+            bx = 128;
+        }
+#endif
         for (int i = 0; a[i]; i++)
             if (a[i] == 'p' || a[i] == 'n' || a[i] == 'w') need[i] = 4;
+        switch (kid) {
+        case GPU_NC_K_QUANT_Q8_FAST: {
+            const int64_t nc = *(const int32_t *)args[2], nr = *(const int32_t *)args[3];
+            if (nc > 0 && nr > 0 && (nc % 32) == 0) {
+                hspan[0] = (uint64_t)nr * (uint64_t)nc * 4u;
+                hspan[1] = (uint64_t)nr * (uint64_t)(nc / 32) * 40u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_GEMV_Q8_DP4A: case GPU_NC_K_GEMM_I8_Q8: {
+            const int64_t ni = *(const int32_t *)args[3], no = *(const int32_t *)args[4], tt = *(const int32_t *)args[5];
+            if (ni > 0 && no > 0 && tt > 0 && (ni % 32) == 0) {
+                hspan[0] = (uint64_t)no * (uint64_t)(ni / 32) * 34u;
+                hspan[1] = (uint64_t)tt * (uint64_t)(ni / 32) * 40u;
+                hspan[2] = (uint64_t)tt * (uint64_t)no * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_GEMV_BF16_FAST: case GPU_NC_K_GEMM_BF16_FAST: {
+            const int64_t ni = *(const int32_t *)args[3], no = *(const int32_t *)args[4], tt = *(const int32_t *)args[5];
+            if (ni > 0 && no > 0 && tt > 0) {
+                hspan[0] = (uint64_t)no * (uint64_t)ni * 2u;
+                hspan[1] = (uint64_t)tt * (uint64_t)ni * 4u;
+                hspan[2] = (uint64_t)tt * (uint64_t)no * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_HC_READ_FAST: {
+            const int64_t D = *(const int32_t *)args[5], tt = *(const int32_t *)args[6];
+            if (D > 0 && tt > 0) {
+                hspan[0] = (uint64_t)tt * 3u * (uint64_t)D * 4u;
+                hspan[1] = 6u;
+                hspan[2] = (uint64_t)D * 2u;
+                hspan[3] = (uint64_t)tt * (uint64_t)D * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_RMSNORM_FAST: {
+            const int64_t C = *(const int32_t *)args[4], tt = *(const int32_t *)args[5];
+            if (C > 0 && tt > 0) {
+                hspan[0] = hspan[2] = (uint64_t)tt * (uint64_t)C * 4u;
+                hspan[1] = (uint64_t)C * 2u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_LAYERNORM_FAST: {
+            const int64_t C = *(const int32_t *)args[5], tt = *(const int32_t *)args[6];
+            if (C > 0 && tt > 0) {
+                hspan[0] = hspan[3] = (uint64_t)tt * (uint64_t)C * 4u;
+                hspan[1] = hspan[2] = (uint64_t)C * 2u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_CRELU2_FAST: {
+            const int64_t n = *(const int32_t *)args[2];
+            if (n > 0) {
+                hspan[0] = hspan[1] = (uint64_t)n * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_GDP_CONV_FAST: {
+            const int64_t qd = *(const int32_t *)args[9], kd = *(const int32_t *)args[10];
+            const int64_t vd = *(const int32_t *)args[11], tt = *(const int32_t *)args[12];
+            if (qd > 0 && kd > 0 && vd > 0 && tt > 0) {
+                const uint64_t cd = (uint64_t)qd + (uint64_t)kd + (uint64_t)vd;
+                hspan[0] = (uint64_t)tt * (uint64_t)qd * 4u;
+                hspan[1] = (uint64_t)tt * (uint64_t)kd * 4u;
+                hspan[2] = (uint64_t)tt * (uint64_t)vd * 4u;
+                hspan[3] = cd * 8u;
+                hspan[4] = UINT64_MAX;
+                hspan[8] = (uint64_t)tt * cd * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_GDP_PREP_FAST: {
+            const int64_t H = *(const int32_t *)args[10], K = *(const int32_t *)args[11];
+            const int64_t V = *(const int32_t *)args[12], tt = *(const int32_t *)args[13];
+            if (H > 0 && K > 0 && V > 0 && tt > 0) {
+                const uint64_t hk = (uint64_t)H * (uint64_t)K, hv = (uint64_t)H * (uint64_t)V;
+                hspan[0] = (uint64_t)tt * (4u * hk + 3u * hv) * 4u;
+                hspan[1] = hspan[8] = (uint64_t)tt * (uint64_t)H * 4u;
+                hspan[2] = hspan[9] = (uint64_t)tt * 3u * (uint64_t)H * 4u;
+                hspan[3] = (uint64_t)H * 4u;
+                hspan[4] = (uint64_t)H * 2u;
+                hspan[5] = (uint64_t)tt * hk * 4u;
+                hspan[6] = (uint64_t)tt * 3u * hk * 4u;
+                hspan[7] = (uint64_t)tt * 3u * hv * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_GDP_RECUR_FAST: {
+            const int64_t H = *(const int32_t *)args[13], K = *(const int32_t *)args[14];
+            const int64_t V = *(const int32_t *)args[15], tt = *(const int32_t *)args[16];
+            if (H > 0 && K > 0 && V > 0 && tt > 0) {
+                const uint64_t hk = (uint64_t)H * (uint64_t)K, hv = (uint64_t)H * (uint64_t)V;
+                hspan[0] = (uint64_t)tt * hk * 4u;
+                hspan[1] = (uint64_t)tt * 3u * hk * 4u;
+                hspan[2] = (uint64_t)tt * 3u * hv * 4u;
+                hspan[3] = (uint64_t)tt * (uint64_t)H * 4u;
+                hspan[4] = (uint64_t)tt * 3u * (uint64_t)H * 4u;
+                hspan[5] = hspan[11] = (uint64_t)tt * hv * 4u;
+                hspan[6] = hv * 2u;
+                hspan[7] = UINT64_MAX;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_MOE_ROUTE_FAST: {
+            const int64_t E = *(const int32_t *)args[8], K = *(const int32_t *)args[9];
+            const int64_t L = *(const int32_t *)args[10], tt = *(const int32_t *)args[11];
+            if (E > 0 && K > 0 && L > 0 && tt > 0 && (L % 32) == 0) {
+                hspan[0] = (uint64_t)tt * (uint64_t)E * 4u;
+                hspan[1] = (uint64_t)E * 4u;
+                hspan[2] = (uint64_t)E * 2u;
+                hspan[3] = (uint64_t)tt * (uint64_t)L * 4u;
+                hspan[4] = (uint64_t)tt * (uint64_t)K * 2u;
+                hspan[5] = (uint64_t)tt * (uint64_t)K * 4u;
+                hspan[6] = (uint64_t)tt * (uint64_t)(L / 32) * 40u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_MQA_SPARSE_FAST: {
+            const int64_t nh = *(const int32_t *)args[6], hd = *(const int32_t *)args[7];
+            const int64_t tk = *(const int32_t *)args[8], pos = *(const int32_t *)args[9];
+            const int64_t tt = *(const int32_t *)args[10];
+            if (nh > 0 && hd > 0 && tk > 0 && pos >= 0 && tt > 0) {
+                const uint64_t rows = (uint64_t)pos + (uint64_t)tt;
+                hspan[0] = hspan[5] = (uint64_t)tt * (uint64_t)nh * (uint64_t)hd * 4u;
+                hspan[1] = hspan[2] = rows * (uint64_t)hd;
+                hspan[3] = rows * 16u;
+                hspan[4] = (uint64_t)tt * (uint64_t)tk * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_MXFP4_W1_FAST: {
+            const int64_t lat = *(const int32_t *)args[4], nff = *(const int32_t *)args[5], nt = *(const int32_t *)args[6];
+            if (lat > 0 && nff > 0 && nt > 0 && (lat % 32) == 0) {
+                const uint64_t zrows = (uint64_t)(nt < 64 ? 64 : nt);
+                hspan[0] = UINT64_MAX;
+                hspan[1] = zrows * (uint64_t)(lat / 32) * 40u;
+                hspan[2] = (uint64_t)nt * 16u;
+                hspan[3] = (uint64_t)nt * (uint64_t)nff * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_MXFP4_W2_FAST: {
+            const int64_t nff = *(const int32_t *)args[4], lat = *(const int32_t *)args[5];
+            const int64_t Ku  = *(const int32_t *)args[6], nt  = *(const int32_t *)args[7];
+            if (nff > 0 && lat > 0 && Ku > 0 && nt > 0 && (nff % 32) == 0) {
+                const uint64_t erows = (uint64_t)nt > (uint64_t)(64 * Ku) ? (uint64_t)nt : (uint64_t)(64 * Ku);
+                hspan[0] = UINT64_MAX;
+                hspan[1] = (uint64_t)nt * (uint64_t)(nff / 32) * 40u;
+                hspan[2] = (uint64_t)nt * 16u;
+                hspan[3] = erows * (uint64_t)lat * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_MXFP4_TC_W1: {
+            const int64_t lat = *(const int32_t *)args[5], nff = *(const int32_t *)args[6], ntl = *(const int32_t *)args[7];
+            if (lat > 0 && nff > 0 && ntl > 0 && (lat % 32) == 0) {
+                const uint64_t nt = (g->moe_grp_tiles == ntl && g->moe_grp_tasks > 0)
+                                  ? (uint64_t)g->moe_grp_tasks : (uint64_t)ntl * 16u;
+                const uint64_t zrows = nt > 64u ? nt : 64u;
+                hspan[0] = UINT64_MAX;
+                hspan[1] = zrows * (uint64_t)(lat / 32) * 40u;
+                hspan[2] = nt * 16u;
+                hspan[3] = (uint64_t)ntl * 16u;
+                hspan[4] = nt * (uint64_t)nff * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_MXFP4_TC_W2: {
+            const int64_t nff = *(const int32_t *)args[5], lat = *(const int32_t *)args[6];
+            const int64_t Ku  = *(const int32_t *)args[7], ntl = *(const int32_t *)args[8];
+            if (nff > 0 && lat > 0 && Ku > 0 && ntl > 0 && (nff % 32) == 0) {
+                const uint64_t nt = (g->moe_grp_tiles == ntl && g->moe_grp_tasks > 0)
+                                  ? (uint64_t)g->moe_grp_tasks : (uint64_t)ntl * 16u;
+                const uint64_t erows = nt > (uint64_t)(64 * Ku) ? nt : (uint64_t)(64 * Ku);
+                hspan[0] = UINT64_MAX;
+                hspan[1] = nt * (uint64_t)(nff / 32) * 40u;
+                hspan[2] = nt * 16u;
+                hspan[3] = (uint64_t)ntl * 16u;
+                hspan[4] = erows * (uint64_t)lat * 4u;
+                exact_spans = true;
+            }
+            if (g->moe_grp_tiles == ntl) g->moe_grp_tasks = g->moe_grp_tiles = 0;
+            break;
+        }
+        case GPU_NC_K_MOE_TILE_DEV: {
+            const int64_t Ku = *(const int32_t *)args[4], tt = *(const int32_t *)args[5], mt = *(const int32_t *)args[6];
+            if (Ku > 0 && tt > 0) {
+                hspan[0] = (uint64_t)tt * (uint64_t)Ku * 2u;
+                hspan[1] = (uint64_t)tt * (uint64_t)Ku * 16u;
+                hspan[2] = mt > 0 ? (uint64_t)mt * 16u : 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_SCATTER_WARM: {
+            const int64_t lat = *(const int32_t *)args[3], nw_arg = *(const int32_t *)args[4];
+            if (lat > 0 && nw_arg > 0) {
+                const uint64_t erows = (uint64_t)nw_arg > 1408u ? (uint64_t)nw_arg : 1408u;
+                hspan[0] = (uint64_t)nw_arg * (uint64_t)lat * 4u;
+                hspan[1] = (uint64_t)nw_arg * 2u;
+                hspan[2] = erows * (uint64_t)lat * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+#ifdef GPU_NC_HAS_MIXED_QUANTS
+        case GPU_NC_K_GEMV_Q4K_FAST: case GPU_NC_K_GEMM_Q4K_FAST:
+        case GPU_NC_K_GEMV_Q5K_FAST: case GPU_NC_K_GEMM_Q5K_FAST:
+        case GPU_NC_K_GEMV_Q6K_FAST: case GPU_NC_K_GEMM_Q6K_FAST: {
+            const int64_t ni = *(const int32_t *)args[3], no = *(const int32_t *)args[4], tt = *(const int32_t *)args[5];
+            if (ni > 0 && no > 0 && tt > 0 && (ni % 256) == 0) {
+                const uint64_t sbb = (kid == GPU_NC_K_GEMV_Q4K_FAST || kid == GPU_NC_K_GEMM_Q4K_FAST) ? 144u
+                                   : (kid == GPU_NC_K_GEMV_Q5K_FAST || kid == GPU_NC_K_GEMM_Q5K_FAST) ? 176u : 210u;
+                hspan[0] = (uint64_t)no * (uint64_t)(ni / 256) * sbb;
+                hspan[1] = (uint64_t)tt * (uint64_t)ni * 4u;
+                hspan[2] = (uint64_t)tt * (uint64_t)no * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_IQ3XXS_W1_FAST: case GPU_NC_K_IQ3S_W1_FAST: {
+            const int64_t lat = *(const int32_t *)args[4], nff = *(const int32_t *)args[5], nt = *(const int32_t *)args[6];
+            if (lat > 0 && nff > 0 && nt > 0 && (lat % 256) == 0) {
+                const uint64_t zrows = (uint64_t)(nt < 64 ? 64 : nt);
+                hspan[0] = UINT64_MAX;
+                hspan[1] = zrows * (uint64_t)(lat / 32) * 40u;
+                hspan[2] = (uint64_t)nt * 16u;
+                hspan[3] = (uint64_t)nt * (uint64_t)nff * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_IQ3XXS_W2_FAST: case GPU_NC_K_IQ3S_W2_FAST: {
+            const int64_t nff = *(const int32_t *)args[4], lat = *(const int32_t *)args[5];
+            const int64_t Ku  = *(const int32_t *)args[6], nt  = *(const int32_t *)args[7];
+            if (nff > 0 && lat > 0 && Ku > 0 && nt > 0 && (nff % 256) == 0) {
+                const uint64_t erows = (uint64_t)nt > (uint64_t)(64 * Ku) ? (uint64_t)nt : (uint64_t)(64 * Ku);
+                hspan[0] = UINT64_MAX;
+                hspan[1] = (uint64_t)nt * (uint64_t)(nff / 32) * 40u;
+                hspan[2] = (uint64_t)nt * 16u;
+                hspan[3] = erows * (uint64_t)lat * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_IQ3XXS_TC_W1: case GPU_NC_K_IQ3S_TC_W1: {
+            const int64_t lat = *(const int32_t *)args[5], nff = *(const int32_t *)args[6], ntl = *(const int32_t *)args[7];
+            if (lat > 0 && nff > 0 && ntl > 0 && (lat % 256) == 0) {
+                const uint64_t nt = (g->moe_grp_tiles == ntl && g->moe_grp_tasks > 0)
+                                  ? (uint64_t)g->moe_grp_tasks : (uint64_t)ntl * 16u;
+                const uint64_t zrows = nt > 64u ? nt : 64u;
+                hspan[0] = UINT64_MAX;
+                hspan[1] = zrows * (uint64_t)(lat / 32) * 40u;
+                hspan[2] = nt * 16u;
+                hspan[3] = (uint64_t)ntl * 16u;
+                hspan[4] = nt * (uint64_t)nff * 4u;
+                exact_spans = true;
+            }
+            break;
+        }
+        case GPU_NC_K_IQ3XXS_TC_W2: case GPU_NC_K_IQ3S_TC_W2: {
+            const int64_t nff = *(const int32_t *)args[5], lat = *(const int32_t *)args[6];
+            const int64_t Ku  = *(const int32_t *)args[7], ntl = *(const int32_t *)args[8];
+            if (nff > 0 && lat > 0 && Ku > 0 && ntl > 0 && (nff % 256) == 0) {
+                const uint64_t nt = (g->moe_grp_tiles == ntl && g->moe_grp_tasks > 0)
+                                  ? (uint64_t)g->moe_grp_tasks : (uint64_t)ntl * 16u;
+                const uint64_t erows = nt > (uint64_t)(64 * Ku) ? nt : (uint64_t)(64 * Ku);
+                hspan[0] = UINT64_MAX;
+                hspan[1] = nt * (uint64_t)(nff / 32) * 40u;
+                hspan[2] = nt * 16u;
+                hspan[3] = (uint64_t)ntl * 16u;
+                hspan[4] = erows * (uint64_t)lat * 4u;
+                exact_spans = true;
+            }
+            if (g->moe_grp_tiles == ntl) g->moe_grp_tasks = g->moe_grp_tiles = 0;
+            break;
+        }
+#endif
+        default:
+            break;
+        }
     } else if (ok && !nc_launch_contract(g, kid, args, gx, gy, gz, bx, by, bz, smem, need, why, sizeof why)) {
         ok = false;
+    } else if (ok) {
+        for (int i = 0; a[i]; i++) hspan[i] = need[i];
+        exact_spans = true;
     }
     if (ok && (ps.threadExecutionWidth != 32 || (NSUInteger)bx * by * bz > ps.maxTotalThreadsPerThreadgroup ||
                ps.staticThreadgroupMemoryLength + (((NSUInteger)smem + 15u) & ~(NSUInteger)15u) >
@@ -15356,30 +16073,32 @@ bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
     if (!ok && why[0]) fprintf(stderr, "gpu: NemoChonk kernel %s refused: %s\n", kname, why);
     if (ok && !g->cb) {
         g->cb = [[g->q commandBuffer] retain];
-        g->enc = [[g->cb computeCommandEncoder] retain];
+        g->enc_concurrent = g->fast_active;
+        g->enc = g->enc_concurrent
+               ? [[g->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain]
+               : [[g->cb computeCommandEncoder] retain];
         ok = g->cb && g->enc;
         if (!ok) {
             [g->cb release];
             g->cb = nil;
+            g->enc_concurrent = false;
             g->failed = true;
         }
     }
-    if (ok) [g->enc setComputePipelineState:ps];
+    nc_span cur_r[16], cur_w[8];
+    int nr = 0, nw = 0;
     for (int i = 0; ok && a[i]; i++) {
         switch (a[i]) {
         case 'p': case 'n': case 'w': {
             const uint64_t h = *(const uint64_t *)args[i];
             if (h == 0) {
-                if (a[i] == 'n' && need[i] <= g->zero.length) [g->enc setBuffer:g->zero offset:0 atIndex:(NSUInteger)i];
-                else if (a[i] == 'n') {
+                if (a[i] == 'n' && need[i] <= g->zero.length) break;
+                if (a[i] == 'n')
                     fprintf(stderr, "gpu: NemoChonk kernel %s: argument %d's zeroed stand-in holds %lu bytes, %llu "
-                            "needed\n", kname, i, (unsigned long)g->zero.length,
-                            (unsigned long long)need[i]);
-                    ok = false;
-                } else {
+                            "needed\n", kname, i, (unsigned long)g->zero.length, (unsigned long long)need[i]);
+                else
                     fprintf(stderr, "gpu: NemoChonk kernel %s: argument %d is NULL\n", kname, i);
-                    ok = false;
-                }
+                ok = false;
                 break;
             }
             id<MTLBuffer> b = nil; size_t off = 0;
@@ -15389,6 +16108,53 @@ bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
                 ok = false;
                 break;
             }
+            if (exact_spans) {
+                const uint64_t rem = (uint64_t)(b.length - off);
+                const uint64_t sp = (hspan[i] == UINT64_MAX || hspan[i] > rem) ? rem : (hspan[i] ? hspan[i] : 1u);
+                if (a[i] == 'w') cur_w[nw++] = (nc_span){ h, h + sp };
+                else             cur_r[nr++] = (nc_span){ h, h + sp };
+            }
+            break;
+        }
+        case 'e': case 'i': case 'f': case 'u': break;
+        default: ok = false; break;
+        }
+    }
+    if (ok && g->enc_concurrent) {
+        bool emit_barrier = g->need_post_barrier || !exact_spans;
+        for (int i = 0; !emit_barrier && i < nr; i++)
+            for (int j = 0; !emit_barrier && j < g->n_conc_w; j++)
+                if (cur_r[i].lo < g->conc_w[j].hi && g->conc_w[j].lo < cur_r[i].hi) emit_barrier = true;
+        for (int i = 0; !emit_barrier && i < nw; i++) {
+            for (int j = 0; !emit_barrier && j < g->n_conc_w; j++)
+                if (cur_w[i].lo < g->conc_w[j].hi && g->conc_w[j].lo < cur_w[i].hi) emit_barrier = true;
+            for (int j = 0; !emit_barrier && j < g->n_conc_r; j++)
+                if (cur_w[i].lo < g->conc_r[j].hi && g->conc_r[j].lo < cur_w[i].hi) emit_barrier = true;
+        }
+        if (!emit_barrier && (g->n_conc_r + nr > 64 || g->n_conc_w + nw > 32)) emit_barrier = true;
+        if (emit_barrier && (g->need_post_barrier || g->n_conc_r > 0 || g->n_conc_w > 0)) {
+            [g->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            g->n_conc_r = g->n_conc_w = 0;
+            g->need_post_barrier = false;
+        }
+        if (exact_spans) {
+            for (int i = 0; i < nr; i++) g->conc_r[g->n_conc_r++] = cur_r[i];
+            for (int i = 0; i < nw; i++) g->conc_w[g->n_conc_w++] = cur_w[i];
+        } else {
+            g->need_post_barrier = true;
+        }
+    }
+    if (ok) [g->enc setComputePipelineState:ps];
+    for (int i = 0; ok && a[i]; i++) {
+        switch (a[i]) {
+        case 'p': case 'n': case 'w': {
+            const uint64_t h = *(const uint64_t *)args[i];
+            if (h == 0) {
+                [g->enc setBuffer:g->zero offset:0 atIndex:(NSUInteger)i];
+                break;
+            }
+            id<MTLBuffer> b = nil; size_t off = 0;
+            (void)nc_resolve(g, h, (size_t)need[i], &b, &off);
             [g->enc setBuffer:b offset:off atIndex:(NSUInteger)i];
             if (a[i] == 'w' && !g->dirty_all) {   // the span this launch writes, until the next drain
                 uint64_t wlen = is_fast ? (uint64_t)(b.length - off) : (need[i] ? need[i] : 1);
