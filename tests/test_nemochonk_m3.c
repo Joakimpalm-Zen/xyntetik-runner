@@ -1247,6 +1247,7 @@ static int check_95b_logits(const char *backend, const char *path) {
 
     model_params mp = { .n_ctx = N, .n_batch = BATCH, .n_threads = 6, .no_mtp = true,
                         .gpu_mode = cpu ? GPU_OFF : GPU_AUTO, .hot_experts_given = true, .hot_experts = 512 };
+    if (!cpu) gpu_tc_force(0);   // the published SHA-256 digest pins the 0-ULP reference route
     model_t m = {0};
     assert(model_load(&m, path, &mp));
     assert(!strcmp(model_backend_name(&m), backend) && model_layer_count(&m) == 40 && m.n_vocab == VOCAB);

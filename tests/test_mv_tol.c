@@ -88,6 +88,9 @@ static const char *g_dump = NULL;     // --dump FILE
 // the narrow-slice routes); each fast arm reports which of them ran.
 static const char *const FAST_MV[] = {
     "k_mvf_q4_0", "k_mvf_q8_0", "k_mvf_q4_K", "k_mvfc_q4_K", "k_mvg_q4_K", "k_mvg_q6_K",
+    "k_mvg_q5_K", "k_mvg_q8_0", "k_mvg_q4_0", "k_mvg_q2_K", "k_mvg_q3_K",
+    "k_mvg_iq4_nl", "k_mvg_iq4_xs", "k_mvg_iq2_xxs", "k_mvg_iq2_xs", "k_mvg_iq2_s",
+    "k_mvg_iq3_xxs", "k_mvg_iq3_s", "k_mvg_mxfp4", "k_mvg_nvfp4", "k_mvg_bf16", "k_mvg_f16",
 };
 enum { N_FAST_MV = (int)(sizeof(FAST_MV) / sizeof(FAST_MV[0])) };
 

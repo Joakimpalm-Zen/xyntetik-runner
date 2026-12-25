@@ -740,11 +740,61 @@ done:
     return ok;
 }
 
+int nemochonk_default_hot_override(gguf_file *g, const model_params *mp, int n_ctx_want) {
+    if (mp && mp->hot_experts_given) return mp->hot_experts;
+#ifdef RUNNER_GPU_METAL
+    if (mp && (mp->gpu_mode == GPU_OFF || nemochonk_host_adapter(mp) ||
+               mp->lora_requests || mp->fit_adapter_count > 0))
+        return -1;
+    uint32_t n_exp = gguf_get_u32(g, "nemochonk.expert_count", 0);
+    if (n_exp < 64 || n_exp > NEMOCHONK_MAX_EXPERTS) return -1;
+    char gpu_name[128] = "";
+    if (!gpu_available(gpu_name, sizeof gpu_name)) return -1;
+    size_t ws = 0;
+    size_t max_buf = gpu_nc_max_buffer_bytes();
+    uint64_t ram_total = plat_ram_bytes();
+    if (max_buf == 0 || !gpu_max_working_set(&ws) || ws == 0 || ram_total == 0) return -1;
+    gpu_nc *probe = gpu_nc_open();
+    bool fast_ok = probe && gpu_nc_fast_ok(probe);
+    if (probe) gpu_nc_close(probe);
+    if (!fast_ok) return -1;
+
+    const bool charge_mtp = !(mp && mp->no_mtp);
+    nemochonk_shape s;
+    char why[512] = "";
+    if (nemochonk_validate_gguf_header(g, &s, (int)n_exp, charge_mtp, why, sizeof why) != 0)
+        return -1;
+    const bool mtp_on = mp && mp->mtp && !mp->no_mtp && s.n_mtp > 0;
+    const int def_ctx = s.n_ctx_train >= 262144 ? 262144 : s.n_ctx_train;
+    const int req_ctx = n_ctx_want > 0 ? n_ctx_want : (mp && mp->n_ctx > 0 ? mp->n_ctx : 0);
+    const int n_ctx = req_ctx > 0 ? req_ctx : def_ctx;
+    if (n_ctx > s.n_ctx_train) return -1;
+    const int n_batch = mp ? mp->n_batch : 0;
+    const bool pcie = mp && mp->pcie_frac > 0.0f;
+    int n_threads = (mp && mp->n_threads > 0) ? mp->n_threads : plat_default_thread_count();
+    if (n_threads < 1) n_threads = 1;
+
+    nemochonk_layout L;
+    nemochonk_layout_compute(&s, n_ctx, n_batch, true, mtp_on, pcie, &L);
+    if (L.dense > (uint64_t)max_buf || L.hot > (uint64_t)max_buf ||
+        L.gdp > (uint64_t)max_buf || L.mqa > (uint64_t)max_buf || L.scratch > (uint64_t)max_buf)
+        return -1;
+    nemochonk_fit_plan plan;
+    nemochonk_compute_fit_plan_ex(&s, n_ctx, n_batch, n_threads, 1, mtp_on, true, pcie, true, &plan);
+    if (plan.vram_total + (8ULL << 30) <= (uint64_t)ws &&
+        plan.ram_locked_total + plan.vram_total + (16ULL << 30) <= ram_total)
+        return (int)n_exp;
+#else
+    (void)g; (void)n_ctx_want;
+#endif
+    return -1;
+}
+
 int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                               const model_params *mp, int n_seq, struct fj *w) {
     const int slots = n_seq > 1 ? n_seq : 1;
     const bool charge_mtp = !mp->no_mtp;
-    const int hot_override = mp->hot_experts_given ? mp->hot_experts : -1;
+    const int hot_override = nemochonk_default_hot_override(g, mp, n_ctx_want);
 
     nemochonk_shape s;
     char why[512] = "";

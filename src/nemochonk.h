@@ -105,6 +105,7 @@ int  nemochonk_derive_ingest(const nemochonk_derive_opts *opts);
 int  nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
                                     int hot_override, bool charge_mtp,
                                     char *why, size_t why_cap);
+int  nemochonk_default_hot_override(gguf_file *g, const model_params *mp, int n_ctx_want);
 
 // The memory a load takes, as one function of the shape and the load's own choices, shared by the load
 // (model_nemochonk_runtime sizes and places its device arenas and scratch from it) and by fit (which charges it): the

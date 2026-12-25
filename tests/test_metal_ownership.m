@@ -84,6 +84,19 @@ bool model_moe_replay_on(void) {
     return false;   // no RUNNER_MOE_REPLAY in this fixture
 }
 
+bool model_qsa_replay_on(void) {
+    return false;
+}
+
+bool model_qsa_trace_on(void) {
+    return false;
+}
+
+void model_ple4_gather_rows(model_t *m, const int32_t *tokens, int n, int pos, float *out) {
+    (void)m; (void)tokens; (void)n; (void)pos; (void)out;
+    abort();
+}
+
 int *model_moe_replay_table(int n_layer, int used, int *npos) {
     (void)n_layer; (void)used; (void)npos;
     abort();

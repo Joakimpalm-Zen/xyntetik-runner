@@ -37,8 +37,8 @@
 // Follow the literal lookups and kernel tables in metal.m. The training handle
 // uses the Inkling library except for NemoChonk's nc_* products. Check all
 // three libraries independently, including direct newFunctionWithName calls.
-enum { MAX_KERNELS = 512, NAME_CAP = 64, MIN_KERNELS = 50 };
-enum library_kind { GENERAL, INKLING, NEMOCHONK };
+enum { MAX_KERNELS = 1024, NAME_CAP = 64, MIN_KERNELS = 50 };
+enum library_kind { GENERAL, INKLING, NEMOCHONK, MPP };
 
 static int scan_pipelines(const char *path, char names[][NAME_CAP], enum library_kind kinds[]) {
     FILE *f = fopen(path, "r");
@@ -51,7 +51,15 @@ static int scan_pipelines(const char *path, char names[][NAME_CAP], enum library
         if (strstr(line, "TMVT_KERNELS[] = {") || strstr(line, "TMM_NEON_KERNELS[] = {")) {
             table = true;
             kind = INKLING;
-        } else if (strstr(line, "MV_KERNELS[] = {") || strstr(line, "MM_KERNELS[] = {")) {
+        } else if (strstr(line, "MPP_MM_KERNELS[] = {") || strstr(line, "MPP_MM16_KERNELS[] = {") ||
+                   strstr(line, "MPP_MM128_KERNELS[] = {") ||
+                   strstr(line, "MPP_MOE_KERNELS[] = {") || strstr(line, "NC_MTL_FAST_K[")) {
+            table = true;
+            kind = MPP;
+        } else if (strstr(line, "MV_KERNELS[] = {") || strstr(line, "MM_KERNELS[] = {") ||
+                   strstr(line, "MVG_KERNELS[] = {") || strstr(line, "MOE_MV_KERNELS[] = {") ||
+                   strstr(line, "MOE_GUA_KERNELS[] = {") || strstr(line, "MOE_MVG_KERNELS[] = {") ||
+                   strstr(line, "MOE_GUAG_KERNELS[] = {")) {
             table = true;
             kind = GENERAL;
         } else if (strstr(line, "NC_MTL_K[GPU_NC_K_COUNT] = {")) {
@@ -64,7 +72,8 @@ static int scan_pipelines(const char *path, char names[][NAME_CAP], enum library
             p = strstr(line, "mk_pipeline(");
             if (!p) p = strstr(line, "newFunctionWithName:");
             if (!p) continue;
-            kind = strstr(p, "h->lib") || strstr(p, "k_ink2_contract_probe") ? INKLING : GENERAL;
+            kind = strstr(p, "g->mpp_lib") ? MPP
+                 : strstr(p, "h->lib") || strstr(p, "k_ink2_contract_probe") ? INKLING : GENERAL;
         }
         const char *prefix = table ? (kind == NEMOCHONK ? "\"nc_" : "\"k_") : "@\"";
         while ((p = strstr(p, prefix)) != NULL) {
@@ -74,7 +83,8 @@ static int scan_pipelines(const char *path, char names[][NAME_CAP], enum library
                 fclose(f);
                 return -1;
             }
-            kinds[n] = !table && !strncmp(name, "nc_", 3) ? NEMOCHONK : kind;
+            kinds[n] = !strncmp(name, "k_mpp_", 6) ? MPP
+                     : !table && !strncmp(name, "nc_", 3) ? NEMOCHONK : kind;
             size_t len = (size_t)(end - name);
             memcpy(names[n], name, len);
             names[n][len] = 0;
@@ -126,7 +136,7 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        id<MTLLibrary> hybrid = nil, nc = nil;
+        id<MTLLibrary> hybrid = nil, nc = nil, mpp = nil;
         if (@available(macOS 15.0, *)) {
             char why[512] = "";
             hybrid = ink2_library(dev, false, why, sizeof why);
@@ -138,10 +148,23 @@ int main(int argc, char **argv) {
                 [dev release];
                 return 1;
             }
+            if (metal_device_supports_mpp(dev)) {
+                mpp = mpp_library(dev, why, sizeof why);
+                if (!mpp) {
+                    fprintf(stderr, "FAIL: the Metal 4 MPP TensorOps library does not compile: %s\n", why);
+                    [nc release];
+                    [hybrid release];
+                    [lib release];
+                    [dev release];
+                    return 1;
+                }
+            }
         }
         int missing = 0, skipped = 0;
         for (int i = 0; i < n_kernels; i++) {
-            id<MTLLibrary> selected = kinds[i] == NEMOCHONK ? nc : kinds[i] == INKLING ? hybrid : lib;
+            id<MTLLibrary> selected = kinds[i] == MPP ? mpp
+                                    : kinds[i] == NEMOCHONK ? nc
+                                    : kinds[i] == INKLING ? hybrid : lib;
             if (!selected) { skipped++; continue; }
             id<MTLFunction> fn = [selected newFunctionWithName:
                                       [NSString stringWithUTF8String:kernels[i]]];
@@ -166,6 +189,7 @@ int main(int argc, char **argv) {
             [p release];
             [fn release];
         }
+        [mpp release];
         [nc release];
         [hybrid release];
         [lib release];
