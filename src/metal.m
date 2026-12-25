@@ -2988,8 +2988,30 @@ static gpu_t *metal_open(id<MTLLibrary> *lib_out) {
     return g;
 }
 
-// Every compute pipeline the encoders index, by kernel name.
-static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib) {
+// Mark the tensor storage types present in `m` (plus F32/F16/BF16, which host
+// upcasts and adapters may produce) so `metal_make_pipelines` only compiles
+// compute pipelines that this model can actually dispatch.
+static void metal_collect_used_types(const model_t *m, bool used[METAL_TYPE_SLOTS]) {
+    memset(used, 0, sizeof(bool) * METAL_TYPE_SLOTS);
+    if (!m || m->gf.n_tensors == 0) {
+        for (int t = 0; t < METAL_TYPE_SLOTS; t++) used[t] = true;
+        return;
+    }
+    used[T_F32]  = true;
+    used[T_F16]  = true;
+    used[T_BF16] = true;
+    for (uint64_t i = 0; i < m->gf.n_tensors; i++) {
+        uint32_t t = m->gf.tensors[i].type;
+        if (t < METAL_TYPE_SLOTS) used[t] = true;
+    }
+}
+
+// Every compute pipeline the encoders index for `m`, by kernel name.
+static void metal_make_pipelines(const model_t *m, gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib) {
+    bool used[METAL_TYPE_SLOTS];
+    metal_collect_used_types(m, used);
+    const bool has_moe = !m || m->n_expert > 0;
+
     g->p_rmsnorm      = mk_pipeline(dev, lib, @"k_rmsnorm");
     g->p_qknorm       = mk_pipeline(dev, lib, @"k_qknorm");
     g->p_headnorm     = mk_pipeline(dev, lib, @"k_head_rmsnorm");
@@ -3001,13 +3023,15 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_lora_a       = mk_pipeline(dev, lib, @"k_lora_a");
     g->p_lora_b       = mk_pipeline(dev, lib, @"k_lora_b");
     g->p_attn_chunk_coop = mk_pipeline(dev, lib, @"k_attn_chunk_coop");
-    g->p_mla_q_naive  = mk_pipeline(dev, lib, @"k_mla_q_naive");
-    g->p_mla_kv_naive = mk_pipeline(dev, lib, @"k_mla_kv_naive");
-    g->p_mla_pack     = mk_pipeline(dev, lib, @"k_mla_pack");
-    g->p_mla_q_absorb = mk_pipeline(dev, lib, @"k_mla_q_absorb");
-    g->p_mla_k_absorb = mk_pipeline(dev, lib, @"k_mla_k_absorb");
-    g->p_mla_mv_f32 = mk_pipeline(dev, lib, @"k_mla_mv_f32");
-    g->p_mla_out_absorb = mk_pipeline(dev, lib, @"k_mla_out_absorb");
+    if (!m || m->deepseek2) {
+        g->p_mla_q_naive  = mk_pipeline(dev, lib, @"k_mla_q_naive");
+        g->p_mla_kv_naive = mk_pipeline(dev, lib, @"k_mla_kv_naive");
+        g->p_mla_pack     = mk_pipeline(dev, lib, @"k_mla_pack");
+        g->p_mla_q_absorb = mk_pipeline(dev, lib, @"k_mla_q_absorb");
+        g->p_mla_k_absorb = mk_pipeline(dev, lib, @"k_mla_k_absorb");
+        g->p_mla_mv_f32 = mk_pipeline(dev, lib, @"k_mla_mv_f32");
+        g->p_mla_out_absorb = mk_pipeline(dev, lib, @"k_mla_out_absorb");
+    }
     g->p_attn_chunk_gqa = mk_pipeline(dev, lib, @"k_attn_chunk_gqa");
     g->p_attn_chunk   = mk_pipeline(dev, lib, @"k_attn_chunk");
     g->p_attn_comb    = mk_pipeline(dev, lib, @"k_attn_combine");
@@ -3016,150 +3040,188 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_add          = mk_pipeline(dev, lib, @"k_add");
     g->p_sigmul       = mk_pipeline(dev, lib, @"k_sigmoid_mul");
     g->p_head_sigmul  = mk_pipeline(dev, lib, @"k_head_sigmoid_mul");
-    g->p_dn_conv      = mk_pipeline(dev, lib, @"k_dn_conv");
-    g->p_dn_ring      = mk_pipeline(dev, lib, @"k_dn_ring");
-    g->p_dn_l2norm    = mk_pipeline(dev, lib, @"k_dn_l2norm");
-    g->p_dn_recur     = mk_pipeline(dev, lib, @"k_dn_recur");
-    g->p_dn_gnorm     = mk_pipeline(dev, lib, @"k_dn_gnorm");
-    g->p_q35_split    = mk_pipeline(dev, lib, @"k_q35_split");
-    g->p_m2_conv      = mk_pipeline(dev, lib, @"k_m2_conv");
-    g->p_m2_scan      = mk_pipeline(dev, lib, @"k_m2_scan");
-    g->p_m2_gnorm     = mk_pipeline(dev, lib, @"k_m2_gnorm");
-    g->p_lf_conv      = mk_pipeline(dev, lib, @"k_lfm2_conv");
-    g->p_lf_ring      = mk_pipeline(dev, lib, @"k_lfm2_ring");
+    if (!m || m->qwen35 || m->granite_hybrid || m->nemotron_h || g->q4_fast)
+        g->p_dn_ring  = mk_pipeline(dev, lib, @"k_dn_ring");
+    if (!m || m->qwen35 || g->q4_fast) {
+        g->p_dn_conv   = mk_pipeline(dev, lib, @"k_dn_conv");
+        g->p_dn_l2norm = mk_pipeline(dev, lib, @"k_dn_l2norm");
+        g->p_dn_recur  = mk_pipeline(dev, lib, @"k_dn_recur");
+        g->p_dn_gnorm  = mk_pipeline(dev, lib, @"k_dn_gnorm");
+        g->p_q35_split = mk_pipeline(dev, lib, @"k_q35_split");
+    }
+    if (!m || m->granite_hybrid || m->nemotron_h) {
+        g->p_m2_conv  = mk_pipeline(dev, lib, @"k_m2_conv");
+        g->p_m2_scan  = mk_pipeline(dev, lib, @"k_m2_scan");
+        g->p_m2_gnorm = mk_pipeline(dev, lib, @"k_m2_gnorm");
+    }
+    if (!m || m->lfm2) {
+        g->p_lf_conv  = mk_pipeline(dev, lib, @"k_lfm2_conv");
+        g->p_lf_ring  = mk_pipeline(dev, lib, @"k_lfm2_ring");
+    }
     g->p_relu2        = mk_pipeline(dev, lib, @"k_relu2");
     g->p_xielu        = mk_pipeline(dev, lib, @"k_xielu");
     g->p_gelu_erf     = mk_pipeline(dev, lib, @"k_gelu_erf_mul");
     g->p_scale        = mk_pipeline(dev, lib, @"k_scale");
     g->p_moe_route    = mk_pipeline(dev, lib, @"k_moe_route");
-    g->p_moe_route_sg = mk_pipeline(dev, lib, @"k_moe_route_sg");
+    if (has_moe)
+        g->p_moe_route_sg = mk_pipeline(dev, lib, @"k_moe_route_sg");
     g->p_moe_route_replay = mk_pipeline(dev, lib, @"k_moe_route_replay");
     g->p_moe_actmul   = mk_pipeline(dev, lib, @"k_moe_actmul");
     g->p_moe_sum      = mk_pipeline(dev, lib, @"k_moe_sum");
     g->p_trace_copy   = mk_pipeline(dev, lib, @"k_trace_copy_f32");
     g->p_colabsmax    = mk_pipeline(dev, lib, @"k_colabsmax");
     for (size_t i = 0; i < sizeof MM_KERNELS / sizeof *MM_KERNELS; i++)
-        g->p_mm[MM_KERNELS[i].type] =
-            mk_pipeline(dev, lib, [NSString stringWithUTF8String:MM_KERNELS[i].name]);
+        if (used[MM_KERNELS[i].type])
+            g->p_mm[MM_KERNELS[i].type] =
+                mk_pipeline(dev, lib, [NSString stringWithUTF8String:MM_KERNELS[i].name]);
     for (size_t i = 0; i < sizeof(MV_KERNELS) / sizeof(*MV_KERNELS); i++)
-        g->p_mv[MV_KERNELS[i].type] =
-            mk_pipeline(dev, lib, [NSString stringWithUTF8String:MV_KERNELS[i].name]);
+        if (used[MV_KERNELS[i].type])
+            g->p_mv[MV_KERNELS[i].type] =
+                mk_pipeline(dev, lib, [NSString stringWithUTF8String:MV_KERNELS[i].name]);
 
     // Fast (reassociating) decode matvec, gated by RUNNER_METAL_MV. Only the
     // two types that carry real decode traffic on the models this was measured
     // against; a type with no entry here simply keeps the identity kernel, so
     // the coverage can grow one measured format at a time.
-    g->p_mvf[T_Q4_0]  = mk_pipeline(dev, lib, @"k_mvf_q4_0");
-    g->p_mvf[T_Q8_0]  = mk_pipeline(dev, lib, @"k_mvf_q8_0");
-    g->p_mvf[T_Q4_K]  = mk_pipeline(dev, lib, @"k_mvf_q4_K");
+    if (used[T_Q4_0]) g->p_mvf[T_Q4_0]  = mk_pipeline(dev, lib, @"k_mvf_q4_0");
+    if (used[T_Q8_0]) g->p_mvf[T_Q8_0]  = mk_pipeline(dev, lib, @"k_mvf_q8_0");
+    if (used[T_Q4_K]) g->p_mvf[T_Q4_K]  = mk_pipeline(dev, lib, @"k_mvf_q4_K");
     // the column-inner twins (R3.24 (a)), each admitted only where it gives
     // its one-column kernel's bits on this device
-    g->p_mvfc_q4k     = mk_pipeline(dev, lib, @"k_mvfc_q4_K");
+    if (used[T_Q4_K]) g->p_mvfc_q4k     = mk_pipeline(dev, lib, @"k_mvfc_q4_K");
     for (size_t i = 0; i < sizeof MVG_KERNELS / sizeof *MVG_KERNELS; i++)
-        g->p_mvg[MVG_KERNELS[i].type] =
-            mk_pipeline(dev, lib, [NSString stringWithUTF8String:MVG_KERNELS[i].name]);
+        if (used[MVG_KERNELS[i].type])
+            g->p_mvg[MVG_KERNELS[i].type] =
+                mk_pipeline(dev, lib, [NSString stringWithUTF8String:MVG_KERNELS[i].name]);
     if (g->p_mvfc_q4k && !metal_mvc_self_test(dev, g->p_mvf[T_Q4_K], g->p_mvfc_q4k, T_Q4_K, 2, TW_MVFC_Q4K)) {
         [g->p_mvfc_q4k release];
         g->p_mvfc_q4k = nil;
     }
-    g->p_mvc[T_Q8_0]  = mk_pipeline(dev, lib, @"k_mvc_q8_0");
-    g->p_mvc[T_Q6_K]  = mk_pipeline(dev, lib, @"k_mvc_q6_K");
+    if (used[T_Q8_0]) g->p_mvc[T_Q8_0]  = mk_pipeline(dev, lib, @"k_mvc_q8_0");
+    if (used[T_Q6_K]) g->p_mvc[T_Q6_K]  = mk_pipeline(dev, lib, @"k_mvc_q6_K");
     for (int t = 0; t < METAL_TYPE_SLOTS; t++)
         if (g->p_mvc[t] && !metal_mvc_self_test(dev, g->p_mv[t], g->p_mvc[t], t, 1,
                                                 t == T_Q8_0 ? TW_MVC_Q8_0 : TW_MVC_Q6K)) {
             [g->p_mvc[t] release];
             g->p_mvc[t] = nil;
         }
-    g->p_mv2[T_Q6_K]  = mk_pipeline(dev, lib, @"k_mv2_q6_K");
+    if (used[T_Q6_K]) g->p_mv2[T_Q6_K]  = mk_pipeline(dev, lib, @"k_mv2_q6_K");
     if (g->p_mv2[T_Q6_K] && !metal_mv2_self_test(dev, g->p_mv[T_Q6_K], g->p_mv2[T_Q6_K])) {
         [g->p_mv2[T_Q6_K] release];
         g->p_mv2[T_Q6_K] = nil;
     }
-    for (size_t i = 0; i < sizeof MOE_MV_KERNELS / sizeof *MOE_MV_KERNELS; i++)
-        g->p_moe_mv[MOE_MV_KERNELS[i].type] =
-            mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_MV_KERNELS[i].name]);
+    if (has_moe) {
+        for (size_t i = 0; i < sizeof MOE_MV_KERNELS / sizeof *MOE_MV_KERNELS; i++)
+            if (used[MOE_MV_KERNELS[i].type])
+                g->p_moe_mv[MOE_MV_KERNELS[i].type] =
+                    mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_MV_KERNELS[i].name]);
+    }
     g->p_rope_store       = mk_pipeline(dev, lib, @"k_rope_store");
-    g->p_attn_front_q8    = mk_pipeline(dev, lib, @"k_attn_front_q8_0");
-    g->p_attn_front_q40   = mk_pipeline(dev, lib, @"k_attn_front_q4_0");
-    g->p_attn_front_q4k   = mk_pipeline(dev, lib, @"k_attn_front_q4_k");
-    g->p_attn_front_q6k   = mk_pipeline(dev, lib, @"k_attn_front_q6_k");
-    g->p_attn_front_q4k6  = mk_pipeline(dev, lib, @"k_attn_front_q4k_q6k");
+    if (used[T_Q8_0]) g->p_attn_front_q8    = mk_pipeline(dev, lib, @"k_attn_front_q8_0");
+    if (used[T_Q4_0]) g->p_attn_front_q40   = mk_pipeline(dev, lib, @"k_attn_front_q4_0");
+    if (used[T_Q4_K]) g->p_attn_front_q4k   = mk_pipeline(dev, lib, @"k_attn_front_q4_k");
+    if (used[T_Q6_K]) g->p_attn_front_q6k   = mk_pipeline(dev, lib, @"k_attn_front_q6_k");
+    if (used[T_Q4_K] && used[T_Q6_K]) g->p_attn_front_q4k6 = mk_pipeline(dev, lib, @"k_attn_front_q4k_q6k");
     g->p_add_rmsnorm      = mk_pipeline(dev, lib, @"k_add_rmsnorm");
     g->p_post_add_rmsnorm = mk_pipeline(dev, lib, @"k_postnorm_add_rmsnorm");
-    g->p_ffn_gua_q5k      = mk_pipeline(dev, lib, @"k_ffn_gua_q5_K");
-    g->p_ffn_gua_q6k      = mk_pipeline(dev, lib, @"k_ffn_gua_q6_K");
-    g->p_ffn_gua_q5k_q6k  = mk_pipeline(dev, lib, @"k_ffn_gua_q5k_q6k");
-    g->p_ffn_gua_q6k_q5k  = mk_pipeline(dev, lib, @"k_ffn_gua_q6k_q5k");
-    g->p_ffn_gua_q4k      = mk_pipeline(dev, lib, @"k_ffn_gua_q4_K");
+    if (used[T_Q5_K]) g->p_ffn_gua_q5k      = mk_pipeline(dev, lib, @"k_ffn_gua_q5_K");
+    if (used[T_Q6_K]) g->p_ffn_gua_q6k      = mk_pipeline(dev, lib, @"k_ffn_gua_q6_K");
+    if (used[T_Q5_K] && used[T_Q6_K]) {
+        g->p_ffn_gua_q5k_q6k  = mk_pipeline(dev, lib, @"k_ffn_gua_q5k_q6k");
+        g->p_ffn_gua_q6k_q5k  = mk_pipeline(dev, lib, @"k_ffn_gua_q6k_q5k");
+    }
+    if (used[T_Q4_K]) g->p_ffn_gua_q4k      = mk_pipeline(dev, lib, @"k_ffn_gua_q4_K");
     g->p_layernorm        = mk_pipeline(dev, lib, @"k_layernorm");
     g->p_add_layernorm    = mk_pipeline(dev, lib, @"k_add_layernorm");
-    for (size_t i = 0; i < sizeof MOE_GUA_KERNELS / sizeof *MOE_GUA_KERNELS; i++)
-        g->p_moe_gua[MOE_GUA_KERNELS[i].type] =
-            mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_GUA_KERNELS[i].name]);
-    for (size_t i = 0; i < sizeof MOE_MVG_KERNELS / sizeof *MOE_MVG_KERNELS; i++)
-        g->p_moe_mvg[MOE_MVG_KERNELS[i].type] =
-            mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_MVG_KERNELS[i].name]);
-    for (size_t i = 0; i < sizeof MOE_GUAG_KERNELS / sizeof *MOE_GUAG_KERNELS; i++)
-        g->p_moe_guag[MOE_GUAG_KERNELS[i].type] =
-            mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_GUAG_KERNELS[i].name]);
-    g->p_moe_guag_q2k_q4k = mk_pipeline(dev, lib, @"k_moe_guag_q2k_q4k");
+    if (has_moe) {
+        for (size_t i = 0; i < sizeof MOE_GUA_KERNELS / sizeof *MOE_GUA_KERNELS; i++)
+            if (used[MOE_GUA_KERNELS[i].type])
+                g->p_moe_gua[MOE_GUA_KERNELS[i].type] =
+                    mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_GUA_KERNELS[i].name]);
+        for (size_t i = 0; i < sizeof MOE_MVG_KERNELS / sizeof *MOE_MVG_KERNELS; i++)
+            if (used[MOE_MVG_KERNELS[i].type])
+                g->p_moe_mvg[MOE_MVG_KERNELS[i].type] =
+                    mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_MVG_KERNELS[i].name]);
+        for (size_t i = 0; i < sizeof MOE_GUAG_KERNELS / sizeof *MOE_GUAG_KERNELS; i++)
+            if (used[MOE_GUAG_KERNELS[i].type])
+                g->p_moe_guag[MOE_GUAG_KERNELS[i].type] =
+                    mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_GUAG_KERNELS[i].name]);
+        if (used[T_Q2_K] && used[T_Q4_K])
+            g->p_moe_guag_q2k_q4k = mk_pipeline(dev, lib, @"k_moe_guag_q2k_q4k");
+    }
     g->p_mvg_f32          = mk_pipeline(dev, lib, @"k_mvg_f32");
-    g->p_dn_recur4        = mk_pipeline(dev, lib, @"k_dn_recur4");
-    g->p_dn_conv_ring_l2  = mk_pipeline(dev, lib, @"k_dn_conv_ring_l2");
-    g->p_moe_sum_sh       = mk_pipeline(dev, lib, @"k_moe_sum_sh");
-    g->p_hc_embed_init    = mk_pipeline(dev, lib, @"k_hc_embed_init");
-    g->p_silu_scale       = mk_pipeline(dev, lib, @"k_silu_scale");
-    g->p_hc_gate_mean     = mk_pipeline(dev, lib, @"k_hc_gate_mean");
-    g->p_hc_combine       = mk_pipeline(dev, lib, @"k_hc_combine");
-    g->p_hc_combine_rmsnorm = mk_pipeline(dev, lib, @"k_hc_combine_rmsnorm");
-    g->p_ple4_gate        = mk_pipeline(dev, lib, @"k_ple4_gate_bcast");
-    g->p_ple4_conv        = mk_pipeline(dev, lib, @"k_ple4_conv_add");
-    g->p_ple4_slide       = mk_pipeline(dev, lib, @"k_ple4_hist_slide");
-    g->p_qsa_store        = mk_pipeline(dev, lib, @"k_qsa_store_kraw");
-    g->p_qsa_kgroup       = mk_pipeline(dev, lib, @"k_qsa_kgroup");
-    g->p_qsa_score        = mk_pipeline(dev, lib, @"k_qsa_score");
-    g->p_qsa_select       = mk_pipeline(dev, lib, @"k_qsa_select");
-    g->p_attn_qsa         = mk_pipeline(dev, lib, @"k_attn_qsa");
-    g->p_moe_group        = mk_pipeline(dev, lib, @"k_moe_group");
-    g->p_moe_mm[T_Q8_0]   = mk_pipeline(dev, lib, @"k_moe_mm_q8_0");
-    g->p_moe_mm[T_MXFP4]  = mk_pipeline(dev, lib, @"k_moe_mm_mxfp4");
-    g->p_moe_mm[T_F32]    = mk_pipeline(dev, lib, @"k_moe_mm_f32");
-    g->p_moe_mm[T_F16]    = mk_pipeline(dev, lib, @"k_moe_mm_f16");
-    g->p_moe_mm[T_Q4_0]   = mk_pipeline(dev, lib, @"k_moe_mm_q4_0");
-    g->p_moe_mm[T_Q4_1]   = mk_pipeline(dev, lib, @"k_moe_mm_q4_1");
-    g->p_moe_mm[T_Q5_0]   = mk_pipeline(dev, lib, @"k_moe_mm_q5_0");
-    g->p_moe_mm[T_Q5_1]   = mk_pipeline(dev, lib, @"k_moe_mm_q5_1");
-    g->p_moe_mm[T_Q2_K]   = mk_pipeline(dev, lib, @"k_moe_mm_q2_K");
-    g->p_moe_mm[T_Q3_K]   = mk_pipeline(dev, lib, @"k_moe_mm_q3_K");
-    g->p_moe_mm[T_Q4_K]   = mk_pipeline(dev, lib, @"k_moe_mm_q4_K");
-    g->p_moe_mm[T_Q6_K]   = mk_pipeline(dev, lib, @"k_moe_mm_q6_K");
-    g->p_moe_mmh[T_Q8_0]  = mk_pipeline(dev, lib, @"k_moe_mmh_q8_0");
-    g->p_moe_mmh[T_MXFP4] = mk_pipeline(dev, lib, @"k_moe_mmh_mxfp4");
+    if (!m || m->qwen35 || g->q4_fast) {
+        g->p_dn_recur4        = mk_pipeline(dev, lib, @"k_dn_recur4");
+        g->p_dn_conv_ring_l2  = mk_pipeline(dev, lib, @"k_dn_conv_ring_l2");
+    }
+    if (has_moe)
+        g->p_moe_sum_sh       = mk_pipeline(dev, lib, @"k_moe_sum_sh");
+    if (!m || g->q4_fast) {
+        g->p_hc_embed_init    = mk_pipeline(dev, lib, @"k_hc_embed_init");
+        g->p_silu_scale       = mk_pipeline(dev, lib, @"k_silu_scale");
+        g->p_hc_gate_mean     = mk_pipeline(dev, lib, @"k_hc_gate_mean");
+        g->p_hc_combine       = mk_pipeline(dev, lib, @"k_hc_combine");
+        g->p_hc_combine_rmsnorm = mk_pipeline(dev, lib, @"k_hc_combine_rmsnorm");
+        g->p_ple4_gate        = mk_pipeline(dev, lib, @"k_ple4_gate_bcast");
+        g->p_ple4_conv        = mk_pipeline(dev, lib, @"k_ple4_conv_add");
+        g->p_ple4_slide       = mk_pipeline(dev, lib, @"k_ple4_hist_slide");
+        g->p_qsa_store        = mk_pipeline(dev, lib, @"k_qsa_store_kraw");
+        g->p_qsa_kgroup       = mk_pipeline(dev, lib, @"k_qsa_kgroup");
+        g->p_qsa_score        = mk_pipeline(dev, lib, @"k_qsa_score");
+        g->p_qsa_select       = mk_pipeline(dev, lib, @"k_qsa_select");
+        g->p_attn_qsa         = mk_pipeline(dev, lib, @"k_attn_qsa");
+    }
+    if (has_moe) {
+        g->p_moe_group                                = mk_pipeline(dev, lib, @"k_moe_group");
+        if (used[T_Q8_0])  g->p_moe_mm[T_Q8_0]        = mk_pipeline(dev, lib, @"k_moe_mm_q8_0");
+        if (used[T_MXFP4]) g->p_moe_mm[T_MXFP4]       = mk_pipeline(dev, lib, @"k_moe_mm_mxfp4");
+        if (used[T_F32])   g->p_moe_mm[T_F32]         = mk_pipeline(dev, lib, @"k_moe_mm_f32");
+        if (used[T_F16])   g->p_moe_mm[T_F16]         = mk_pipeline(dev, lib, @"k_moe_mm_f16");
+        if (used[T_Q4_0])  g->p_moe_mm[T_Q4_0]        = mk_pipeline(dev, lib, @"k_moe_mm_q4_0");
+        if (used[T_Q4_1])  g->p_moe_mm[T_Q4_1]        = mk_pipeline(dev, lib, @"k_moe_mm_q4_1");
+        if (used[T_Q5_0])  g->p_moe_mm[T_Q5_0]        = mk_pipeline(dev, lib, @"k_moe_mm_q5_0");
+        if (used[T_Q5_1])  g->p_moe_mm[T_Q5_1]        = mk_pipeline(dev, lib, @"k_moe_mm_q5_1");
+        if (used[T_Q2_K])  g->p_moe_mm[T_Q2_K]        = mk_pipeline(dev, lib, @"k_moe_mm_q2_K");
+        if (used[T_Q3_K])  g->p_moe_mm[T_Q3_K]        = mk_pipeline(dev, lib, @"k_moe_mm_q3_K");
+        if (used[T_Q4_K])  g->p_moe_mm[T_Q4_K]        = mk_pipeline(dev, lib, @"k_moe_mm_q4_K");
+        if (used[T_Q6_K])  g->p_moe_mm[T_Q6_K]        = mk_pipeline(dev, lib, @"k_moe_mm_q6_K");
+        if (used[T_Q8_0])  g->p_moe_mmh[T_Q8_0]       = mk_pipeline(dev, lib, @"k_moe_mmh_q8_0");
+        if (used[T_MXFP4]) g->p_moe_mmh[T_MXFP4]      = mk_pipeline(dev, lib, @"k_moe_mmh_mxfp4");
+    }
     if (g->mpp_lib) {
         g->p_mpp_pack_xh        = mk_pipeline(dev, g->mpp_lib, @"k_mpp_pack_xh");
         g->p_mpp_mm128_f16_dir  = mk_pipeline(dev, g->mpp_lib, @"k_mpp_mm128_f16_direct");
         g->p_mpp_mm_f16_dir     = mk_pipeline(dev, g->mpp_lib, @"k_mpp_mm_f16_direct");
-        g->p_mpp_moe_tiles      = mk_pipeline(dev, g->mpp_lib, @"k_mpp_moe_tiles");
+        if (has_moe)
+            g->p_mpp_moe_tiles  = mk_pipeline(dev, g->mpp_lib, @"k_mpp_moe_tiles");
         g->p_mpp_fa[0]          = mk_pipeline(dev, g->mpp_lib, @"k_mpp_fa_dk64");
         g->p_mpp_fa[1]          = mk_pipeline(dev, g->mpp_lib, @"k_mpp_fa_dk128");
         g->p_mpp_fa[2]          = mk_pipeline(dev, g->mpp_lib, @"k_mpp_fa_dk256");
         for (size_t i = 0; i < sizeof MPP_MM128_KERNELS / sizeof *MPP_MM128_KERNELS; i++)
-            g->p_mpp_mm128[MPP_MM128_KERNELS[i].type] =
-                mk_pipeline(dev, g->mpp_lib, [NSString stringWithUTF8String:MPP_MM128_KERNELS[i].name]);
+            if (used[MPP_MM128_KERNELS[i].type])
+                g->p_mpp_mm128[MPP_MM128_KERNELS[i].type] =
+                    mk_pipeline(dev, g->mpp_lib, [NSString stringWithUTF8String:MPP_MM128_KERNELS[i].name]);
         for (size_t i = 0; i < sizeof MPP_MM_KERNELS / sizeof *MPP_MM_KERNELS; i++)
-            g->p_mpp_mm[MPP_MM_KERNELS[i].type] =
-                mk_pipeline(dev, g->mpp_lib, [NSString stringWithUTF8String:MPP_MM_KERNELS[i].name]);
+            if (used[MPP_MM_KERNELS[i].type])
+                g->p_mpp_mm[MPP_MM_KERNELS[i].type] =
+                    mk_pipeline(dev, g->mpp_lib, [NSString stringWithUTF8String:MPP_MM_KERNELS[i].name]);
         for (size_t i = 0; i < sizeof MPP_MM16_KERNELS / sizeof *MPP_MM16_KERNELS; i++)
-            g->p_mpp_mm16[MPP_MM16_KERNELS[i].type] =
-                mk_pipeline(dev, g->mpp_lib, [NSString stringWithUTF8String:MPP_MM16_KERNELS[i].name]);
-        for (size_t i = 0; i < sizeof MPP_MOE_KERNELS / sizeof *MPP_MOE_KERNELS; i++)
-            g->p_mpp_moe_mm[MPP_MOE_KERNELS[i].type] =
-                mk_pipeline(dev, g->mpp_lib, [NSString stringWithUTF8String:MPP_MOE_KERNELS[i].name]);
+            if (used[MPP_MM16_KERNELS[i].type])
+                g->p_mpp_mm16[MPP_MM16_KERNELS[i].type] =
+                    mk_pipeline(dev, g->mpp_lib, [NSString stringWithUTF8String:MPP_MM16_KERNELS[i].name]);
+        if (has_moe) {
+            for (size_t i = 0; i < sizeof MPP_MOE_KERNELS / sizeof *MPP_MOE_KERNELS; i++)
+                if (used[MPP_MOE_KERNELS[i].type])
+                    g->p_mpp_moe_mm[MPP_MOE_KERNELS[i].type] =
+                        mk_pipeline(dev, g->mpp_lib, [NSString stringWithUTF8String:MPP_MOE_KERNELS[i].name]);
+        }
     }
 }
 
-// Every pipeline the admitted types need exists.
+// Every pipeline the admitted types in `m` need exists.
 static bool metal_check_pipelines(model_t *m, gpu_t *g) {
+    bool used[METAL_TYPE_SLOTS];
+    metal_collect_used_types(m, used);
     if (!g->p_rmsnorm || !g->p_rope || !g->p_store || !g->p_attn ||
         !g->p_attn_chunk || !g->p_attn_comb ||
         !g->p_silu || !g->p_gelu || !g->p_add || !g->p_scale || !g->p_sigmul ||
@@ -3189,6 +3251,7 @@ static bool metal_check_pipelines(model_t *m, gpu_t *g) {
     // state raises mid-forward. Checking from the loader's own predicates
     // makes a type without a kernel a loud refusal at load.
     for (int t = 0; t < METAL_TYPE_SLOTS; t++) {
+        if (!used[t]) continue;
         if (gpu_type_ok(t) && !g->p_mv[t]) {
             fprintf(stderr, "gpu: no Metal matvec kernel for admitted type %s\n",
                     ggml_type_name(t));
@@ -3738,7 +3801,7 @@ bool gpu_init(model_t *m) {
     gpu_t *g = metal_open(&lib);
     if (!g) return false;
     id<MTLDevice> dev = g->dev;
-    metal_make_pipelines(g, dev, lib);
+    metal_make_pipelines(m, g, dev, lib);
     [lib release];
     lib = nil;
     if (!metal_check_pipelines(m, g)) return false;
@@ -9292,7 +9355,7 @@ static struct qwen4_fast_graph *q4_fast_get(model_t *m) {
         char mwhy[256] = "";
         g->mpp_lib = mpp_library(dev, mwhy, sizeof mwhy);
     }
-    metal_make_pipelines(g, dev, lib);
+    metal_make_pipelines(m, g, dev, lib);
     [lib release];
     if (!metal_check_pipelines(m, g)) { q4->g = NULL; return NULL; }
     if (!g->p_hc_embed_init || !g->p_silu_scale || !g->p_hc_gate_mean || !g->p_hc_combine ||

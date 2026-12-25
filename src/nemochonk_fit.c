@@ -10,6 +10,9 @@
 
 #include <inttypes.h>
 #include <stdarg.h>
+#ifdef RUNNER_GPU_METAL
+#include <stdatomic.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -836,9 +839,14 @@ int nemochonk_default_hot_override(gguf_file *g, const model_params *mp, int n_c
     size_t max_buf = gpu_nc_max_buffer_bytes();
     uint64_t ram_total = plat_ram_bytes();
     if (max_buf == 0 || !gpu_max_working_set(&ws) || ws == 0 || ram_total == 0) return -1;
-    gpu_nc *probe = gpu_nc_open();
-    bool fast_ok = probe && gpu_nc_fast_ok(probe);
-    if (probe) gpu_nc_close(probe);
+    static _Atomic int s_nc_fast_ok = 0;
+    bool fast_ok = s_nc_fast_ok != 0;
+    if (!fast_ok) {
+        gpu_nc *probe = gpu_nc_open();
+        fast_ok = probe && gpu_nc_fast_ok(probe);
+        if (probe) gpu_nc_close(probe);
+        if (fast_ok) s_nc_fast_ok = 1;
+    }
     if (!fast_ok) return -1;
 
     const bool charge_mtp = !(mp && mp->no_mtp);
