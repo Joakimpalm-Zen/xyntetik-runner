@@ -6230,6 +6230,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_utf8_io.py \
     tests/test_verify_gguf.py \
     tests/test_verify_tc_compat.py \
+    tests/test_vision_multimodal.py \
     tests/test_watermark.py \
     tests/test_weight_io_bench.py \
     tests/test_worktree_identity_hook.py \

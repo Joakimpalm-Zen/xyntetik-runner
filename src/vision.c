@@ -2159,12 +2159,16 @@ void runner_mm_turn_free(runner_mm_turn *mm) {
 }
 
 static int32_t vis_find_special_id(tokenizer *tok, const char *sp, int32_t fallback) {
-    if (tok && sp && *sp) {
+    if (tok && tok->tokens && sp && *sp) {
+        size_t slen = strlen(sp);
         unsigned char b = (unsigned char)sp[0];
         for (int i = tok->sb_off[b]; i < tok->sb_off[b + 1]; i++) {
             int id = tok->special_ids[i];
-            const char *raw = tok_raw(tok, id);
-            if (raw && !strcmp(raw, sp)) return (int32_t)id;
+            if (id >= 0 && id < tok->n_vocab &&
+                tok->tokens[id].n == (uint64_t)slen &&
+                tok->tokens[id].s &&
+                memcmp(tok->tokens[id].s, sp, slen) == 0)
+                return (int32_t)id;
         }
     }
     return fallback;
