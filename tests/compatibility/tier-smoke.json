@@ -8666,10 +8666,10 @@
         },
         "macos-arm64-metal/metal": {
           "path": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.macos-arm64-metal.metal.txt",
-          "sha256": "fe50eaa7d85e32c5d3c1243f0e14e5b1a577f6b55bb246aaade90ac2294b0b26",
-          "bytes": 795,
+          "sha256": "20737069d50095a959cb178a3a23a0f8ff9a18c677da9dd849cf6434431709e5",
+          "bytes": 777,
           "finish_reason": "stop",
-          "completion_tokens": 357,
+          "completion_tokens": 352,
           "spec": {
             "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
             "n_predict": 600,
@@ -8687,18 +8687,18 @@
             }
           },
           "pinned": {
-            "date": "2026-12-13",
-            "runner_version": "1.25.0",
-            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "date": "2026-12-25",
+            "runner_version": "1.29.0",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "build": {
-              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "binary_sha256": "fb743fb0c444aa0bf8743830c529e7bc6219823da3d6f7d28f4a2ef25d1966af",
               "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
               "dirty": false,
               "os": "macos",
               "arch": "arm64",
               "math": "libc",
-              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
               "release_asset": false,
               "provenance": "local build"
             },
@@ -8798,10 +8798,10 @@
         },
         "macos-arm64-metal/metal": {
           "path": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.macos-arm64-metal.metal.txt",
-          "sha256": "334395d325053c4286812a900754775881c9c38e6df5bf5cae4cb9b784acede0",
-          "bytes": 622,
+          "sha256": "a34e40e2dcd0e63e691a2e71318713987ab03799439c1422edfcd97e93ac47eb",
+          "bytes": 640,
           "finish_reason": "stop",
-          "completion_tokens": 378,
+          "completion_tokens": 438,
           "spec": {
             "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
             "n_predict": 600,
@@ -8819,18 +8819,18 @@
             }
           },
           "pinned": {
-            "date": "2026-12-13",
-            "runner_version": "1.25.0",
-            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "date": "2026-12-25",
+            "runner_version": "1.29.0",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "build": {
-              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "binary_sha256": "fb743fb0c444aa0bf8743830c529e7bc6219823da3d6f7d28f4a2ef25d1966af",
               "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
               "dirty": false,
               "os": "macos",
               "arch": "arm64",
               "math": "libc",
-              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
               "release_asset": false,
               "provenance": "local build"
             },
@@ -9184,8 +9184,8 @@
         },
         "macos-arm64-metal/metal": {
           "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt",
-          "sha256": "89e097d2a9cb27e938357eb2ceea5507d624adea07da4143d4321b0c15979207",
-          "bytes": 240,
+          "sha256": "58adcdfed8f9c04a747c3bb6c53099598c448f694ce7b9ef0d924ec446337934",
+          "bytes": 231,
           "finish_reason": "length",
           "completion_tokens": 48,
           "spec": {
@@ -9204,18 +9204,18 @@
             }
           },
           "pinned": {
-            "date": "2026-12-13",
-            "runner_version": "1.25.0",
-            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "date": "2026-12-25",
+            "runner_version": "1.29.0",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "build": {
-              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "binary_sha256": "fb743fb0c444aa0bf8743830c529e7bc6219823da3d6f7d28f4a2ef25d1966af",
               "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
               "dirty": false,
               "os": "macos",
               "arch": "arm64",
               "math": "libc",
-              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
               "release_asset": false,
               "provenance": "local build"
             },
@@ -9651,8 +9651,8 @@
         },
         "macos-arm64-metal/metal": {
           "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.macos-arm64-metal.metal.txt",
-          "sha256": "4adabaca0163deaf305d85d4825ca5fd940547b475939bd2d044dd1496ce1f87",
-          "bytes": 224,
+          "sha256": "c59fd7161b6280d6c5f38cdb6c8728313a9fb7c052cfafb1d9259920eddb8718",
+          "bytes": 249,
           "finish_reason": "length",
           "completion_tokens": 48,
           "spec": {
@@ -9668,13 +9668,13 @@
             }
           },
           "pinned": {
-            "date": "2026-12-20",
-            "runner_version": "1.26.0",
-            "commit": "14680434274d83478a5eb75dc0bdf7830f6dec85",
+            "date": "2026-12-25",
+            "runner_version": "1.29.0",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "build": {
-              "binary_sha256": "34e378ea7c548124b4a1fa450cf061db536718ec6c8b17e2b4379cd9262efae0",
+              "binary_sha256": "fb743fb0c444aa0bf8743830c529e7bc6219823da3d6f7d28f4a2ef25d1966af",
               "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-              "commit": "14680434274d83478a5eb75dc0bdf7830f6dec85",
+              "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
               "dirty": false,
               "os": "macos",
               "arch": "arm64",
@@ -9703,10 +9703,10 @@
       "pins": {
         "macos-arm64-metal/metal": {
           "path": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.macos-arm64-metal.metal.txt",
-          "sha256": "731fb5792e53f4f718d714c36aac868bdf37942ecc2568e6c7ebad510b8e3739",
-          "bytes": 779,
+          "sha256": "3310c36c1351c93a5d150e431f8bed8c0aa47c8e768010b097be77cf8a435ad1",
+          "bytes": 816,
           "finish_reason": "stop",
-          "completion_tokens": 354,
+          "completion_tokens": 332,
           "spec": {
             "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
             "n_predict": 400,
@@ -9725,13 +9725,13 @@
             ]
           },
           "pinned": {
-            "date": "2026-12-19",
-            "runner_version": "1.26.0",
-            "commit": "15fc26044b1a4aa8ec2a5dd7cf3d37f0420e4f60",
+            "date": "2026-12-25",
+            "runner_version": "1.29.0",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "build": {
-              "binary_sha256": "ca76592cc852ff2c06f3bd0efdd84085fada3a61b3d27cb7bf2afc6e3af8a63d",
+              "binary_sha256": "fb743fb0c444aa0bf8743830c529e7bc6219823da3d6f7d28f4a2ef25d1966af",
               "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-              "commit": "15fc26044b1a4aa8ec2a5dd7cf3d37f0420e4f60",
+              "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
               "dirty": false,
               "os": "macos",
               "arch": "arm64",
@@ -9793,10 +9793,10 @@
         },
         "linux-x86_64-cuda/cuda": {
           "path": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt",
-          "sha256": "d32bef9c88c7f978eb92ae5fb73702ba50e73e6c3039ef2c1945f47bd323aa27",
-          "bytes": 879,
+          "sha256": "75bcab6c8176c8483c85baa2d270a16d6f40d434c8f8788ebc915f07de5db47d",
+          "bytes": 765,
           "finish_reason": "stop",
-          "completion_tokens": 368,
+          "completion_tokens": 353,
           "spec": {
             "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
             "n_predict": 400,
@@ -9811,13 +9811,13 @@
             }
           },
           "pinned": {
-            "date": "2026-12-24",
-            "runner_version": "1.28.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "date": "2026-12-25",
+            "runner_version": "1.29.0",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "build": {
-              "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+              "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
               "compiler": "13.3.0",
-              "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+              "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
               "dirty": false,
               "os": "linux",
               "arch": "x86_64",

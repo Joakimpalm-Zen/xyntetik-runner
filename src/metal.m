@@ -2201,9 +2201,11 @@ static bool metal_mvg_for(const gpu_t *g, int type, int n_in, int n_out) {
         return st == MV_ALL || (st == MV_Q4_K && g->mv_q4k_default);
     }
     if (type == T_Q4_K) return metal_mv_fast_for(g, T_Q4_K, n_in);
-    return st == MV_ALL ||
-           (st == MV_Q4_K && g->mv_q4k_default &&
-            (n_in >= MV_Q6K_FAST_MIN || n_out >= MV_Q6K_TALL_MIN));
+    if (type == T_Q5_K || type == T_Q6_K || type == T_IQ4_XS)
+        return st == MV_ALL ||
+               (st == MV_Q4_K && g->mv_q4k_default &&
+                (n_in >= MV_Q6K_FAST_MIN || n_out >= MV_Q6K_TALL_MIN));
+    return st == MV_ALL;
 }
 static bool metal_mv_fast_for(const gpu_t *g, int type, int n_in) {
     int st = metal_mv_state();
@@ -4120,7 +4122,7 @@ static void enc_mv_n_raw(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t *m,
                                   bias, n_col, x_stride, y_stride))
         return;
     enc_mv_cols(g, e, w, x, x_off, y, y_off, n_in, n_out, bias,
-                n_col, x_stride, y_stride, n_col == 1);
+                n_col, x_stride, y_stride, n_col == 1 && g_mm_state != 0);
 }
 
 // The GEMM tiles of enc_mv_n: the Metal 4 tensor GEMM where it admitted the

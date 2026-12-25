@@ -70,9 +70,9 @@ It takes about a minute to try: [quick start](#quick-start).
   <a href="docs/community-results.md">Community results</a>
 </p>
 
-> **Published release: 1.28.0.** Runner accelerates CUDA, Metal and hybrid AVX-512 plus GPU inference across the six-file Tier 1 roster covering Inkling 2 Mini, Qwen4, NemoChonk Nano and Muse Glimmer 1.5, including CUDA Graph decode, grouped Tensor Core prefill, asynchronous host-layer prefill streaming and cross-expert Metal prefill. Current `main` (build from source; shipping in the next release after `1.28.0`) adds Apple Silicon Metal 4 `mpp::tensor_ops` across all four families, native `--mmproj` multimodal vision, `1,048,576`-token (`1M`) hybrid context admittance on 16 GB CUDA cards, and selective mixed-precision NemoChonk builds. Inkling 2 CUDA remains opt-in with `RUNNER_INKLING2_CUDA=1`, and some model-specific operations and training steps still run on the CPU. See the [CHANGELOG](CHANGELOG.md) for behaviour changes, gate results and per-model limits.
+> **Published release: 1.29.0.** Runner brings Apple Silicon Metal 4 TensorOps across all four Tier 1 model families, native `--mmproj` multimodal vision encoders across CPU, CUDA and Metal, `1,048,576`-token (`1M`) hybrid context admittance on 16 GB CUDA cards + 64 GB host RAM, and selective mixed-precision NemoChonk builds with zero-sync `--draft mtp` drafting. Inkling 2 CUDA remains opt-in with `RUNNER_INKLING2_CUDA=1`, Metal 4 TensorOps paths require a Metal 4 capable Apple Silicon GPU and macOS runtime (falling back to Metal 3 kernels on earlier systems), and some model-specific operations and training steps still run on the CPU. See the [CHANGELOG](CHANGELOG.md) for behaviour changes, gate results and per-model limits.
 >
-> **Version `1.28.0`.** The command line, the HTTP API, the record formats and
+> **Version `1.29.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
 > ([versioning policy](docs/versioning.md)). This page is the overview;
 > every flag, endpoint, limit and measurement is in the [manual](MANUAL.md).
@@ -115,14 +115,15 @@ Face and serves it on `http://127.0.0.1:8080`:
 ./runner -hf Joakimpalm-Zen/Inkling-2-Mini-selective-Q4_K-expNVFP4-GGUF --serve
 # 35B MoE whole on a 16 GB GPU (11.5 GB Q4_0 PLE in RAM) or 32+ GB Mac (26.1 GB, 1 file)
 ./runner -hf Joakimpalm-Zen/Qwen4-35B-A3B-Q4_0-PLE-Q4_K-IQ3-recovered-GGUF --serve
-# 95B MoE on a 16 GB GPU + 64 GB RAM or 96+ GB Mac (55.1 GB; or 41.7 GB selective on main for 64 GB Macs)
+# 95B MoE on a 16 GB GPU + 64 GB RAM or 96+ GB Mac (55.1 GB; or 41.7 GB selective for 64 GB Macs)
 ./runner -hf Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF --serve
 # 8 GB machine starter (3.6 GB)
 ./runner -hf ibm-granite/granite-4.1-3b-GGUF:Q8_0 --serve
 ```
 
-On macOS 15 or later, Apple Silicon Metal is used automatically (`main` adds
-the resident Metal 4 `inkling2_loop` and mixed-precision `nemochonk` paths). On
+On macOS 15 or later, Apple Silicon Metal is used automatically (including
+the resident Metal 4 `inkling2_loop` and mixed-precision `nemochonk` paths on
+Metal 4 devices). On
 an NVIDIA GPU, prefix the Inkling command with `RUNNER_INKLING2_CUDA=1`. Not
 sure what fits your machine? [Check in seconds before downloading](#fit).
 
@@ -145,7 +146,7 @@ tested against it every release.
 <a id="speed"></a>
 ## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> Measured speed and what Runner adds
 
-Measured on current `main` (`STRICT=1` builds `265a288d` / `ead9aae6`, December
+Measured on `STRICT=1` builds (`265a288d` / `ead9aae6`, December
 2026) across **Apple M5 (Metal 4 `mpp::tensor_ops`)** and **Linux x86-64 with a
 single GeForce RTX 5060 Ti 16 GB + 64 GB DDR5**. Every card reports Runner's
 own measured throughput (`tok/s`) alongside the placement, context ceiling,
@@ -521,7 +522,7 @@ signs, replays and rejects three forgeries in under a minute):
 git clone https://github.com/Joakimpalm-Zen/xyntetik-runner
 cd xyntetik-runner
 make
-./runner --version   # -> runner 1.28.0
+./runner --version   # -> runner 1.29.0
 ```
 
 Builds cleanly on Linux, macOS and Windows. NVIDIA GPUs use the embedded PTX via

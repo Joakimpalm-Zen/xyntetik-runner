@@ -145,6 +145,7 @@ static struct {
     CUresult (*StreamBeginCapture)(CUstream, int);
     CUresult (*StreamEndCapture)(CUstream, CUgraph *);
     CUresult (*GraphInstantiateWithFlags)(CUgraphExec *, CUgraph, unsigned long long);
+    CUresult (*GraphExecUpdate)(CUgraphExec, CUgraph, void **, int *);
     CUresult (*GraphLaunch)(CUgraphExec, CUstream);
     CUresult (*GraphExecDestroy)(CUgraphExec);
     CUresult (*GraphDestroy)(CUgraph);
@@ -267,6 +268,7 @@ static bool cu_load_now(void) {
     cu.StreamBeginCapture = sym2("cuStreamBeginCapture");
     cu.StreamEndCapture   = sym2("cuStreamEndCapture");
     cu.GraphInstantiateWithFlags = dl_sym(cu.lib, "cuGraphInstantiateWithFlags");
+    cu.GraphExecUpdate    = dl_sym(cu.lib, "cuGraphExecUpdate");
     cu.GraphLaunch        = dl_sym(cu.lib, "cuGraphLaunch");
     cu.GraphExecDestroy   = dl_sym(cu.lib, "cuGraphExecDestroy");
     cu.GraphDestroy       = dl_sym(cu.lib, "cuGraphDestroy");
@@ -18134,6 +18136,7 @@ struct gpu_ink2_kv { gpu_ink2 *h; int n_app; int *rows, *C; CUdeviceptr *k, *v, 
 static CUdeviceptr ink2_kv_post(const gpu_ink2_kv *kv, int app, int k) {
     return kv->post + sizeof(float) * ((size_t)app * 2 + (size_t)k) * (size_t)kv->post_rows * (size_t)kv->post_H;
 }
+static void ink2_step_prewarm_graph(gpu_ink2 *h, gpu_ink2_kv *kv);
 bool gpu_ink2_kv_post_init(gpu_ink2_kv *kv, int H, int hist_rows) {
     if (!kv || !kv->h || H <= 0 || hist_rows <= 0 || cu.CtxSetCurrent(kv->h->ctx) != 0) return false;
     if (kv->post) return kv->post_H == H && kv->post_rows == hist_rows;
@@ -18142,6 +18145,7 @@ bool gpu_ink2_kv_post_init(gpu_ink2_kv *kv, int H, int hist_rows) {
     if (cu.MemsetD8(kv->post, 0, b) != 0) { cu.MemFree(kv->post); kv->post = 0; return false; }
     kv->post_H = H; kv->post_rows = hist_rows; kv->post_bytes = b;
     kv->bytes += b;   // the slot's own bytes (the fit counts them with its rings: dev_instance_bytes' step part)
+    if (kv->h->step) ink2_step_prewarm_graph(kv->h, kv);
     return true;
 }
 bool gpu_ink2_kv_post_sync(gpu_ink2_kv *kv, float *host, int up) {
@@ -19331,6 +19335,109 @@ static bool ink2_step_body(gpu_ink2 *h, gpu_ink2_kv *kv, const struct ink2_step_
 #undef TEN
     return ok;
 }
+static uint64_t ink2_step_graph_key(const gpu_ink2 *h, int bucket) {
+    return ((uint64_t)(unsigned)bucket) |
+           ((uint64_t)(h->mv_ref != 0) << 32) |
+           ((uint64_t)(h->attn_ref != 0) << 33) |
+           ((uint64_t)(h->attn_dcw_on != 0) << 34) |
+           ((uint64_t)(h->dense_group != 0) << 35) |
+           ((uint64_t)(h->attn_dcore_off != 0) << 36) |
+           ((uint64_t)(h->fast_mode != 0) << 37);
+}
+static bool ink2_step_graph_capable(const gpu_ink2 *h, const gpu_ink2_kv *kv) {
+    if (!h || !h->step || !kv || kv->graph_bad || prof.on || getenv("RUNNER_CUDA_GRAPH_OFF") ||
+        __atomic_load_n(&ink2_refuse, __ATOMIC_RELAXED) >= 2)
+        return false;
+    if (!h->stream || !cu.StreamBeginCapture || !cu.StreamEndCapture ||
+        !cu.GraphInstantiateWithFlags || !cu.GraphLaunch || !cu.StreamSynchronize ||
+        !h->f_copy || !h->f_sconv_d1 || !h->f_kv_prep_d1 || !h->f_scatter_pos_z)
+        return false;
+    const struct ink2_step_prog *S = h->step;
+    const int n = S->P.n_app;
+    const size_t fb = sizeof(float);
+    for (int a = 0; a < n; a++) {
+        const gpu_ink2_block *b = &S->app[a].blk;
+        const int R = b->nkv * b->K;
+        if (b->hd > 256 || (kv->kind && b->hd % 32 != 0) || (b->global && h->bk_cap < fb * (size_t)R))
+            return false;
+    }
+    return true;
+}
+static bool ink2_step_capture_graph(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, CUgraph *g_out,
+                                    long cnt_out[5]) {
+    const struct ink2_step_prog *S = h->step;
+    const long da0 = h->n_dense_apps, ga0 = h->n_grouped_apps;
+    const long dg0 = __atomic_load_n(&g_ink2_dense_groups, __ATOMIC_RELAXED);
+    const long dc0 = __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED);
+    const long dw0 = __atomic_load_n(&g_ink2_attn_dcws, __ATOMIC_RELAXED);
+    h->step_bucket_nks = true;
+    prof.capturing = 1;
+    *g_out = NULL;
+    bool cap_ok = capture_begin(h->stream) == 0;
+    bool body_ok = cap_ok && ink2_step_body(h, kv, S, p0);
+    CUresult re = cap_ok ? capture_end(h->stream, g_out) : 1;
+    prof.capturing = 0;
+    h->step_bucket_nks = false;
+    cnt_out[0] = h->n_dense_apps - da0;
+    cnt_out[1] = h->n_grouped_apps - ga0;
+    cnt_out[2] = __atomic_load_n(&g_ink2_dense_groups, __ATOMIC_RELAXED) - dg0;
+    cnt_out[3] = __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED) - dc0;
+    cnt_out[4] = __atomic_load_n(&g_ink2_attn_dcws, __ATOMIC_RELAXED) - dw0;
+    h->n_dense_apps = da0;
+    h->n_grouped_apps = ga0;
+    __atomic_sub_fetch(&g_ink2_dense_groups, cnt_out[2], __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&g_ink2_attn_dcores, cnt_out[3], __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&g_ink2_attn_dcws, cnt_out[4], __ATOMIC_RELAXED);
+    if (!cap_ok || !body_ok || re != 0 || !*g_out) {
+        if (*g_out) { cu.GraphDestroy(*g_out); *g_out = NULL; }
+        return false;
+    }
+    return true;
+}
+// Pre-instantiate the per-slot decode CUgraphExec during model load (at the slot's
+// maximum context bucket so later in-place cuGraphExecUpdate calls never grow the
+// driver's graph command buffer or allocate VRAM after load returns).
+static void ink2_step_prewarm_graph(gpu_ink2 *h, gpu_ink2_kv *kv) {
+    if (!h || !kv || kv->gexec || __atomic_load_n(&ink2_refuse, __ATOMIC_RELAXED)) return;
+    pthread_mutex_lock(&h->mu);
+    const struct ink2_step_prog *S = h->step;
+    if (S && kv->n_app == S->P.n_app && kv->post_H == S->P.H && kv->post_rows == S->P.conv_k - 1 &&
+        cu.CtxSetCurrent(h->ctx) == 0 && ink2_step_graph_capable(h, kv) && h->apos_cap >= sizeof(int)) {
+        size_t max_alg = 0;
+        int max_rows = 1;
+        for (int a = 0; a < S->P.n_app; a++) {
+            const size_t one = sizeof(float) * (size_t)S->app[a].blk.nh * (size_t)kv->rows[a];
+            if (one > max_alg) max_alg = one;
+            if (kv->rows[a] > max_rows) max_rows = kv->rows[a];
+        }
+        size_t vfree = 0, vtot = 0;
+        if (max_alg <= h->alg_cap && cu.MemGetInfo && cu.MemGetInfo(&vfree, &vtot) == 0 && vfree >= (64ULL << 20)) {
+            const int p0 = max_rows - 1;
+            h->apos_n = 0;
+            h->cur_stream = h->stream;
+            h->fast_mode = ink2_fast_mode_wanted(h, S->P.E);
+            CUgraph ng = NULL;
+            long cnt[5] = { 0 };
+            if (ink2_step_capture_graph(h, kv, p0, &ng, cnt) &&
+                cu.GraphInstantiateWithFlags(&kv->gexec, ng, 0) == 0) {
+                kv->graph = ng;
+                kv->graph_valid = true;
+                kv->graph_key = ink2_step_graph_key(h, p0 / 256);
+                kv->graph_dense_apps = cnt[0];
+                kv->graph_grouped_apps = cnt[1];
+                kv->graph_dgroups = cnt[2];
+                kv->graph_dcores = cnt[3];
+                kv->graph_dcws = cnt[4];
+            } else {
+                if (kv->gexec) { cu.GraphExecDestroy(kv->gexec); kv->gexec = NULL; }
+                if (ng) cu.GraphDestroy(ng);
+            }
+            h->fast_mode = false;
+            h->cur_stream = NULL;
+        }
+    }
+    pthread_mutex_unlock(&h->mu);
+}
 bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, float *logits) {
     if (!h || !h->step || !kv || kv->h != h || !kv->post || p0 < 0 || !emb_row || !logits) return false;
     const struct ink2_step_prog *S = h->step;
@@ -19351,73 +19458,65 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
         }
         if (max_alg > h->alg_cap) ok = ink2_grow(&h->alg, &h->alg_cap, max_alg);
     }
-    bool graph_ok = ok && h->stream && cu.StreamBeginCapture && cu.StreamEndCapture &&
-                    cu.GraphInstantiateWithFlags && cu.GraphLaunch && cu.StreamSynchronize &&
-                    !kv->graph_bad && !prof.on && !getenv("RUNNER_CUDA_GRAPH_OFF") &&
-                    h->f_copy && h->f_sconv_d1 && h->f_kv_prep_d1 && h->f_scatter_pos_z;
-    for (int a = 0; graph_ok && a < n; a++) {
-        const gpu_ink2_block *b = &S->app[a].blk;
-        const int R = b->nkv * b->K;
-        graph_ok = b->hd <= 256 && (!kv->kind || b->hd % 32 == 0) && (!b->global || h->bk_cap >= fb * (size_t)R);
-    }
+    bool graph_ok = ok && ink2_step_graph_capable(h, kv);
     h->apos_n = 0;   // (a2): the step writes h->apos itself
     h->cur_stream = h->stream;
     h->fast_mode = ink2_fast_mode_wanted(h, P->E);
     ok = ok && st_htod(h, raw_h0, emb_row, fb * (size_t)H, false) && st_htod(h, h->apos, &p0, sizeof(int), false);
     bool served_graph = false;
     if (ok && graph_ok) {
-        const int bucket = p0 / 256;
-        const uint64_t gkey = ((uint64_t)(unsigned)bucket) |
-                              ((uint64_t)(h->mv_ref != 0) << 32) |
-                              ((uint64_t)(h->attn_ref != 0) << 33) |
-                              ((uint64_t)(h->attn_dcw_on != 0) << 34) |
-                              ((uint64_t)(h->dense_group != 0) << 35) |
-                              ((uint64_t)(h->attn_dcore_off != 0) << 36) |
-                              ((uint64_t)(h->fast_mode != 0) << 37);
+        const uint64_t gkey = ink2_step_graph_key(h, p0 / 256);
         if (kv->graph_valid && kv->graph_key != gkey) {
-            if (kv->gexec) cu.GraphExecDestroy(kv->gexec);
-            if (kv->graph) cu.GraphDestroy(kv->graph);
-            kv->gexec = NULL;
-            kv->graph = NULL;
-            kv->graph_valid = false;
-        }
-        if (!kv->graph_valid) {
-            const long da0 = h->n_dense_apps, ga0 = h->n_grouped_apps;
-            const long dg0 = __atomic_load_n(&g_ink2_dense_groups, __ATOMIC_RELAXED);
-            const long dc0 = __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED);
-            const long dw0 = __atomic_load_n(&g_ink2_attn_dcws, __ATOMIC_RELAXED);
-            h->step_bucket_nks = true;
-            prof.capturing = 1;
-            bool cap_ok = capture_begin(h->stream) == 0;
-            bool body_ok = cap_ok && ink2_step_body(h, kv, S, p0);
-            if (cap_ok) {
-                CUresult re = capture_end(h->stream, &kv->graph);
-                if (!body_ok || re != 0 || cu.GraphInstantiateWithFlags(&kv->gexec, kv->graph, 0) != 0) {
+            // Update the existing CUgraphExec in place via cuGraphExecUpdate so bucket transitions
+            // neither free nor allocate device memory while serving under external VRAM pressure.
+            CUgraph ng = NULL;
+            long cnt[5] = { 0 };
+            void *err_node = NULL;
+            int upd_res = -1;
+            if (kv->gexec && cu.GraphExecUpdate && ink2_step_capture_graph(h, kv, p0, &ng, cnt) &&
+                cu.GraphExecUpdate(kv->gexec, ng, &err_node, &upd_res) == 0 && upd_res == 0) {
+                if (kv->graph) cu.GraphDestroy(kv->graph);
+                kv->graph = ng;
+                kv->graph_key = gkey;
+                kv->graph_dense_apps = cnt[0];
+                kv->graph_grouped_apps = cnt[1];
+                kv->graph_dgroups = cnt[2];
+                kv->graph_dcores = cnt[3];
+                kv->graph_dcws = cnt[4];
+            } else {
+                if (ng) cu.GraphDestroy(ng);
+                size_t vfree = 0, vtot = 0;
+                if (!__atomic_load_n(&ink2_refuse, __ATOMIC_RELAXED) &&
+                    cu.MemGetInfo && cu.MemGetInfo(&vfree, &vtot) == 0 && vfree >= (64ULL << 20)) {
                     if (kv->gexec) { cu.GraphExecDestroy(kv->gexec); kv->gexec = NULL; }
                     if (kv->graph) { cu.GraphDestroy(kv->graph); kv->graph = NULL; }
-                    kv->graph_bad = true;
-                } else {
+                    kv->graph_valid = false;
+                }
+            }
+        }
+        if (!kv->graph_valid && !__atomic_load_n(&ink2_refuse, __ATOMIC_RELAXED)) {
+            size_t vfree = 0, vtot = 0;
+            if (cu.MemGetInfo && cu.MemGetInfo(&vfree, &vtot) == 0 && vfree >= (64ULL << 20)) {
+                CUgraph ng = NULL;
+                long cnt[5] = { 0 };
+                if (ink2_step_capture_graph(h, kv, p0, &ng, cnt) &&
+                    cu.GraphInstantiateWithFlags(&kv->gexec, ng, 0) == 0) {
+                    kv->graph = ng;
                     kv->graph_valid = true;
                     kv->graph_key = gkey;
-                    kv->graph_dense_apps = h->n_dense_apps - da0;
-                    kv->graph_grouped_apps = h->n_grouped_apps - ga0;
-                    kv->graph_dgroups = __atomic_load_n(&g_ink2_dense_groups, __ATOMIC_RELAXED) - dg0;
-                    kv->graph_dcores = __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED) - dc0;
-                    kv->graph_dcws = __atomic_load_n(&g_ink2_attn_dcws, __ATOMIC_RELAXED) - dw0;
+                    kv->graph_dense_apps = cnt[0];
+                    kv->graph_grouped_apps = cnt[1];
+                    kv->graph_dgroups = cnt[2];
+                    kv->graph_dcores = cnt[3];
+                    kv->graph_dcws = cnt[4];
+                } else {
+                    if (kv->gexec) { cu.GraphExecDestroy(kv->gexec); kv->gexec = NULL; }
+                    if (ng) cu.GraphDestroy(ng);
+                    kv->graph_bad = true;
                 }
-            } else {
-                kv->graph_bad = true;
             }
-            prof.capturing = 0;
-            h->step_bucket_nks = false;
-            // Restore pre-capture counters so GraphLaunch (or eager fallback) increments them once per step.
-            h->n_dense_apps = da0;
-            h->n_grouped_apps = ga0;
-            __atomic_sub_fetch(&g_ink2_dense_groups, __atomic_load_n(&g_ink2_dense_groups, __ATOMIC_RELAXED) - dg0, __ATOMIC_RELAXED);
-            __atomic_sub_fetch(&g_ink2_attn_dcores, __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED) - dc0, __ATOMIC_RELAXED);
-            __atomic_sub_fetch(&g_ink2_attn_dcws, __atomic_load_n(&g_ink2_attn_dcws, __ATOMIC_RELAXED) - dw0, __ATOMIC_RELAXED);
         }
-        if (kv->graph_valid && kv->gexec) {
+        if (kv->graph_valid && kv->gexec && kv->graph_key == gkey) {
             if (cu.GraphLaunch(kv->gexec, h->stream) == 0 && cu.StreamSynchronize(h->stream) == 0) {
                 h->n_dense_apps += kv->graph_dense_apps;
                 h->n_grouped_apps += kv->graph_grouped_apps;

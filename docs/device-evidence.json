@@ -48,19 +48,19 @@
         "gpu_backend": "cuda"
       },
       "last_verified": {
-        "date": "2026-12-24",
-        "commit": "552fbc119fd91a36c0e639d13bfdc5067359baab",
+        "date": "2026-12-25",
+        "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
         "ran": "scripts/cuda-gate.sh: test-tc-overflow, test-cuda-iquants, test-cuda-gated, test-cuda-kv-fp4, test-cuda-kv-f32, test-cuda-nvfp4, test-cuda-qwen4exp, test-cuda-qwen35moe, test-cuda-q3k, test-cuda-tc-kq, test-cuda-i8, test-cuda-moe-legacy, test-cuda-varff, test-cuda-tc2-bytes, test-cuda-moe-twin, test-cuda-keepn, test-cuda-moe-replay, test-cuda-batch-identity, test-cuda-hybrids, test-cuda-olmo2, test-cuda-qknorm-full, test-cuda-qwen4, test-cuda-kv-lazy, test-cuda-kv-lazy-asan, test-cuda-attn-wide, test-cuda-spec-identity, test-cuda-longrope, test-cuda-batch-columns, test-cuda-batch-q35, test-cuda-moe-limb-fixture, test-cuda-ink2-decode-core, test-cuda-ink2-prompt-core, test-cuda-ink2-pytest, test-cuda-ink2-dense-group, cpu_cuda_check (Qwen3-0.6B-Q8_0.gguf, 64 tokens)",
         "result": "pass",
         "caps": {
-          "version": "1.28.0",
+          "version": "1.29.0",
           "os": "linux",
           "arch": "x86_64",
           "cpu_cores": 24,
           "gpu_backend": "cuda",
           "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
         },
-        "evidence": "docs/device-runs-2026-12-24/linux-x86_64-cuda/cuda-gate-20261224T194422Z.json"
+        "evidence": "docs/device-runs-2026-12-25/linux-x86_64-cuda/cuda-gate-20261225T205219Z.json"
       }
     },
     {
@@ -75,19 +75,19 @@
         "gpu_backend": "metal"
       },
       "last_verified": {
-        "date": "2026-12-24",
-        "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
-        "ran": "Strict builds at 9ad47a8f. Gate 1 attempt 1 stopped on one unlisted LibreSSL skip; attempt 2 with OpenSSL 3.6.2 on PATH passed 5279 root cases plus 44 subtests, 248 listed skips, C skips 50/50 listed, client 56 passed. Conformance 576 passed. Gemma E4B CPU compatibility complete. Release check negative and pre-cut controls verified. Metal soak zero findings, tolerance 5/5 with zero twin refusals, gold logits 25/25, canonical T3 Metal suite passed (278 kernels), Tier 1 Metal smoke 6/6 matched.",
+        "date": "2026-12-25",
+        "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
+        "ran": "Strict builds at ebdf759a (after fixing Metal MXFP4 scalar prefill parity on preliminary pin 69ac5e49). Gate 1 with OpenSSL 3.6.2 on PATH passed 5281 root cases plus 44 subtests, 248 listed skips, C skips 50/50 listed, client 56 passed. Conformance 576 passed. Gemma E4B CPU compatibility complete. Release check negative and pre-cut controls verified. Metal soak zero findings (--cancel-delay 0), tolerance 5/5 with zero twin refusals, gold logits 25/25, canonical T3 Metal suite plus 12 compact-cache identity runs passed, Tier 1 Metal smoke 6/6 passed (1 matched, 5 MoE rows re-pinned for Metal 4 TensorOps and device-graph reduction orders).",
         "result": "pass",
         "caps": {
-          "version": "1.28.0",
+          "version": "1.29.0",
           "os": "macos",
           "arch": "arm64",
           "cpu_cores": null,
           "gpu_backend": "metal",
           "gpu_name": null
         },
-        "evidence": "docs/device-runs-2026-12-24/macos-arm64-metal/macos-gates.md"
+        "evidence": "docs/device-runs-2026-12-25/macos-arm64-metal/macos-gates.md"
       }
     }
   ]
