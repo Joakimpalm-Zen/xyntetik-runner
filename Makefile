@@ -745,7 +745,7 @@ $(OBJDIR)/mldsa_%.o: src/mldsa/%.c $(wildcard src/mldsa/*.h) src/mldsa.h
 $(OBJDIR)/cuda.o: src/cuda.c $(HDR) src/kernels_ptx.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
-$(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h src/kernels_metal_ink2.h src/kernels_metal_nc.h
+$(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h src/kernels_metal_ink2.h src/kernels_metal_nc.h src/kernels_metal_mpp.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
 
@@ -3153,7 +3153,7 @@ test-weight-io-bench:
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/weight-io-bench.xml tests/test_weight_io_bench.py
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/weight-io-bench.xml
 
-$(TEST_METAL_SHADERS): tests/test_metal_shaders.m src/metal_library.h src/kernels_metal.h src/kernels_metal_ink2.h src/kernels_metal_nc.h
+$(TEST_METAL_SHADERS): tests/test_metal_shaders.m src/metal_library.h src/kernels_metal.h src/kernels_metal_ink2.h src/kernels_metal_nc.h src/kernels_metal_mpp.h
 	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I src \
 	    tests/test_metal_shaders.m -o $@ -framework Metal -framework Foundation
 
@@ -3176,14 +3176,14 @@ $(TEST_METAL_KQUANTS): tests/test_metal_kquants.m src/kernels_metal.h $(QUANTS_O
 # NemoChonk's software binary64 (kernels_nc.metal) against the host's: the host's reference is compiled without fast
 # math and without contraction, so it is the plain IEEE result
 $(TEST_METAL_SOFTF64): tests/test_metal_softf64.m src/metal_library.h src/kernels_metal.h src/kernels_metal_ink2.h \
-                       src/kernels_metal_nc.h tests/test_stdout.h
+                       src/kernels_metal_nc.h src/kernels_metal_mpp.h tests/test_stdout.h
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter $(filter -Werror,$(CFLAGS)) $(PMATH_STRICT_FLAGS) -I src \
 	    tests/test_metal_softf64.m -o $@ -lm -framework Metal -framework Foundation
 
 # The Qwen4 route's CPU-order DeltaNet heads where a float32 subnormal decides a bit (tests/test_metal_dn_subnormal.m):
 # the host's reference is compiled without fast math and without contraction, so it is the plain IEEE result
 $(TEST_METAL_DN_SUBNORMAL): tests/test_metal_dn_subnormal.m src/metal_library.h src/kernels_metal.h \
-                            src/kernels_metal_ink2.h src/kernels_metal_nc.h tests/test_stdout.h
+                            src/kernels_metal_ink2.h src/kernels_metal_nc.h src/kernels_metal_mpp.h tests/test_stdout.h
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter $(filter -Werror,$(CFLAGS)) $(PMATH_STRICT_FLAGS) -I src \
 	    tests/test_metal_dn_subnormal.m -o $@ -lm -framework Metal -framework Foundation
 

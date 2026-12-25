@@ -22975,6 +22975,22 @@ static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int po
     // R3.60: every host product of a prompt's feed takes the batch route, the per-layer embeddings' projection
     // (forward_inputs, forward_ple_before_split) as well as the layers' (R4.48.34). The head clears it below.
     t_mv_prefill = m->prefill_pass;
+#ifdef RUNNER_GPU_METAL
+    if (!dbg && m->metal_products) {
+        float *qlg = NULL;
+        int qrc = gpu_qwen4_metal_forward_batch(m, tokens, n, pos, want_logits, &qlg);
+        if (qrc > 0) {
+            t_mv_prefill = false;
+            if (want_logits && qlg) apply_head_transforms(m, qlg);
+            return mv_end(m) ? qlg : NULL;
+        }
+        if (qrc < 0) {
+            t_mv_prefill = false;
+            m->cpu_mv_failed = true;
+            return NULL;
+        }
+    }
+#endif
     forward_ple_before_split(m, tokens, n);
     if (!mv_end(m)) { t_mv_prefill = false; return NULL; }
     int start;
@@ -23182,6 +23198,12 @@ float *model_spec_row_logits(model_t *m, int b) {
     }
     int n_embd = m->n_embd, xdim = m->xdim;   // cached at load (RNC-3)
     float *lg = m->all_logits + (size_t)b * m->n_vocab;
+#ifdef RUNNER_GPU_METAL
+    if (m->metal_products && gpu_qwen4_metal_head_rows(m, b, 1, lg)) {
+        apply_head_transforms(m, lg);
+        return mv_end(m) ? lg : NULL;
+    }
+#endif
     model_t *previous = mv_metal_scope(m);
     head_norm_row(m, b);
     matvec_b(m->tp, lg, m->n_vocab, m->output, m->xb, xdim, n_embd,
@@ -23199,6 +23221,12 @@ float *model_spec_row_logits(model_t *m, int b) {
 // (RUNNER_SCORE_ROWS). NULL where the rows are not on the host.
 float *model_score_row_logits(model_t *m, int b) {
     if (m->ink2 || m->nemochonk || m->gpu || b < 0 || b >= m->n_batch || !mv_begin(m)) return NULL;
+#ifdef RUNNER_GPU_METAL
+    if (m->metal_products && gpu_qwen4_metal_head_rows(m, b, 1, m->logits)) {
+        apply_head_transforms(m, m->logits);
+        return mv_end(m) ? m->logits : NULL;
+    }
+#endif
     int n_embd = m->n_embd, xdim = m->xdim;
     model_t *previous = mv_metal_scope(m);
     head_norm_row(m, b);
@@ -23218,6 +23246,13 @@ static bool rows_logits(model_t *m, int n, float *out, bool transform) {
     int xdim = m->xdim, V = m->n_vocab;
     if (m->gpu || !mv_begin(m)) return false;
     if (n < 1) return true;   // an empty round has no heads to compute
+#ifdef RUNNER_GPU_METAL
+    if (m->metal_products && gpu_qwen4_metal_head_rows(m, 0, n, out)) {
+        for (int b = 0; transform && b < n; b++)
+            apply_head_transforms(m, out + (size_t)b * V);
+        return mv_end(m);
+    }
+#endif
     float *hn = malloc(sizeof(float) * (size_t)n * xdim);
     if (!hn) return false;
     for (int b = 0; b < n; b++) {

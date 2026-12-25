@@ -1609,6 +1609,7 @@ typedef struct {
     // CUDA sm_120 fast-path metadata & opportunistic GDDR7 warm-expert cache
     bool            fast_cuda;
     bool            hot_override_given;
+    bool            lora_requests;
     size_t          hot_hq_cap_bytes;
     size_t          hot_h_cap_bytes;
     size_t          moe_logits_cap_bytes;
@@ -2095,7 +2096,7 @@ bool model_nemochonk_bind(model_t *m, const model_params *p) {
         return false;
     }
 
-    int hot_override = (p && p->hot_experts_given) ? p->hot_experts : -1;
+    int hot_override = nemochonk_default_hot_override(&m->gf, p, p ? p->n_ctx : 0);
     bool charge_mtp = !(p && p->no_mtp);
     if (nemochonk_validate_gguf_header(&m->gf, &rt->s, hot_override, charge_mtp, why, sizeof why) != 0) {
         fprintf(stderr, "error: invalid nemochonk GGUF: %s\n", why);
@@ -2481,7 +2482,7 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
     nemochonk_layout L;
     nemochonk_layout_compute(sh, rt->n_ctx, rt->n_batch, true, rt->mtp_bound, rt->pcie_frac > 0.0f, &L);
     rt->dev_bytes = L.device_total;
-    rt->fast_cuda = (sh->n_expert >= 64) && gpu_nc_fast_ok(g);
+    rt->fast_cuda = (sh->n_expert >= 64) && !rt->lora_requests && gpu_nc_fast_ok(g);
     rt->moe_logits_cap_bytes = sizeof(float) * (size_t)L.max_chunk * (size_t)(sh->n_expert > 0 ? sh->n_expert : 1);
     rt->moe_slots_cap_bytes  = sizeof(uint16_t) * (size_t)L.max_picks;
     rt->hot_h_cap_bytes      = sizeof(float) * (size_t)L.max_picks * (size_t)(sh->n_ff_exp > 0 ? sh->n_ff_exp : 32);
@@ -2626,19 +2627,21 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
     }
     #undef NC_AT
 
-    // Release duplicate host page cache for Region 0 bytes already uploaded to VRAM
+    // Release duplicate host page cache for Region 0 (and Region 1 when 100% hot) bytes already uploaded to VRAM
     size_t map0_sz = 0;
     void *map0 = gguf_map_part(&m->gf, 0, &map0_sz);
     if (map0 && map0_sz > 0) {
         bool all_file_hot_in_vram = true;
+        bool all_experts_in_vram = true;
         for (int b = 0; b < sh->n_trunk; b++) {
-            if (sh->block_ffn[b] == 'E' && sh->eff_hot[b] < sh->file_hot[b]) {
-                all_file_hot_in_vram = false;
-                break;
-            }
+            if (sh->block_ffn[b] != 'E') continue;
+            if (sh->eff_hot[b] < sh->file_hot[b]) all_file_hot_in_vram = false;
+            if (sh->eff_hot[b] < sh->n_expert)    all_experts_in_vram = false;
         }
-        if (all_file_hot_in_vram && sh->warm_region_offset > 4096 &&
-            sh->warm_region_offset <= map0_sz) {
+        if (all_experts_in_vram && (sh->n_mtp == 0 || rt->mtp_bound || sh->mtp_exp_bytes == 0)) {
+            plat_release_pages(map0, map0_sz);
+        } else if (all_file_hot_in_vram && sh->warm_region_offset > 4096 &&
+                   sh->warm_region_offset <= map0_sz) {
             plat_release_pages(map0, (size_t)sh->warm_region_offset);
         }
     }
@@ -2744,6 +2747,7 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     rt->mtp_logits_target_pos = -1;
     rt->pcie_frac = (p && p->pcie_frac > 0.0f) ? (p->pcie_frac < 1.0f ? p->pcie_frac : 1.0f) : 0.0f;
     rt->hot_override_given = (p && p->hot_experts_given);
+    rt->lora_requests = (p && p->lora_requests);
     rt->mtp_vocab = (p && p->mtp_vocab > 0) ? p->mtp_vocab : 0;
     m->mtp_vocab  = rt->mtp_vocab;
 
@@ -2886,11 +2890,14 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
         if (!rt->cpu_H || !rt->cpu_scratch) return false;
     }
 
-    // Advise Region 1 (exps_warm in DDR5 RAM); model.c weights_lock wires this
-    // exact host range under --mlock without re-locking Region 0 VRAM weights.
+    // Advise Region 1 (exps_warm in DDR5 RAM) only when some experts stay warm on host.
     size_t map0_sz = 0;
     void *map0 = gguf_map_part(&m->gf, 0, &map0_sz);
-    if (map0 && sh->warm_region_offset > 0 && sh->warm_region_offset < map0_sz) {
+    bool has_warm_host = !rt->on_cuda;
+    for (int b = 0; !has_warm_host && b < sh->n_trunk; b++) {
+        if (sh->block_ffn[b] == 'E' && sh->eff_hot[b] < sh->n_expert) has_warm_host = true;
+    }
+    if (has_warm_host && map0 && sh->warm_region_offset > 0 && sh->warm_region_offset < map0_sz) {
         uint8_t *wptr = (uint8_t *)map0 + sh->warm_region_offset;
         size_t wlen = map0_sz - (size_t)sh->warm_region_offset;
         plat_willneed(wptr, wlen);
@@ -3040,13 +3047,18 @@ static bool nc_launch_hot_bank_cuda(nc_rt *rt, uint64_t d_w1, uint64_t d_w2,
     void *ahq[] = { &d_h, &d_hq, &n_ff_e, &n_tasks };
     void *ah2[] = { &d_w2, &d_hq, &d_tasks, &rt->d_exp_out, &n_ff_e, &lat, &K_u, &n_tasks };
     int kw1 = rt->fast_cuda ? GPU_NC_K_MXFP4_W1_FAST : GPU_NC_K_MXFP4_W1;
+#ifdef RUNNER_GPU_METAL
+    int kw2 = rt->fast_cuda ? GPU_NC_K_MXFP4_W2_FAST : GPU_NC_K_MXFP4_W2;
+#else
+    int kw2 = GPU_NC_K_MXFP4_W2;
+#endif
     if (!gpu_nc_launch(g, kw1, (unsigned)((n_ff_e + 31) / 32), (unsigned)n_tasks, 1, 256, 1, 1, 0, 0, ah1))
         return false;
     bool q_ok = rt->fast_cuda
         ? gpu_nc_launch(g, GPU_NC_K_QUANT_Q8_FAST, (unsigned)((qblks + 7) / 8), 1, 1, 256, 1, 1, 0, 0, ahq)
         : gpu_nc_launch(g, GPU_NC_K_QUANT_Q8,      (unsigned)((qblks + 63) / 64), 1, 1, 64, 1, 1, 0, 0, ahq);
     return q_ok &&
-           gpu_nc_launch(g, GPU_NC_K_MXFP4_W2, (unsigned)((lat + 31) / 32), (unsigned)n_tasks, 1, 256, 1, 1, 0, 0, ah2);
+           gpu_nc_launch(g, kw2, (unsigned)((lat + 31) / 32), (unsigned)n_tasks, 1, 256, 1, 1, 0, 0, ah2);
 }
 
 static bool nc_gpu_hc_write(nc_rt *rt, uint64_t d_H, uint64_t d_delta,
@@ -3377,6 +3389,36 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
         if (!gpu_nc_launch(g, k_rt, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, ar))
             return false;
 
+#ifdef RUNNER_GPU_METAL
+        if (rt->fast_cuda && eh == E && E <= 512 && rt->pcie_frac <= 0.0f) {
+            int max_active_e = E < total_picks ? E : total_picks;
+            int max_tiles = (total_picks + 15 * max_active_e) / 16;
+            bool use_tc = (T >= 4 && (lat & 31) == 0 && (n_ff_e & 31) == 0 && max_tiles > 0 &&
+                           (size_t)max_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes);
+            int tile_arg = use_tc ? max_tiles : 0;
+            void *atd[] = { &rt->d_moe_slots, &rt->d_hot_tasks, &rt->d_moe_logits, &E, &K_u, &T, &tile_arg };
+            if (!gpu_nc_launch(g, GPU_NC_K_MOE_TILE_DEV, 1, 1, 1, 256, 1, 1, 0, 0, atd))
+                return false;
+            if (!nc_gpu_run_mixer(rt, blk, pos, T))
+                return false;
+            int tot_sh = T * n_ff_e;
+            if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_ffn_read, &blk->ffn_norm, rt->d_x, D, T) ||
+                !nc_gpu_matvec(rt, &blk->ffn_up_shexp, rt->d_x, rt->d_ff_mid, D, n_ff_e, T) ||
+                !NC_DLORA(b, LW_UP, rt->d_x, rt->d_ff_mid, D, n_ff_e, T))
+                return false;
+            void *ash[] = { &rt->d_ff_mid, &rt->d_ff_mid, &tot_sh };
+            if (!gpu_nc_launch(g, GPU_NC_K_CRELU2_FAST, (unsigned)((tot_sh + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ash) ||
+                !nc_gpu_matvec(rt, &blk->ffn_down_shexp, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T) ||
+                !NC_DLORA(b, LW_DOWN, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T))
+                return false;
+            if (!nc_launch_hot_bank_cuda(rt, blk->d_w1_hot, blk->d_w2_hot,
+                                         rt->d_hot_tasks, rt->d_moe_logits,
+                                         rt->d_hot_h, rt->d_hot_hq,
+                                         total_picks, max_tiles, use_tc, lat, n_ff_e, K_u))
+                return false;
+        } else
+#endif
+        {
         // Pull tiny routing table + canonical Q8 latent buffer to host
         if (!gpu_nc_sync_stream(g, 0) ||
             !gpu_nc_dtoh(g, rt->h_slots, rt->d_moe_slots, sizeof(uint16_t) * (size_t)total_picks) ||
@@ -3632,6 +3674,7 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
             void *ah2[] = { &dw2, &rt->d_hot_hq, &rt->d_hot_tasks, &rt->d_exp_out, &n_ff_e, &lat, &K_u, &n_hot_tasks };
             if (!gpu_nc_launch(g, GPU_NC_K_MXFP4_W2, (unsigned)((lat + 31) / 32), (unsigned)n_hot_tasks, 1, 256, 1, 1, 0, 0, ah2))
                 return false;
+        }
         }
         }
 
@@ -4315,6 +4358,24 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
     if (!gpu_nc_launch(g, k_rt, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, art))
         return false;
 
+    int n_hot_tasks = 0, n_warm_picks = 0, n_mtp_tiles = 0;
+    bool mtp_tc = false;
+    nc_warm_pick *warm_picks = (nc_warm_pick *)rt->warm_picks_buf;
+    nc_warm_group warm_groups[NEMOCHONK_MAX_EXPERTS];
+#ifdef RUNNER_GPU_METAL
+    if (rt->fast_cuda && eh == E && E <= 512 && rt->pcie_frac <= 0.0f) {
+        n_hot_tasks = total_picks;
+        int max_active_e = E < total_picks ? E : total_picks;
+        n_mtp_tiles = (total_picks + 15 * max_active_e) / 16;
+        mtp_tc = (T >= 4 && (lat & 31) == 0 && (n_ff_e & 31) == 0 && n_mtp_tiles > 0 &&
+                  (size_t)n_mtp_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes);
+        int tile_arg = mtp_tc ? n_mtp_tiles : 0;
+        void *atd[] = { &rt->d_moe_slots, &rt->d_hot_tasks, &rt->d_moe_logits, &E, &K_u, &T, &tile_arg };
+        if (!gpu_nc_launch(g, GPU_NC_K_MOE_TILE_DEV, 1, 1, 1, 256, 1, 1, 0, 0, atd))
+            return false;
+    } else
+#endif
+    {
     size_t zq_bytes = sizeof(nc_q8_block) * (size_t)T * (size_t)(lat >> 5);
     if (!gpu_nc_sync_stream(g, 0) ||
         !gpu_nc_dtoh(g, rt->h_slots, rt->d_moe_slots, sizeof(uint16_t) * (size_t)total_picks))
@@ -4322,9 +4383,6 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
     if (eh < E && !gpu_nc_dtoh(g, rt->h_zq, rt->d_moe_zq, zq_bytes))
         return false;
 
-    int n_hot_tasks = 0, n_warm_picks = 0;
-    nc_warm_pick *warm_picks = (nc_warm_pick *)rt->warm_picks_buf;
-    nc_warm_group warm_groups[NEMOCHONK_MAX_EXPERTS];
     nc_hot_task *raw_hot = (rt->fast_cuda && rt->h_extra_tasks) ? rt->h_extra_tasks : rt->h_hot_tasks;
     for (int t = 0; t < T; t++) {
         for (int k = 0; k < K_u; k++) {
@@ -4333,8 +4391,6 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
             else         warm_picks[n_warm_picks++] = (nc_warm_pick){ sl, t, k };
         }
     }
-    int n_mtp_tiles = 0;
-    bool mtp_tc = false;
     if (rt->fast_cuda && rt->h_extra_tasks && rt->h_hot_tiles && n_hot_tasks > 0) {
         n_mtp_tiles = nc_sort_and_tile_hot_tasks(raw_hot, rt->h_hot_tasks, n_hot_tasks, eh, rt->h_hot_tiles);
         mtp_tc = ((lat & 63) == 0 && (n_ff_e & 63) == 0 && n_mtp_tiles > 0 && n_hot_tasks >= 2 * n_mtp_tiles &&
@@ -4347,6 +4403,7 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
         !gpu_nc_htod_async(g, rt->d_hot_tasks, rt->h_hot_tasks,
                            sizeof(nc_hot_task) * (size_t)n_hot_tasks, 0))
         return false;
+    }
 
     // 2. Single-stream MQA with unrounded BF16 KV + DSA Indexer: x1 = x0 + MQA(attn_norm(x0))
     int nh = sh->n_head, hd = sh->head_dim, qdim = nh * hd;

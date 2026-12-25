@@ -3,10 +3,12 @@
 
 #import <Metal/Metal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "kernels_metal.h"
 #include "kernels_metal_ink2.h"
 #include "kernels_metal_nc.h"
+#include "kernels_metal_mpp.h"
 
 // Inkling and NemoChonk each have a separate library with precise functions.
 // The main library keeps the default compiler options. Safe math alone still
@@ -60,6 +62,58 @@ static inline id<MTLLibrary> nc_library(id<MTLDevice> dev, char *why, size_t why
         return nil;
     }
     return precise_library(dev, [NSString stringWithUTF8String:k_metal_nc_src], "NemoChonk", why, why_cap);
+}
+
+// Metal 4 MPP TensorOps library: compiled only on Apple10 / Apple M5+ GPUs supporting
+// both MTLGPUFamilyApple10 (1010) and MTLGPUFamilyMetal4 (5002).
+// RUNNER_TEST_METAL_NO_MPP=1 forces the Metal 3 fallback path (prior to Apple M5) for A/B tests.
+static const char IQ_CODEBOOK_BEGIN[] = "// ---- iq codebook begin";
+static const char IQ_CODEBOOK_END[]   = "// ---- iq codebook end";
+static inline NSString *iq_codebook_src(void) {
+    const char *b = strstr(k_metal_src, IQ_CODEBOOK_BEGIN);
+    const char *e = b ? strstr(b, IQ_CODEBOOK_END) : NULL;
+    if (!b || !e) return nil;
+    return [[[NSString alloc] initWithBytes:b length:(NSUInteger)(e - b) encoding:NSUTF8StringEncoding] autorelease];
+}
+
+static inline bool metal_device_supports_mpp(id<MTLDevice> dev) {
+    if (!dev) return false;
+    const char *no_mpp = getenv("RUNNER_TEST_METAL_NO_MPP");
+    if (no_mpp && *no_mpp && strcmp(no_mpp, "0") != 0) return false;
+    if (@available(macOS 15.0, *)) {
+        return [dev supportsFamily:(MTLGPUFamily)1010] &&
+               [dev supportsFamily:(MTLGPUFamily)5002];
+    }
+    return false;
+}
+
+static inline id<MTLLibrary> mpp_library(id<MTLDevice> dev, char *why, size_t why_cap) {
+    if (!metal_device_supports_mpp(dev)) {
+        if (why) snprintf(why, why_cap, "device does not support Metal 4 Apple10 MPP TensorOps");
+        return nil;
+    }
+    NSString *iq = iq_codebook_src();
+    if (!iq) {
+        if (why) snprintf(why, why_cap, "kernels.metal has lost its iq codebook markers");
+        return nil;
+    }
+    NSString *src = [NSString stringWithFormat:
+        @"#include <metal_stdlib>\n"
+         "#include <metal_tensor>\n"
+         "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+         "using namespace metal;\n%@\n%s",
+        iq, k_metal_mpp_src];
+    if (@available(macOS 15.0, *)) {
+        MTLCompileOptions *o = [[MTLCompileOptions alloc] init];
+        o.languageVersion = (MTLLanguageVersion)(4 << 16);
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:o error:&err];
+        [o release];
+        if (!lib && why)
+            snprintf(why, why_cap, "%s", err ? err.localizedDescription.UTF8String : "(no diagnostic)");
+        return lib;
+    }
+    return nil;
 }
 
 #endif

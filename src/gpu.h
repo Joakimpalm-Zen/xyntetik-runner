@@ -856,6 +856,10 @@ gpu_qwen4_scratch_shape gpu_qwen4_metal_scratch_shape(const model_t *m, const gg
 size_t     gpu_qwen4_metal_scratch_bytes(gpu_qwen4_scratch_shape shape, int ctx, int batch);
 bool       gpu_qwen4_metal_requested(const model_t *m);
 bool       gpu_qwen4_metal_bind(model_t *m, bool ordered);
+// Single-command-buffer 40-layer Qwen4 Metal graph: 1 computed, 0 declined to host-graph, -1 device error.
+int        gpu_qwen4_metal_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
+                                         bool want_logits, float **logits_out);
+bool       gpu_qwen4_metal_head_rows(model_t *m, int row0, int nrows, float *out);
 bool       gpu_qwen4_metal_dn_ready(const model_t *m);
 // By default pass the beta and alpha projections for the device to compute the gates.
 // In CPU order (k_dn_recur_cpu), pass the host-computed gates instead: beta and decay per
@@ -1270,9 +1274,11 @@ enum {
     GPU_NC_K_MOE_ROUTE_FAST,
     GPU_NC_K_MQA_SPARSE_FAST,
     GPU_NC_K_MXFP4_W1_FAST,
+    GPU_NC_K_MXFP4_W2_FAST,
     GPU_NC_K_MXFP4_TC_W1,
     GPU_NC_K_MXFP4_TC_W2,
     GPU_NC_K_SCATTER_WARM,
+    GPU_NC_K_MOE_TILE_DEV,
     GPU_NC_K_CUDA_COUNT
 };
 
@@ -1287,6 +1293,7 @@ void    gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot);
 // the bytes of NemoChonk device memory live in this process, the Metal runtime's own buffers included (Metal tracks
 // them; -1 where not tracked), and the sizes of those runtime buffers, which fit charges with the arenas
 long long gpu_nc_live_bytes(void);
+size_t    gpu_nc_max_buffer_bytes(void);
 #define GPU_NC_METAL_ZERO_BYTES 65536u   // the zeroed stand-in bound for a NULL nullable argument
 #define GPU_NC_METAL_ERR_BYTES  16u      // the error word kernels report out-of-range data in
 #else

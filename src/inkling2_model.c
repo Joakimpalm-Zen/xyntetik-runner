@@ -146,6 +146,7 @@ typedef struct {
     // table; a pair that could not be made leaves that projection to the host for the identity. The deltas the
     // device added and the ones the host did, and the pairs' bytes, for the route record
     bool lora_on;
+    bool lora_active;
     struct ink2_lora_pair_ent { const ink2_tensor *W; int rk, n_in, n_out; gpu_ink2_lora_pair *p; } *lora_pairs;
     int n_lora_pairs;
     uint64_t lora_pairs_id;
@@ -320,20 +321,14 @@ static bool step_can_run(ink2_rt *r, gpu_ink2 *h, ink2_step_mode mode) {
     free(apps);
     return ok;
 }
-#ifndef RUNNER_GPU_METAL
 static pthread_once_t retired_step_warning_once = PTHREAD_ONCE_INIT;
 static void warn_retired_step_switch(void) {
     fprintf(stderr, "note: RUNNER_INKLING2_CUDA_TEST_NO_STEP=1 selects per-op decode; "
                     "RUNNER_INKLING2_CUDA_TEST_STEP=0 is the current switch\n");
 }
-#endif
-// Resident decode step (+ CUDA Graph on CUDA) is the default whenever all views run on the device;
-// RUNNER_INKLING2_CUDA_TEST_STEP=0 (or legacy RUNNER_INKLING2_CUDA_TEST_NO_STEP=1) selects per-op decode.
+// Resident decode step (+ CUDA Graph on CUDA, 1-CB resident graph on Metal) is the default whenever all views run on
+// the device; RUNNER_INKLING2_CUDA_TEST_STEP=0 (or legacy RUNNER_INKLING2_CUDA_TEST_NO_STEP=1) selects per-op decode.
 static bool step_requested(void) {
-#ifdef RUNNER_GPU_METAL
-    const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_STEP");
-    return v && !strcmp(v, "1");
-#else
     const char *retired = getenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP");
     if (retired && !strcmp(retired, "1")) {
         pthread_once(&retired_step_warning_once, warn_retired_step_switch);
@@ -352,7 +347,6 @@ static bool step_requested(void) {
         if (iv && *iv) return false;
     }
     return true;
-#endif
 }
 // R4.48.64.22.6: an Inkling CUDA switch's effective state for the share key, "1" (on, the default) or "0" (the value
 // "0" turns it off), as src/cuda.c reads it when the handle binds
@@ -535,7 +529,7 @@ static int dev_experts(const ink2_shape *s, const ink2_tensor *t13, const ink2_t
     ink2_rt *r = t13->dev;
     if (!r->gpu || t2->dev != r) r->gpu_err = true;
     if (r->gpu_err) return -1;
-    if (!r->exp_on) return 1;   // this instance keeps the per-product body
+    if (!r->exp_on || (INK2_METAL && r->lora_active)) return 1;   // this instance keeps the per-product body
     const bool inj = r->n_exp++ == r->exp_fail_at;   // TEST-ONLY: an injected failure inside the expert call
     const bool nf = r->no_factor;   // TEST-ONLY: the control leaves the expert factors out here too
     const bool ok = !inj && gpu_ink2_experts(r->gpu, t13->dev_i, t2->dev_i, t13->qtype, t2->qtype, t13->q_row_bytes,
@@ -556,7 +550,7 @@ static int dev_experts(const ink2_shape *s, const ink2_tensor *t13, const ink2_t
 // (prefill +11%). The two routers give the same bits (B1, B2, B3), so the split changes no row.
 static int dev_moe(void *dev, const ink2_moe_call *m) {
     ink2_rt *r = dev;
-    if (!r->route_on || !r->exp_on || m->T == 1) return 1;
+    if (!r->route_on || !r->exp_on || m->T == 1 || (INK2_METAL && r->lora_active)) return 1;
     if (r->gpu_err) return -1;
     if (!m->wr || m->wr->dev != r || m->wr->qtype != T_F32 || !m->t13 || m->t13->dev != r || !m->t2 || m->t2->dev != r)
         return 1;
@@ -643,7 +637,7 @@ static int dev_lora(void *dev, const ink2_tensor *W, const float *a, const float
 // D1a: one message step on the device when every view is this instance's (a view left on the host: the host path)
 static int dev_msg(void *dev, const ink2_msg_call *m) {
     ink2_rt *r = dev;
-    if (!r->msg_on) return 1;
+    if (!r->msg_on || (INK2_METAL && r->lora_active)) return 1;
     if (r->gpu_err) return -1;
     gpu_ink2_msg_role ro[3];
     for (int k = 0; k < m->n_roles; k++) {
@@ -946,7 +940,8 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
     // RUNNER_INKLING2_CUDA_TEST_NO_BLOCK=1 keeps 2a's path, a baseline); its small F32 tensors then go up too. A
     // convolution of one tap keeps no history (the block's kernels want conv_k - 1 >= 1 rows): 2a's path
     const char *nb = getenv("RUNNER_INKLING2_CUDA_TEST_NO_BLOCK");
-    bool block_dev = attn_dev && sp->conv_k >= 2 && gpu_ink2_block_ok(h) && !(nb && !strcmp(nb, "1"));
+    const bool per_op_groups = INK2_METAL && !step_req && !prompt_req;
+    bool block_dev = !per_op_groups && attn_dev && sp->conv_k >= 2 && gpu_ink2_block_ok(h) && !(nb && !strcmp(nb, "1"));
     size_t small = 0;
     for (int b = 0; block_dev && b < sp->n_block; b++)
         for (int k = 0; k < GI2_NF; k++) {
@@ -986,7 +981,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         small = k >= 1 ? small_lad : small_all;
         inst = k >= 1 ? inst_lad : inst_all;
         if (cm) { memset(r->lad, 0, sizeof r->lad); r->lad_n = 0; }
-        const bool exp_dev = !cm && gpu_ink2_experts_ok(h) && !(ne && !strcmp(ne, "1"));
+        const bool exp_dev = !per_op_groups && !cm && gpu_ink2_experts_ok(h) && !(ne && !strcmp(ne, "1"));
         dev_walk c = { r, cm, 0, 0, -1, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0, 0, 0 };
         size_t tot = 0;
         model_gpu_budget_info bi;
@@ -1024,7 +1019,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             (attn_dev && !gpu_ink2_reserve_attn(h, (int)T, q_max, nh_max, ext_max, n_ctx)) ||
             // R4.48.54: the loop's message step at the same chunk (its seven buffers for 3 roles x T rows), so it never
             // grows them in a forward and the fit counts them ('dev buffers', fit_reserved_bytes)
-            (gpu_ink2_msg_ok(h) && sp->loop_gate_rank > 0 && !gpu_ink2_reserve_msg(h, (int)T, sp->hidden, sp->loop_gate_rank)) ||
+            (gpu_ink2_msg_ok(h) && !per_op_groups && sp->loop_gate_rank > 0 && !gpu_ink2_reserve_msg(h, (int)T, sp->hidden, sp->loop_gate_rank)) ||
             (block_dev && !gpu_ink2_reserve_block(h, (int)T, sp->hidden, c_max, nkv_max * sp->conv_k,
                                                   nh_max * sp->d_rel, q_max)) ||
             !ink2_device_budget(reserve_pct, fit_reserved_bytes(h), &bi)) {
@@ -1579,14 +1574,15 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         // D1a: the loop's message steps on the device (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_MSG=1 keeps them on the
         // host, the baseline; an instance's own choice, not the copy's: no part of the share key)
         const char *nm = getenv("RUNNER_INKLING2_CUDA_TEST_NO_MSG");
-        r->msg_on = gpu_ink2_msg_ok(r->gpu) && !(nm && !strcmp(nm, "1"));
+        const bool per_op_groups = INK2_METAL && !step_req && !prompt_req;
+        r->msg_on = !per_op_groups && gpu_ink2_msg_ok(r->gpu) && !(nm && !strcmp(nm, "1"));
         r->n_msg_calls = 0;
         const char *mf = getenv("RUNNER_INKLING2_CUDA_TEST_MSG_FAIL");
         r->msg_fail_at = mf && *mf ? atol(mf) : -1;
         // D1b: the router on the device (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_ROUTER=1 keeps it on the host, the
         // baseline: an instance's own choice, no part of the share key)
         const char *nr = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ROUTER");
-        r->route_on = gpu_ink2_route_ok(r->gpu) && !(nr && !strcmp(nr, "1"));
+        r->route_on = !per_op_groups && gpu_ink2_route_ok(r->gpu) && !(nr && !strcmp(nr, "1"));
         r->n_route = 0;
     }
     const char *nf = getenv("RUNNER_INKLING2_CUDA_TEST_NO_FACTOR");
@@ -1823,7 +1819,7 @@ static size_t env_bytes(const char *k, size_t dflt) {
 // on CUDA with full-scale MoE (>= 32 experts) the default takes the GPU rule (512 on >= 12 GB RAM), else 256.
 static int ink2_batch_default(int n_batch, int n_ctx, int n_expert, const model_params *p) {
     if (n_batch <= 0) {
-#ifdef RUNNER_GPU_CUDA
+#if defined(RUNNER_GPU_CUDA) || defined(RUNNER_GPU_METAL)
         const bool dev = n_expert >= 32 && route_of_env() == 'F' && p && p->gpu_mode != GPU_OFF && ink2_device_requested();
 #else
         const bool dev = false; (void)n_expert; (void)p;
@@ -2029,6 +2025,19 @@ static void alloc_fail_arm(void) {
     const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL");
     if (v && (!strcmp(v, "1") || !strcmp(v, "2"))) gpu_ink2_test_refuse_alloc(v[0] - '0');
 }
+static bool ink2_lora_has_nonzero_scale(const model_t *m, int n_block) {
+    if (!m || !m->lora) return false;
+    for (int l = 0; l < n_block; l++) {
+        for (int slot = LW_Q; slot <= LW_O; slot++) {
+            const float *a = NULL, *b = NULL;
+            int lr = 0, ni = 0, no = 0;
+            float sc = 0.0f;
+            if (model_lora_slot(m, l, slot, &a, &b, &lr, &sc, &ni, &no) && sc != 0.0f) return true;
+        }
+    }
+    return false;
+}
+
 float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos, bool want_logits, bool keep_all) {
     ink2_rt *r = rt_of(m);
     if (r && (r->verify_n || r->verify_broken)) return NULL;
@@ -2059,7 +2068,8 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
     // distinct pools run concurrently on their own threads with identical bit outputs.
     tpool *prev_tp = ink2_set_tpool(m->tp);
     ink2_lora lcb = { m, ink2_lora_slot_cb, &r->n_lora_host };
-    const ink2_lora *lora = m->lora ? &lcb : NULL;
+    const ink2_lora *lora = (m->lora && (!INK2_METAL || ink2_lora_has_nonzero_scale(m, r->s.n_block))) ? &lcb : NULL;
+    r->lora_active = (lora != NULL);
     // Drop the previous adapter even when the new one has scale zero
     // or all its projections run on the host and never enter dev_lora.
     if (r->lora_pairs_id != m->lora_id || (!m->lora && r->n_lora_pairs)) {
