@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 496" width="640" height="496" role="img" aria-labelledby="t">
+<title id="t">Measured Runner throughput across the four Tier 1 model families on Apple M5 Metal 4 and GeForce RTX 5060 Ti 16 GB CUDA, including live 1,048,576-token (1M) CUDA decode, float32 fidelity, and runtime guarantees</title>
+<rect x="0.5" y="0.5" width="639" height="495" rx="9" fill="#F6F8FA" stroke="#D0D7DE"/>
+<text x="18" y="25" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#16232A">Measured throughput and runtime guarantees across the four Tier 1 families</text>
+<text x="18" y="41" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="10.2" fill="#5F6C72">Apple M5 (Metal 4 TensorOps)  ·  RTX 5060 Ti 16 GB + 64 GB DDR5  ·  Live 1,048,576-token (1M) CUDA context</text>
+<text x="26" y="60" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" letter-spacing="0.3" fill="#5F6C72">FAMILY &amp; FLAGSHIP FILE</text>
+<text x="308" y="60" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" letter-spacing="0.3" fill="#5F6C72">APPLE M5 METAL 4</text>
+<text x="432" y="60" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" letter-spacing="0.3" fill="#5F6C72">16 GB CUDA</text>
+<text x="556" y="60" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" letter-spacing="0.3" fill="#0E7C6E">LIVE 1M CUDA</text>
+<rect x="16" y="68" width="608" height="94" rx="6" fill="#FFFFFF" stroke="#D0D7DE"/>
+<text x="26" y="89" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#16232A">Inkling 2 Mini</text>
+<text x="26" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#5F6C72">26B looped MoE · 14.89 GB expNVFP4</text>
+<rect x="250" y="75" width="116" height="38" rx="4" fill="#F6F8FA" stroke="#D0D7DE"/>
+<text x="308.0" y="91" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#16232A">1,327 / 64.3</text>
+<text x="308.0" y="105" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">prefill / decode tok/s</text>
+<rect x="374" y="75" width="116" height="38" rx="4" fill="#F6F8FA" stroke="#D0D7DE"/>
+<text x="432.0" y="91" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#16232A">1,085 / 67.8</text>
+<text x="432.0" y="105" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">prefill / decode tok/s</text>
+<rect x="498" y="75" width="116" height="38" rx="4" fill="#ECFDF8" stroke="#0E7C6E"/>
+<text x="556.0" y="91" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#0E7C6E">69.8 tok/s</text>
+<text x="556.0" y="105" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">q8 UVA global rings</text>
+<line x1="26" y1="119" x2="614" y2="119" stroke="#D0D7DE" stroke-width="0.8"/>
+<text x="26" y="134" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#16232A"><tspan font-weight="600" fill="#5F6C72">Fits &amp; fidelity:</tspan> 48/48 resident on 16 GB GPU or 24+ GB Mac · 0.0140 KLD / 99.43% MQ vs f32 (passes bar)</text>
+<text x="26" y="150" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#16232A"><tspan font-weight="600" fill="#0E7C6E">Runner adds:</tspan> 0-ULP soft-f64 oracle verify · 16.6 ms --mmproj vision (cos = 1.0000) · 6/6 tool closure</text>
+<rect x="16" y="170" width="608" height="94" rx="6" fill="#FFFFFF" stroke="#D0D7DE"/>
+<text x="26" y="191" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#16232A">Qwen4-35B-A3B</text>
+<text x="26" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#5F6C72">DeltaNet + QSA + MoE · 26.09 GB 1-file</text>
+<rect x="250" y="177" width="116" height="38" rx="4" fill="#F6F8FA" stroke="#D0D7DE"/>
+<text x="308.0" y="193" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#16232A">2,120 / 110.7</text>
+<text x="308.0" y="207" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">prefill / decode tok/s</text>
+<rect x="374" y="177" width="116" height="38" rx="4" fill="#F6F8FA" stroke="#D0D7DE"/>
+<text x="432.0" y="193" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#16232A">941 / 85.2</text>
+<text x="432.0" y="207" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">prefill / decode tok/s</text>
+<rect x="498" y="177" width="116" height="38" rx="4" fill="#ECFDF8" stroke="#0E7C6E"/>
+<text x="556.0" y="193" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#0E7C6E">85.6 tok/s</text>
+<text x="556.0" y="207" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">fp4 KV + paged QSA</text>
+<line x1="26" y1="221" x2="614" y2="221" stroke="#D0D7DE" stroke-width="0.8"/>
+<text x="26" y="236" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#16232A"><tspan font-weight="600" fill="#5F6C72">Fits &amp; fidelity:</tspan> 40/40 GPU + 11.5 GB Q4_0 host PLE (32 GB Mac / PC) · 0.0574 KLD (v9A 0.0484, passes)</text>
+<text x="26" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#16232A"><tspan font-weight="600" fill="#0E7C6E">Runner adds:</tspan> host PLE row-gather (-11.5 GB VRAM) · 35.0 ms 3D M-RoPE + deepstack vision · 6/6 tools</text>
+<rect x="16" y="272" width="608" height="94" rx="6" fill="#FFFFFF" stroke="#D0D7DE"/>
+<text x="26" y="293" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#16232A">NemoChonk Nano 95B-A7B</text>
+<text x="26" y="308" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#5F6C72">GDP + FP8 MQA + 512-exp + MTP · 41.70 GB</text>
+<rect x="250" y="279" width="116" height="38" rx="4" fill="#F6F8FA" stroke="#D0D7DE"/>
+<text x="308.0" y="295" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#16232A">512/512 GPU</text>
+<text x="308.0" y="309" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">&lt;36 GiB dual-buffer</text>
+<rect x="374" y="279" width="116" height="38" rx="4" fill="#F6F8FA" stroke="#D0D7DE"/>
+<text x="432.0" y="295" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#16232A">53.9 tok/s</text>
+<text x="432.0" y="309" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">--draft mtp (50.5 plain)</text>
+<rect x="498" y="279" width="116" height="38" rx="4" fill="#ECFDF8" stroke="#0E7C6E"/>
+<text x="556.0" y="295" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#0E7C6E">48.1 tok/s</text>
+<text x="556.0" y="309" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">--draft mtp · FP8 MQA</text>
+<line x1="26" y1="323" x2="614" y2="323" stroke="#D0D7DE" stroke-width="0.8"/>
+<text x="26" y="338" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#16232A"><tspan font-weight="600" fill="#5F6C72">Fits &amp; fidelity:</tspan> 64 GB Macs &amp; 16 GB GPU + 64 GB RAM · 0.0034 KLD / 99.05% MQ vs f32 (55.1G; 41.7G 0.0974)</text>
+<text x="26" y="354" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#16232A"><tspan font-weight="600" fill="#0E7C6E">Runner adds:</tspan> stock GGUF engines cannot load it · 0-ULP MTP &amp; hot-split invariance · 113.0 ms vision</text>
+<rect x="16" y="374" width="608" height="94" rx="6" fill="#FFFFFF" stroke="#D0D7DE"/>
+<text x="26" y="395" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#16232A">Muse Glimmer 1.5 30B</text>
+<text x="26" y="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#5F6C72">52-layer SWA + GQA · 17.95 GB derive</text>
+<rect x="250" y="381" width="116" height="38" rx="4" fill="#F6F8FA" stroke="#D0D7DE"/>
+<text x="308.0" y="397" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#16232A">837 / 26.0</text>
+<text x="308.0" y="411" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">prefill / decode tok/s</text>
+<rect x="374" y="381" width="116" height="38" rx="4" fill="#F6F8FA" stroke="#D0D7DE"/>
+<text x="432.0" y="397" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#16232A">555 / 23.2</text>
+<text x="432.0" y="411" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">16.5G 52/52 (13.9 18G)</text>
+<rect x="498" y="381" width="116" height="38" rx="4" fill="#ECFDF8" stroke="#0E7C6E"/>
+<text x="556.0" y="397" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#0E7C6E">22.9 tok/s</text>
+<text x="556.0" y="411" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="8.7" fill="#5F6C72">52/52 (12.9 on 18 GB)</text>
+<line x1="26" y1="425" x2="614" y2="425" stroke="#D0D7DE" stroke-width="0.8"/>
+<text x="26" y="440" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#16232A"><tspan font-weight="600" fill="#5F6C72">Fits &amp; fidelity:</tspan> 52/52 on 24+ GB Mac (18 GB) or 16 GB GPU (16.5 GB) · 0.0150 KLD / 99.83% MQ vs BF16</text>
+<text x="26" y="456" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#16232A"><tspan font-weight="600" fill="#0E7C6E">Runner adds:</tspan> block-ranked runner derive · 0-ULP SwiGLU · 118.1 ms 2D-RoPE vision · 4-bit --train-gpu</text>
+<text x="320" y="484" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="9.8" fill="#5F6C72">Every row: float32 activations (20/23 ref wins) · cos = 1.0000 vision · truncated tool closure · 35 MB idle RAM</text>
+</svg>
