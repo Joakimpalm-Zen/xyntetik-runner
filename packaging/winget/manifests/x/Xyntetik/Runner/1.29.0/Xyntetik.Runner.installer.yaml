@@ -1,14 +1,14 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
 
 PackageIdentifier: Xyntetik.Runner
-PackageVersion: 1.28.0
+PackageVersion: 1.29.0
 InstallerType: portable
 Commands:
 - runner
-ReleaseDate: 2026-12-24
+ReleaseDate: 2026-12-25
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/Joakimpalm-Zen/xyntetik-runner/releases/download/v1.28.0/runner-windows-x86_64.exe
-  InstallerSha256: 745D3A126A0BD30BCED6A3B5432A0AB2EAB42A86383A9906108FD848123509AE
+  InstallerUrl: https://github.com/Joakimpalm-Zen/xyntetik-runner/releases/download/v1.29.0/runner-windows-x86_64.exe
+  InstallerSha256: D3325BB94E49DCE6077A76A4439972627D7FB8FA64B73A8EF197A4C2CA3B96FE
 ManifestType: installer
 ManifestVersion: 1.9.0
