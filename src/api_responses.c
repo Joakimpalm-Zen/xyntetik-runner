@@ -485,8 +485,8 @@ static bool responses_reject_stateful(sock_t fd, jv *req) {
 
 // Runner is text-only. Validate structured content before translating it so an
 // image/file is never removed while adjacent text is answered successfully.
-static bool responses_validate_content_parts(jv *input, char *err,
-                                             size_t err_cap) {
+static bool responses_validate_content_parts(jv *input, bool vision_ok,
+                                             char *err, size_t err_cap) {
     if (!input || input->type != J_ARR) return true;
     for (int i = 0; i < input->n; i++) {
         jv *item = input->items[i];
@@ -629,6 +629,12 @@ static bool responses_validate_content_parts(jv *input, char *err,
                 snprintf(err, err_cap,
                          "input[%d].content[%d] must be a typed object", i, k);
                 return false;
+            }
+            if (vision_ok && !strcmp(item_type, "message") &&
+                (!strcmp(jv_str(jv_get(item, "role"), ""), "user") ||
+                 !strcmp(jv_str(jv_get(item, "role"), ""), "tool")) &&
+                (!strcmp(type, "input_image") || !strcmp(type, "image_url") || !strcmp(type, "image"))) {
+                continue;
             }
             if (strcmp(type, "input_text") && strcmp(type, "output_text") &&
                 strcmp(type, "text")) {
@@ -780,8 +786,9 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
         return;
     }
     // the longest refusal here: input[%d].type's 109 bytes of text, an int's 11 and an echoed type (ERR_ECHO_CAP)
+    const bool vision_ok = s->m && s->m->vision != NULL;
     char ierr[256];
-    if (!responses_validate_content_parts(input, ierr, sizeof(ierr))) {
+    if (!responses_validate_content_parts(input, vision_ok, ierr, sizeof(ierr))) {
         send_error(fd, 400, ierr);
         return;
     }
@@ -1213,8 +1220,11 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
                     goto out;
                 }
             }
+            const jv *item_src = (vision_ok && !is_call && !is_output && !strcmp(role, "user"))
+                               ? input->items[i] : NULL;
             cm[n_cm++] = (chat_msg){ .role = role, .content = text,
-                                    .name = name, .no_thought = replay.no_thought };
+                                    .name = name, .no_thought = replay.no_thought,
+                                    .source = item_src };
             total += strlen(role) + strlen(text) + 64;
         }
     }
@@ -1242,6 +1252,7 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
         }
         thinking |= effort;
     }
+    if (vision_ok) thinking |= THINK_VISION_OK;
     render_state rs;
     prompt = render_prompt_state_rf_alloc(s->tmpl, cm, n_cm, true,
                                           thinking, native_tools, slot_prompt_schema(s, final_schema),

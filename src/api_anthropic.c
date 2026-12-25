@@ -181,7 +181,7 @@ static void anth_chat_turn(turnbuf *t, int tmpl, jv *msg, jv *calls, int i, int 
 }
 
 static bool anth_blocks(jv *messages, int message_index, jv *msg,
-                        const char *role, int tmpl, bool harmony,
+                        const char *role, int tmpl, bool harmony, bool vision_ok,
                         const char *sole_tool, const chat_positions *pos, int preserve, turnbuf *t,
                         char *err, int errcap) {
     jv *content = jv_get(msg, "content");
@@ -220,6 +220,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
     // recipient turn header can borrow a pointer that outlives it.
     sbuf calls_json = {0};
     int  n_calls = 0;
+    bool has_image = false;
     const char *first_call_name = NULL;
     for (int i = 0; i < content->n; i++) {
         jv *b = content->items[i];
@@ -474,6 +475,15 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                 turn_add_native(t, "assistant", strdup(think_txt),
                                 NULL, "analysis");
             continue;
+        } else if (vision_ok && !strcmp(role, "user") && !strcmp(bt, "image")) {
+            jv *src = jv_get(b, "source");
+            if (!src || src->type != J_OBJ) {
+                snprintf(err, errcap, "an image block must carry a source object");
+                free(body.s); free(calls_json.s);
+                return false;
+            }
+            has_image = true;
+            continue;
         } else {
             snprintf(err, errcap,
                      "messages[].content block type \"%.40s\" is not supported; "
@@ -485,6 +495,13 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
     }
     if (body.failed || calls_json.failed) {
         free(body.s); free(calls_json.s); t->failed = true; return true;
+    }
+    if (has_image) {
+        free(body.s);
+        free(calls_json.s);
+        turn_add_borrowed(t, role, "");
+        if (!t->failed) t->cm[t->n - 1].source = msg;
+        return true;
     }
     if (tmpl == TMPL_QWEN4 && !pos && body.s) {
         jv *source = q4_turn_source(&t->q4, content, NULL, NULL, NULL, NULL);
@@ -1035,6 +1052,7 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
             break;
         }
         ok = anth_blocks(msgs, i, msg, role, s->tmpl, env->proto == TP_HARMONY,
+                         s->m && s->m->vision != NULL,
                          sole_tool_name(tools), replay && !strcmp(role, "assistant") ? &pos : NULL,
                          preserve, &t, terr, sizeof(terr));
     }
@@ -1050,8 +1068,10 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
     if (ok) {
         // t.total is the opening guess only -- under Harmony the tool
         // namespace it never counted is rendered into the prompt too.
+        int athink = messages_thinking_mode(req) | m15_effort |
+                     ((s->m && s->m->vision) ? THINK_VISION_OK : 0);
         prompt = render_prompt_state_alloc(s->tmpl, t.cm, t.n, true,
-                                           messages_thinking_mode(req) | m15_effort,
+                                           athink,
                                            native_tools, t.total + 256, rs);
         if (!prompt) { oom = true; ok = false; }
     }

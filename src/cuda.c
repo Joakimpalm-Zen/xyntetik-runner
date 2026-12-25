@@ -3,6 +3,7 @@
 // embedded as PTX. Weights are copied to VRAM once; the KV cache lives there with
 // the host copy authoritative (host rows upload lazily, device rows copy back).
 #include "runner.h"
+#include "vision.h"
 #include "upload_report.h"
 #include "kernel_args.h"   // shared with src/kernels.cu — see the header
 #include "gpu_tables.h"    // the per-layer tables and mixer weights, one list (R6.68.29)
@@ -554,6 +555,7 @@ typedef struct gpu_weights {
     CUfunction  f_qsa_score, f_qsa_select, f_qsa_kgroup, f_attn_qsa, f_attn_qsa_paged; // Qwen4 sparse attention (R22.13, R22.16)
     CUfunction  f_qsa_stage_scatter;
     CUfunction  f_qsa_prep_d1, f_qsa_score_d1, f_qsa_select_d1, f_qsa_gather_d1;
+    CUfunction  f_rope_mrope, f_qsa_kgroup_mrope, f_qsa_prep_d1_mrope;
     CUfunction  f_kv_gather;                // one-copy decode KV write-back (X3)
     // Kernel tables indexed by ggml type id, sized past the highest type the
     // loader admits: a CPU-only type must land on a NULL slot and decline,
@@ -635,6 +637,7 @@ typedef struct gpu_weights {
     int         qsa_paged_req;          // RUNNER_TEST_QSA_PAGED override (share key)
     qsa_kv_plan qsa_plan;               // unified QSA K/V placement (model_qsa_kv_plan)
     bool        qsa_all_attn;           // every offloaded attention layer is QSA (compacts g->att)
+    bool        kv_host_mapped;         // non-ring global KV rows live in registered host kcache/vcache
     CUdeviceptr mtp_enorm, mtp_hnorm, mtp_head_norm;
     CUfunction  f_rmsnorm_grouped, f_hc_gate_mean, f_hc_combine, f_silu_scale, f_mtp_cat;
     CUfunction  f_ple4_project, f_ple4_apply, f_ple4_apply_seq;
@@ -773,7 +776,13 @@ typedef struct {
     qsa_kv_plan qsa_plan;
     bool        qsa_paged;
     bool        qsa_all_attn;
-    size_t     *dev_koff, *dev_voff;    // compact per-layer device KV offsets (when qsa_paged)
+    bool        kv_host_mapped;         // non-ring global KV mapped in host kcache/vcache
+    CUdeviceptr host_kc_dev, host_vc_dev;
+    bool        host_kc_registered, host_vc_registered;
+    int         qsa_vram_kgrp_slots;
+    CUdeviceptr qsa_kgrp_host_dev;
+    bool        qsa_kgrp_host_registered;
+    size_t     *dev_koff, *dev_voff;    // compact per-layer device KV offsets (when qsa_paged or kv_host_mapped)
     size_t      dev_kv_bytes;           // actual device KV bytes allocated in g->kc + g->vc
     CUdeviceptr qsa_kraw, qsa_kgrp, qsa_q, qsa_k;
     CUdeviceptr qsa_sc, qsa_keep, qsa_cg, qsa_cut, qsa_gap, qsa_masked, qsa_fault;
@@ -869,6 +878,11 @@ typedef struct {
     // holds, and its forwards refuse), and the set each graph was captured on
     int          rope_set;
     int          graph_set[2];
+    uint64_t     graph_mrope_epoch[2];
+    CUdeviceptr  mrope_dev;
+    size_t       mrope_dev_cap;
+    uint64_t     mrope_epoch;
+    int          mrope_n, mrope_delta;
     // the window's first position, then one per later ATT_COLS-column
     // attention sub-tile (set_pos): k_attn finds its sub-tile's start
     // through the pointer it is handed
@@ -2451,6 +2465,7 @@ typedef struct {
     model_gpu_inst_shape shape_min;   // chosen split's shape at GPU_WINDOW_MIN
     qsa_kv_plan qsa_plan;             // unified QSA K/V placement (model_qsa_kv_plan)
     bool qsa_all_attn;                // every attention layer, including a bound predictor, is QSA
+    bool kv_host_mapped;              // non-ring global KV mapped in host kcache/vcache
 } shared_plan;
 
 // The file identity and the model facts a later match compares against,
@@ -2530,11 +2545,13 @@ static void cuda_plan_shape_at(const model_t *m, const shared_plan *P, int G, in
                                bool limb, bool mtp, model_gpu_inst_shape *S) {
     int n_kv = G + (mtp ? 1 : 0);
     bool qsa_paged = P->qsa_plan.live && P->qsa_plan.mode == QSA_KV_PAGED;
+    bool kv_mapped = P->kv_host_mapped;
     uint64_t k_bytes = 0, v_bytes = 0;
-    if (qsa_paged) {
+    if (qsa_paged || kv_mapped) {
         for (int l = 0; l < n_kv; l++) {
             if (model_kv_owner(m, l) != l) continue;
-            if (model_qsa_indexed_layer(m, l, mtp)) continue;
+            if (qsa_paged && model_qsa_indexed_layer(m, l, mtp)) continue;
+            if (kv_mapped && !model_kv_is_ring(m, l)) continue;
             size_t rows = (size_t)(model_kv_is_ring(m, l) ? m->kv_ring : m->n_ctx);
             k_bytes += (uint64_t)(rows * model_k_row_bytes(m, l));
             v_bytes += (uint64_t)(rows * model_v_row_bytes_own(m, l));
@@ -2544,7 +2561,7 @@ static void cuda_plan_shape_at(const model_t *m, const shared_plan *P, int G, in
         v_bytes = model_v_boundary_bytes(m, n_kv);
     }
     uint64_t kvg_row = 0;
-    bool kvg = P->kvg_on && !qsa_paged && G >= 1;
+    bool kvg = P->kvg_on && !qsa_paged && !kv_mapped && G >= 1;
     if (kvg) {
         for (int l = 0; l < G; l++)
             kvg_row += model_k_row_bytes(m, l) + model_v_row_bytes_own(m, l);
@@ -2557,6 +2574,7 @@ static void cuda_plan_shape_at(const model_t *m, const shared_plan *P, int G, in
                          P->replay_on, P->replay_cells,
                          k_bytes, v_bytes, (uint64_t)G, kvg_row,
                          P->qsa_plan.live ? &P->qsa_plan : NULL, S);
+    S->kv_host_mapped = kv_mapped;
 }
 
 // The device budget this upload may spend, and what it spends whatever the
@@ -2651,6 +2669,23 @@ static bool shared_plan_budget(gpu_weights *w, model_t *m, shared_plan *P) {
     P->qsa_all_attn = qsa_all_attn;
     w->qsa_plan = qp;
     w->qsa_all_attn = qsa_all_attn;
+    {
+        bool qsa_p = qp.live && qp.mode == QSA_KV_PAGED;
+        int n_swa = 0;
+        uint64_t global_kv = 0;
+        for (int l = 0; l < m->n_layer; l++) {
+            if (model_kv_is_ring(m, l)) n_swa++;
+            else if (model_kv_owner(m, l) == l)
+                global_kv += (uint64_t)(model_k_row_bytes(m, l) + model_v_row_bytes_own(m, l)) * (uint64_t)m->n_ctx;
+        }
+        if (m->mtp_ready)
+            global_kv += (uint64_t)(model_k_row_bytes(m, m->n_layer) + model_v_row_bytes_own(m, m->n_layer)) * (uint64_t)m->n_ctx;
+        bool map_ok = cu.MemHostRegister && cu.MemHostGetDevicePointer && cu.MemHostUnregister;
+        P->kv_host_mapped = map_ok && model_kv_host_mapped_wanted(m->kv_ring > 0, qsa_p,
+                                                                  (uint64_t)P->instances,
+                                                                  n_swa, m->n_layer, global_kv);
+        w->kv_host_mapped = P->kv_host_mapped;
+    }
     model_gpu_inst_shape S0;
     cuda_plan_shape_at(m, P, 0, GPU_WINDOW_MIN, limb_partial, false, &S0);
     P->inst_c0 = model_gpu_inst_charge(&S0, NULL, NULL);
@@ -2778,6 +2813,59 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
     size_t fextra = plan_full_extra(m, P, c_inst[m->n_layer]);
     bool full = gpu_plan_full_split(&G, m->n_layer, &used, cost, fextra,
                                     vram_budget, &gave_back);
+    if (!full && P->qsa_plan.live && P->qsa_plan.mode == QSA_KV_PAGED &&
+        !m->cpu_moe && m->gpu_layers_override <= 0 &&
+        cu.MemHostRegister && cu.MemHostGetDevicePointer && cu.MemHostUnregister) {
+        qsa_kv_plan saved_qp = P->qsa_plan;
+        size_t saved_fixed = fixed;
+        uint64_t ns_qsa = saved_qp.vram_kgrp_slots;
+        for (uint64_t vs = ns_qsa; vs-- > 0; ) {
+            model_qsa_kv_plan_set_vram_kgrp(&P->qsa_plan, ns_qsa, vs,
+                                            (uint64_t)m->n_ctx, (uint64_t)m->qsa_ratio,
+                                            (uint64_t)m->qwen4_index_dim);
+            model_gpu_inst_shape S0_try;
+            cuda_plan_shape_at(m, P, 0, GPU_WINDOW_MIN, limb_partial, false, &S0_try);
+            uint64_t c0_try = model_gpu_inst_charge(&S0_try, NULL, NULL);
+            size_t fixed_try = saved_fixed - (size_t)P->inst_c0 * P->instances + (size_t)c0_try * P->instances;
+            c_inst[0] = c0_try;
+            for (int l = 0; l < m->n_layer; l++) {
+                size_t wb = layer_weight_bytes(m, l, moe_on_host(m, l), m->cpu_moe);
+                model_gpu_inst_shape Sl;
+                cuda_plan_shape_at(m, P, l + 1, GPU_WINDOW_MIN, limb_partial, false, &Sl);
+                c_inst[l + 1] = model_gpu_inst_charge(&Sl, NULL, NULL);
+                uint64_t idelta = c_inst[l + 1] > c_inst[l] ? c_inst[l + 1] - c_inst[l] : 0;
+                cost[l] = wb + idelta * P->instances;
+            }
+            uint64_t used_try = fixed_try;
+            int G_try = gpu_plan_prefix(cost, m->n_layer, 0, vram_budget, &used_try);
+            size_t fextra_try = plan_full_extra(m, P, c_inst[m->n_layer]);
+            bool gb_try = false;
+            if (gpu_plan_full_split(&G_try, m->n_layer, &used_try, cost, fextra_try, vram_budget, &gb_try)) {
+                P->inst_c0 = c0_try;
+                P->fixed = fixed = fixed_try;
+                w->qsa_plan = P->qsa_plan;
+                G = G_try;
+                used = used_try;
+                fextra = fextra_try;
+                gave_back = false;
+                full = true;
+                break;
+            }
+        }
+        if (!full) {
+            P->qsa_plan = saved_qp;
+            w->qsa_plan = saved_qp;
+            c_inst[0] = P->inst_c0;
+            for (int l = 0; l < m->n_layer; l++) {
+                size_t wb = layer_weight_bytes(m, l, moe_on_host(m, l), m->cpu_moe);
+                model_gpu_inst_shape Sl;
+                cuda_plan_shape_at(m, P, l + 1, GPU_WINDOW_MIN, limb_partial, false, &Sl);
+                c_inst[l + 1] = model_gpu_inst_charge(&Sl, NULL, NULL);
+                uint64_t idelta = c_inst[l + 1] > c_inst[l] ? c_inst[l + 1] - c_inst[l] : 0;
+                cost[l] = wb + idelta * P->instances;
+            }
+        }
+    }
     if (gave_back) {
         fprintf(stderr, "gpu: output weights do not fit alongside the "
                         "layer split — running the last layer on the CPU "
@@ -3174,6 +3262,9 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_qsa_score_d1, "k_qsa_score_d1" },
         { &w->f_qsa_select_d1, "k_qsa_select_d1" },
         { &w->f_qsa_gather_d1, "k_qsa_gather_d1" },
+        { &w->f_rope_mrope, "k_rope_mrope" },
+        { &w->f_qsa_kgroup_mrope, "k_qsa_kgroup_mrope" },
+        { &w->f_qsa_prep_d1_mrope, "k_qsa_prep_d1_mrope" },
         { &w->f_attn_dec,   "k_attn_dec" },  { &w->f_attn_merge, "k_attn_merge" },
         { &w->f_gelu,       "k_gelu_mul" },  { &w->f_add,    "k_add" },
         { &w->f_gelu_erf,   "k_gelu_erf_mul" },
@@ -4260,6 +4351,20 @@ static inline bool dev_kv_paged(const gpu_t *g, const model_t *m, int l) {
     return g && g->qsa_paged &&
            model_qsa_indexed_layer(m, l, m->mtp_ready && m->gpu_layers == m->n_layer);
 }
+static inline bool dev_kv_host_mapped(const gpu_t *g, const model_t *m, int l) {
+    return g && g->kv_host_mapped && !dev_kv_paged(g, m, l) && !model_kv_is_ring(m, l);
+}
+static inline CUdeviceptr dev_kc_ptr(const gpu_t *g, const model_t *m, int l) {
+    return dev_kv_host_mapped(g, m, l) ? g->host_kc_dev : g->kc;
+}
+static inline CUdeviceptr dev_vc_ptr(const gpu_t *g, const model_t *m, int l) {
+    if (!dev_kv_host_mapped(g, m, l)) return g->vc;
+    return model_kv_v_shared(m) ? g->host_kc_dev : g->host_vc_dev;
+}
+static inline CUdeviceptr qsa_kgrp_slot_ptr(const gpu_t *g, int slot, size_t G, size_t D) {
+    CUdeviceptr base = slot < g->qsa_vram_kgrp_slots ? g->qsa_kgrp : g->qsa_kgrp_host_dev;
+    return base + (size_t)slot * G * D * sizeof(float);
+}
 // Bulk staging and the per-layer decode tags reuse both host and device
 // staging buffers. An untagged device row is never eligible for a hit.
 static void qsa_delta_reset(gpu_t *g) {
@@ -4284,10 +4389,12 @@ static void qsa_delta_invalidate_layer(gpu_t *g, const model_t *m, int layer, in
 }
 
 static inline size_t dev_k_byte_off(const gpu_t *g, const model_t *m, int l) {
+    if (dev_kv_host_mapped(g, m, l)) return model_k_byte_off(m, l);
     if (g && g->dev_koff) return g->dev_koff[l];
     return model_k_byte_off(m, l);
 }
 static inline size_t dev_v_byte_off(const gpu_t *g, const model_t *m, int l) {
+    if (dev_kv_host_mapped(g, m, l)) return model_v_byte_off(m, l);
     if (g && g->dev_voff) return g->dev_voff[l];
     return model_v_byte_off(m, l);
 }
@@ -4373,24 +4480,29 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
     const bool mtp_dev = m->mtp_ready && m->gpu_layers == m->n_layer;
     int n_dev = m->gpu_layers + (mtp_dev ? 1 : 0);
     uint64_t k_bytes = 0, v_bytes = 0;
-    if (g->qsa_paged) {
-        g->dev_koff = calloc((size_t)(m->n_layer + 1), sizeof(size_t));
-        g->dev_voff = calloc((size_t)(m->n_layer + 1), sizeof(size_t));
+    if (g->qsa_paged || g->kv_host_mapped) {
+        int n_all = m->n_layer + (mtp_dev ? 1 : 0);
+        g->dev_koff = calloc((size_t)(n_all + 1), sizeof(size_t));
+        g->dev_voff = calloc((size_t)(n_all + 1), sizeof(size_t));
         if (!g->dev_koff || !g->dev_voff) return false;
-        for (int l = 0; l < n_dev; l++) {
+        uint64_t kb_run = 0, vb_run = 0;
+        for (int l = 0; l < n_all; l++) {
             int own = model_kv_owner(m, l);
             if (own != l) {
                 g->dev_koff[l] = g->dev_koff[own];
                 g->dev_voff[l] = g->dev_voff[own];
                 continue;
             }
-            g->dev_koff[l] = (size_t)k_bytes;
-            g->dev_voff[l] = (size_t)v_bytes;
-            if (dev_kv_paged(g, m, l)) continue;
+            g->dev_koff[l] = (size_t)kb_run;
+            g->dev_voff[l] = (size_t)vb_run;
+            if (dev_kv_paged(g, m, l) || dev_kv_host_mapped(g, m, l)) continue;
             size_t rows = (size_t)(model_kv_is_ring(m, l) ? m->kv_ring : m->n_ctx);
-            k_bytes += (uint64_t)(rows * model_k_row_bytes(m, l));
-            v_bytes += (uint64_t)(rows * model_v_row_bytes_own(m, l));
+            kb_run += (uint64_t)(rows * model_k_row_bytes(m, l));
+            vb_run += (uint64_t)(rows * model_v_row_bytes_own(m, l));
+            if (l < n_dev) { k_bytes = kb_run; v_bytes = vb_run; }
         }
+        g->dev_koff[n_all] = (size_t)kb_run;
+        g->dev_voff[n_all] = (size_t)vb_run;
     } else {
         k_bytes = model_k_boundary_bytes(m, n_dev);
         v_bytes = model_v_boundary_bytes(m, n_dev);
@@ -4398,7 +4510,8 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
     g->dev_kv_bytes = (size_t)(k_bytes + (model_kv_v_shared(m) ? 0 : v_bytes));
     bool kvg_on = false;
     uint64_t kvg_row = 0;
-    if (gpu_kv_gather_on() && g->sw->f_kv_gather && m->gpu_layers >= 1 && !g->qsa_paged) {
+    if (gpu_kv_gather_on() && g->sw->f_kv_gather && m->gpu_layers >= 1 &&
+        !g->qsa_paged && !g->kv_host_mapped) {
         size_t at = 0;
         kvg_entry *t = kv_gather_table(m, m->gpu_layers, &at);
         if (t) {
@@ -4507,6 +4620,9 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
     if (S->tc2) g->xh_cap = (int)S->xh_cap;
     if (S->i8)  g->i8_cap = (int)S->xh_cap;
     g->qsa_dev_slots = (int)S->qsa_dev_slots;
+    g->qsa_vram_kgrp_slots = S->qsa_vram_kgrp_set && S->qsa_vram_kgrp_slots < S->qsa_dev_slots
+                           ? (int)S->qsa_vram_kgrp_slots : (int)S->qsa_dev_slots;
+    S->kv_host_mapped = g->kv_host_mapped;
     if (S->qsa_paged) {
         g->qsa_stage_k_row = (size_t)S->qsa_stage_k_row;
         g->qsa_stage_v_row = (size_t)S->qsa_stage_v_row;
@@ -4610,10 +4726,47 @@ static bool cuda_fill_instance(model_t *m, gpu_t *g, const model_gpu_inst_shape 
         if (!g->kvg_host) goto fail;
     }
     if (S->mtp) CK(cu.MemsetD8(g->mtp_pending, 0, sizeof(float) * (size_t)S->mtp_hcd));
+    if (S->kv_host_mapped) {
+        enum { HOSTREGISTER_DEVICEMAP = 0x02 };
+        int n_all = m->n_layer + (m->mtp_ready ? 1 : 0);
+        size_t hk_b = (size_t)model_k_boundary_bytes(m, n_all);
+        size_t hv_b = S->v_shared ? 0 : (size_t)model_v_boundary_bytes(m, n_all);
+        if (!cu.MemHostRegister || !cu.MemHostGetDevicePointer ||
+            cu.MemHostRegister(m->kcache, hk_b ? hk_b : 1, HOSTREGISTER_DEVICEMAP) != 0 ||
+            cu.MemHostGetDevicePointer(&g->host_kc_dev, m->kcache, 0) != 0) {
+            fprintf(stderr, "gpu: failed to register host K cache for zero-copy mapping\n");
+            goto fail;
+        }
+        g->host_kc_registered = true;
+        if (!S->v_shared && m->vcache != m->kcache) {
+            if (cu.MemHostRegister(m->vcache, hv_b ? hv_b : 1, HOSTREGISTER_DEVICEMAP) != 0 ||
+                cu.MemHostGetDevicePointer(&g->host_vc_dev, m->vcache, 0) != 0) {
+                fprintf(stderr, "gpu: failed to register host V cache for zero-copy mapping\n");
+                goto fail;
+            }
+            g->host_vc_registered = true;
+        } else {
+            g->host_vc_dev = g->host_kc_dev;
+        }
+    }
     if (S->qsa_dev_slots > 0) {
         const size_t kcap = (size_t)(S->qsa_kraw_cap ? S->qsa_kraw_cap : S->n_ctx);
+        const uint64_t kgrp_slots = S->qsa_vram_kgrp_set && S->qsa_vram_kgrp_slots < S->qsa_dev_slots
+                                  ? S->qsa_vram_kgrp_slots : S->qsa_dev_slots;
+        const size_t kgrp_b = sizeof(float) * (size_t)(kgrp_slots * S->qsa_groups * S->qsa_dim);
         CK(cu.MemsetD8(g->qsa_kraw, 0, sizeof(float) * (size_t)S->qsa_dev_slots * kcap * (size_t)S->qsa_dim));
-        CK(cu.MemsetD8(g->qsa_kgrp, 0, sizeof(float) * (size_t)(S->qsa_dev_slots * S->qsa_groups * S->qsa_dim)));
+        CK(cu.MemsetD8(g->qsa_kgrp, 0, kgrp_b ? kgrp_b : 256));
+        if (kgrp_slots < S->qsa_dev_slots) {
+            enum { HOSTREGISTER_DEVICEMAP = 0x02 };
+            size_t host_kgrp_b = sizeof(float) * (size_t)m->qsa_n_slots * (size_t)m->qsa_groups * (size_t)m->qwen4_index_dim;
+            if (!cu.MemHostRegister || !cu.MemHostGetDevicePointer ||
+                cu.MemHostRegister(m->qsa_kgrp, host_kgrp_b, HOSTREGISTER_DEVICEMAP) != 0 ||
+                cu.MemHostGetDevicePointer(&g->qsa_kgrp_host_dev, m->qsa_kgrp, 0) != 0) {
+                fprintf(stderr, "gpu: failed to register host QSA kgrp index for zero-copy mapping\n");
+                goto fail;
+            }
+            g->qsa_kgrp_host_registered = true;
+        }
         if (S->qsa_paged) {
             const size_t sr = (size_t)S->qsa_stage_rows;
             const size_t st_kb = sr * (size_t)S->qsa_stage_k_row;
@@ -4910,8 +5063,8 @@ static void cuda_stream_init(model_t *m, gpu_t *g, const model_gpu_inst_shape *S
     }
     if (g->n_stream_strips <= 0) { cuda_stream_free(g); return; }
 
-    uint64_t full_kb = model_k_boundary_bytes(m, m->n_layer);
-    uint64_t full_vb = S->v_shared ? 0 : model_v_boundary_bytes(m, m->n_layer);
+    uint64_t full_kb = g->dev_koff ? (uint64_t)g->dev_koff[m->n_layer] : model_k_boundary_bytes(m, m->n_layer);
+    uint64_t full_vb = S->v_shared ? 0 : (g->dev_voff ? (uint64_t)g->dev_voff[m->n_layer] : model_v_boundary_bytes(m, m->n_layer));
     uint64_t cur_vb = S->v_shared ? 0 : S->v_bytes;
     uint64_t extra_kv = (full_kb > S->k_bytes ? full_kb - S->k_bytes : 0) +
                         (full_vb > cur_vb ? full_vb - cur_vb : 0);
@@ -5231,6 +5384,7 @@ bool gpu_init(model_t *m) {
     g->qsa_plan = g->sw->qsa_plan;
     g->qsa_paged = g->qsa_plan.live && g->qsa_plan.mode == QSA_KV_PAGED;
     g->qsa_all_attn = g->sw->qsa_all_attn;
+    g->kv_host_mapped = g->sw->kv_host_mapped;
     CK(cu.CtxSetCurrent(g->sw->ctx));
     model_gpu_inst_shape S;
     {   // R3.82.6: the instance's buffers, from the one table (model_gpu_inst_rows)
@@ -6460,6 +6614,29 @@ static bool enc_branch_in(gpu_t *g, model_t *m, CUdeviceptr norm, int n_embd, in
     return launch(g, g->sw->f_moe_copy, (unsigned)(n_embd + 255) / 256, batch, 1, 256, p);
 }
 
+static bool cuda_sync_mrope(gpu_t *g, const model_t *m) {
+    const runner_mm_turn *mm = (m->mm_turn && m->mm_turn->mrope_active) ? m->mm_turn : NULL;
+    if (!mm) {
+        g->mrope_epoch = 0;
+        g->mrope_n = 0;
+        g->mrope_delta = 0;
+        return true;
+    }
+    if (g->mrope_epoch == mm->epoch && g->mrope_dev) return true;
+    size_t need = (size_t)(mm->mrope_n > 0 ? mm->mrope_n : 1) * 3u * sizeof(int32_t);
+    if (need > g->mrope_dev_cap) {
+        if (g->mrope_dev) { cu.MemFree(g->mrope_dev); g->mrope_dev = 0; g->mrope_dev_cap = 0; }
+        if (cu.MemAlloc(&g->mrope_dev, need) != 0) return false;
+        g->mrope_dev_cap = need;
+    }
+    if (mm->mrope_n > 0 && cu.MemcpyHtoD(g->mrope_dev, mm->mrope_pos, need) != 0)
+        return false;
+    g->mrope_epoch = mm->epoch;
+    g->mrope_n     = mm->mrope_n;
+    g->mrope_delta = mm->mrope_delta;
+    return true;
+}
+
 static bool enc_rope(gpu_t *g, model_t *m, CUdeviceptr v, int n_heads,
                      int batch, int vs, int l) {
     // sliding-window layers rope at their own base with no YaRN scale;
@@ -6468,6 +6645,11 @@ static bool enc_rope(gpu_t *g, model_t *m, CUdeviceptr v, int n_heads,
     rope_args a = { model_head_dim(m, l), n_heads, model_rope_dim(m, l) / 2,
                     m->rope_neox, model_rope_mscale(m, l) };
     CUdeviceptr fr = rope_table(g, local);   // the instance's factor set (R4.40.2)
+    if (g->mrope_epoch && g->sw->f_rope_mrope) {
+        void *pm[] = { &v, &fr, &a, &g->pos_dev, &vs, &g->mrope_dev, &g->mrope_n, &g->mrope_delta };
+        KPARAMS_CHECK(k_rope_mrope, pm);
+        return launch(g, g->sw->f_rope_mrope, (a.half_dim + 31) / 32, n_heads, batch, 32, pm);
+    }
     void *p[] = { &v, &fr, &a, &g->pos_dev, &vs };
     KPARAMS_CHECK(k_rope, p);
     return launch(g, g->sw->f_rope, (a.half_dim + 31) / 32, n_heads, batch, 32, p);
@@ -6626,6 +6808,12 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
     cuda_stream_free(g);
     if (g->stream && cu.StreamDestroy) cu.StreamDestroy(g->stream);
     if (g->tap_host && cu.MemHostUnregister) cu.MemHostUnregister(g->tap_host);
+    if (g->host_vc_registered && m && m->vcache && cu.MemHostUnregister)
+        cu.MemHostUnregister(m->vcache);
+    if (g->host_kc_registered && m && m->kcache && cu.MemHostUnregister)
+        cu.MemHostUnregister(m->kcache);
+    if (g->qsa_kgrp_host_registered && m && m->qsa_kgrp && cu.MemHostUnregister)
+        cu.MemHostUnregister(m->qsa_kgrp);
     // every row of the instance table (MGB_OFF), so nothing allocated is left
     // off this list; a V that is K's rows is freed once. The hyper-connection
     // streams, the split-K partials and the shared expert were missing from the
@@ -6635,6 +6823,7 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
         if (p && !(id == MGB_VC && p == g->kc)) cu.MemFree(p);
     }
     free(g->dev_koff); free(g->dev_voff);
+    if (g->mrope_dev) cu.MemFree(g->mrope_dev);
     if (g->qsa_delta_quota) cu.MemFreeHost(g->h_qsa_stage_k);
     else free(g->h_qsa_stage_k);
     free(g->h_qsa_keep);
@@ -6733,7 +6922,8 @@ static void kv_asan_mark(const model_t *m, int lo, int hi, bool poison) {
     if (lo >= hi) return;
     for (int l = 0; l < m->gpu_layers && l < m->n_layer; l++) {
         if (model_kv_owner(m, l) != l || model_kv_is_ring(m, l) ||
-            dev_kv_paged((const gpu_t *)m->gpu, m, l)) continue;
+            dev_kv_paged((const gpu_t *)m->gpu, m, l) ||
+            dev_kv_host_mapped((const gpu_t *)m->gpu, m, l)) continue;
         size_t krow = model_k_row_bytes(m, l), vrow = model_v_row_bytes_own(m, l);
         if (krow >= 8 && (krow & 7) == 0) {
             uint8_t *kp = (uint8_t *)m->kcache + model_k_byte_off(m, l) + (size_t)lo * krow;
@@ -7258,7 +7448,7 @@ static bool qsa_state_move(gpu_t *g, model_t *m, int lo, int hi, bool upload) {
                     return false;
             }
         }
-        if (grp_b) {
+        if (grp_b && slot < g->qsa_vram_kgrp_slots) {
             if (upload) {
                 if (cu.MemcpyHtoD(g->qsa_kgrp + sgrp + grp_off,
                                   (const uint8_t *)m->qsa_kgrp + sgrp + grp_off, grp_b) != 0)
@@ -7292,7 +7482,8 @@ static bool qsa_gather_d1_ok(const gpu_t *g, const model_t *m) {
     int sub = (g->qsa_plan.score_sub > 0 && g->qsa_plan.score_sub < ATT_COLS)
             ? g->qsa_plan.score_sub : ATT_COLS;
     return m->qsa && g->qsa_kraw && m->qsa_kraw && g->qsa_sc && g->qsa_gather_host &&
-           g->sw->f_qsa_gather_d1 && g->qsa_dev_slots > 0 && m->qwen4_index_dim > 0 &&
+           g->sw->f_qsa_gather_d1 && g->qsa_dev_slots > 0 &&
+           g->qsa_vram_kgrp_slots == g->qsa_dev_slots && m->qwen4_index_dim > 0 &&
            2 * (size_t)g->qsa_dev_slots * (size_t)m->qwen4_index_dim <= (size_t)sub * (size_t)m->qsa_groups;
 }
 
@@ -7345,7 +7536,7 @@ static int kv_spans(const model_t *m, int l, int lo, int hi, int s_lo[2], int s_
 
 // one span of layer l's K and V rows between the host cache and the device
 static bool kv_move(gpu_t *g, model_t *m, int l, int lo, int hi, bool up) {
-    if (dev_kv_paged(g, m, l)) return true;
+    if (dev_kv_paged(g, m, l) || dev_kv_host_mapped(g, m, l)) return true;
     size_t krow = model_k_row_bytes(m, l), vrow = model_v_row_bytes_own(m, l);
     size_t hkoff = model_k_byte_off(m, l) + (size_t)lo * krow;
     size_t hvoff = model_v_byte_off(m, l) + (size_t)lo * vrow;
@@ -7526,16 +7717,22 @@ static bool ple4_apply(gpu_t *g, model_t *m, int32_t token, int pos) {
     return true;
 }
 
-static bool stage_x(gpu_t *g, model_t *m, const int32_t *tokens, int tn) {
+static bool stage_x(gpu_t *g, model_t *m, const int32_t *tokens, int tn, int pos) {
+    if (!cuda_sync_mrope(g, m)) return false;
     size_t ers = ggml_row_size(m->tok_embd->type, m->n_embd);
     for (int b = 0; b < tn; b++) {
         float *hx = g->h_x + (size_t)b * m->n_embd;
-        dequant_row(m->tok_embd->type,
-                    (uint8_t *)m->tok_embd->data + (size_t)tokens[b] * ers,
-                    hx, m->n_embd);
-        if (m->tok_embd->scale != 1.0f)
-            for (int i = 0; i < m->n_embd; i++) hx[i] *= m->tok_embd->scale;
-        model_embd_transform(m, hx);
+        const float *mm_e = runner_mm_emb_at(m->mm_turn, pos + b);
+        if (mm_e) {
+            memcpy(hx, mm_e, sizeof(float) * (size_t)m->n_embd);
+        } else {
+            dequant_row(m->tok_embd->type,
+                        (uint8_t *)m->tok_embd->data + (size_t)tokens[b] * ers,
+                        hx, m->n_embd);
+            if (m->tok_embd->scale != 1.0f)
+                for (int i = 0; i < m->n_embd; i++) hx[i] *= m->tok_embd->scale;
+            model_embd_transform(m, hx);
+        }
     }
     if (cu.MemcpyHtoD(g->x, g->h_x, sizeof(float) * tn * m->n_embd) != 0)
         return false;
@@ -9908,11 +10105,12 @@ static bool tile_kv_store(gpu_t *g, model_t *m, int l, int tn, int pos, int hd,
             // cache rows for consecutive positions are contiguous, so the
             // kernel indexes both source column and destination row by grid.y
             uint64_t l_off = dev_k_byte_off(g, m, l), v_off = dev_v_byte_off(g, m, l);
+            CUdeviceptr kc_dst = dev_kc_ptr(g, m, l), vc_dst = dev_vc_ptr(g, m, l);
             int kring = model_kv_is_ring(m, l) ? m->kv_ring : 0;
             // R6.161.1: the tap (a test seam, off unless a harness set it)
             int tnp = tap ? m->kv_tap->n_pos : 0, tst = tap ? m->kv_tap->stride : 0;
             uint64_t tbase = tap ? (uint64_t)l * (uint64_t)tnp * 2u * (uint64_t)tst : 0;
-            void *ps[] = { &g->kt, vsrc, &g->kc, &g->vc, &kv_dim, &l_off,
+            void *ps[] = { &g->kt, vsrc, &kc_dst, &vc_dst, &kv_dim, &l_off,
                            &g->pos_dev, &q8, &kring, &v_off, &vq8, &tap, &tnp, &tst, &tbase };
             KPARAMS_CHECK(k_store_kv, ps);
             ok = ok && launch(g, g->sw->f_store, (units + 63) / 64, tn, 1, 64, ps);
@@ -9944,7 +10142,8 @@ static bool attn_tile_on(void) {
 // k_attn_tile's (see kernels.cu): 32 query rows of 32-key tiles at head_dim
 // <= 128, 16 of 16 at <= 256, 8 of 8 at <= 512, the rows a block's heads
 // times its strip of tokens.
-static bool tile_attn_tiled(gpu_t *g, model_t *m, int tn, int hd, int n_kv,
+static bool tile_attn_tiled(gpu_t *g, model_t *m, CUdeviceptr kc, CUdeviceptr vc,
+                            int tn, int hd, int n_kv,
                             const attn_args *aa, CUdeviceptr sinks, bool *ok) {
     if (!attn_tile_on() || hd % 2 || n_kv < 1 || m->n_head % n_kv) return false;
     int R = hd <= 128 ? 32 : hd <= 256 ? 16 : hd <= 512 ? 8 : 0;
@@ -9961,7 +10160,7 @@ static bool tile_attn_tiled(gpu_t *g, model_t *m, int tn, int hd, int n_kv,
                     (unsigned)(R * (hd + 1) + R * (kw > vw ? kw : vw) + R * R + 2 * R);
     if (smem > 48 * 1024) return false;
     attn_args a = *aa;
-    void *pa[] = { &g->q, &g->kc, &g->vc, &g->xb2, &a, &g->pos_dev, &sinks,
+    void *pa[] = { &g->q, &kc, &vc, &g->xb2, &a, &g->pos_dev, &sinks,
                    &tn, &hb, &qs };
     *ok = launch_smem(g, f, (unsigned)(n_kv * ngh), (unsigned)((tn + qs - 1) / qs), 1,
                       256, smem, pa);
@@ -10000,7 +10199,8 @@ unsigned long gpu_attn_tc_dispatches(void) { return g_attn_tc_dispatches; }
 // The tensor-core prefill attention over a whole tile, or false when it does
 // not apply: switch off, kernel absent, a quantized K or V cache, or a head
 // width that is not a multiple of 16 up to 128. 64 query rows a block.
-static bool tile_attn_tc(gpu_t *g, model_t *m, int tn, int hd, int n_kv,
+static bool tile_attn_tc(gpu_t *g, model_t *m, CUdeviceptr kc, CUdeviceptr vc,
+                         int tn, int hd, int n_kv,
                          const attn_args *aa, CUdeviceptr sinks, bool *ok) {
     if (!attn_tc_on(m) ||
         !g->sw->f_attn_tc || model_kv_kind_k(m) || model_kv_kind_v(m) ||
@@ -10009,7 +10209,7 @@ static bool tile_attn_tc(gpu_t *g, model_t *m, int tn, int hd, int n_kv,
     int G = m->n_head / n_kv, R = 64;
     int hb = G < R ? G : R, qs = R / hb, ngh = (G + hb - 1) / hb;
     attn_args a = *aa;
-    void *pa[] = { &g->q, &g->kc, &g->vc, &g->xb2, &a, &g->pos_dev, &sinks,
+    void *pa[] = { &g->q, &kc, &vc, &g->xb2, &a, &g->pos_dev, &sinks,
                    &tn, &hb, &qs };
     KPARAMS_CHECK(k_attn_tc, pa);
     *ok = launch_smem(g, g->sw->f_attn_tc, (unsigned)(n_kv * ngh), (unsigned)((tn + qs - 1) / qs),
@@ -10057,7 +10257,8 @@ unsigned long gpu_attn_tcw_mla_dispatches(void) { return g_attn_tcw_mla_dispatch
 // cache, sinks, or a head width that is not 256, 384 or 512 (whole 32-wide
 // quarters a warp) and not an absorbed MLA row k_attn_tcw_mla takes. 16
 // query rows a block.
-static bool tile_attn_tcw(gpu_t *g, model_t *m, int tn, int hd, int n_kv,
+static bool tile_attn_tcw(gpu_t *g, model_t *m, CUdeviceptr kc, CUdeviceptr vc,
+                          int tn, int hd, int n_kv,
                           const attn_args *aa, CUdeviceptr sinks, bool *ok) {
     if (!attn_tcw_on(m) || model_kv_kind_k(m) || model_kv_kind_v(m) || sinks ||
         n_kv < 1 || m->n_head % n_kv)
@@ -10068,7 +10269,7 @@ static bool tile_attn_tcw(gpu_t *g, model_t *m, int tn, int hd, int n_kv,
     int G = m->n_head / n_kv, R = 16;
     int hb = G < R ? G : R, qs = R / hb, ngh = (G + hb - 1) / hb;
     attn_args a = *aa;
-    void *pa[] = { &g->q, &g->kc, &g->vc, &g->xb2, &a, &g->pos_dev, &sinks,
+    void *pa[] = { &g->q, &kc, &vc, &g->xb2, &a, &g->pos_dev, &sinks,
                    &tn, &hb, &qs, &vlo };
     KPARAMS_CHECK_AT_LEAST(k_attn_tcw, pa);
     KPARAMS_CHECK(k_attn_tcw_mla, pa);
@@ -10134,8 +10335,7 @@ int gpu_route_active(const model_t *m) {
 // microbatch (fwd_batch), so a layer runs the same kernel arithmetic in both.
 static unsigned attn_dec_gqa_smem(const model_t *m, int hd, int n_kv) {
     enum { TK = 32, GMAX = 8 };
-    if (!attn_dec_on() || hd % 2 || hd > 256 || n_kv < 1 || m->n_head % n_kv ||
-        m->n_head / n_kv > GMAX)
+    if (!attn_dec_on() || hd % 2 || hd > 256 || n_kv < 1 || m->n_head % n_kv)
         return 0;
     int kw = (int)kv_bytes_of_kind(model_kv_kind_k(m), (size_t)hd);
     int vw = (int)kv_bytes_of_kind(model_kv_kind_v(m), (size_t)hd);
@@ -10149,20 +10349,26 @@ static unsigned attn_dec_gqa_smem(const model_t *m, int hd, int n_kv) {
     return smem <= 48 * 1024 ? smem : 0;
 }
 
+static inline unsigned attn_dec_gqa_grid_x(const model_t *m, int n_kv) {
+    int G = m->n_head / n_kv;
+    return (unsigned)(n_kv * ((G + 7) / 8));
+}
+
 // The grouped decode attention for the single query column, or false
 // (nothing launched) when it does not apply. 32 fixed slices, so the grid
 // and the graph that captures it do not depend on the position.
-static bool tile_attn_dec_gqa(gpu_t *g, model_t *m, int hd, int n_kv,
+static bool tile_attn_dec_gqa(gpu_t *g, model_t *m, CUdeviceptr kc, CUdeviceptr vc,
+                              int hd, int n_kv,
                               const attn_args *aa, CUdeviceptr sinks, bool *ok) {
     enum { SPLITS = 32 };
     unsigned smem = attn_dec_gqa_smem(m, hd, n_kv);
     if (!smem || !g->sw->f_attn_dec_gqa || !g->sw->f_attn_merge32) return false;
     attn_args a = *aa;
-    void *pd[] = { &g->q, &g->kc, &g->vc, &g->attn_part, &a, &g->pos_dev };
+    void *pd[] = { &g->q, &kc, &vc, &g->attn_part, &a, &g->pos_dev };
     KPARAMS_CHECK(k_attn_dec_gqa, pd);
     void *pm[] = { &g->xb2, &g->attn_part, &a, &g->pos_dev, &sinks };
     KPARAMS_CHECK(k_attn_merge32, pm);
-    *ok = launch_smem(g, g->sw->f_attn_dec_gqa, (unsigned)n_kv, SPLITS, 1, 256, smem, pd) &&
+    *ok = launch_smem(g, g->sw->f_attn_dec_gqa, attn_dec_gqa_grid_x(m, n_kv), SPLITS, 1, 256, smem, pd) &&
           launch(g, g->sw->f_attn_merge32, (unsigned)m->n_head, 1, 1, 128, pm);
     if (*ok) g_attn_dec_gqa_dispatches++;
     return true;
@@ -10272,7 +10478,7 @@ static bool tile_attn_rows(gpu_t *g, model_t *m, int tn, int hd, int n_kv,
         } else if (gq) {
             void *pg[] = { &q, &kcp, &vcp, &g->attn_part, &a, &pos };
             KPARAMS_CHECK(k_attn_dec_gqa_seq, pg);
-            ok = launch_smem(g, g->sw->f_attn_dec_gqa_seq, (unsigned)n_kv, 32, cn, 256,
+            ok = launch_smem(g, g->sw->f_attn_dec_gqa_seq, attn_dec_gqa_grid_x(m, n_kv), 32, cn, 256,
                              attn_dec_gqa_smem(m, hd, n_kv), pg) &&
                  launch(g, g->sw->f_attn_merge32_seq, (unsigned)m->n_head, cn, 1, 128, pm);
         } else {
@@ -10312,8 +10518,8 @@ static bool attn_dump(gpu_t *g, model_t *m, int l, int tn, int hd, int n_kv,
         if (ok) memcpy(oh + (size_t)t * q_dim, row, sizeof(float) * (size_t)q_dim);
     }
     if (ok && fp16)
-        ok = cu.MemcpyDtoH(kh, g->kc + aa->l_off, kb) == 0 &&
-             cu.MemcpyDtoH(vh, g->vc + aa->v_off, kb) == 0;
+        ok = cu.MemcpyDtoH(kh, dev_kc_ptr(g, m, l) + aa->l_off, kb) == 0 &&
+             cu.MemcpyDtoH(vh, dev_vc_ptr(g, m, l) + aa->v_off, kb) == 0;
     char path[1024];
     int n = seq++;
     const char *ext[] = { "q", "o", "k", "v" };
@@ -10359,16 +10565,29 @@ static bool tile_qsa_prep(gpu_t *g, model_t *m, layer_t *ly, int l, int tn, int 
     if (ok && rd > 0) {
         rope_args ra = { D, H, rd / 2, m->rope_neox, model_rope_mscale(m, l) };
         int qvs = H * D;
-        void *pr[] = { &g->qsa_q, &fr, &ra, &g->pos_dev, &qvs };
-        KPARAMS_CHECK(k_rope, pr);
-        ok = launch(g, g->sw->f_rope, (unsigned)((ra.half_dim + 31) / 32), (unsigned)H, (unsigned)tn, 32, pr);
+        if (g->mrope_epoch && g->sw->f_rope_mrope) {
+            void *prm[] = { &g->qsa_q, &fr, &ra, &g->pos_dev, &qvs, &g->mrope_dev, &g->mrope_n, &g->mrope_delta };
+            KPARAMS_CHECK(k_rope_mrope, prm);
+            ok = launch(g, g->sw->f_rope_mrope, (unsigned)((ra.half_dim + 31) / 32), (unsigned)H, (unsigned)tn, 32, prm);
+        } else {
+            void *pr[] = { &g->qsa_q, &fr, &ra, &g->pos_dev, &qvs };
+            KPARAMS_CHECK(k_rope, pr);
+            ok = launch(g, g->sw->f_rope, (unsigned)((ra.half_dim + 31) / 32), (unsigned)H, (unsigned)tn, 32, pr);
+        }
     }
     int kraw_cap = m->qsa_kraw_cap;
     CUdeviceptr kraw_slot = g->qsa_kraw + (size_t)slot * (size_t)kraw_cap * (size_t)D * sizeof(float);
     if (ok && tn == 1 && !model_qsa_trace_on() && g->sw->f_qsa_prep_d1) {
-        CUdeviceptr kgrp_slot = g->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D * sizeof(float);
+        CUdeviceptr kgrp_slot = qsa_kgrp_slot_ptr(g, slot, (size_t)G, (size_t)D);
         rope_args ka = { D, 1, rd / 2, m->rope_neox, model_rope_mscale(m, l) };
         float eps = m->rms_eps;
+        if (g->mrope_epoch && g->sw->f_qsa_prep_d1_mrope) {
+            void *pkm[] = { &g->qsa_k, &kraw_slot, &kgrp_slot, &g->sw->idx_kn[l],
+                            &fr, &ka, &eps, &g->pos_dev, &g->qsa_cg, &R, &D, &kraw_cap,
+                            &g->mrope_dev, &g->mrope_n, &g->mrope_delta };
+            KPARAMS_CHECK(k_qsa_prep_d1_mrope, pkm);
+            return launch(g, g->sw->f_qsa_prep_d1_mrope, 1, 1, 1, 64, pkm);
+        }
         void *pk[] = { &g->qsa_k, &kraw_slot, &kgrp_slot, &g->sw->idx_kn[l],
                        &fr, &ka, &eps, &g->pos_dev, &g->qsa_cg, &R, &D, &kraw_cap };
         KPARAMS_CHECK(k_qsa_prep_d1, pk);
@@ -10391,12 +10610,19 @@ static bool tile_qsa_prep(gpu_t *g, model_t *m, layer_t *ly, int l, int tn, int 
     }
     int g0 = pos / R, g1 = (pos + tn) / R, ng = g1 - g0;
     if (ok && ng > 0) {
-        CUdeviceptr kgrp_slot = g->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D * sizeof(float);
+        CUdeviceptr kgrp_slot = qsa_kgrp_slot_ptr(g, slot, (size_t)G, (size_t)D);
         rope_args ka = { D, 1, rd / 2, m->rope_neox, model_rope_mscale(m, l) };
         float eps = m->rms_eps;
-        void *pk[] = { &kraw_slot, &kgrp_slot, &g->sw->idx_kn[l], &fr, &ka, &eps, &g0, &R, &D, &kraw_cap };
-        KPARAMS_CHECK(k_qsa_kgroup, pk);
-        ok = launch(g, g->sw->f_qsa_kgroup, (unsigned)ng, 1, 1, 64, pk);
+        if (g->mrope_epoch && g->sw->f_qsa_kgroup_mrope) {
+            void *pkm[] = { &kraw_slot, &kgrp_slot, &g->sw->idx_kn[l], &fr, &ka, &eps, &g0, &R, &D, &kraw_cap,
+                            &g->mrope_dev, &g->mrope_n, &g->mrope_delta };
+            KPARAMS_CHECK(k_qsa_kgroup_mrope, pkm);
+            ok = launch(g, g->sw->f_qsa_kgroup_mrope, (unsigned)ng, 1, 1, 64, pkm);
+        } else {
+            void *pk[] = { &kraw_slot, &kgrp_slot, &g->sw->idx_kn[l], &fr, &ka, &eps, &g0, &R, &D, &kraw_cap };
+            KPARAMS_CHECK(k_qsa_kgroup, pk);
+            ok = launch(g, g->sw->f_qsa_kgroup, (unsigned)ng, 1, 1, 64, pk);
+        }
         if (ok && model_qsa_trace_on()) {
             if (g->stream && cu.StreamSynchronize(g->stream) != 0) return false;
             float *h_kg = malloc((size_t)ng * (size_t)D * sizeof(float));
@@ -10446,7 +10672,7 @@ static bool tile_attn_qsa(gpu_t *g, model_t *m, int l, int tn, int pos,
                   ? g->qsa_plan.score_sub : ATT_COLS;
     const bool replay = model_qsa_replay_on();
     const bool trace  = model_qsa_trace_on();
-    CUdeviceptr kgrp_slot = g->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D * sizeof(float);
+    CUdeviceptr kgrp_slot = qsa_kgrp_slot_ptr(g, slot, (size_t)G, (size_t)D);
     attn_args a = *aa;
     if (tn == 1 && !replay && !trace && !(sub < ATT_COLS) &&
         g->sw->f_qsa_prep_d1 && g->sw->f_qsa_score_d1 && g->sw->f_qsa_select_d1) {
@@ -10713,7 +10939,7 @@ static bool tile_attn_qsa_paged(gpu_t *g, model_t *m, int l, int tn, int pos,
     }
     const bool replay = model_qsa_replay_on();
     const bool trace  = model_qsa_trace_on();
-    CUdeviceptr kgrp_slot = g->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D * sizeof(float);
+    CUdeviceptr kgrp_slot = qsa_kgrp_slot_ptr(g, slot, (size_t)G, (size_t)D);
     float *h_sc = NULL, *h_q = NULL;
     if (replay || trace) {
         h_sc = malloc(sizeof(float) * (size_t)score_sub * (size_t)G);
@@ -10915,25 +11141,26 @@ static bool tile_attn(gpu_t *g, model_t *m, int l, int tn, int pos, int hd, int 
         } else {
             if (qsa_layer) ok = ok && tile_qsa_trace_dense(g, m, l, pos, 0, tn);
             if (!ok) return false;
+            CUdeviceptr kc_l = dev_kc_ptr(g, m, l), vc_l = dev_vc_ptr(g, m, l);
             if (tn > 1 && g->exact_rows) {
                 ok = tile_attn_rows(g, m, tn, hd, n_kv, &aa, sinks);
             } else if (tn == 1 && tile_attn_dec_mla(g, m, hd, n_kv, &aa, sinks, &ok)) {
                 // ran (or failed): the absorbed MLA slices, then their merge
-            } else if (tn == 1 && tile_attn_dec_gqa(g, m, hd, n_kv, &aa, sinks, &ok)) {
+            } else if (tn == 1 && tile_attn_dec_gqa(g, m, kc_l, vc_l, hd, n_kv, &aa, sinks, &ok)) {
                 // ran (or failed): grouped slices, then their merge
             } else if (tn == 1) {
-                void *pd[] = { &g->q, &g->kc, &g->vc, &g->att, &g->attn_part,
+                void *pd[] = { &g->q, &kc_l, &vc_l, &g->att, &g->attn_part,
                                &aa, &g->pos_dev };
                 KPARAMS_CHECK(k_attn_dec, pd);
                 ok = ok && launch(g, g->sw->f_attn_dec, m->n_head, ATTN_SPLITS, 1, 128, pd);
                 void *pm[] = { &g->xb2, &g->attn_part, &aa, &g->pos_dev, &sinks };
                 KPARAMS_CHECK(k_attn_merge, pm);
                 ok = ok && launch(g, g->sw->f_attn_merge, m->n_head, 1, 1, 128, pm);
-            } else if (tile_attn_tcw(g, m, tn, hd, n_kv, &aa, sinks, &ok)) {
+            } else if (tile_attn_tcw(g, m, kc_l, vc_l, tn, hd, n_kv, &aa, sinks, &ok)) {
                 // ran (or failed) on the tensor cores, a wide head
-            } else if (tile_attn_tc(g, m, tn, hd, n_kv, &aa, sinks, &ok)) {
+            } else if (tile_attn_tc(g, m, kc_l, vc_l, tn, hd, n_kv, &aa, sinks, &ok)) {
                 // ran (or failed) on the tensor cores over the whole tile
-            } else if (tile_attn_tiled(g, m, tn, hd, n_kv, &aa, sinks, &ok)) {
+            } else if (tile_attn_tiled(g, m, kc_l, vc_l, tn, hd, n_kv, &aa, sinks, &ok)) {
                 // ran (or failed) as one launch over the whole tile
             } else {
                 // one launch per ATT_COLS query columns over the shared score
@@ -10943,7 +11170,7 @@ static bool tile_attn(gpu_t *g, model_t *m, int l, int tn, int pos, int hd, int 
                     CUdeviceptr qs = g->q + (size_t)s * q_dim * sizeof(float);
                     CUdeviceptr os = g->xb2 + (size_t)s * xdim * sizeof(float);
                     CUdeviceptr ps = g->pos_dev + (size_t)(s / ATT_COLS) * sizeof(int);
-                    void *pa[] = { &qs, &g->kc, &g->vc, &g->att, &os, &aa, &ps, &sinks };
+                    void *pa[] = { &qs, &kc_l, &vc_l, &g->att, &os, &aa, &ps, &sinks };
                     KPARAMS_CHECK(k_attn, pa);
                     ok = launch(g, g->sw->f_attn, m->n_head, sn, 1, 128, pa);
                 }
@@ -15006,7 +15233,7 @@ static bool fwd_batch(gpu_batch *B, model_t *m, int tn) {
                 // the grouped decode attention, as tile_attn runs it alone
                 void *pg[] = { &g->q, &B->kcp_d, &B->vcp_d, &g->attn_part, &aa, &B->pos_d };
                 KPARAMS_CHECK(k_attn_dec_gqa_seq, pg);
-                ok = ok && launch_smem(g, g->sw->f_attn_dec_gqa_seq, (unsigned)n_kv, 32,
+                ok = ok && launch_smem(g, g->sw->f_attn_dec_gqa_seq, attn_dec_gqa_grid_x(m, n_kv), 32,
                                        (unsigned)tn, 256, attn_dec_gqa_smem(m, hd, n_kv), pg);
                 ok = ok && launch(g, g->sw->f_attn_merge32_seq, m->n_head, tn, 1, 128, pm);
             } else {
@@ -15590,7 +15817,7 @@ static bool cuda_fwd_prepare(gpu_t *g, model_t *m, int n, int pos) {
 static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
                                  int pos, float **logits, bool partial, int m_, double t_fwd0) {
     double ts0 = prof.on ? prof_now() : 0;
-    if (!stage_x(g, m, tokens, 1) ||
+    if (!stage_x(g, m, tokens, 1, pos) ||
         (g->ple4_step && !ple4_stage_engram_1(g, m, tokens[0], pos)) ||
         !set_pos(g, pos, 1))
         return -1;
@@ -15610,7 +15837,8 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
     // graph: the mutant tests/test_cuda_longrope.c has to catch.
     bool set_moved = g->gexec[gi] && g->graph_set[gi] != g->rope_set &&
                      !getenv("RUNNER_TEST_ROPE_GRAPH_STALE");
-    if (g->gexec[gi] && (g->graph_temp[gi] != temp || set_moved)) {
+    bool mrope_moved = g->gexec[gi] && g->graph_mrope_epoch[gi] != g->mrope_epoch;
+    if (g->gexec[gi] && (g->graph_temp[gi] != temp || set_moved || mrope_moved)) {
         cu.GraphExecDestroy(g->gexec[gi]);
         cu.GraphDestroy(g->graph[gi]);
         g->gexec[gi] = NULL;
@@ -15619,6 +15847,7 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
     if (!g->gexec[gi]) {
         g->graph_temp[gi] = temp;
         g->graph_set[gi] = g->rope_set;
+        g->graph_mrope_epoch[gi] = g->mrope_epoch;
         prof.capturing = 1;
         // capture records the launch sequence without executing it; the
         // recorded graph is position-invariant because pos lives in device
@@ -15781,7 +16010,7 @@ static bool cuda_fwd_tiles(gpu_t *g, model_t *m, const int32_t *tokens, int n,
     // one-token decode arithmetic (enc_mv, tile_attn_rows, the MoE dispatch),
     // so each row's bits are a solo step's at its position
     int saved_fwd_pos = m->fwd_pos;
-    g->exact_rows = m->spec_exact && n > 1 && n <= g->win && n <= MVB;
+    g->exact_rows = !g->kv_host_mapped && m->spec_exact && n > 1 && n <= g->win && n <= MVB;
     bool ok = cuda_fwd_tiles_run(g, m, tokens, n, pos, want_logits, partial, stream_all, m_);
     g->exact_rows = false;
     m->fwd_pos = saved_fwd_pos;
@@ -15806,9 +16035,10 @@ static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int 
             return false;
         }
         double ts0 = prof.on ? prof_now() : 0;
-        bool sok = portable_ple_1
-                 ? set_pos(g, p, tn) && ple4_stage(g, m, tokens[i], p)
-                 : stage_x(g, m, tokens + i, tn) &&
+        bool use_pple1 = portable_ple_1 && !runner_mm_emb_at(m->mm_turn, p);
+        bool sok = use_pple1
+                 ? cuda_sync_mrope(g, m) && set_pos(g, p, tn) && ple4_stage(g, m, tokens[i], p)
+                 : stage_x(g, m, tokens + i, tn, p) &&
                    (!g->ple4_step || ple4_stage_engram_1(g, m, tokens[i], p)) &&
                    (!g->ple4_batch || ple4_stage_batch(g, m, tokens + i, tn, p)) &&
                    set_pos(g, p, tn) &&
@@ -17891,8 +18121,9 @@ bool gpu_ink2_experts_ok(const gpu_ink2 *h) { return h && h->f_gather && h->f_sc
 // application (position u in row u % hist_rows: ink2_cache's layout); 0 hist_rows: none (2a's callers)
 struct gpu_ink2_kv { gpu_ink2 *h; int n_app; int *rows, *C; CUdeviceptr *k, *v, *hk, *hv; int hist_rows; size_t bytes;
                      // R4.48.8.5: the rings' kind (0 float32, 1 q8), and the packed applications' one allocation per
-                     // side (packed[a]: a's ring is at an offset in kpack / vpack, not its own allocation)
+                     // side (packed[a]==1: a's ring is at an offset in kpack / vpack; packed[a]==2: UVA pinned host ring)
                      int kind; CUdeviceptr kpack, vpack; unsigned char *packed;
+                     void **hk_host, **hv_host;
                      // D1d.3b: the post convolutions' device copies, [n_app][2][post_rows][post_H] (0 until
                      // gpu_ink2_kv_post_init), plus per-slot decode CUDA graph state
                      CUdeviceptr post; int post_rows, post_H; size_t post_bytes;
@@ -17951,20 +18182,35 @@ static bool ink2_journal_copy(CUdeviceptr d, unsigned char **host, size_t bytes,
     return ok;
 }
 
+static bool ink2_journal_copy_host(unsigned char *pinned, unsigned char **host, size_t bytes, bool restore) {
+    if (!bytes) return true;
+    if (restore) memcpy(pinned, *host, bytes);
+    else         memcpy(*host, pinned, bytes);
+    *host += bytes;
+    return true;
+}
+
 bool gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool restore) {
     if (!kv || !buf || pos < 0 || n < GPU_INK2_HISTORY_ONLY) return false;
     gpu_ink2 *h = kv->h;
     unsigned char *host = buf;
     pthread_mutex_lock(&h->mu);
-    bool ok = cu.CtxSetCurrent(h->ctx) == 0;
+    bool ok = cu.CtxSetCurrent(h->ctx) == 0 && (!cu.CtxSynchronize || cu.CtxSynchronize() == 0);
     for (int a = 0; ok && a < kv->n_app; a++) {
         const int R = kv->rows[a], count = ink2_journal_count(R, n);
         const int first = n == 0 ? 0 : pos % R, lead = count < R - first ? count : R - first;
         const size_t rb = ink2_ring_rb(kv->C[a], kv->kind);
         for (int side = 0; ok && side < 2; side++) {
-            CUdeviceptr d = side ? kv->v[a] : kv->k[a];
-            ok = ink2_journal_copy(d + (size_t)first * rb, &host, (size_t)lead * rb, restore) &&
-                 ink2_journal_copy(d, &host, (size_t)(count - lead) * rb, restore);
+            if (kv->packed && kv->packed[a] == 2) {
+                unsigned char *hp = (unsigned char *)(side ? kv->hv_host[a] : kv->hk_host[a]);
+                ok = hp &&
+                     ink2_journal_copy_host(hp + (size_t)first * rb, &host, (size_t)lead * rb, restore) &&
+                     ink2_journal_copy_host(hp, &host, (size_t)(count - lead) * rb, restore);
+            } else {
+                CUdeviceptr d = side ? kv->v[a] : kv->k[a];
+                ok = ink2_journal_copy(d + (size_t)first * rb, &host, (size_t)lead * rb, restore) &&
+                     ink2_journal_copy(d, &host, (size_t)(count - lead) * rb, restore);
+            }
         }
         const size_t hb = sizeof(float) * (size_t)kv->hist_rows * (size_t)kv->C[a];
         ok = ok && ink2_journal_copy(kv->hk[a], &host, hb, restore) &&
@@ -18009,12 +18255,14 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
     kv->k = calloc((size_t)n_app, sizeof(CUdeviceptr)); kv->v = calloc((size_t)n_app, sizeof(CUdeviceptr));
     kv->hk = calloc((size_t)n_app, sizeof(CUdeviceptr)); kv->hv = calloc((size_t)n_app, sizeof(CUdeviceptr));
     kv->packed = calloc((size_t)n_app, 1);
-    bool ok = kv->rows && kv->C && kv->k && kv->v && kv->hk && kv->hv && kv->packed;
+    kv->hk_host = calloc((size_t)n_app, sizeof(void *));
+    kv->hv_host = calloc((size_t)n_app, sizeof(void *));
+    bool ok = kv->rows && kv->C && kv->k && kv->v && kv->hk && kv->hv && kv->packed && kv->hk_host && kv->hv_host;
     // the packed applications' offsets, each at a GPU_INK2_RING_ALIGN boundary, and their one allocation per side
     size_t packed_b = 0;
     for (int a = 0; ok && a < n_app; a++) {
         ok = rows[a] > 0 && C[a] > 0;
-        if (ok && pack && pack[a]) {
+        if (ok && pack && pack[a] == 1) {
             packed_b = (packed_b + GPU_INK2_RING_ALIGN - 1) / GPU_INK2_RING_ALIGN * GPU_INK2_RING_ALIGN;
             packed_b += ink2_ring_rb(C[a], kind) * (size_t)rows[a];
         }
@@ -18027,11 +18275,17 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
     for (int a = 0; ok && a < n_app; a++) {
         kv->rows[a] = rows[a]; kv->C[a] = C[a];
         const size_t b = ink2_ring_rb(C[a], kind) * (size_t)rows[a];
-        if (pack && pack[a]) {
+        if (pack && pack[a] == 1) {
             off = (off + GPU_INK2_RING_ALIGN - 1) / GPU_INK2_RING_ALIGN * GPU_INK2_RING_ALIGN;
             kv->k[a] = kv->kpack + off; kv->v[a] = kv->vpack + off;
             kv->packed[a] = 1;
             off += b;
+        } else if (pack && pack[a] == 2) {
+            ok = cu.MemAllocHost && cu.MemHostGetDevicePointer &&
+                 cu.MemAllocHost(&kv->hk_host[a], b) == 0 && cu.MemAllocHost(&kv->hv_host[a], b) == 0 &&
+                 cu.MemHostGetDevicePointer(&kv->k[a], kv->hk_host[a], 0) == 0 &&
+                 cu.MemHostGetDevicePointer(&kv->v[a], kv->hv_host[a], 0) == 0;
+            if (ok) kv->packed[a] = 2;
         } else {
             ok = ink2_mem_alloc(&kv->k[a], b) == 0 && ink2_mem_alloc(&kv->v[a], b) == 0;
             if (ok) kv->bytes += 2 * b;
@@ -18050,9 +18304,14 @@ void gpu_ink2_kv_free(gpu_ink2_kv *kv) {
     if (!kv) return;
     if (kv->h && cu.CtxSetCurrent(kv->h->ctx) == 0)
         for (int a = 0; a < kv->n_app; a++) {
-            const bool own = !(kv->packed && kv->packed[a]);   // a packed ring is freed with its allocation, below
-            if (own && kv->k && kv->k[a]) cu.MemFree(kv->k[a]);
-            if (own && kv->v && kv->v[a]) cu.MemFree(kv->v[a]);
+            const unsigned char pk = kv->packed ? kv->packed[a] : 0;
+            if (pk == 2) {
+                if (kv->hk_host && kv->hk_host[a] && cu.MemFreeHost) cu.MemFreeHost(kv->hk_host[a]);
+                if (kv->hv_host && kv->hv_host[a] && cu.MemFreeHost) cu.MemFreeHost(kv->hv_host[a]);
+            } else if (pk == 0) {
+                if (kv->k && kv->k[a]) cu.MemFree(kv->k[a]);
+                if (kv->v && kv->v[a]) cu.MemFree(kv->v[a]);
+            }
             if (kv->hk && kv->hk[a]) cu.MemFree(kv->hk[a]);
             if (kv->hv && kv->hv[a]) cu.MemFree(kv->hv[a]);
         }
@@ -18063,7 +18322,8 @@ void gpu_ink2_kv_free(gpu_ink2_kv *kv) {
         if (kv->kpack) cu.MemFree(kv->kpack);
         if (kv->vpack) cu.MemFree(kv->vpack);
     }
-    free(kv->rows); free(kv->C); free(kv->k); free(kv->v); free(kv->hk); free(kv->hv); free(kv->packed); free(kv);
+    free(kv->rows); free(kv->C); free(kv->k); free(kv->v); free(kv->hk); free(kv->hv);
+    free(kv->packed); free(kv->hk_host); free(kv->hv_host); free(kv);
 }
 bool gpu_ink2_attn_ok(const gpu_ink2 *h) { return h && h->f_attn && h->f_attn_lg; }
 // the stored logits' buffer: a chunk's queries x nh x the most keys a query admits, at most this many bytes (the core
@@ -19716,6 +19976,13 @@ gpu_nc *gpu_nc_open(void) {
         [GPU_NC_K_MTP_PREP]       = "nc_mtp_prep_concat",
         [GPU_NC_K_MTP_STORE_BF16] = "nc_mtp_mqa_store_bf16",
         [GPU_NC_K_MTP_ATTN_BF16]  = "nc_mtp_mqa_attn_bf16",
+        [GPU_NC_K_MV_Q4K]         = "nc_matvec_q4_K",
+        [GPU_NC_K_MV_Q5K]         = "nc_matvec_q5_K",
+        [GPU_NC_K_MV_Q6K]         = "nc_matvec_q6_K",
+        [GPU_NC_K_IQ3XXS_W1]      = "nc_iq3_xxs_hot_w1_act",
+        [GPU_NC_K_IQ3XXS_W2]      = "nc_iq3_xxs_hot_w2",
+        [GPU_NC_K_IQ3S_W1]        = "nc_iq3_s_hot_w1_act",
+        [GPU_NC_K_IQ3S_W2]        = "nc_iq3_s_hot_w2",
         [GPU_NC_K_QUANT_Q8_FAST]  = "nc_quant_q8_fast",
         [GPU_NC_K_GEMV_Q8_DP4A]   = "nc_gemv_q8_0_dp4a",
         [GPU_NC_K_GEMM_I8_Q8]     = "nc_gemm_i8_q8_0",
@@ -19731,11 +19998,28 @@ gpu_nc *gpu_nc_open(void) {
         [GPU_NC_K_MOE_ROUTE_FAST] = "nc_moe_route_fast",
         [GPU_NC_K_MQA_SPARSE_FAST]= "nc_mqa_sparse_attn_fast",
         [GPU_NC_K_MXFP4_W1_FAST]  = "nc_mxfp4_hot_w1_fast",
+        [GPU_NC_K_MXFP4_W2_FAST]  = "nc_mxfp4_hot_w2_fast",
         [GPU_NC_K_MXFP4_TC_W1]    = "nc_mxfp4_grouped_tc_w1",
         [GPU_NC_K_MXFP4_TC_W2]    = "nc_mxfp4_grouped_tc_w2",
         [GPU_NC_K_SCATTER_WARM]   = "nc_scatter_warm_out",
+        [GPU_NC_K_MOE_TILE_DEV]   = "nc_moe_tile_dev",
+        [GPU_NC_K_GEMV_Q4K_FAST]  = "nc_gemv_q4k_fast",
+        [GPU_NC_K_GEMM_Q4K_FAST]  = "nc_gemm_q4k_fast",
+        [GPU_NC_K_GEMV_Q5K_FAST]  = "nc_gemv_q5k_fast",
+        [GPU_NC_K_GEMM_Q5K_FAST]  = "nc_gemm_q5k_fast",
+        [GPU_NC_K_GEMV_Q6K_FAST]  = "nc_gemv_q6k_fast",
+        [GPU_NC_K_GEMM_Q6K_FAST]  = "nc_gemm_q6k_fast",
+        [GPU_NC_K_IQ3XXS_W1_FAST] = "nc_iq3_xxs_hot_w1_fast",
+        [GPU_NC_K_IQ3XXS_W2_FAST] = "nc_iq3_xxs_hot_w2_fast",
+        [GPU_NC_K_IQ3XXS_TC_W1]   = "nc_iq3_xxs_grouped_tc_w1",
+        [GPU_NC_K_IQ3XXS_TC_W2]   = "nc_iq3_xxs_grouped_tc_w2",
+        [GPU_NC_K_IQ3S_W1_FAST]   = "nc_iq3_s_hot_w1_fast",
+        [GPU_NC_K_IQ3S_W2_FAST]   = "nc_iq3_s_hot_w2_fast",
+        [GPU_NC_K_IQ3S_TC_W1]     = "nc_iq3_s_grouped_tc_w1",
+        [GPU_NC_K_IQ3S_TC_W2]     = "nc_iq3_s_grouped_tc_w2",
     };
     for (int i = 0; i < GPU_NC_K_CUDA_COUNT; i++) {
+        if (!k_names[i]) continue;   // optional / Metal-only kernel slots
         if (cu.ModuleGetFunction(&g->fn[i], g->mod, k_names[i]) != 0 || !g->fn[i]) {
             gpu_nc_close(g);
             return NULL;
@@ -19833,6 +20117,18 @@ void gpu_nc_host_free(gpu_nc *g, void *ptr, bool pinned) {
     }
     free(ptr);
 }
+
+bool gpu_nc_host_devptr(gpu_nc *g, void *hptr, uint64_t *dptr_out) {
+    if (!dptr_out) return false;
+    *dptr_out = 0;
+    if (!g || !hptr || !cu.MemHostGetDevicePointer || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    CUdeviceptr dp = 0;
+    if (cu.MemHostGetDevicePointer(&dp, hptr, 0) != 0 || !dp) return false;
+    *dptr_out = (uint64_t)dp;
+    return true;
+}
+
+size_t gpu_nc_max_buffer_bytes(void) { return 0; }
 
 bool gpu_nc_htod(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes) {
     if (!nbytes) return true;
@@ -19957,4 +20253,753 @@ void gpu_train_ink2_expert_stats(model_t *m, long *uploads, long *evictions, siz
     *uploads = *evictions = 0;
     *peak = *cap = 0;
     *off = false;
+}
+
+// -----------------------------------------------------------------------------
+// Multimodal Vision Encoder (--mmproj) CUDA backend (resident or <40 MiB stream)
+// -----------------------------------------------------------------------------
+#include "vision.h"
+
+typedef struct {
+    const gguf_tensor *t;
+    CUdeviceptr        d_w;     // non-zero when resident in d_w_arena
+    CUdeviceptr        d_f32;   // for 1D norms/biases/layerscales decoded to F32
+    int                wkind;   // 0=F32, 1=F16, 2=BF16, -1=quantized (dequant to stage)
+    size_t             nbytes;
+} cuda_vis_entry;
+
+struct gpu_vision_ctx {
+    pthread_mutex_t mu;
+    bool           mu_inited;
+    CUdevice       dev;
+    CUcontext      ctx;
+    CUmodule       mod;
+    CUfunction     f_gemm[3]; // 0=f32, 1=f16, 2=bf16
+    CUfunction     f_norm, f_rope, f_mha, f_act, f_res_ls;
+    bool           resident;
+    CUdeviceptr    d_w_arena;
+    CUdeviceptr    d_small_arena;
+    CUdeviceptr    d_w_stage;
+    size_t         w_stage_cap;
+    float         *h_deq_stage;
+    size_t         h_deq_cap;
+    cuda_vis_entry *ents;
+    int            n_ents, cap_ents;
+};
+
+static int vis_cuda_find_ent(const gpu_vision_ctx *vc, const gguf_tensor *t) {
+    if (!t) return -1;
+    for (int i = 0; i < vc->n_ents; i++)
+        if (vc->ents[i].t == t) return i;
+    return -1;
+}
+
+static bool vis_cuda_reg_1d(gpu_vision_ctx *vc, const gguf_tensor *t, size_t *small_bytes) {
+    if (!t || vis_cuda_find_ent(vc, t) >= 0) return true;
+    if (vc->n_ents == vc->cap_ents) {
+        int nc = vc->cap_ents ? vc->cap_ents * 2 : 256;
+        cuda_vis_entry *ne = realloc(vc->ents, (size_t)nc * sizeof *ne);
+        if (!ne) return false;
+        vc->ents = ne;
+        vc->cap_ents = nc;
+    }
+    size_t n = (size_t)t->ne[0];
+    size_t fb = ((n * sizeof(float)) + 255u) & ~255u;
+    vc->ents[vc->n_ents++] = (cuda_vis_entry){ t, 0, 0, 0, fb };
+    *small_bytes += fb;
+    return true;
+}
+
+static bool vis_cuda_reg_2d(gpu_vision_ctx *vc, const gguf_tensor *t,
+                            size_t *w_total, size_t *w_max, size_t *deq_max) {
+    if (!t || vis_cuda_find_ent(vc, t) >= 0) return true;
+    if (vc->n_ents == vc->cap_ents) {
+        int nc = vc->cap_ents ? vc->cap_ents * 2 : 256;
+        cuda_vis_entry *ne = realloc(vc->ents, (size_t)nc * sizeof *ne);
+        if (!ne) return false;
+        vc->ents = ne;
+        vc->cap_ents = nc;
+    }
+    int wk = (t->type == T_F32) ? 0 : (t->type == T_F16) ? 1 : (t->type == T_BF16) ? 2 : -1;
+    size_t nb = (wk >= 0) ? (size_t)t->nbytes : ((size_t)t->ne[0] * (size_t)t->ne[1] * sizeof(float));
+    size_t ab = (nb + 255u) & ~255u;
+    vc->ents[vc->n_ents++] = (cuda_vis_entry){ t, 0, 0, wk, ab };
+    if (wk >= 0) *w_total += ab;
+    if (ab > *w_max) *w_max = ab;
+    if (wk < 0 && ab > *deq_max) *deq_max = ab;
+    return true;
+}
+
+gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
+    if (!vm) return NULL;
+    const char *off = getenv("RUNNER_VISION_CUDA");
+    if (off && !strcmp(off, "0")) return NULL;
+    int ndev = 0;
+    if (!cu_load() || cu.Init(0) != 0 || cu.DeviceGetCount(&ndev) != 0 || ndev < 1)
+        return NULL;
+
+    gpu_vision_ctx *vc = calloc(1, sizeof *vc);
+    if (!vc) return NULL;
+    pthread_mutex_init(&vc->mu, NULL);
+    vc->mu_inited = true;
+    if (cu.DeviceGet(&vc->dev, 0) != 0 || cu.PrimaryCtxRetain(&vc->ctx, vc->dev) != 0) {
+        free(vc);
+        return NULL;
+    }
+    if (cu.CtxSetCurrent(vc->ctx) != 0 ||
+        module_load_noted(&vc->mod, k_ptx_src, "k_ptx_src (vision)") != 0) {
+        cu.PrimaryCtxRelease(vc->dev);
+        free(vc);
+        return NULL;
+    }
+    if (cu.ModuleGetFunction(&vc->f_gemm[0], vc->mod, "k_vis_gemm_f32") != 0 ||
+        cu.ModuleGetFunction(&vc->f_gemm[1], vc->mod, "k_vis_gemm_f16") != 0 ||
+        cu.ModuleGetFunction(&vc->f_gemm[2], vc->mod, "k_vis_gemm_bf16") != 0 ||
+        cu.ModuleGetFunction(&vc->f_norm,    vc->mod, "k_vis_norm") != 0 ||
+        cu.ModuleGetFunction(&vc->f_rope,    vc->mod, "k_vis_rope_2d") != 0 ||
+        cu.ModuleGetFunction(&vc->f_mha,     vc->mod, "k_vis_mha") != 0 ||
+        cu.ModuleGetFunction(&vc->f_act,     vc->mod, "k_vis_act") != 0 ||
+        cu.ModuleGetFunction(&vc->f_res_ls,  vc->mod, "k_vis_res_add_ls") != 0) {
+        gpu_vision_free(vc);
+        return NULL;
+    }
+
+    size_t small_b = 0, w_total = 0, w_max = 0, deq_max = 0;
+    bool ok = vis_cuda_reg_1d(vc, vm->pre_ln_w, &small_b) &&
+              vis_cuda_reg_1d(vc, vm->pre_ln_b, &small_b) &&
+              vis_cuda_reg_1d(vc, vm->post_ln_w, &small_b) &&
+              vis_cuda_reg_1d(vc, vm->post_ln_b, &small_b) &&
+              vis_cuda_reg_1d(vc, vm->mm_input_norm_w, &small_b) &&
+              vis_cuda_reg_1d(vc, vm->mm0_b, &small_b) &&
+              vis_cuda_reg_1d(vc, vm->mm1_b, &small_b) &&
+              vis_cuda_reg_1d(vc, vm->mm2_b, &small_b) &&
+              vis_cuda_reg_2d(vc, vm->mm_patch_merger_w, &w_total, &w_max, &deq_max) &&
+              vis_cuda_reg_2d(vc, vm->mm0_w, &w_total, &w_max, &deq_max) &&
+              vis_cuda_reg_2d(vc, vm->mm1_w, &w_total, &w_max, &deq_max) &&
+              vis_cuda_reg_2d(vc, vm->mm2_w, &w_total, &w_max, &deq_max);
+    for (int b = 0; ok && b < vm->n_layers; b++) {
+        const runner_vision_block *blk = &vm->blocks[b];
+        ok = vis_cuda_reg_1d(vc, blk->ln1_w, &small_b) && vis_cuda_reg_1d(vc, blk->ln1_b, &small_b) &&
+             vis_cuda_reg_1d(vc, blk->ln2_w, &small_b) && vis_cuda_reg_1d(vc, blk->ln2_b, &small_b) &&
+             vis_cuda_reg_1d(vc, blk->ls1_w, &small_b) && vis_cuda_reg_1d(vc, blk->ls2_w, &small_b) &&
+             vis_cuda_reg_1d(vc, blk->attn_qkv_b, &small_b) &&
+             vis_cuda_reg_1d(vc, blk->attn_q_b, &small_b) &&
+             vis_cuda_reg_1d(vc, blk->attn_k_b, &small_b) &&
+             vis_cuda_reg_1d(vc, blk->attn_v_b, &small_b) &&
+             vis_cuda_reg_1d(vc, blk->attn_out_b, &small_b) &&
+             vis_cuda_reg_1d(vc, blk->ffn_gate_b, &small_b) &&
+             vis_cuda_reg_1d(vc, blk->ffn_up_b, &small_b) &&
+             vis_cuda_reg_1d(vc, blk->ffn_down_b, &small_b) &&
+             vis_cuda_reg_2d(vc, blk->attn_qkv_w, &w_total, &w_max, &deq_max) &&
+             vis_cuda_reg_2d(vc, blk->attn_q_w, &w_total, &w_max, &deq_max) &&
+             vis_cuda_reg_2d(vc, blk->attn_k_w, &w_total, &w_max, &deq_max) &&
+             vis_cuda_reg_2d(vc, blk->attn_v_w, &w_total, &w_max, &deq_max) &&
+             vis_cuda_reg_2d(vc, blk->attn_out_w, &w_total, &w_max, &deq_max) &&
+             vis_cuda_reg_2d(vc, blk->ffn_gate_w, &w_total, &w_max, &deq_max) &&
+             vis_cuda_reg_2d(vc, blk->ffn_up_w, &w_total, &w_max, &deq_max) &&
+             vis_cuda_reg_2d(vc, blk->ffn_down_w, &w_total, &w_max, &deq_max);
+    }
+    if (!ok) { gpu_vision_free(vc); return NULL; }
+
+    size_t free_vram = 0, total_vram = 0;
+    if (cu.MemGetInfo(&free_vram, &total_vram) != 0) { gpu_vision_free(vc); return NULL; }
+    if (free_vram < small_b + w_max + (192ULL << 20)) {
+        gpu_vision_free(vc);
+        return NULL;
+    }
+
+    if (small_b > 0) {
+        if (cu.MemAlloc(&vc->d_small_arena, small_b) != 0) { gpu_vision_free(vc); return NULL; }
+        size_t soff = 0;
+        float *tmp = NULL;
+        size_t tmp_cap = 0;
+        for (int i = 0; i < vc->n_ents; i++) {
+            const gguf_tensor *t = vc->ents[i].t;
+            if (t->n_dims != 1) continue;
+            size_t n = (size_t)t->ne[0];
+            if (n * sizeof(float) > tmp_cap) {
+                float *nt = realloc(tmp, n * sizeof(float));
+                if (!nt) { free(tmp); gpu_vision_free(vc); return NULL; }
+                tmp = nt;
+                tmp_cap = n * sizeof(float);
+            }
+            dequant_row((int)t->type, t->data, tmp, (int)n);
+            vc->ents[i].d_f32 = vc->d_small_arena + soff;
+            if (cu.MemcpyHtoD(vc->ents[i].d_f32, tmp, n * sizeof(float)) != 0) {
+                free(tmp);
+                gpu_vision_free(vc);
+                return NULL;
+            }
+            soff += vc->ents[i].nbytes;
+        }
+        free(tmp);
+    }
+
+    const char *stream_env = getenv("RUNNER_VISION_CUDA_STREAM");
+    bool force_stream = (stream_env && !strcmp(stream_env, "1"));
+    if (!force_stream && deq_max == 0 && w_total > 0 &&
+        free_vram >= small_b + w_total + (1536ULL << 20) &&
+        cu.MemAlloc(&vc->d_w_arena, w_total) == 0) {
+        vc->resident = true;
+        size_t woff = 0;
+        for (int i = 0; i < vc->n_ents; i++) {
+            const gguf_tensor *t = vc->ents[i].t;
+            if (t->n_dims < 2) continue;
+            vc->ents[i].d_w = vc->d_w_arena + woff;
+            if (cu.MemcpyHtoD(vc->ents[i].d_w, t->data, (size_t)t->nbytes) != 0) {
+                gpu_vision_free(vc);
+                return NULL;
+            }
+            woff += vc->ents[i].nbytes;
+        }
+    } else {
+        vc->resident = false;
+        vc->w_stage_cap = w_max > 4096 ? w_max : 4096;
+        if (cu.MemAlloc(&vc->d_w_stage, vc->w_stage_cap) != 0) {
+            gpu_vision_free(vc);
+            return NULL;
+        }
+        if (deq_max > 0) {
+            vc->h_deq_stage = malloc(deq_max);
+            vc->h_deq_cap = deq_max;
+            if (!vc->h_deq_stage) { gpu_vision_free(vc); return NULL; }
+        }
+    }
+    return vc;
+}
+
+void gpu_vision_free(gpu_vision_ctx *vc) {
+    if (!vc) return;
+    if (cu.CtxSetCurrent(vc->ctx) == 0) {
+        if (vc->d_w_stage) cu.MemFree(vc->d_w_stage);
+        if (vc->d_w_arena) cu.MemFree(vc->d_w_arena);
+        if (vc->d_small_arena) cu.MemFree(vc->d_small_arena);
+        if (vc->mod) cu.ModuleUnload(vc->mod);
+    }
+    cu.PrimaryCtxRelease(vc->dev);
+    if (vc->mu_inited) pthread_mutex_destroy(&vc->mu);
+    free(vc->h_deq_stage);
+    free(vc->ents);
+    free(vc);
+}
+
+static CUdeviceptr vis_cuda_1d_ptr(const gpu_vision_ctx *vc, const gguf_tensor *t) {
+    int i = vis_cuda_find_ent(vc, t);
+    return (i >= 0) ? vc->ents[i].d_f32 : 0;
+}
+
+static bool vis_cuda_linear(gpu_vision_ctx *vc, const gguf_tensor *W, const gguf_tensor *B,
+                            CUdeviceptr d_X, int N, int K, int O, CUdeviceptr d_Y) {
+    int wi = vis_cuda_find_ent(vc, W);
+    if (wi < 0) return false;
+    const cuda_vis_entry *we = &vc->ents[wi];
+    CUdeviceptr d_W = we->d_w;
+    int wk = we->wkind;
+    if (!d_W) {
+        d_W = vc->d_w_stage;
+        if (wk >= 0) {
+            if (cu.MemcpyHtoD(d_W, W->data, (size_t)W->nbytes) != 0) return false;
+        } else {
+            size_t rb = ggml_row_size((int)W->type, K);
+            for (int r = 0; r < O; r++)
+                dequant_row((int)W->type, (const uint8_t *)W->data + (size_t)r * rb,
+                            vc->h_deq_stage + (size_t)r * (size_t)K, K);
+            if (cu.MemcpyHtoD(d_W, vc->h_deq_stage, (size_t)O * (size_t)K * sizeof(float)) != 0)
+                return false;
+            wk = 0;
+        }
+    }
+    CUdeviceptr d_B = vis_cuda_1d_ptr(vc, B);
+    int has_b = d_B != 0 ? 1 : 0;
+    void *args[] = { &d_X, &d_W, &d_B, &d_Y, &N, &K, &O, &has_b };
+    return cu.LaunchKernel(vc->f_gemm[wk], (unsigned)((O + 31) / 32), (unsigned)((N + 31) / 32), 1,
+                           16, 16, 1, 0, NULL, args, NULL) == 0;
+}
+
+static bool vis_cuda_norm(gpu_vision_ctx *vc, CUdeviceptr d_X, const gguf_tensor *tw,
+                          const gguf_tensor *tb, int N, int D, float eps, int mode, CUdeviceptr d_Y) {
+    CUdeviceptr d_W = vis_cuda_1d_ptr(vc, tw);
+    CUdeviceptr d_B = vis_cuda_1d_ptr(vc, tb);
+    int has_b = d_B != 0 ? 1 : 0;
+    void *args[] = { &d_X, &d_W, &d_B, &d_Y, &D, &eps, &mode, &has_b };
+    return cu.LaunchKernel(vc->f_norm, (unsigned)N, 1, 1, 256, 1, 1, 0, NULL, args, NULL) == 0;
+}
+
+static bool vis_cuda_act(gpu_vision_ctx *vc, CUdeviceptr d_A, CUdeviceptr d_Bgate, int n_elem, int mode) {
+    void *args[] = { &d_A, &d_Bgate, &n_elem, &mode };
+    return cu.LaunchKernel(vc->f_act, (unsigned)((n_elem + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, args, NULL) == 0;
+}
+
+static bool vis_cuda_res_ls(gpu_vision_ctx *vc, CUdeviceptr d_dst, CUdeviceptr d_src,
+                            const gguf_tensor *tls, int n_elem, int D) {
+    CUdeviceptr d_ls = vis_cuda_1d_ptr(vc, tls);
+    int has_ls = d_ls != 0 ? 1 : 0;
+    void *args[] = { &d_dst, &d_src, &d_ls, &n_elem, &D, &has_ls };
+    return cu.LaunchKernel(vc->f_res_ls, (unsigned)((n_elem + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, args, NULL) == 0;
+}
+
+static void vis_cuda_bilinear_taps(int idx, int size, int side, bool align_corners, bool zero_pad,
+                                   int taps[2], float wts[2]) {
+    float src = align_corners
+        ? ((float)idx * (float)(side - 1) / (float)(size > 1 ? size - 1 : 1))
+        : (((float)idx + 0.5f) * (float)side / (float)size - 0.5f);
+    float fl = floorf(src);
+    int base = (int)fl;
+    for (int k = 0; k < 2; k++) {
+        int raw = base + k;
+        int cl = raw < 0 ? 0 : (raw >= side ? side - 1 : raw);
+        float w = 1.0f - fabsf(src - fl - (float)k);
+        if (w < 0.0f) w = 0.0f;
+        if (zero_pad && (raw < 0 || raw >= side)) w = 0.0f;
+        taps[k] = cl;
+        wts[k] = w;
+    }
+}
+
+bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                       const float *chw, int img_h, int img_w, runner_vision_embed *out) {
+    if (!vc || !vm || !chw || !out || cu.CtxSetCurrent(vc->ctx) != 0) return false;
+    const int P = vm->patch_size, M = vm->spatial_merge;
+    const int hp = img_h / P, wp = img_w / P;
+    const int hm = hp / M, wm = wp / M;
+    const int n_patches = hp * wp, n_merged = hm * wm;
+    const int n_seq = n_patches + (vm->has_cls ? 1 : 0);
+    const int D = vm->n_embd, FF = vm->n_ff, nh = vm->n_heads, hd = vm->head_dim;
+    if (hd > 128) return false;
+
+    // 1. Host patch embed + bilinear pos_emb + optional Muse window permute (< 1 ms)
+    int *prows = malloc((size_t)n_patches * sizeof(int));
+    int *pcols = malloc((size_t)n_patches * sizeof(int));
+    float *hidden = calloc((size_t)n_seq * (size_t)D, sizeof(float));
+    if (!prows || !pcols || !hidden) { free(prows); free(pcols); free(hidden); return false; }
+
+    if (vm->kind == RUNNER_VIS_INKLING2V || vm->kind == RUNNER_VIS_QWEN3VL) {
+        int idx = 0;
+        for (int by = 0; by < hm; by++)
+            for (int bx = 0; bx < wm; bx++)
+                for (int dy = 0; dy < M; dy++)
+                    for (int dx = 0; dx < M; dx++) {
+                        prows[idx] = by * M + dy;
+                        pcols[idx] = bx * M + dx;
+                        idx++;
+                    }
+    } else {
+        for (int r = 0; r < hp; r++)
+            for (int c = 0; c < wp; c++) { prows[r * wp + c] = r; pcols[r * wp + c] = c; }
+    }
+
+    const int pdim = 3 * P * P;
+    float *w_conv  = malloc((size_t)D * (size_t)pdim * sizeof(float));
+    float *w_conv1 = vm->patch_embd_w1 ? malloc((size_t)D * (size_t)pdim * sizeof(float)) : NULL;
+    float *b_conv  = vm->patch_embd_b  ? malloc((size_t)D * sizeof(float)) : NULL;
+    float *pflat   = malloc((size_t)n_patches * (size_t)pdim * sizeof(float));
+    if (!w_conv || (vm->patch_embd_w1 && !w_conv1) || (vm->patch_embd_b && !b_conv) || !pflat) {
+        free(w_conv); free(w_conv1); free(b_conv); free(pflat);
+        free(prows); free(pcols); free(hidden);
+        return false;
+    }
+    const size_t crb = ggml_row_size((int)vm->patch_embd_w->type, pdim);
+    for (int d = 0; d < D; d++) {
+        dequant_row((int)vm->patch_embd_w->type, (const uint8_t *)vm->patch_embd_w->data + (size_t)d * crb,
+                    w_conv + (size_t)d * (size_t)pdim, pdim);
+        if (w_conv1) {
+            dequant_row((int)vm->patch_embd_w1->type, (const uint8_t *)vm->patch_embd_w1->data + (size_t)d * crb,
+                        w_conv1 + (size_t)d * (size_t)pdim, pdim);
+            for (int k = 0; k < pdim; k++) w_conv[(size_t)d * (size_t)pdim + (size_t)k] += w_conv1[(size_t)d * (size_t)pdim + (size_t)k];
+        }
+    }
+    free(w_conv1);
+    if (b_conv) dequant_row((int)vm->patch_embd_b->type, vm->patch_embd_b->data, b_conv, D);
+
+    const size_t img_plane = (size_t)img_h * (size_t)img_w;
+    for (int p = 0; p < n_patches; p++) {
+        int r0 = prows[p] * P, c0 = pcols[p] * P;
+        float *dst = pflat + (size_t)p * (size_t)pdim;
+        for (int ch = 0; ch < 3; ch++) {
+            const float *cp = chw + (size_t)ch * img_plane;
+            for (int py = 0; py < P; py++)
+                memcpy(dst + ((size_t)ch * (size_t)P + (size_t)py) * (size_t)P,
+                       cp + (size_t)(r0 + py) * (size_t)img_w + (size_t)c0, (size_t)P * sizeof(float));
+        }
+    }
+    float *patch_hidden = hidden + (vm->has_cls ? (size_t)D : 0u);
+    for (int p = 0; p < n_patches; p++) {
+        const float *xp = pflat + (size_t)p * (size_t)pdim;
+        float *yp = patch_hidden + (size_t)p * (size_t)D;
+        for (int d = 0; d < D; d++) {
+            const float *wd = w_conv + (size_t)d * (size_t)pdim;
+            float s = b_conv ? b_conv[d] : 0.0f;
+            for (int k = 0; k < pdim; k++) s += wd[k] * xp[k];
+            yp[d] = s;
+        }
+    }
+    free(w_conv); free(b_conv); free(pflat);
+
+    if (vm->pos_embd_w) {
+        int n_pos = (int)vm->pos_embd_w->ne[1];
+        int side = (int)round(sqrt((double)n_pos));
+        float *pos_tab = malloc((size_t)n_pos * (size_t)D * sizeof(float));
+        if (pos_tab) {
+            size_t prb = ggml_row_size((int)vm->pos_embd_w->type, D);
+            for (int i = 0; i < n_pos; i++)
+                dequant_row((int)vm->pos_embd_w->type, (const uint8_t *)vm->pos_embd_w->data + (size_t)i * prb,
+                            pos_tab + (size_t)i * (size_t)D, D);
+            bool align_c = (vm->kind == RUNNER_VIS_QWEN3VL);
+            bool zero_pad = (vm->kind == RUNNER_VIS_MUSE15);
+            bool muse_10_xy = (vm->kind == RUNNER_VIS_MUSE15 && !strcmp(vm->proj_type, "muse-glimmer"));
+            for (int p = 0; p < n_patches; p++) {
+                int ht[2], wt[2]; float hw[2], ww[2];
+                if (muse_10_xy) {
+                    vis_cuda_bilinear_taps(p / hp, wp, side, align_c, zero_pad, ht, hw);
+                    vis_cuda_bilinear_taps(p % hp, hp, side, align_c, zero_pad, wt, ww);
+                } else {
+                    vis_cuda_bilinear_taps(prows[p], hp, side, align_c, zero_pad, ht, hw);
+                    vis_cuda_bilinear_taps(pcols[p], wp, side, align_c, zero_pad, wt, ww);
+                }
+                float *yp = patch_hidden + (size_t)p * (size_t)D;
+                for (int ih = 0; ih < 2; ih++)
+                    for (int iw = 0; iw < 2; iw++) {
+                        float w4 = hw[ih] * ww[iw];
+                        if (w4 == 0.0f) continue;
+                        const float *pt = pos_tab + (size_t)(ht[ih] * side + wt[iw]) * (size_t)D;
+                        for (int d = 0; d < D; d++) yp[d] += w4 * pt[d];
+                    }
+            }
+            free(pos_tab);
+        }
+    }
+
+    if (vm->has_cls) {
+        dequant_row((int)vm->class_embd->type, vm->class_embd->data, hidden, D);
+        if (vm->class_pos_embd) {
+            float *cp = malloc((size_t)D * sizeof(float));
+            if (cp) {
+                dequant_row((int)vm->class_pos_embd->type, vm->class_pos_embd->data, cp, D);
+                for (int d = 0; d < D; d++) hidden[d] += cp[d];
+                free(cp);
+            }
+        }
+    }
+
+    int *win_idx = NULL, *cu_win = NULL;
+    int n_win_segs = 1, max_win_len = n_seq;
+    int cu_full[2] = { 0, n_seq };
+    if (vm->kind == RUNNER_VIS_MUSE15) {
+        const int wside = vm->pos_embd_w ? (int)round(sqrt((double)vm->pos_embd_w->ne[1])) : 32;
+        int nwh = (hp + wside - 1) / wside, nww = (wp + wside - 1) / wside;
+        win_idx = malloc((size_t)n_seq * sizeof(int));
+        cu_win  = malloc((size_t)(nwh * nww + 1) * sizeof(int));
+        int *perm_r = malloc((size_t)n_seq * sizeof(int));
+        int *perm_c = malloc((size_t)n_seq * sizeof(int));
+        if (!win_idx || !cu_win || !perm_r || !perm_c) {
+            free(win_idx); free(cu_win); free(perm_r); free(perm_c);
+            free(prows); free(pcols); free(hidden);
+            return false;
+        }
+        int cur = 0, wcnt = 0;
+        max_win_len = 0;
+        cu_win[0] = 0;
+        for (int wy = 0; wy < nwh; wy++) {
+            for (int wx = 0; wx < nww; wx++) {
+                int start = cur;
+                for (int dy = 0; dy < wside; dy++) {
+                    int r = wy * wside + dy;
+                    if (r >= hp) continue;
+                    for (int dx = 0; dx < wside; dx++) {
+                        int c = wx * wside + dx;
+                        if (c >= wp) continue;
+                        int orig = r * wp + c;
+                        win_idx[cur] = orig;
+                        perm_r[cur] = prows[orig];
+                        perm_c[cur] = pcols[orig];
+                        cur++;
+                    }
+                }
+                if (cur > start) {
+                    if (cur - start > max_win_len) max_win_len = cur - start;
+                    cu_win[++wcnt] = cur;
+                }
+            }
+        }
+        n_win_segs = wcnt;
+        memcpy(prows, perm_r, (size_t)n_seq * sizeof(int));
+        memcpy(pcols, perm_c, (size_t)n_seq * sizeof(int));
+        free(perm_r); free(perm_c);
+    }
+
+    // Build 2D RoPE cos/sin table on host
+    float *cos_tab = malloc((size_t)n_seq * (size_t)hd * sizeof(float));
+    float *sin_tab = malloc((size_t)n_seq * (size_t)hd * sizeof(float));
+    if (!cos_tab || !sin_tab) {
+        free(cos_tab); free(sin_tab); free(win_idx); free(cu_win);
+        free(prows); free(pcols); free(hidden);
+        return false;
+    }
+    const float theta = vm->rope_theta;
+    for (int t = 0; t < n_seq; t++) {
+        float *ct = cos_tab + (size_t)t * (size_t)hd;
+        float *st = sin_tab + (size_t)t * (size_t)hd;
+        if (vm->kind == RUNNER_VIS_INKLING2V) {
+            if (t == 0) { for (int d = 0; d < hd; d++) { ct[d] = 1.0f; st[d] = 0.0f; } continue; }
+            int sdim = hd / 2, nfreq = sdim / 2;
+            float hpos = (float)(prows[t - 1] + 1), wpos = (float)(pcols[t - 1] + 1);
+            for (int m = 0; m < nfreq; m++) {
+                float inv = 1.0f / powf(theta, (float)(2 * m) / (float)sdim);
+                ct[2 * m] = ct[2 * m + 1] = cosf(wpos * inv);
+                st[2 * m] = st[2 * m + 1] = sinf(wpos * inv);
+                ct[sdim + 2 * m] = ct[sdim + 2 * m + 1] = cosf(hpos * inv);
+                st[sdim + 2 * m] = st[sdim + 2 * m + 1] = sinf(hpos * inv);
+            }
+        } else if (vm->kind == RUNNER_VIS_QWEN3VL) {
+            int half = hd / 2, q4 = hd / 4;
+            float hpos = (float)prows[t], wpos = (float)pcols[t];
+            for (int m = 0; m < q4; m++) {
+                float inv = 1.0f / powf(theta, (float)(2 * m) / (float)half);
+                ct[m] = ct[half + m] = cosf(hpos * inv); st[m] = st[half + m] = sinf(hpos * inv);
+                ct[q4 + m] = ct[half + q4 + m] = cosf(wpos * inv); st[q4 + m] = st[half + q4 + m] = sinf(wpos * inv);
+            }
+        } else if (vm->kind == RUNNER_VIS_PIXTRAL) {
+            int sdim = hd / 2, nfreq = sdim / 2;
+            float hpos = (float)prows[t], wpos = (float)pcols[t];
+            for (int m = 0; m < nfreq; m++) {
+                float inv_h = 1.0f / powf(theta, (float)(4 * m) / (float)hd);
+                float inv_w = 1.0f / powf(theta, (float)(4 * m + 2) / (float)hd);
+                ct[2 * m] = ct[2 * m + 1] = cosf(hpos * inv_h);
+                st[2 * m] = st[2 * m + 1] = sinf(hpos * inv_h);
+                ct[sdim + 2 * m] = ct[sdim + 2 * m + 1] = cosf(wpos * inv_w);
+                st[sdim + 2 * m] = st[sdim + 2 * m + 1] = sinf(wpos * inv_w);
+            }
+        } else {
+            int sdim = hd / 2, nfreq = sdim / 2;
+            float wpos = (float)(pcols[t] + 1), hpos = (float)(prows[t] + 1);
+            for (int m = 0; m < nfreq; m++) {
+                float inv = 1.0f / powf(theta, (float)(2 * m) / (float)sdim);
+                ct[2 * m] = ct[2 * m + 1] = cosf(wpos * inv);
+                st[2 * m] = st[2 * m + 1] = sinf(wpos * inv);
+                ct[sdim + 2 * m] = ct[sdim + 2 * m + 1] = cosf(hpos * inv);
+                st[sdim + 2 * m] = st[sdim + 2 * m + 1] = sinf(hpos * inv);
+            }
+        }
+    }
+    free(prows); free(pcols);
+
+    // 2. Allocate temporary per-image GPU workspace (< 32 MiB)
+    const int mdim = D * M * M;
+    int max_mm = vm->proj_dim > mdim ? vm->proj_dim : mdim;
+    if (vm->mm0_w && (int)vm->mm0_w->ne[1] > max_mm) max_mm = (int)vm->mm0_w->ne[1];
+    if (vm->mm1_w && (int)vm->mm1_w->ne[1] > max_mm) max_mm = (int)vm->mm1_w->ne[1];
+
+    size_t sz_hid  = ((size_t)n_seq * (size_t)D * sizeof(float) + 255u) & ~255u;
+    size_t sz_qkv  = ((size_t)n_seq * 3u * (size_t)D * sizeof(float) + 255u) & ~255u;
+    size_t sz_ff   = ((size_t)n_seq * (size_t)FF * sizeof(float) + 255u) & ~255u;
+    size_t sz_rope = ((size_t)n_seq * (size_t)hd * sizeof(float) + 255u) & ~255u;
+    size_t sz_cu   = ((size_t)(n_win_segs + 4) * sizeof(int) + 255u) & ~255u;
+    size_t sz_mm   = ((size_t)n_merged * (size_t)max_mm * sizeof(float) + 255u) & ~255u;
+    size_t scr_tot = 4u * sz_hid + sz_qkv + 2u * sz_ff + 2u * sz_rope + 2u * sz_cu + 3u * sz_mm;
+
+    CUdeviceptr d_scr = 0;
+    pthread_mutex_lock(&vc->mu);
+    if (cu.CtxSetCurrent(vc->ctx) != 0 || cu.MemAlloc(&d_scr, scr_tot) != 0) {
+        pthread_mutex_unlock(&vc->mu);
+        free(cos_tab); free(sin_tab); free(win_idx); free(cu_win); free(hidden);
+        return false;
+    }
+    size_t cur = 0;
+    #define TAKE_SCR(nb) (d_scr + (cur += (nb)) - (nb))
+    CUdeviceptr d_hid    = TAKE_SCR(sz_hid);
+    CUdeviceptr d_norm   = TAKE_SCR(sz_hid);
+    CUdeviceptr d_att    = TAKE_SCR(sz_hid);
+    CUdeviceptr d_proj   = TAKE_SCR(sz_hid);
+    CUdeviceptr d_qkv    = TAKE_SCR(sz_qkv);
+    CUdeviceptr d_ff_up  = TAKE_SCR(sz_ff);
+    CUdeviceptr d_ff_gt  = TAKE_SCR(sz_ff);
+    CUdeviceptr d_cos    = TAKE_SCR(sz_rope);
+    CUdeviceptr d_sin    = TAKE_SCR(sz_rope);
+    CUdeviceptr d_cu_f   = TAKE_SCR(sz_cu);
+    CUdeviceptr d_cu_w   = TAKE_SCR(sz_cu);
+    CUdeviceptr d_mm_a   = TAKE_SCR(sz_mm);
+    CUdeviceptr d_mm_b   = TAKE_SCR(sz_mm);
+    CUdeviceptr d_mm_out = TAKE_SCR(sz_mm);
+    #undef TAKE_SCR
+
+    const int norm_mode = vm->use_rms_norm ? 1 : 0;
+    bool ok = cu.MemcpyHtoD(d_hid, hidden, (size_t)n_seq * (size_t)D * sizeof(float)) == 0 &&
+              cu.MemcpyHtoD(d_cos, cos_tab, (size_t)n_seq * (size_t)hd * sizeof(float)) == 0 &&
+              cu.MemcpyHtoD(d_sin, sin_tab, (size_t)n_seq * (size_t)hd * sizeof(float)) == 0 &&
+              cu.MemcpyHtoD(d_cu_f, cu_full, 2 * sizeof(int)) == 0 &&
+              (!cu_win || cu.MemcpyHtoD(d_cu_w, cu_win, (size_t)(n_win_segs + 1) * sizeof(int)) == 0);
+    free(cos_tab); free(sin_tab); free(cu_win);
+
+    // Pre-LN happens BEFORE Muse window permutation!
+    if (ok && vm->pre_ln_w) {
+        ok = vis_cuda_norm(vc, d_hid, vm->pre_ln_w, vm->pre_ln_b, n_seq, D, vm->ln_eps, norm_mode, d_hid);
+    }
+    if (ok && win_idx) {
+        ok = cu.MemcpyDtoH(hidden, d_hid, (size_t)n_seq * (size_t)D * sizeof(float)) == 0;
+        if (ok) {
+            float *perm = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+            if (!perm) ok = false;
+            else {
+                for (int t = 0; t < n_seq; t++)
+                    memcpy(perm + (size_t)t * (size_t)D, hidden + (size_t)win_idx[t] * (size_t)D, (size_t)D * sizeof(float));
+                ok = cu.MemcpyHtoD(d_hid, perm, (size_t)n_seq * (size_t)D * sizeof(float)) == 0;
+                free(perm);
+            }
+        }
+    }
+
+    const int pairwise = (vm->kind != RUNNER_VIS_QWEN3VL) ? 1 : 0;
+    const float scale = 1.0f / sqrtf((float)hd);
+
+    for (int b = 0; ok && b < vm->n_layers; b++) {
+        const runner_vision_block *blk = &vm->blocks[b];
+        ok = vis_cuda_norm(vc, d_hid, blk->ln1_w, blk->ln1_b, n_seq, D, vm->ln_eps, norm_mode, d_norm);
+        if (!ok) break;
+
+        CUdeviceptr dQ, dK, dV;
+        int qkv_stride, k_off, v_off;
+        if (blk->attn_qkv_w) {
+            ok = vis_cuda_linear(vc, blk->attn_qkv_w, blk->attn_qkv_b, d_norm, n_seq, D, 3 * D, d_qkv);
+            dQ = d_qkv; dK = d_qkv; dV = d_qkv;
+            qkv_stride = 3 * D; k_off = D; v_off = 2 * D;
+        } else {
+            dQ = d_qkv;
+            dK = d_qkv + (size_t)n_seq * (size_t)D * sizeof(float);
+            dV = d_qkv + 2u * (size_t)n_seq * (size_t)D * sizeof(float);
+            ok = vis_cuda_linear(vc, blk->attn_q_w, blk->attn_q_b, d_norm, n_seq, D, D, dQ) &&
+                 vis_cuda_linear(vc, blk->attn_k_w, blk->attn_k_b, d_norm, n_seq, D, D, dK) &&
+                 vis_cuda_linear(vc, blk->attn_v_w, blk->attn_v_b, d_norm, n_seq, D, D, dV);
+            qkv_stride = D; k_off = 0; v_off = 0;
+        }
+        if (!ok) break;
+
+        int hd_arg = hd, pw_arg = pairwise;
+        void *rargs[] = { &dQ, &dK, &d_cos, &d_sin, &qkv_stride, &k_off, &hd_arg, &pw_arg };
+        ok = cu.LaunchKernel(vc->f_rope, (unsigned)n_seq, (unsigned)nh, 1, 64, 1, 1, 0, NULL, rargs, NULL) == 0;
+        if (!ok) break;
+
+        CUdeviceptr d_cus = d_cu_f;
+        int nw = 1, mlen = n_seq;
+        if (vm->kind == RUNNER_VIS_MUSE15) {
+            bool is_full = (((b + 1) % 4) == 0) || (b == vm->n_layers - 1);
+            if (!is_full) { d_cus = d_cu_w; nw = n_win_segs; mlen = max_win_len; }
+        }
+        int nh_arg = nh, D_arg = D;
+        float sc_arg = scale;
+        void *margs[] = { &dQ, &dK, &dV, &d_att, &d_cus, &qkv_stride, &k_off, &v_off, &nh_arg, &hd_arg, &D_arg, &sc_arg };
+        ok = cu.LaunchKernel(vc->f_mha, (unsigned)mlen, (unsigned)nh, (unsigned)nw, 32, 1, 1, 0, NULL, margs, NULL) == 0 &&
+             vis_cuda_linear(vc, blk->attn_out_w, blk->attn_out_b, d_att, n_seq, D, D, d_proj) &&
+             vis_cuda_res_ls(vc, d_hid, d_proj, blk->ls1_w, n_seq * D, D) &&
+             vis_cuda_norm(vc, d_hid, blk->ln2_w, blk->ln2_b, n_seq, D, vm->ln_eps, norm_mode, d_norm);
+        if (!ok) break;
+
+        if (blk->ffn_gate_w) {
+            ok = vis_cuda_linear(vc, blk->ffn_gate_w, blk->ffn_gate_b, d_norm, n_seq, D, FF, d_ff_gt) &&
+                 vis_cuda_linear(vc, blk->ffn_up_w,   blk->ffn_up_b,   d_norm, n_seq, D, FF, d_ff_up) &&
+                 vis_cuda_act(vc, d_ff_up, d_ff_gt, n_seq * FF, 2);
+        } else {
+            int act_m = (vm->kind == RUNNER_VIS_QWEN3VL) ? 1 : 0;
+            ok = vis_cuda_linear(vc, blk->ffn_up_w, blk->ffn_up_b, d_norm, n_seq, D, FF, d_ff_up) &&
+                 vis_cuda_act(vc, d_ff_up, 0, n_seq * FF, act_m);
+        }
+        ok = ok && vis_cuda_linear(vc, blk->ffn_down_w, blk->ffn_down_b, d_ff_up, n_seq, FF, D, d_proj) &&
+             vis_cuda_res_ls(vc, d_hid, d_proj, blk->ls2_w, n_seq * D, D);
+    }
+
+    if (ok && win_idx) {
+        ok = cu.MemcpyDtoH(hidden, d_hid, (size_t)n_seq * (size_t)D * sizeof(float)) == 0;
+        if (ok) {
+            float *unperm = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+            if (!unperm) ok = false;
+            else {
+                for (int t = 0; t < n_seq; t++)
+                    memcpy(unperm + (size_t)win_idx[t] * (size_t)D, hidden + (size_t)t * (size_t)D, (size_t)D * sizeof(float));
+                ok = cu.MemcpyHtoD(d_hid, unperm, (size_t)n_seq * (size_t)D * sizeof(float)) == 0;
+                free(unperm);
+            }
+        }
+    }
+    free(win_idx);
+
+    CUdeviceptr d_patches = d_hid + (vm->has_cls ? (size_t)D * sizeof(float) : 0u);
+    if (ok && vm->post_ln_w)
+        ok = vis_cuda_norm(vc, d_patches, vm->post_ln_w, vm->post_ln_b, n_patches, D, vm->ln_eps, norm_mode, d_patches);
+    if (ok && vm->mm_input_norm_w)
+        ok = vis_cuda_norm(vc, d_patches, vm->mm_input_norm_w, NULL, n_patches, D, vm->ln_eps, 1, d_patches);
+
+    // Spatial 2x2 merge into d_mm_a
+    if (ok) {
+        if (vm->kind == RUNNER_VIS_INKLING2V || vm->kind == RUNNER_VIS_QWEN3VL) {
+            ok = cu.MemcpyDtoD(d_mm_a, d_patches, (size_t)n_merged * (size_t)mdim * sizeof(float)) == 0;
+        } else {
+            float *merged = malloc((size_t)n_merged * (size_t)mdim * sizeof(float));
+            if (!merged) ok = false;
+            else {
+                ok = cu.MemcpyDtoH(hidden, d_patches, (size_t)n_patches * (size_t)D * sizeof(float)) == 0;
+                if (ok) {
+                    for (int by = 0; by < hm; by++)
+                        for (int bx = 0; bx < wm; bx++) {
+                            float *dst = merged + ((size_t)by * (size_t)wm + (size_t)bx) * (size_t)mdim;
+                            for (int dy = 0; dy < M; dy++)
+                                for (int dx = 0; dx < M; dx++) {
+                                    const float *src = hidden + ((size_t)(by * M + dy) * (size_t)wp + (size_t)(bx * M + dx)) * (size_t)D;
+                                    int sub = dy * M + dx;
+                                    for (int d = 0; d < D; d++) dst[(size_t)d * (size_t)(M * M) + (size_t)sub] = src[d];
+                                }
+                        }
+                    ok = cu.MemcpyHtoD(d_mm_a, merged, (size_t)n_merged * (size_t)mdim * sizeof(float)) == 0;
+                }
+                free(merged);
+            }
+        }
+    }
+    free(hidden);
+
+    // Multimodal projector on GPU
+    if (ok) {
+        if (vm->kind == RUNNER_VIS_INKLING2V) {
+            int h1 = (int)vm->mm1_w->ne[1];
+            ok = vis_cuda_linear(vc, vm->mm1_w, vm->mm1_b, d_mm_a, n_merged, mdim, h1, d_mm_b) &&
+                 vis_cuda_act(vc, d_mm_b, 0, n_merged * h1, 0) &&
+                 vis_cuda_linear(vc, vm->mm2_w, vm->mm2_b, d_mm_b, n_merged, h1, vm->proj_dim, d_mm_out);
+        } else if (vm->kind == RUNNER_VIS_QWEN3VL) {
+            int h0 = (int)vm->mm0_w->ne[1];
+            ok = vis_cuda_linear(vc, vm->mm0_w, vm->mm0_b, d_mm_a, n_merged, mdim, h0, d_mm_b) &&
+                 vis_cuda_act(vc, d_mm_b, 0, n_merged * h0, 0) &&
+                 vis_cuda_linear(vc, vm->mm2_w, vm->mm2_b, d_mm_b, n_merged, h0, vm->proj_dim, d_mm_out);
+        } else if (vm->kind == RUNNER_VIS_PIXTRAL) {
+            int hm0 = (int)vm->mm_patch_merger_w->ne[1], h1 = (int)vm->mm1_w->ne[1];
+            ok = vis_cuda_linear(vc, vm->mm_patch_merger_w, NULL, d_mm_a, n_merged, mdim, hm0, d_mm_b) &&
+                 vis_cuda_linear(vc, vm->mm1_w, vm->mm1_b, d_mm_b, n_merged, hm0, h1, d_mm_a) &&
+                 vis_cuda_act(vc, d_mm_a, 0, n_merged * h1, 1) &&
+                 vis_cuda_linear(vc, vm->mm2_w, vm->mm2_b, d_mm_a, n_merged, h1, vm->proj_dim, d_mm_out);
+        } else if (vm->kind == RUNNER_VIS_MUSE15) {
+            int h0 = (int)vm->mm0_w->ne[1], h1 = (int)vm->mm1_w->ne[1];
+            ok = vis_cuda_linear(vc, vm->mm0_w, vm->mm0_b, d_mm_a, n_merged, mdim, h0, d_mm_b) &&
+                 vis_cuda_act(vc, d_mm_b, 0, n_merged * h0, 0) &&
+                 vis_cuda_linear(vc, vm->mm1_w, vm->mm1_b, d_mm_b, n_merged, h0, h1, d_mm_a) &&
+                 vis_cuda_act(vc, d_mm_a, 0, n_merged * h1, 0) &&
+                 vis_cuda_linear(vc, vm->mm2_w, vm->mm2_b, d_mm_a, n_merged, h1, vm->proj_dim, d_mm_out) &&
+                 vis_cuda_norm(vc, d_mm_out, NULL, NULL, n_merged, vm->proj_dim, 1e-5f, 2, d_mm_out);
+        }
+    }
+
+    float *result = ok ? malloc((size_t)n_merged * (size_t)vm->proj_dim * sizeof(float)) : NULL;
+    if (ok && (!result || cu.MemcpyDtoH(result, d_mm_out, (size_t)n_merged * (size_t)vm->proj_dim * sizeof(float)) != 0)) {
+        free(result);
+        result = NULL;
+        ok = false;
+    }
+    cu.MemFree(d_scr);
+    pthread_mutex_unlock(&vc->mu);
+    if (!ok) return false;
+
+    out->data     = result;
+    out->n_tokens = n_merged;
+    out->proj_dim = vm->proj_dim;
+    out->patch_h  = hp;
+    out->patch_w  = wp;
+    out->merged_h = hm;
+    out->merged_w = wm;
+    return true;
 }

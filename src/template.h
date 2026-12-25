@@ -609,7 +609,8 @@ enum { MISTRAL_V15_EFFORT_DEFAULT = 0, MISTRAL_V15_EFFORT_HIGH = 0x10,
 // `--bare-recipients` to flip the default. Neither bit set means "the
 // server default"; other families never read these bits.
 enum { THINK_BARE_RECIPIENTS = 0x40, THINK_NS_RECIPIENTS = 0x80,
-       THINK_RECIPIENTS_MASK = 0xc0 };
+       THINK_RECIPIENTS_MASK = 0xc0,
+       THINK_VISION_OK = 0x1000 };
 
 struct jv;
 typedef struct {
@@ -788,6 +789,7 @@ int req_reasoning_strength(struct jv *req);
 // Muse-Glimmer-1.5's chat surface: false, with the reason in why, for a message its renderer cannot write (a media
 // part, a non-string reasoning or recipient, call arguments that are not a JSON object).
 bool muse15_messages_check(const struct jv *msgs, char *why, size_t cap);
+bool muse15_messages_check_ex(const struct jv *msgs, bool vision_ok, char *why, size_t cap);
 // Emit one atem call from a validated name and a borrowed arguments object.
 bool muse15_render_call(struct sbuf *out, const char *name, const struct jv *args);
 // Muse-Glimmer-1.5's namespace declarations as the callable functions they hold, each named "NS.MEMBER" (owned;

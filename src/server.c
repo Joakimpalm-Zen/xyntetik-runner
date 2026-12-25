@@ -420,7 +420,8 @@ static char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool last,
 // size, so none of them is cut, and gcc's -Wformat-truncation checks every snprintf below against it at build time.
 // (The unsupported content type echoes the request's own type string, which is cut at the cap if it is longer.)
 enum { CHAT_MSG_ERR_CAP = 256 };
-static bool validate_chat_messages(const jv *msgs, int tmpl, char *err, size_t err_cap) {
+static bool validate_chat_messages(const jv *msgs, int tmpl, bool vision_ok,
+                                   char *err, size_t err_cap) {
     for (int i = 0; i < msgs->n; i++) {
         jv *msg = msgs->items[i];
         if (!msg || msg->type != J_OBJ) {
@@ -610,6 +611,10 @@ static bool validate_chat_messages(const jv *msgs, int tmpl, char *err, size_t e
                                  i, k);
                         return false;
                     }
+                    continue;
+                }
+                if (vision_ok && (!strcmp(role, "user") || !strcmp(role, "tool")) &&
+                    (!strcmp(type, "image_url") || !strcmp(type, "input_image") || !strcmp(type, "image"))) {
                     continue;
                 }
                 if (strcmp(type, "text")) {
@@ -926,8 +931,9 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         send_error(fd, 400, "missing messages");
         return;
     }
+    const bool vision_ok = s->m && s->m->vision != NULL;
     char merr[CHAT_MSG_ERR_CAP];
-    if (!validate_chat_messages(msgs, s->tmpl, merr, sizeof(merr))) {
+    if (!validate_chat_messages(msgs, s->tmpl, vision_ok, merr, sizeof(merr))) {
         send_error(fd, 400, merr);
         return;
     }
@@ -1052,7 +1058,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     }
     if (s->tmpl == TMPL_MUSE15) {
         char why[256];
-        if (!muse15_messages_check(msgs, why, sizeof why)) {
+        if (!muse15_messages_check_ex(msgs, vision_ok, why, sizeof why)) {
             send_error(fd, 400, why);
             goto out;
         }
@@ -1313,6 +1319,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         }
         thinking |= effort;
     }
+    if (vision_ok) thinking |= THINK_VISION_OK;
     render_state rs;
     prompt = render_prompt_state_rf_alloc(s->tmpl, cm, n_cm, add_assistant,
                                           thinking, native_tools, slot_prompt_schema(s, rf_schema),
@@ -4117,6 +4124,9 @@ void server_set_watermark(const wm_key *key) {
     WM_CFG_ON = true;
 }
 
+static struct runner_vision_model *VISION_CFG = NULL;
+void server_set_vision(struct runner_vision_model *vm) { VISION_CFG = vm; }
+
 void server_set_adapters(const char *const *names, const char *const *paths,
                          int n, float scale) {
     ADAPTER_CFG.names = names;
@@ -4674,6 +4684,7 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
             template_bind_tokenizer(tmpl, s->tok);
             template_bind_split_tags(tmpl, s->tok, s->m->think_open, &s->m->split_open,
                                      &s->m->split_close);
+            if (VISION_CFG) s->m->vision = VISION_CFG;
             if (!slot_engine_init(s)) {
                 fprintf(stderr, "error: out of memory initializing slot %d engine\n", i);
                 return serve_start_end(base, tok, 1);

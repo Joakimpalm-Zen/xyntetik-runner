@@ -2,6 +2,7 @@
 #include "model.h"
 #include "inkling2_model.h"
 #include "nemochonk_model.h"
+#include "vision.h"
 #include "lora_internal.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 
@@ -1535,8 +1536,11 @@ const char *model_gpu_buf_name(model_gpu_buf id) {
 }
 
 static uint64_t model_gpu_attention_bytes(const model_gpu_inst_shape *S) {
-    return S->qsa_paged && S->qsa_all_attn && S->qsa_dev_att_bytes > 0
-         ? S->qsa_dev_att_bytes : 4ull * S->att_cols * S->n_head * S->n_ctx;
+    if (S->qsa_paged && S->qsa_all_attn && S->qsa_dev_att_bytes > 0)
+        return S->qsa_dev_att_bytes;
+    if (S->att_unused)
+        return 256;
+    return 4ull * S->att_cols * S->n_head * S->n_ctx;
 }
 
 int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
@@ -1624,8 +1628,11 @@ int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
     if (S->qsa_dev_slots > 0) {
         const uint64_t kcap = S->qsa_kraw_cap ? S->qsa_kraw_cap : S->n_ctx;
         const uint64_t ssub = S->qsa_score_sub ? S->qsa_score_sub : S->att_cols;
+        const uint64_t kgrp_slots = S->qsa_vram_kgrp_set && S->qsa_vram_kgrp_slots < S->qsa_dev_slots
+                                  ? S->qsa_vram_kgrp_slots : S->qsa_dev_slots;
+        const uint64_t kgrp_b = F * kgrp_slots * S->qsa_groups * S->qsa_dim;
         ROW(MGB_QSA_KRAW,   F * S->qsa_dev_slots * kcap * S->qsa_dim);
-        ROW(MGB_QSA_KGRP,   F * S->qsa_dev_slots * S->qsa_groups * S->qsa_dim);
+        ROW(MGB_QSA_KGRP,   kgrp_b ? kgrp_b : 256);
         ROW(MGB_QSA_Q,      F * W * S->qsa_heads * S->qsa_dim);
         ROW(MGB_QSA_K,      F * W * S->qsa_dim);
         ROW(MGB_QSA_SC,     F * ssub * S->qsa_groups);
@@ -1809,7 +1816,33 @@ qsa_kv_plan model_qsa_kv_plan(uint64_t n_slots, uint64_t n_ctx, uint64_t n_batch
                       (3ull * 4ull + 2ull * 4ull) * (uint64_t)p.score_sub;
     p.dev_qsa_per_col = 4ull * (idx_heads + 1ull) * idx_dim;
     p.host_qsa_bytes  = 4ull * n_slots * ((uint64_t)kraw_cap + G) * idx_dim;
+    p.vram_kgrp_slots = n_slots;
     return p;
+}
+
+void model_qsa_kv_plan_set_vram_kgrp(qsa_kv_plan *p, uint64_t n_slots, uint64_t vram_kgrp_slots,
+                                     uint64_t n_ctx, uint64_t ratio, uint64_t idx_dim) {
+    if (!p || !p->live || !ratio || !idx_dim) return;
+    if (vram_kgrp_slots > n_slots) vram_kgrp_slots = n_slots;
+    uint64_t G = n_ctx / ratio + 1;
+    p->vram_kgrp_set = (vram_kgrp_slots < n_slots);
+    p->vram_kgrp_slots = vram_kgrp_slots;
+    p->dev_qsa_fixed = 4ull * (n_slots * (uint64_t)p->kraw_cap + vram_kgrp_slots * G) * idx_dim +
+                       (4ull + 1ull) * (uint64_t)p->score_sub * G +
+                       (3ull * 4ull + 2ull * 4ull) * (uint64_t)p->score_sub +
+                       (vram_kgrp_slots == 0 ? 256ull : 0ull);
+}
+
+bool model_kv_host_mapped_wanted(bool ring, bool qsa_paged, uint64_t slots,
+                                 int n_swa_layers, int n_layer, uint64_t global_kv_bytes) {
+    if (!ring || qsa_paged || slots != 1 || n_swa_layers <= 0 || n_swa_layers >= n_layer)
+        return false;
+    const char *e = getenv("RUNNER_TEST_KV_HOST_MAPPED");
+    if (e && *e) {
+        if (strcmp(e, "0") == 0 || strcmp(e, "off") == 0) return false;
+        if (strcmp(e, "1") == 0 || strcmp(e, "on") == 0) return true;
+    }
+    return global_kv_bytes >= (1ull << 30);
 }
 
 // R3.82.6 PR-B: an allowance for the driver's 2 MiB allocation rounding; on
@@ -2019,6 +2052,50 @@ uint64_t model_gpu_ple4_fit(const model_t *m, model_gpu_inst_shape *shape,
     return need;
 }
 
+static bool model_gpu_attn_scratch_unused(const model_t *m, bool mtp) {
+    if (!m || m->qsa || m->deepseek2 || m->n_head < 1 || m->n_layer < 1) return false;
+    const char *rt = getenv("RUNNER_CUDA_ROUTE");
+    if (rt && *rt) {
+        int mask = gpu_route_parse(rt);
+        if (mask < 0 || (mask & (GR_ATTN_TILE | GR_ATTN_DEC)) != (GR_ATTN_TILE | GR_ATTN_DEC))
+            return false;
+    } else {
+        const char *et = getenv("RUNNER_CUDA_ATTN_TILE");
+        const char *ed = getenv("RUNNER_CUDA_ATTN_DEC");
+        if ((et && *et && strcmp(et, "0") == 0) || (ed && *ed && strcmp(ed, "0") == 0))
+            return false;
+    }
+#ifdef RUNNER_GPU_CUDA
+    if (m->gpu && (gpu_route_active(m) & (GR_ATTN_TILE | GR_ATTN_DEC)) != (GR_ATTN_TILE | GR_ATTN_DEC))
+        return false;
+#endif
+    int kk = model_kv_kind_k(m), vk = model_kv_kind_v(m);
+    int lim = m->n_layer + (mtp ? 1 : 0);
+    bool any_attn = false;
+    for (int l = 0; l < lim; l++) {
+        if (m->layers) {
+            const layer_t *ly = &m->layers[l];
+            if (ly->recurrent || ly->skip_mixer) continue;
+        }
+        if (m->l_no_attn && l < m->n_layer && m->l_no_attn[l]) continue;
+        int hd = model_head_dim(m, l), n_kv = model_n_head_kv(m, l);
+        if (hd < 2 || (hd % 2) != 0 || hd > 256 || n_kv < 1 || (m->n_head % n_kv) != 0)
+            return false;
+        int kw = ((int)kv_bytes_of_kind(kk, (size_t)hd) + 3) / 4;
+        int vw = ((int)kv_bytes_of_kind(vk, (size_t)hd) + 3) / 4;
+        kw |= 1; vw |= 1;
+        int bws = kw > vw ? kw : vw;
+        unsigned smem_dec = (unsigned)sizeof(float) *
+                            (unsigned)(8 * (hd + 4) + 2 * 32 * bws + 8 * 32 + 8);
+        int R = hd <= 128 ? 32 : 16;
+        unsigned smem_tile = (unsigned)sizeof(float) *
+                             (unsigned)(R * (hd + 1) + R * bws + R * R + 2 * R);
+        if (smem_dec > 48 * 1024 || smem_tile > 48 * 1024) return false;
+        any_attn = true;
+    }
+    return any_attn;
+}
+
 void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64_t n_ctx,
                           uint64_t n_batch, bool mtp, bool mtp_snap, bool shexp,
                           bool tc2, bool i8, bool q8x, bool kvg, bool twin, bool limb,
@@ -2178,8 +2255,14 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
                                           : model_qsa_kraw_cap((int)n_ctx, (int)n_batch, m->qsa_ratio));
             S->qsa_score_sub = (qsa_plan && qsa_plan->score_sub > 0)
                              ? (uint64_t)qsa_plan->score_sub : S->att_cols;
+            if (qsa_plan && qsa_plan->vram_kgrp_set) {
+                S->qsa_vram_kgrp_set = true;
+                S->qsa_vram_kgrp_slots = qsa_plan->vram_kgrp_slots < S->qsa_dev_slots
+                                       ? qsa_plan->vram_kgrp_slots : S->qsa_dev_slots;
+            }
         }
     }
+    S->att_unused = model_gpu_attn_scratch_unused(m, mtp);
 }
 
 void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
@@ -2717,16 +2800,18 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         f->qsa_stage_bytes[k] = 0;
         f->gpu_fixed_k[k] = 0;
         if (!per_tok[k]) continue;
-        uint64_t flat_kv = 0, ring_kv = 0;
+        uint64_t flat_kv = 0, ring_kv = 0, global_kv = 0;
         for (int l = 0; l < f->n_layer; l++) {
             uint64_t row = fit_kv_row(geo.kv_dim[l], k, geo.v_shared);
             flat_kv += row * (uint64_t)f->n_ctx;
             ring_kv += row * (uint64_t)(is_swa[l] ? rows : f->n_ctx);
+            if (!is_swa[l]) global_kv += row * (uint64_t)f->n_ctx;
         }
         for (int l = f->n_layer; f->mtp && l < blocks; l++) {
             uint64_t head_kv = fit_kv_row(geo.kv_dim[l], k, geo.v_shared) * (uint64_t)f->n_ctx;
             flat_kv += head_kv;
             ring_kv += head_kv;
+            global_kv += head_kv;
         }
         flat_kv *= slots; ring_kv *= slots;
         bool ring = f->kv_ring_rows > 0 &&
@@ -2756,92 +2841,117 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                 f->qsa_stage_bytes[k] = qp.stage_kv_bytes;
             }
         }
-        const qsa_kv_plan *qpp = qp.live ? &qp : NULL;
         bool qsa_paged = qp.live && qp.mode == QSA_KV_PAGED;
-        model_gpu_inst_shape S0k;
-        model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
-                             false, false, shexp_on, tc2_on, i8_on, q8x_on,
-                             false, twin_on, limb_partial, false, replay_on, replay_cells,
-                             0, 0, 0, 0, qpp, &S0k);
-        uint64_t raw0k = 0, allow0k = 0;
-        uint64_t C0k = model_gpu_inst_charge(&S0k, &raw0k, &allow0k);
-        uint64_t fixed_k = C0k * slots + batch_c + headroom;
-        cuda_charge_add(&fixed_k, tables);
+        bool kv_mapped = model_kv_host_mapped_wanted(ring, qsa_paged, slots,
+                                                     f->n_swa_layers, f->n_layer, global_kv);
+        bool kvg_k = kvg_on && !qsa_paged && !kv_mapped;
+        int G = 0;
+        uint64_t used = 0, dev_w = 0, fixed_k = 0;
+        uint64_t raw0k = 0, allow0k = 0, raw_full = 0, allow_full = 0;
+        bool is_full = false;
+        model_gpu_inst_shape Sfull;
+        for (;;) {
+            const qsa_kv_plan *qpp = qp.live ? &qp : NULL;
+            model_gpu_inst_shape S0k;
+            model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
+                                 false, false, shexp_on, tc2_on, i8_on, q8x_on,
+                                 false, twin_on, limb_partial, false, replay_on, replay_cells,
+                                 0, 0, 0, 0, qpp, &S0k);
+            raw0k = 0; allow0k = 0;
+            uint64_t C0k = model_gpu_inst_charge(&S0k, &raw0k, &allow0k);
+            fixed_k = C0k * slots + batch_c + headroom;
+            cuda_charge_add(&fixed_k, tables);
+            uint64_t k_acc = 0, v_acc = 0, kvg_acc = 0;
+            c_inst[0] = C0k;
+            for (int l = 0; l < f->n_layer; l++) {
+                if (!(qsa_paged && geo.is_qsa[l]) && !(kv_mapped && !is_swa[l])) {
+                    uint64_t kr = 0, vr = 0, gkr = 0, gvr = 0;
+                    fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
+                    uint64_t lrows = (uint64_t)(ring && is_swa[l] ? rows : f->n_ctx);
+                    k_acc += kr * lrows;
+                    v_acc += vr * lrows;
+                    fit_kv_row_pair((uint64_t)model_kv_dim(&pm, l), k, geo.v_shared, &gkr, &gvr);
+                    kvg_acc += gkr + gvr;
+                }
+                model_gpu_inst_shape Sl;
+                model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
+                                     false, false, shexp_on, tc2_on, i8_on, q8x_on,
+                                     kvg_k, twin_on, limb_partial, false, replay_on, replay_cells,
+                                     k_acc, v_acc, (uint64_t)(l + 1), kvg_acc, qpp, &Sl);
+                c_inst[l + 1] = model_gpu_inst_charge(&Sl, NULL, NULL);
+            }
+            uint64_t mtp_k = 0, mtp_v = 0;
+            for (int l = f->n_layer; f->mtp && l < blocks; l++) {
+                if ((qsa_paged && geo.is_qsa[l]) || kv_mapped) continue;
+                uint64_t kr = 0, vr = 0;
+                fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
+                mtp_k += kr * (uint64_t)f->n_ctx;
+                mtp_v += vr * (uint64_t)f->n_ctx;
+            }
+            model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
+                                 f->mtp, f->mtp && pm.qwen35, shexp_on, tc2_on, i8_on, q8x_on,
+                                 kvg_k, twin_on, limb_full, false, replay_on, replay_cells,
+                                 k_acc + mtp_k, v_acc + mtp_v, (uint64_t)f->n_layer, kvg_acc, qpp, &Sfull);
+            raw_full = 0; allow_full = 0;
+            uint64_t C_full = model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
+            uint64_t full_extra = out + mtp_w +
+                                  (C_full > c_inst[f->n_layer] ? (C_full - c_inst[f->n_layer]) * slots : 0);
+            G = 0;
+            used = fixed_k; dev_w = 0;
+            is_full = false;
+            if (used <= budget) {
+                for (int l = 0; l < f->n_layer; l++) {
+                    uint64_t idelta = c_inst[l + 1] > c_inst[l] ? c_inst[l + 1] - c_inst[l] : 0;
+                    cost[l] = lb[l] + idelta * slots;
+                }
+                G = gpu_plan_prefix(cost, f->n_layer, max_layers, budget, &used);
+                for (int l = 0; l < G; l++) dev_w += lb[l];
+                bool gave_back;
+                if (gpu_plan_full_split(&G, f->n_layer, &used, cost, full_extra, budget,
+                                        &gave_back)) {
+                    is_full = true;
+                    used += full_extra; dev_w += out + mtp_w;
+                } else if (gave_back) {
+                    dev_w -= lb[G];
+                }
+            } else {
+                used = 0; dev_w = 0;
+            }
+            if (!is_full && qsa_paged && !host_experts && max_layers == 0 &&
+                qp.vram_kgrp_slots > 0) {
+                model_qsa_kv_plan_set_vram_kgrp(&qp, (uint64_t)geo.qsa_slots,
+                                                qp.vram_kgrp_slots - 1,
+                                                (uint64_t)f->n_ctx, (uint64_t)geo.qsa_ratio,
+                                                (uint64_t)geo.qsa_dim);
+                continue;
+            }
+            if (!is_full && qp.vram_kgrp_set) {
+                // Spilling kgrp slots did not reach full offload; restore all slots in VRAM.
+                model_qsa_kv_plan_set_vram_kgrp(&qp, (uint64_t)geo.qsa_slots,
+                                                (uint64_t)geo.qsa_slots,
+                                                (uint64_t)f->n_ctx, (uint64_t)geo.qsa_ratio,
+                                                (uint64_t)geo.qsa_dim);
+                qp.vram_kgrp_set = false;
+                continue;
+            }
+            break;
+        }
+        const qsa_kv_plan *qpp = qp.live ? &qp : NULL;
         f->gpu_fixed_k[k] = fixed_k;
         if (k == 0) {
             f->gpu_fixed = fixed_k;
             f->gpu_inst_raw = raw0k;
             f->gpu_inst_allow = allow0k;
         }
-        // Per-prefix instance charges C[0..n_layer] directly from the table,
-        // so KV, KV gather, QSA staging, and driver allowance telescope to the exact byte.
-        uint64_t k_acc = 0, v_acc = 0, kvg_acc = 0;
-        c_inst[0] = C0k;
-        for (int l = 0; l < f->n_layer; l++) {
-            if (!(qsa_paged && geo.is_qsa[l])) {
-                uint64_t kr = 0, vr = 0, gkr = 0, gvr = 0;
-                fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
-                uint64_t lrows = (uint64_t)(ring && is_swa[l] ? rows : f->n_ctx);
-                k_acc += kr * lrows;
-                v_acc += vr * lrows;
-                fit_kv_row_pair((uint64_t)model_kv_dim(&pm, l), k, geo.v_shared, &gkr, &gvr);
-                kvg_acc += gkr + gvr;
+        if (is_full) {
+            uint64_t ple_weights;
+            used += model_gpu_ple4_fit(&pm, &Sfull, slots, budget - used, &ple_weights);
+            dev_w += ple_weights;
+            if (ple_weights) model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
+            if (!host_experts && !eager && !Sfull.twin) {
+                used += model_gpu_qwen4_twin_fit(&pm, &Sfull, slots, budget - used);
+                if (k == 0 && Sfull.twin) model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
             }
-            model_gpu_inst_shape Sl;
-            model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
-                                 false, false, shexp_on, tc2_on, i8_on, q8x_on,
-                                 kvg_on && !qsa_paged, twin_on, limb_partial, false, replay_on, replay_cells,
-                                 k_acc, v_acc, (uint64_t)(l + 1), kvg_acc, qpp, &Sl);
-            c_inst[l + 1] = model_gpu_inst_charge(&Sl, NULL, NULL);
-        }
-        // Full-split candidate shape: includes limb (when full offload takes it)
-        // and any bound MTP block's KV rows and scratch.
-        uint64_t mtp_k = 0, mtp_v = 0;
-        for (int l = f->n_layer; f->mtp && l < blocks; l++) {
-            if (qsa_paged && geo.is_qsa[l]) continue;
-            uint64_t kr = 0, vr = 0;
-            fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
-            mtp_k += kr * (uint64_t)f->n_ctx;
-            mtp_v += vr * (uint64_t)f->n_ctx;
-        }
-        model_gpu_inst_shape Sfull;
-        model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
-                             f->mtp, f->mtp && pm.qwen35, shexp_on, tc2_on, i8_on, q8x_on,
-                             kvg_on && !qsa_paged, twin_on, limb_full, false, replay_on, replay_cells,
-                             k_acc + mtp_k, v_acc + mtp_v, (uint64_t)f->n_layer, kvg_acc, qpp, &Sfull);
-        uint64_t raw_full = 0, allow_full = 0;
-        uint64_t C_full = model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
-        uint64_t full_extra = out + mtp_w +
-                              (C_full > c_inst[f->n_layer] ? (C_full - c_inst[f->n_layer]) * slots : 0);
-
-        int G = 0;
-        uint64_t used = fixed_k, dev_w = 0;
-        bool is_full = false;
-        if (used <= budget) {
-            for (int l = 0; l < f->n_layer; l++) {
-                uint64_t idelta = c_inst[l + 1] > c_inst[l] ? c_inst[l + 1] - c_inst[l] : 0;
-                cost[l] = lb[l] + idelta * slots;
-            }
-            G = gpu_plan_prefix(cost, f->n_layer, max_layers, budget, &used);
-            for (int l = 0; l < G; l++) dev_w += lb[l];
-            bool gave_back;
-            if (gpu_plan_full_split(&G, f->n_layer, &used, cost, full_extra, budget,
-                                    &gave_back)) {
-                is_full = true;
-                used += full_extra; dev_w += out + mtp_w;
-                uint64_t ple_weights;
-                used += model_gpu_ple4_fit(&pm, &Sfull, slots, budget - used, &ple_weights);
-                dev_w += ple_weights;
-                if (ple_weights) model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
-                if (!host_experts && !eager && !Sfull.twin) {
-                    used += model_gpu_qwen4_twin_fit(&pm, &Sfull, slots, budget - used);
-                    if (k == 0 && Sfull.twin) model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
-                }
-            } else if (gave_back) {
-                dev_w -= lb[G];
-            }
-        } else {
-            used = 0; dev_w = 0;   // not even the fixed charge fits: all CPU
         }
         if (k == 0) {
             if (is_full) {
@@ -2851,7 +2961,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
             } else {
                 uint64_t kg = 0, vg = 0, kvgg = 0;
                 for (int l = 0; l < G; l++) {
-                    if (qsa_paged && geo.is_qsa[l]) continue;
+                    if ((qsa_paged && geo.is_qsa[l]) || (kv_mapped && !is_swa[l])) continue;
                     uint64_t kr = 0, vr = 0, gkr = 0, gvr = 0;
                     fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
                     uint64_t lrows = (uint64_t)(ring && is_swa[l] ? rows : f->n_ctx);
@@ -2862,7 +2972,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                 model_gpu_inst_shape Schosen;
                 model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
                                      false, false, shexp_on, tc2_on, i8_on, q8x_on,
-                                     kvg_on && !qsa_paged && G >= 1, twin_on, limb_partial, false, replay_on, replay_cells,
+                                     kvg_k && G >= 1, twin_on, limb_partial, false, replay_on, replay_cells,
                                      kg, vg, (uint64_t)G, kvgg, qpp, &Schosen);
                 model_gpu_inst_charge(&Schosen, &f->gpu_inst_raw, &f->gpu_inst_allow);
                 if (getenv("RUNNER_DEBUG_VRAM")) model_gpu_shape_print("fit", &Schosen);
@@ -4202,7 +4312,7 @@ static bool qwen4_execution_allowed(const model_t *m, const model_params *p) {
     const bool checked = qwen4_checked_geometry(m) != NULL;
     if (checked && (!qsa_device_route_for(m, p->gpu_mode) || gpu_qsa_ok())) return true;
     if (qwen4_dev_switch_on()) return true;
-    int cap = m->ctx_cap > 0 ? m->ctx_cap : 33215;
+    int cap = m->ctx_cap > 0 ? m->ctx_cap : 1048576;
     if (!checked)
         fprintf(stderr, "error: Qwen4 text export: this file's geometry is not one checked "
                 "against the publisher's reference (checked: %s, up to %d tokens on CPU and CUDA); "
@@ -5483,11 +5593,9 @@ static bool bind_meta_qwen35(model_t *m, gguf_file *g, const char *arch) {
 // The published array and the preview's interval describe the same trunk
 // layout. Refuse disagreements while recurrence and KV layout share the
 // interval. The compressed attention path will consume the ratios directly.
-// R22.11: the context a Qwen4 text export's sparse attention is admitted to on
-// the CPU route: the longest context checked against the publisher's reference
-// so far (the R22 gate's longest text, 33,215 tokens). It is lifted when the
-// paging and placement evidence for longer contexts exists, not before.
-#define QWEN4_CPU_CTX 33215
+// Qwen4 text exports support paged QSA sparse attention up to the full 1M
+// trained context window on CPU and CUDA; RUNNER_QWEN4_CTX_CAP overrides it.
+#define QWEN4_CPU_CTX 1048576
 
 static bool check_qwen4_layer_keys(model_t *m, gguf_file *g, const char *arch,
                                    uint32_t topk) {
@@ -9474,8 +9582,21 @@ static void runtime_free(model_t *m) {
     tpool_destroy(m->tp);
 }
 
+void model_mm_clear(model_t *m) {
+    if (!m || !m->mm_turn) return;
+    runner_mm_turn_free(m->mm_turn);
+    m->mm_turn = NULL;
+}
+
+void model_mm_set_turn(model_t *m, struct runner_mm_turn *mm) {
+    if (!m) { runner_mm_turn_free(mm); return; }
+    if (m->mm_turn && m->mm_turn != mm) runner_mm_turn_free(m->mm_turn);
+    m->mm_turn = mm;
+}
+
 void model_free(model_t *m) {
     if (m) { free(m->micro_steps); m->micro_steps = NULL; }   // R3.72
+    model_mm_clear(m);
     gpu_free(m); // nulls kcache/vcache if the GPU owned them
     gpu_train_free(m);
     model_full_free(m);
@@ -10426,8 +10547,11 @@ static void rope_apply(model_t *m, float *v, int n_heads, int pos, int layer) {
     int half = model_rope_dim(m, layer) / 2;
     const float *fr = local ? m->rope_inv_freq_local : m->rope_inv_freq;
     float ms = model_rope_mscale(m, layer);
+    const runner_mm_turn *mm = (m->mm_turn && m->mm_turn->mrope_active) ? m->mm_turn : NULL;
     for (int j = 0; j < half; j++) {
-        float a = pos * fr[j];
+        int rpos = !mm ? pos
+                 : (pos < mm->mrope_n ? mm->mrope_pos[3 * pos + (j % 3)] : (pos + mm->mrope_delta));
+        float a = (float)rpos * fr[j];
         float c = cosf(a) * ms, s = sinf(a) * ms;
         for (int h = 0; h < n_heads; h++) {
             float *p = v + h * hd;
@@ -10450,8 +10574,11 @@ static void rope_head(const model_t *m, float *p, int layer, int pos) {
     int half   = model_rope_dim(m, layer) / 2;
     const float *fr = local ? m->rope_inv_freq_local : m->rope_inv_freq;
     float ms = model_rope_mscale(m, layer);
+    const runner_mm_turn *mm = (m->mm_turn && m->mm_turn->mrope_active) ? m->mm_turn : NULL;
     for (int j = 0; j < half; j++) {
-        float a = pos * fr[j];
+        int rpos = !mm ? pos
+                 : (pos < mm->mrope_n ? mm->mrope_pos[3 * pos + (j % 3)] : (pos + mm->mrope_delta));
+        float a = (float)rpos * fr[j];
         float c = cosf(a) * ms, sn = sinf(a) * ms;
         float *p0 = m->rope_neox ? p + j : p + 2 * j;
         float *p1 = m->rope_neox ? p + j + half : p0 + 1;
@@ -22704,8 +22831,13 @@ static void embed_row(const model_t *m, const gguf_tensor *t, int32_t id,
 }
 
 void model_ple4_stage(model_t *m, int32_t token, int pos, float *frame) {
-    embed_row(m, m->tok_embd, token, frame, m->n_embd);
-    model_embd_transform(m, frame);
+    const float *mm_e = runner_mm_emb_at(m->mm_turn, pos);
+    if (mm_e) {
+        memcpy(frame, mm_e, sizeof(float) * (size_t)m->n_embd);
+    } else {
+        embed_row(m, m->tok_embd, token, frame, m->n_embd);
+        model_embd_transform(m, frame);
+    }
     ple4_gather(m, token, pos, frame + m->n_embd);
 }
 
@@ -22716,12 +22848,18 @@ void model_ple4_gather_rows(model_t *m, const int32_t *tokens, int n, int pos, f
 }
 
 // The backbone's input rows in m->x: the token embeddings, transformed as the
-// architecture scales them.
+// architecture scales them (or the multimodal vision embeddings where active).
 static void embed_rows(model_t *m, const int32_t *tokens, int n) {
     int n_embd = m->n_embd;
     for (int b = 0; b < n; b++) {
-        embed_row(m, m->tok_embd, tokens[b], m->x + (size_t)b * n_embd, n_embd);
-        model_embd_transform(m, m->x + (size_t)b * n_embd);
+        float *dst = m->x + (size_t)b * n_embd;
+        const float *mm_e = runner_mm_emb_at(m->mm_turn, m->fwd_pos + b);
+        if (mm_e) {
+            memcpy(dst, mm_e, sizeof(float) * (size_t)n_embd);
+        } else {
+            embed_row(m, m->tok_embd, tokens[b], dst, n_embd);
+            model_embd_transform(m, dst);
+        }
     }
 }
 

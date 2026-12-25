@@ -57,7 +57,7 @@ SOURCE_RULES = [
                    "quants_iq_grids", "tpool", "act", "dn_eps", "fp16", "fpclass", "fpenv",
                    "iq_decode", "kernel_args", "kq_stage", "metal_admission", "metal_library", "nvfp4_segt", "pmath",
                    "pm_order", "softmax", "upload_report", "gpu_tables", "train_args", "qsa_score", "ple4_trace",
-                   "nemochonk_model", "nemochonk_cuda", "nemochonk_ptx",
+                   "nemochonk_model", "nemochonk_cuda", "nemochonk_ptx", "vision", "vision_metal",
                    "inkling2", "inkling2_bwd", "inkling2_gguf", "inkling2_ecache", "inkling2_model"}),
     ("runtime", {"server", "server_int", "http", "api", "api_anthropic", "api_responses",
                  "schema", "schema_int", "schema_tools", "jsre", "jsonmode", "sample", "template",
@@ -73,7 +73,7 @@ SOURCE_RULES = [
 
 CLI_RULES = {
     "runtime": {
-        "-p", "-f", "-i", "-n", "-s", "-hf", "-h", "-v", "--help", "--version", "--serve",
+        "-p", "-f", "-i", "-n", "-s", "-hf", "-h", "-v", "--help", "--version", "--serve", "--image",
         "--port", "--parallel", "--ttl", "--info", "--json", "--pull", "--system", "--temp",
         "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--think", "--reasoning-budget",
         "--reasoning-effort", "--reasoning-budget-message", "--reasoning-temp", "--loop-guard", "--ignore-eos",
@@ -91,7 +91,7 @@ CLI_RULES = {
         "--moe-prefetch", "--mlock", "--draft", "--draft-k", "--draft-required",
         "--bench-json",
     },
-    "substrate": {"-m", "--lora", "--lora-scale", "--adapter", "--no-bos"},
+    "substrate": {"-m", "--mmproj", "--lora", "--lora-scale", "--adapter", "--no-bos"},
     "production": {
         "--rewrite", "--quant", "--type-plan", "--type-plan-strict", "--type-plan-show", "--imatrix",
         "--prune-experts", "--remove-sublayer", "--merge-lora", "--merge-allow-erased",
@@ -130,8 +130,8 @@ ENV_NAME_RULES = [
                            r"TEST_STREAM_OUT_CAP$|TEST_SESSION_WRITE_UNRESUMABLE$|TEST_SCORE_EXACT_PREFILL$|VRAM_PRIORITY$)")),
     ("substrate", re.compile(r"^(ALLOW_UNKNOWN_ARCH|ALLOW_UNVERIFIED_QWEN4|QWEN4_CTX_CAP$|TEST_QWEN4_DEVICE_ROUTE$|TEST_QWEN4_CHECKED_TOY$|POPULATE|PREFETCH|TOK_REPAIR$|"
                              r"TEST_LOAD_DELAY_MS|TEST_NO_FILE_ID|TEST_NO_INODE|TEST_PARTIAL_SUFFIX$|LORA_INSTALL_FAIL)$")),
-    ("execution", re.compile(r"^(ACT_TRACE|ATTN_|CPU_MOE_DEFAULT$|DEBUG_(ACT|ROUTE|TIME|VRAM)$|GPU_FALLBACK$|TEST_CUDA_PLE(_CHECK)?$|"
-                             r"KV_|LAYER_SIM$|MLA_|MOE_|MTP_|MV_FUSE$|QWEN4_METAL_CPU_ORDER$|QSA_|TEST_QSA_PAGED$|TEST_MOE_TRACE_F32$|TEST_MTP_HEAD_FAIL$|"
+    ("execution", re.compile(r"^(ACT_TRACE|ATTN_|CPU_MOE_DEFAULT$|CUDA_(ATTN_DEC|ATTN_TILE|ROUTE)$|DEBUG_(ACT|ROUTE|TIME|VRAM)$|GPU_FALLBACK$|TEST_CUDA_PLE(_CHECK)?$|"
+                             r"KV_|TEST_KV_HOST_MAPPED$|LAYER_SIM$|MLA_|MOE_|MTP_|MV_FUSE$|QWEN4_METAL_CPU_ORDER$|QSA_|TEST_QSA_PAGED$|TEST_MOE_TRACE_F32$|TEST_MTP_HEAD_FAIL$|"
                              r"REPLAY_DIFFS$|SPEC_BATCH$|"
                              r"TEST_QWEN4_(HOST_DELTA|LORA_LIVE|LORA_TABLE_FAIL|CPU_ORDER_PERTURB|DN_CHECK|ATTN_CHECK)$|"
                              r"TEST_VRAM_FREE_MB$|"
@@ -166,7 +166,7 @@ TYPESCRIPT_RULES = {
 # ---------------------------------------------------------------- reading the source
 
 SRC_SUFFIXES = {".c", ".h", ".m", ".cu", ".cuh", ".metal"}
-GENERATED = re.compile(r"^(kernels_(metal|metal_ink2|metal_nc|params|ptx|ptx80|tensor_metal)|runner_switches)\.h$")
+GENERATED = re.compile(r"^(kernels_(metal|metal_ink2|metal_mpp|metal_nc|metal_vision|params|ptx|ptx80|tensor_metal)|runner_switches)\.h$")
 # getenv and every helper that reads the environment for a caller: the env_*
 # readers and the test seams that lower a measured limit (lowering_seam,
 # metal_test_seam)

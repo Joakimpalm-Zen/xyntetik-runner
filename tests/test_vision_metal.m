@@ -14,6 +14,7 @@
 #import <Metal/Metal.h>
 
 #include "vision.h"
+#include "test_stdout.h"
 #include "compat.h"
 #include "fp16.h"
 #include "gguf.h"
@@ -1182,6 +1183,7 @@ static void test_real_mmproj_gold(const char *dir) {
 }
 
 int main(void) {
+    test_stdout_by_line();
     @autoreleasepool {
         f16_init();
         printf("=== Apple Metal / Metal 4 Vision Encoder Suite ===\n");

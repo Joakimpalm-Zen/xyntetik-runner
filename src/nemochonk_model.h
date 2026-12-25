@@ -59,6 +59,7 @@ bool         model_nemochonk_train_logits(model_t *m, const int32_t *toks, int T
 // and head transposed device, CPU; expert transposed device, CPU
 void         model_nemochonk_train_counts(const model_t *m, long c[8]);
 void         model_nemochonk_bw_unfreeze(model_t *m);
+void         model_nemochonk_set_expert_hist(model_t *m, uint64_t *hist_64x512);
 uint64_t     model_nemochonk_host_bytes(const model_t *m);
 void        model_nemochonk_each_host_range(const model_t *m,
                                             void (*fn)(const void *addr, size_t len, void *ctx),

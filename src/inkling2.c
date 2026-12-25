@@ -19,6 +19,7 @@
 //     contract. On the real file, a kernel 246 roundings off moved argmaxes through the routers' near-ties
 //     (R4.48.24 and R4.48.25), and the vector SwiGLU still did within 4 u of the double forms (R4.48.26).
 #include "inkling2.h"
+#include "vision.h"
 #include "fp16.h"
 #include "pmath.h"
 #include "quants.h"
@@ -2622,8 +2623,13 @@ ink2_status ink2_forward_chunk_lora(const ink2_shape *s, const ink2_weights *w, 
     // forward (no adapter, no test flag but INK2_LOGITS_LAST, no per-application outputs, no selection observer, no
     // test bump), which the step reproduces bit for bit; anything else, or a binder that declines, runs below
     {
+        bool has_mm = false;
+        if (c->mm_turn) {
+            for (int t = 0; t < T; t++)
+                if (runner_mm_emb_at(c->mm_turn, p0 + t) != NULL) { has_mm = true; break; }
+        }
         const ink2_dev_ops *so = ink2_ops_of(c->dev);
-        if (so && so->step && T == 1 && !lora && (flags & ~INK2_LOGITS_LAST) == 0 && !app_states && !app_sel && logits &&
+        if (!has_mm && so && so->step && T == 1 && !lora && (flags & ~INK2_LOGITS_LAST) == 0 && !app_states && !app_sel && logits &&
             !ink2_sel_obs && !atomic_load_explicit(&ink2_test_chunk_bump_bits, memory_order_relaxed)) {
             float *er = malloc(sizeof(float) * (size_t)H);
             if (!er) return INK2_BAD_INPUT;
@@ -2640,7 +2646,7 @@ ink2_status ink2_forward_chunk_lora(const ink2_shape *s, const ink2_weights *w, 
         // R4.48.47 stage A: a chunk of T > 1 positions whole on the device when the binder offers the resident prompt,
         // on the step's conditions (the plain forward: no adapter, no test flag but INK2_LOGITS_LAST, no per-application
         // outputs, no selection observer, no test bump); logits as the forward writes them (none, the last row, every row)
-        if (so && so->prompt && T > 1 && !lora && (flags & ~INK2_LOGITS_LAST) == 0 && !app_states && !app_sel &&
+        if (!has_mm && so && so->prompt && T > 1 && !lora && (flags & ~INK2_LOGITS_LAST) == 0 && !app_states && !app_sel &&
             !ink2_sel_obs && !atomic_load_explicit(&ink2_test_chunk_bump_bits, memory_order_relaxed)) {
             float *er = malloc(sizeof(float) * TH);
             if (!er) return INK2_BAD_INPUT;
@@ -2690,6 +2696,12 @@ ink2_status ink2_forward_chunk_lora(const ink2_shape *s, const ink2_weights *w, 
     }
     INK2_TRY(ink2_norm_rows(s, w, "model.embed_tokens.embed_norm.weight", T, h, hn));
     { float *tmp = h; h = hn; hn = tmp; }
+    if (c->mm_turn) {
+        for (int t = 0; t < T; t++) {
+            const float *mm_e = runner_mm_emb_at(c->mm_turn, p0 + t);
+            if (mm_e) memcpy(h + (size_t)t * H, mm_e, sizeof(float) * (size_t)H);
+        }
+    }
     {
         uint32_t bump_bits = atomic_load_explicit(&ink2_test_chunk_bump_bits, memory_order_relaxed);
         if (bump_bits && p0 > 0) {

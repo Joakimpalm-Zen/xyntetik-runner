@@ -1231,6 +1231,279 @@ static void test_end_to_end_hot_warm_invariance(void) {
     nc_m3_synth_clean(dir);
 }
 
+static void nc_m3_synth_256(const char *dir) {
+    const int D = 256, FF = 512, V = M3_VOCAB;
+    const int H_mqa = 8, HKV = 1, HD = 32;
+    const int IDX_H = 2, IDX_D = 32;
+    const int GDP_H = 8, GDP_QK = 32, GDP_V = 32, GDP_K = 4;
+    const int E = 8, E_USED = 4, E_FF = 256, LAT = 256;
+
+    char params_path[512], st_path[512];
+    snprintf(params_path, sizeof params_path, "%s/params.json", dir);
+    snprintf(st_path, sizeof st_path, "%s/consolidated.safetensors", dir);
+
+    FILE *pf = fopen(params_path, "wb");
+    assert(pf);
+    fprintf(pf,
+        "{\n"
+        "  \"dim\": %d, \"n_layers\": 4, \"hidden_dim\": %d, \"vocab_size\": %d,\n"
+        "  \"max_position_embeddings\": 2048, \"n_heads\": %d, \"n_kv_heads\": %d, \"head_dim\": %d,\n"
+        "  \"norm_eps\": 1e-5, \"rope_theta\": 10000.0, \"squared_relu_tanh_clamp_scale\": 16.0,\n"
+        "  \"hybrid_layer_pattern\": \"M-*E\",\n"
+        "  \"residual\": {\"wide_residual\": {\"num_residuals\": 3, \"retention\": {\"max_forget\": 0.1}}},\n"
+        "  \"moe\": {\"num_experts\": %d, \"num_experts_per_tok\": %d, \"num_shared_experts\": 1,\n"
+        "            \"expert_hidden_dim\": %d, \"expert_latent_dim\": %d, \"routed_scale\": 3.16,\n"
+        "            \"renorm_strategy\": \"NORMALIZED_SIGMOID\", \"router_bias_space\": \"score\", \"shortcut_moe_pos1\": true},\n"
+        "  \"gdp\": {\"n_qk_heads\": %d, \"n_v_heads\": %d, \"qk_head_dim\": %d, \"v_head_dim\": %d,\n"
+        "            \"conv_kernel_size\": %d, \"num_householder\": 3, \"decay\": {\"lower_bound\": null}},\n"
+        "  \"dsa\": {\"n_heads\": %d, \"head_dim\": %d, \"topk\": 64, \"norm_eps\": 1e-6, \"rope_head_dim\": 0},\n"
+        "  \"mtp\": {\"n_layers\": 1, \"depth\": 3, \"is_moe\": true, \"shortcut_moe\": true}\n"
+        "}\n",
+        D, FF, V, H_mqa, HKV, HD, E, E_USED, E_FF, LAT, GDP_H, GDP_H, GDP_QK, GDP_V, GDP_K, IDX_H, IDX_D);
+    fclose(pf);
+
+    st_bld b = { 0 };
+    sb_add_bf16(&b, "tok_embeddings.weight", 2, V, D, 2100, 0.4f);
+    sb_add_bf16(&b, "output.weight", 2, V, D, 2101, 0.4f);
+    sb_add_bf16(&b, "norm.weight", 1, D, 1, 2102, 1.0f);
+    sb_add_bf16(&b, "wide_residual_readout.read_logit", 1, 3, 1, 2103, 0.5f);
+
+    {
+        int sub = 0;
+        char nm[160];
+        uint32_t sd = 2200u;
+        snprintf(nm, sizeof nm, "layers.%d.attention_norm.weight", sub); sb_add_bf16(&b, nm, 1, D, 1, sd+1, 1.0f);
+        snprintf(nm, sizeof nm, "layers.%d.attention_connection.reader.read_logit", sub); sb_add_bf16(&b, nm, 1, 3, 1, sd+2, 0.7f);
+        snprintf(nm, sizeof nm, "layers.%d.attention_connection.writer.write_logit", sub); sb_add_bf16(&b, nm, 1, 3, 1, sd+3, 0.7f);
+        snprintf(nm, sizeof nm, "layers.%d.attention_connection.writer.discount.retention_logit", sub); sb_add_bf16(&b, nm, 1, 3, 1, sd+4, 0.7f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.wq.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_QK, D, sd+5, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.wk.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_QK*3, D, sd+6, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.wv.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_V*3, D, sd+7, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.wo_gate.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_V, D, sd+8, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.wo.weight", sub); sb_add_bf16(&b, nm, 2, D, GDP_H*GDP_V, sd+9, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.q_conv1d.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_QK, GDP_K, sd+10, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.k_conv1d.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_QK*3, GDP_K, sd+11, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.v_conv1d.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_V*3, GDP_K, sd+12, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.w_decay.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H, D, sd+13, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.w_beta.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*3, D, sd+14, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.decay.A_log", sub); sb_add_bf16(&b, nm, 1, GDP_H, 1, sd+15, 0.5f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.decay.dt_bias", sub); sb_add_bf16(&b, nm, 1, GDP_H, 1, sd+16, 0.2f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.o_norm.weight", sub); sb_add_bf16(&b, nm, 1, GDP_H*GDP_V, 1, sd+17, 1.0f);
+    }
+
+    sb_add_bf16(&b, "layers.1.ffn_norm.weight", 1, D, 1, 2501, 1.0f);
+    sb_add_bf16(&b, "layers.1.ffn_connection.reader.read_logit", 1, 3, 1, 2502, 0.5f);
+    sb_add_bf16(&b, "layers.1.ffn_connection.writer.write_logit", 1, 3, 1, 2503, 0.5f);
+    sb_add_bf16(&b, "layers.1.ffn_connection.writer.discount.retention_logit", 1, 3, 1, 2504, 0.5f);
+    sb_add_bf16(&b, "layers.1.ffn.ffn.w1.weight", 2, FF, D, 2505, 0.45f);
+    sb_add_bf16(&b, "layers.1.ffn.ffn.w2.weight", 2, D, FF, 2506, 0.45f);
+
+    const char *mqa_pfxs[2] = { "layers.2", "mtp_layers.0" };
+    for (int mi = 0; mi < 2; mi++) {
+        const char *pfx = mqa_pfxs[mi];
+        char nm[192];
+        uint32_t sd = 2700u + (uint32_t)mi * 50u;
+        snprintf(nm, sizeof nm, "%s.attention_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+1, 1.0f);
+        if (mi == 0) {
+            snprintf(nm, sizeof nm, "%s.attention_connection.reader.read_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+2, 0.5f);
+            snprintf(nm, sizeof nm, "%s.attention_connection.writer.write_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+3, 0.5f);
+            snprintf(nm, sizeof nm, "%s.attention_connection.writer.discount.retention_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+4, 0.5f);
+        }
+        snprintf(nm, sizeof nm, "%s.attention.wq.weight", pfx); sb_add_bf16(&b, nm, 2, H_mqa*HD, D, sd+5, 0.35f);
+        snprintf(nm, sizeof nm, "%s.attention.wk.weight", pfx); sb_add_bf16(&b, nm, 2, HKV*HD, D, sd+6, 0.35f);
+        snprintf(nm, sizeof nm, "%s.attention.wv.weight", pfx); sb_add_bf16(&b, nm, 2, HKV*HD, D, sd+7, 0.35f);
+        snprintf(nm, sizeof nm, "%s.attention.wo.weight", pfx); sb_add_bf16(&b, nm, 2, D, H_mqa*HD, sd+8, 0.35f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.q_input_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+9, 1.0f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.q_input_norm.bias", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+10, 0.1f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.k_norm.weight", pfx); sb_add_bf16(&b, nm, 1, IDX_D, 1, sd+11, 1.0f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.k_norm.bias", pfx); sb_add_bf16(&b, nm, 1, IDX_D, 1, sd+12, 0.1f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.wq_b.weight", pfx); sb_add_bf16(&b, nm, 2, IDX_H*IDX_D, D, sd+13, 0.3f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.wk.weight", pfx); sb_add_bf16(&b, nm, 2, IDX_D, D, sd+14, 0.3f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.weights_proj.weight", pfx); sb_add_bf16(&b, nm, 2, IDX_H, D, sd+15, 0.3f);
+    }
+
+    const char *moe_pfxs[2] = { "layers.3", "mtp_layers.0" };
+    for (int mi = 0; mi < 2; mi++) {
+        const char *pfx = moe_pfxs[mi];
+        char nm[192];
+        uint32_t sd = 2900u + (uint32_t)mi * 100u;
+        snprintf(nm, sizeof nm, "%s.ffn_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+1, 1.0f);
+        if (mi == 0) {
+            snprintf(nm, sizeof nm, "%s.ffn_connection.reader.read_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+2, 0.5f);
+            snprintf(nm, sizeof nm, "%s.ffn_connection.writer.write_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+3, 0.5f);
+            snprintf(nm, sizeof nm, "%s.ffn_connection.writer.discount.retention_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+4, 0.5f);
+            snprintf(nm, sizeof nm, "%s.shortcut_moe_reader.read_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+5, 0.5f);
+        }
+        snprintf(nm, sizeof nm, "%s.shortcut_moe_pre_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+6, 1.0f);
+        snprintf(nm, sizeof nm, "%s.gate.weight", pfx); sb_add_bf16(&b, nm, 2, E, D, sd+7, 0.4f);
+
+        float rbias[8];
+        for (int e = 0; e < E; e++) rbias[e] = (float)(e * 0.15f) - 0.5f;
+        snprintf(nm, sizeof nm, "%s.router_biases", pfx);
+        sb_add(&b, nm, "F32", 1, E, 1, rbias, sizeof(rbias));
+
+        snprintf(nm, sizeof nm, "%s.routed_expert_down_proj.weight", pfx); sb_add_bf16(&b, nm, 2, LAT, D, sd+8, 0.35f);
+        snprintf(nm, sizeof nm, "%s.routed_expert_norm.weight", pfx); sb_add_bf16(&b, nm, 1, LAT, 1, sd+9, 1.0f);
+        snprintf(nm, sizeof nm, "%s.routed_expert_up_proj.weight", pfx); sb_add_bf16(&b, nm, 2, D, LAT, sd+10, 0.35f);
+        snprintf(nm, sizeof nm, "%s.shared_experts.w1.weight", pfx); sb_add_bf16(&b, nm, 2, E_FF, D, sd+11, 0.35f);
+        snprintf(nm, sizeof nm, "%s.shared_experts.w2.weight", pfx); sb_add_bf16(&b, nm, 2, D, E_FF, sd+12, 0.35f);
+        for (int e = 0; e < E; e++) {
+            snprintf(nm, sizeof nm, "%s.experts.%d.w1", pfx, e);
+            sb_add_mxfp4(&b, nm, E_FF, LAT, e + mi * 17, 1);
+            snprintf(nm, sizeof nm, "%s.experts.%d.w2", pfx, e);
+            sb_add_mxfp4(&b, nm, LAT, E_FF, e + mi * 17, 2);
+        }
+    }
+    sb_add_bf16(&b, "mtp_linear.weight", 2, D, 2 * D, 3300, 0.35f);
+    sb_add_bf16(&b, "mtp_norm_e.weight", 1, D, 1, 3301, 1.0f);
+    sb_add_bf16(&b, "mtp_norm_h.weight", 1, D, 1, 3302, 1.0f);
+    sb_add_bf16(&b, "mtp_norm.weight", 1, D, 1, 3303, 1.0f);
+
+    sb_write(&b, st_path);
+    sb_free(&b);
+}
+
+static void run_mixed_arm(const char *path, int hot_exp, bool gpu_off, bool solo,
+                          const int32_t *toks, int n_toks, float *out, int n_vocab) {
+    model_t m;
+    memset(&m, 0, sizeof m);
+    model_params mp;
+    memset(&mp, 0, sizeof mp);
+    mp.n_ctx = 64;
+    mp.n_batch = 32;
+    mp.n_threads = 4;
+    mp.gpu_mode = gpu_off ? GPU_OFF : GPU_AUTO;
+    if (hot_exp >= 0) {
+        mp.hot_experts = hot_exp;
+        mp.hot_experts_given = true;
+    }
+    assert(model_load(&m, path, &mp));
+    if (solo) {
+        for (int t = 0; t < n_toks; t++) {
+            float *lg = model_forward(&m, toks[t], t);
+            assert(lg != NULL);
+            memcpy(out + (size_t)t * (size_t)n_vocab, lg, sizeof(float) * (size_t)n_vocab);
+        }
+    } else {
+        assert(model_forward_batch_keep(&m, toks, n_toks, 0));
+        for (int t = 0; t < n_toks; t++) {
+            float *lg = model_spec_row_logits(&m, t);
+            assert(lg != NULL);
+            memcpy(out + (size_t)t * (size_t)n_vocab, lg, sizeof(float) * (size_t)n_vocab);
+        }
+    }
+    model_free(&m);
+}
+
+static void test_mixed_precision_zero_ulp(void) {
+    char dir_tmpl[] = "/tmp/test-nemochonk-mixed-XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir);
+    nc_m3_synth_256(dir);
+
+    const int V = M3_VOCAB;
+    const int n_toks = 20;
+    int32_t toks[20];
+    for (int t = 0; t < n_toks; t++) toks[t] = (int32_t)(t == 0 ? 1 : 2 + (t * 19 + 7) % (V - 2));
+    const size_t total_f = (size_t)n_toks * (size_t)V;
+    float *lg_cpu = calloc(total_f, sizeof(float));
+    float *lg_arm = calloc(total_f, sizeof(float));
+    assert(lg_cpu && lg_arm);
+
+    long bufs_before = gpu_live_buffers();
+
+    static const struct {
+        int dense_q, embd_q, gate_q, warm_q, file_hot;
+        const char *label;
+    } recipes[3] = {
+        { T_Q4_K, T_Q6_K, T_Q8_0, T_IQ3_XXS, 3, "Q4_K/Q6_K/Q8_0 + 3xMXFP4 hot + 5xIQ3_XXS warm" },
+        { T_Q6_K, T_Q4_K, T_Q8_0, T_IQ3_XXS, 0, "Q6_K/Q4_K/Q8_0 + 8xIQ3_XXS homogeneous" },
+        { T_Q5_K, T_Q5_K, T_Q8_0, T_IQ3_S,   0, "Q5_K/Q5_K/Q8_0 + 8xIQ3_S homogeneous" },
+    };
+
+    for (int ri = 0; ri < 3; ri++) {
+        char out_path[512];
+        snprintf(out_path, sizeof out_path, "%s/mixed-%d.gguf", dir, ri);
+        nemochonk_derive_opts dopts = {
+            .src_path = dir,
+            .out_path = out_path,
+            .dense_quant = recipes[ri].dense_q,
+            .embd_quant = recipes[ri].embd_q,
+            .gate_quant = recipes[ri].gate_q,
+            .warm_quant = recipes[ri].warm_q,
+            .hot_experts = recipes[ri].file_hot,
+            .n_threads = 4,
+            .no_mtp = false,
+        };
+        assert(nemochonk_derive_ingest(&dopts) == 0);
+
+        if (recipes[ri].file_hot > 0) {
+            // Heterogeneous MXFP4/IQ3_XXS bank must refuse --hot-experts > file_hot
+            gguf_file g;
+            assert(gguf_open(&g, out_path));
+            nemochonk_shape sh;
+            char why[512] = "";
+            assert(nemochonk_validate_gguf_header(&g, &sh, recipes[ri].file_hot + 1, true, why, sizeof why) != 0);
+            assert(strstr(why, "exceeds stored exps_hot") != NULL);
+            gguf_close(&g);
+        }
+
+        // Baseline: CPU solo & batched (AVX-512 VNNI IQ3_XXS / IQ3_S + K-quant matvec)
+        run_mixed_arm(out_path, 0, true, true, toks, n_toks, lg_cpu, V);
+        for (size_t i = 0; i < total_f; i++) assert(isfinite(lg_cpu[i]));
+        run_mixed_arm(out_path, 0, true, false, toks, n_toks, lg_arm, V);
+        assert(memcmp(lg_cpu, lg_arm, sizeof(float) * total_f) == 0);
+
+        // 0-ULP GPU reference mode (gpu_tc_force(0)): exercises GPU K-quant MV, IQ3_XXS/IQ3_S hot W1/W2,
+        // and hybrid MXFP4 hot + CPU VNNI IQ3_XXS warm!
+        gpu_tc_force(0);
+        const int max_h = recipes[ri].file_hot > 0 ? recipes[ri].file_hot : 8;
+        const int splits[3] = { 0, 2, max_h };
+        for (int s = 0; s < 3; s++) {
+            for (int solo = 0; solo <= 1; solo++) {
+                run_mixed_arm(out_path, splits[s], false, solo != 0, toks, n_toks, lg_arm, V);
+                if (memcmp(lg_cpu, lg_arm, sizeof(float) * total_f) != 0) {
+                    for (size_t i = 0; i < total_f; i++) {
+                        if (memcmp(&lg_cpu[i], &lg_arm[i], 4) != 0) {
+                            fprintf(stderr, "FAIL: mixed[%s] ref hot=%d solo=%d idx %zu: cpu=%a gpu=%a\n",
+                                    recipes[ri].label, splits[s], solo, i, lg_cpu[i], lg_arm[i]);
+                            break;
+                        }
+                    }
+                    assert(0);
+                }
+            }
+        }
+        gpu_tc_force(-1);
+
+        // Fast GPU mode (GEMV/GEMM_Q*K_FAST + IQ3*_W1/W2_FAST + IQ3*_TC_W1/W2 at T=20)
+        for (int solo = 0; solo <= 1; solo++) {
+            run_mixed_arm(out_path, max_h, false, solo != 0, toks, n_toks, lg_arm, V);
+            double dot = 0.0, na = 0.0, nb = 0.0, max_diff = 0.0;
+            for (size_t i = 0; i < total_f; i++) {
+                double a = lg_cpu[i], b = lg_arm[i];
+                double d = fabs(a - b);
+                if (d > max_diff) max_diff = d;
+                dot += a * b; na += a * a; nb += b * b;
+            }
+            double cos_sim = dot / (sqrt(na) * sqrt(nb));
+            assert(cos_sim > 0.99999 && max_diff < 5e-3);
+        }
+
+        char rm_path[600];
+        snprintf(rm_path, sizeof rm_path, "%s.derive.json", out_path); unlink(rm_path);
+        snprintf(rm_path, sizeof rm_path, "%s.README.md", out_path); unlink(rm_path);
+        unlink(out_path);
+    }
+
+    assert(gpu_live_buffers() == bufs_before);
+    free(lg_cpu);
+    free(lg_arm);
+    nc_m3_synth_clean(dir);
+    printf("ok: mixed-precision NemoChonk (Q4_K/Q5_K/Q6_K + MXFP4/IQ3_XXS/IQ3_S): CPU == %s 0-ULP (ref) & fast/TC parity\n",
+           NC_TEST_DEVICE);
+}
+
 // Optional published-file check. Each digest covers the sequence of binary SHA-256 digests of
 // the raw float32 rows, which lets the test release each batch without a 2.4 GB output file.
 // The CPU baseline and the separate formatter check are in the NemoChonk compatibility report.
@@ -1364,6 +1637,7 @@ int main(int argc, char **argv) {
     test_mxfp4_canonical_zero_ulp();
     test_gdp_recurrence_and_wy();
     test_end_to_end_hot_warm_invariance();
+    test_mixed_precision_zero_ulp();
 
     printf("test-nemochonk-m3: ALL PASSED\n");
     return 0;

@@ -448,7 +448,7 @@ def test_a_geometry_not_checked_needs_the_switch_on_every_route(runner_bin, spar
     rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", "--gpu", "off",
                        RUNNER_ALLOW_UNVERIFIED_QWEN4=0)
     assert rc != 0 and not out and "this file's geometry is not one checked" in err, err[-400:]
-    assert "33215 tokens on CPU and CUDA" in err, err[-400:]
+    assert "1048576 tokens on CPU and CUDA" in err, err[-400:]
     rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", "--gpu", "off")
     assert rc == 0 and "geometry is not checked" in err, err[-400:]
 

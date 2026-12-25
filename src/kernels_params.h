@@ -466,7 +466,9 @@
 #define KPARAMS_k_qknorm_full               5
 #define KPARAMS_k_qsa_gather_d1             8
 #define KPARAMS_k_qsa_kgroup                10
+#define KPARAMS_k_qsa_kgroup_mrope          13
 #define KPARAMS_k_qsa_prep_d1               12
+#define KPARAMS_k_qsa_prep_d1_mrope         15
 #define KPARAMS_k_qsa_score                 8
 #define KPARAMS_k_qsa_score_d1              8
 #define KPARAMS_k_qsa_select                9
@@ -478,6 +480,7 @@
 #define KPARAMS_k_rmsnorm                   7
 #define KPARAMS_k_rmsnorm_grouped           8
 #define KPARAMS_k_rope                      5
+#define KPARAMS_k_rope_mrope                8
 #define KPARAMS_k_rope_seq                  5
 #define KPARAMS_k_scale                     4
 #define KPARAMS_k_silu_mul                  3
@@ -685,6 +688,14 @@
 #define KPARAMS_k_trn_fw                    4
 #define KPARAMS_k_trope                     3
 #define KPARAMS_k_tscale                    3
+#define KPARAMS_k_vis_act                   4
+#define KPARAMS_k_vis_gemm_bf16             8
+#define KPARAMS_k_vis_gemm_f16              8
+#define KPARAMS_k_vis_gemm_f32              8
+#define KPARAMS_k_vis_mha                   12
+#define KPARAMS_k_vis_norm                  8
+#define KPARAMS_k_vis_res_add_ls            6
+#define KPARAMS_k_vis_rope_2d               8
 #define KPARAMS_k_x_half_scaled             6
 #define KPARAMS_k_xielu                     6
 

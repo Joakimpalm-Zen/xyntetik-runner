@@ -18,6 +18,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <float.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -29,15 +30,28 @@
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <xmmintrin.h>
-static inline unsigned nc_ftz_clear(void) {
+typedef unsigned nc_fp_state;
+static inline nc_fp_state nc_ftz_clear(void) {
     unsigned csr = _mm_getcsr();
     _mm_setcsr(csr & ~0x8040u);
     return csr;
 }
-static inline void nc_ftz_restore(unsigned csr) { _mm_setcsr(csr); }
+static inline void nc_ftz_restore(nc_fp_state csr) { _mm_setcsr(csr); }
+#elif defined(__aarch64__)
+typedef unsigned long nc_fp_state;
+static inline nc_fp_state nc_ftz_clear(void) {
+    unsigned long fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    __asm__ volatile("msr fpcr, %0" :: "r"(fpcr & ~(1UL << 24)));
+    return fpcr;
+}
+static inline void nc_ftz_restore(nc_fp_state s) {
+    __asm__ volatile("msr fpcr, %0" :: "r"(s));
+}
 #else
-static inline unsigned nc_ftz_clear(void) { return 0; }
-static inline void nc_ftz_restore(unsigned csr) { (void)csr; }
+typedef unsigned nc_fp_state;
+static inline nc_fp_state nc_ftz_clear(void) { return 0; }
+static inline void nc_ftz_restore(nc_fp_state csr) { (void)csr; }
 #endif
 
 // ------------------------------------------------------------------
@@ -87,6 +101,17 @@ static const char NC_CHAT_TEMPLATE_V15[] =
 // ------------------------------------------------------------------
 typedef struct { f16_t d; int8_t qs[32]; } nc_q8_0_block;
 typedef struct { uint8_t e; uint8_t qs[16]; } nc_mxfp4_block;
+typedef struct { f16_t d, dmin; uint8_t scales[12], qs[128]; } nc_q4_K_block;
+typedef struct { f16_t d, dmin; uint8_t scales[12], qh[32], qs[128]; } nc_q5_K_block;
+typedef struct { uint8_t ql[128], qh[64]; int8_t scales[16]; f16_t d; } nc_q6_K_block;
+typedef struct { f16_t d; uint8_t qs[96]; } nc_iq3_xxs_block;
+typedef struct { f16_t d; uint8_t qs[64]; uint8_t qh[8]; uint8_t signs[32]; uint8_t scales[4]; } nc_iq3_s_block;
+
+_Static_assert(sizeof(nc_q4_K_block) == 144, "nc_q4_K_block size");
+_Static_assert(sizeof(nc_q5_K_block) == 176, "nc_q5_K_block size");
+_Static_assert(sizeof(nc_q6_K_block) == 210, "nc_q6_K_block size");
+_Static_assert(sizeof(nc_iq3_xxs_block) == 98, "nc_iq3_xxs_block size");
+_Static_assert(sizeof(nc_iq3_s_block) == 110, "nc_iq3_s_block size");
 
 static inline uint16_t nc_f32_to_bf16(float f) {
     uint32_t u;
@@ -126,6 +151,772 @@ static void nc_quantize_bf16_row_q8_0(const uint16_t *src_bf16, uint8_t *dst, in
         float id = d ? 1.0f / d : 0.0f;
         b->d = f32_to_f16_soft(d);
         for (int j = 0; j < 32; j++) b->qs[j] = (int8_t)roundf(xp[j] * id);
+    }
+}
+
+// Self-contained portable K-quant & IQ3 row writers (built with QUANTIZE_CFLAGS
+// and f32_to_f16_soft so derived files are bit-identical across x86_64/ARM64
+// and unit tests do not need to link quantize.o).
+static inline int nc_nearest_int(float v) {
+    float biased = v + 12582912.0f;
+    int bits;
+    memcpy(&bits, &biased, sizeof(bits));
+    return (bits & 0x007fffff) - 0x00400000;
+}
+
+static inline int nc_qkx_level(float v, int nmax) {
+    return v > 0.0f ? nc_nearest_int(v < (float)nmax ? v : (float)nmax) : 0;
+}
+
+static float nc_make_qkx2_quants(int n, int nmax, const float *x,
+                                 const float *weights, uint8_t *L,
+                                 float *the_min, uint8_t *Laux,
+                                 float rmin, float rdelta, int nstep) {
+    float min = x[0], max = x[0];
+    float sum_w = weights[0], sum_x = weights[0] * x[0];
+    for (int i = 1; i < n; i++) {
+        if (x[i] < min) min = x[i];
+        if (x[i] > max) max = x[i];
+        sum_w += weights[i];
+        sum_x += weights[i] * x[i];
+    }
+    if (min > 0.0f) min = 0.0f;
+    if (max == min) {
+        memset(L, 0, (size_t)n);
+        *the_min = -min;
+        return 0.0f;
+    }
+    float iscale = (float)nmax / (max - min);
+    float scale = 1.0f / iscale;
+    float best_mad = 0.0f;
+    for (int i = 0; i < n; i++) {
+        int l = nc_qkx_level(iscale * (x[i] - min), nmax);
+        L[i] = (uint8_t)l;
+        float diff = scale * (float)l + min - x[i];
+        best_mad += weights[i] * diff * diff;
+    }
+    for (int is = 0; is <= nstep; is++) {
+        iscale = (rmin + rdelta * (float)is + (float)nmax) / (max - min);
+        float sum_l = 0.0f, sum_l2 = 0.0f, sum_xl = 0.0f;
+        for (int i = 0; i < n; i++) {
+            int l = nc_qkx_level(iscale * (x[i] - min), nmax);
+            Laux[i] = (uint8_t)l;
+            sum_l  += weights[i] * (float)l;
+            sum_l2 += weights[i] * (float)(l * l);
+            sum_xl += weights[i] * (float)l * x[i];
+        }
+        float D = sum_w * sum_l2 - sum_l * sum_l;
+        if (D <= 0.0f) continue;
+        float this_scale = (sum_w * sum_xl - sum_x * sum_l) / D;
+        float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+        if (this_min > 0.0f) {
+            this_min = 0.0f;
+            this_scale = sum_xl / sum_l2;
+        }
+        float mad = 0.0f;
+        for (int i = 0; i < n; i++) {
+            float diff = this_scale * (float)Laux[i] + this_min - x[i];
+            mad += weights[i] * diff * diff;
+        }
+        if (mad < best_mad) {
+            memcpy(L, Laux, (size_t)n);
+            best_mad = mad;
+            scale = this_scale;
+            min = this_min;
+        }
+    }
+    *the_min = -min;
+    return scale;
+}
+
+static inline void nc_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (uint8_t)((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+        *m = (uint8_t)((q[j + 4] >> 4)  | ((q[j    ] >> 6) << 4));
+    }
+}
+
+static void nc_quantize_row_q4_K(const float *x, uint8_t *dst, int n) {
+    nc_q4_K_block *out = (nc_q4_K_block *)dst;
+    for (int ib = 0; ib < n / 256; ib++, out++, x += 256) {
+        uint8_t L[256], Laux[32];
+        float weights[32], mins[8], scales[8];
+        float max_scale = 0.0f, max_min = 0.0f;
+        for (int j = 0; j < 8; j++) {
+            float sum_x2 = 0.0f;
+            for (int l = 0; l < 32; l++)
+                sum_x2 += x[32 * j + l] * x[32 * j + l];
+            float av_x = sqrtf(sum_x2 / 32.0f);
+            for (int l = 0; l < 32; l++)
+                weights[l] = av_x + fabsf(x[32 * j + l]);
+            scales[j] = nc_make_qkx2_quants(32, 15, x + 32 * j, weights,
+                                            L + 32 * j, &mins[j], Laux,
+                                            -1.0f, 0.1f, 20);
+            if (scales[j] > max_scale) max_scale = scales[j];
+            if (mins[j] > max_min) max_min = mins[j];
+        }
+        float inv_scale = max_scale > 0.0f ? 63.0f / max_scale : 0.0f;
+        float inv_min = max_min > 0.0f ? 63.0f / max_min : 0.0f;
+        memset(out, 0, sizeof(*out));
+        for (int j = 0; j < 8; j++) {
+            uint8_t ls = (uint8_t)nc_nearest_int(inv_scale * scales[j]);
+            uint8_t lm = (uint8_t)nc_nearest_int(inv_min * mins[j]);
+            if (ls > 63) ls = 63;
+            if (lm > 63) lm = 63;
+            if (j < 4) {
+                out->scales[j] = ls;
+                out->scales[j + 4] = lm;
+            } else {
+                out->scales[j + 4] = (uint8_t)((ls & 0xF) | ((lm & 0xF) << 4));
+                out->scales[j - 4] |= (uint8_t)((ls >> 4) << 6);
+                out->scales[j]     |= (uint8_t)((lm >> 4) << 6);
+            }
+        }
+        out->d = f32_to_f16_soft(max_scale / 63.0f);
+        out->dmin = f32_to_f16_soft(max_min / 63.0f);
+        for (int j = 0; j < 8; j++) {
+            uint8_t sc, mn;
+            nc_scale_min_k4(j, out->scales, &sc, &mn);
+            float d = f16_to_f32(out->d) * (float)sc;
+            if (d == 0.0f) continue;
+            float dm = f16_to_f32(out->dmin) * (float)mn;
+            for (int l = 0; l < 32; l++) {
+                int q = nc_nearest_int((x[32 * j + l] + dm) / d);
+                if (q < 0) q = 0;
+                if (q > 15) q = 15;
+                L[32 * j + l] = (uint8_t)q;
+            }
+        }
+        uint8_t *qs = out->qs;
+        for (int j = 0; j < 256; j += 64) {
+            for (int l = 0; l < 32; l++)
+                qs[l] = (uint8_t)(L[j + l] | (L[j + l + 32] << 4));
+            qs += 32;
+        }
+    }
+}
+
+static void nc_quantize_row_q5_K(const float *x, uint8_t *dst, int n) {
+    nc_q5_K_block *out = (nc_q5_K_block *)dst;
+    for (int ib = 0; ib < n / 256; ib++, out++, x += 256) {
+        uint8_t L[256], Laux[32];
+        float weights[32], mins[8], scales[8];
+        float max_scale = 0.0f, max_min = 0.0f;
+        for (int j = 0; j < 8; j++) {
+            float sum_x2 = 0.0f;
+            for (int l = 0; l < 32; l++)
+                sum_x2 += x[32 * j + l] * x[32 * j + l];
+            float av_x = sqrtf(sum_x2 / 32.0f);
+            for (int l = 0; l < 32; l++)
+                weights[l] = av_x + fabsf(x[32 * j + l]);
+            scales[j] = nc_make_qkx2_quants(32, 31, x + 32 * j, weights,
+                                            L + 32 * j, &mins[j], Laux,
+                                            -0.5f, 0.1f, 15);
+            if (scales[j] > max_scale) max_scale = scales[j];
+            if (mins[j] > max_min) max_min = mins[j];
+        }
+        float inv_scale = max_scale > 0.0f ? 63.0f / max_scale : 0.0f;
+        float inv_min = max_min > 0.0f ? 63.0f / max_min : 0.0f;
+        memset(out, 0, sizeof(*out));
+        for (int j = 0; j < 8; j++) {
+            uint8_t ls = (uint8_t)nc_nearest_int(inv_scale * scales[j]);
+            uint8_t lm = (uint8_t)nc_nearest_int(inv_min * mins[j]);
+            if (ls > 63) ls = 63;
+            if (lm > 63) lm = 63;
+            if (j < 4) {
+                out->scales[j] = ls;
+                out->scales[j + 4] = lm;
+            } else {
+                out->scales[j + 4] = (uint8_t)((ls & 0xF) | ((lm & 0xF) << 4));
+                out->scales[j - 4] |= (uint8_t)((ls >> 4) << 6);
+                out->scales[j]     |= (uint8_t)((lm >> 4) << 6);
+            }
+        }
+        out->d = f32_to_f16_soft(max_scale / 63.0f);
+        out->dmin = f32_to_f16_soft(max_min / 63.0f);
+        for (int j = 0; j < 8; j++) {
+            uint8_t sc, mn;
+            nc_scale_min_k4(j, out->scales, &sc, &mn);
+            float d = f16_to_f32(out->d) * (float)sc;
+            if (d == 0.0f) continue;
+            float dm = f16_to_f32(out->dmin) * (float)mn;
+            for (int l = 0; l < 32; l++) {
+                int q = nc_nearest_int((x[32 * j + l] + dm) / d);
+                if (q < 0) q = 0;
+                if (q > 31) q = 31;
+                L[32 * j + l] = (uint8_t)q;
+            }
+        }
+        uint8_t *ql = out->qs, *qh = out->qh;
+        uint8_t m1 = 1, m2 = 2;
+        for (int j = 0; j < 256; j += 64) {
+            for (int l = 0; l < 32; l++) {
+                int l1 = L[j + l], l2 = L[j + l + 32];
+                if (l1 > 15) { l1 -= 16; qh[l] |= m1; }
+                if (l2 > 15) { l2 -= 16; qh[l] |= m2; }
+                ql[l] = (uint8_t)(l1 | (l2 << 4));
+            }
+            m1 <<= 2; m2 <<= 2;
+            ql += 32;
+        }
+    }
+}
+
+static float nc_make_q6_quants(int n, int nmax, const float *x, int8_t *L) {
+    float vmax = 0.0f, amax = 0.0f;
+    for (int i = 0; i < n; i++) {
+        float ax = fabsf(x[i]);
+        if (ax > amax) { amax = ax; vmax = x[i]; }
+    }
+    if (amax < 1e-15f) {
+        memset(L, 0, (size_t)n);
+        return 0.0f;
+    }
+    float iscale = -(float)nmax / vmax;
+    float sumlx = 0.0f, suml2 = 0.0f;
+    for (int i = 0; i < n; i++) {
+        int l = nc_nearest_int(iscale * x[i]);
+        if (l < -nmax) l = -nmax;
+        if (l > nmax - 1) l = nmax - 1;
+        L[i] = (int8_t)(l + nmax);
+        float w = x[i] * x[i];
+        sumlx += w * x[i] * (float)l;
+        suml2 += w * (float)(l * l);
+    }
+    float scale = suml2 > 0.0f ? sumlx / suml2 : 0.0f;
+    float best = scale * sumlx;
+    for (int is = -9; is <= 9; is++) {
+        if (is == 0) continue;
+        iscale = -((float)nmax + 0.1f * (float)is) / vmax;
+        sumlx = suml2 = 0.0f;
+        for (int i = 0; i < n; i++) {
+            int l = nc_nearest_int(iscale * x[i]);
+            if (l < -nmax) l = -nmax;
+            if (l > nmax - 1) l = nmax - 1;
+            float w = x[i] * x[i];
+            sumlx += w * x[i] * (float)l;
+            suml2 += w * (float)(l * l);
+        }
+        if (suml2 > 0.0f && sumlx * sumlx > best * suml2) {
+            for (int i = 0; i < n; i++) {
+                int l = nc_nearest_int(iscale * x[i]);
+                if (l < -nmax) l = -nmax;
+                if (l > nmax - 1) l = nmax - 1;
+                L[i] = (int8_t)(l + nmax);
+            }
+            scale = sumlx / suml2;
+            best = scale * sumlx;
+        }
+    }
+    return scale;
+}
+
+static void nc_quantize_row_q6_K(const float *x, uint8_t *dst, int n) {
+    nc_q6_K_block *out = (nc_q6_K_block *)dst;
+    for (int ib = 0; ib < n / 256; ib++, out++, x += 256) {
+        int8_t L[256];
+        float scales[16];
+        float max_scale = 0.0f, max_abs = 0.0f;
+        for (int j = 0; j < 16; j++) {
+            scales[j] = nc_make_q6_quants(16, 32, x + 16 * j, L + 16 * j);
+            float a = fabsf(scales[j]);
+            if (a > max_abs) { max_abs = a; max_scale = scales[j]; }
+        }
+        memset(out, 0, sizeof(*out));
+        if (max_abs < 1e-15f) continue;
+        float iscale = -128.0f / max_scale;
+        out->d = f32_to_f16_soft(1.0f / iscale);
+        for (int j = 0; j < 16; j++) {
+            int l = nc_nearest_int(iscale * scales[j]);
+            out->scales[j] = (int8_t)(l < 127 ? l : 127);
+        }
+        for (int j = 0; j < 16; j++) {
+            float d = f16_to_f32(out->d) * (float)out->scales[j];
+            if (d == 0.0f) continue;
+            for (int k = 0; k < 16; k++) {
+                int l = nc_nearest_int(x[16 * j + k] / d);
+                if (l < -32) l = -32;
+                if (l > 31) l = 31;
+                L[16 * j + k] = (int8_t)(l + 32);
+            }
+        }
+        uint8_t *ql = out->ql, *qh = out->qh;
+        for (int j = 0; j < 256; j += 128) {
+            for (int k = 0; k < 32; k++) {
+                uint8_t q1 = L[j + k]      & 0xF;
+                uint8_t q2 = L[j + k + 32] & 0xF;
+                uint8_t q3 = L[j + k + 64] & 0xF;
+                uint8_t q4 = L[j + k + 96] & 0xF;
+                ql[k]      = (uint8_t)(q1 | (q3 << 4));
+                ql[k + 32] = (uint8_t)(q2 | (q4 << 4));
+                qh[k] = (uint8_t)((L[j + k] >> 4) |
+                                  ((L[j + k + 32] >> 4) << 2) |
+                                  ((L[j + k + 64] >> 4) << 4) |
+                                  ((L[j + k + 96] >> 4) << 6));
+            }
+            ql += 64; qh += 32;
+        }
+    }
+}
+
+enum { NC_IQ3XXS_NB_CAP = 22825, NC_IQ3S_NB_CAP = 18296 };
+static uint32_t   g_nc_iq3xxs_qgrid[256];
+static int        g_nc_iq3xxs_map[4096];
+static uint16_t   g_nc_iq3xxs_nb[NC_IQ3XXS_NB_CAP];
+static atomic_int g_nc_iq3xxs_ready = 0;
+
+static uint32_t   g_nc_iq3s_qgrid[512];
+static int        g_nc_iq3s_map[4096];
+static uint16_t   g_nc_iq3s_nb[NC_IQ3S_NB_CAP];
+static atomic_int g_nc_iq3s_ready = 0;
+
+static int nc_iq3_cmp_pair(const void *left, const void *right) {
+    const int *l = (const int *)left;
+    const int *r = (const int *)right;
+    return l[0] < r[0] ? -1 : l[0] > r[0] ? 1 : l[1] < r[1] ? -1 : l[1] > r[1] ? 1 : 0;
+}
+
+static inline int nc_iq3_round_l(float v) {
+    if (v <= 0.0f) return 0;
+    if (v >= 7.0f) return 7;
+    int l = nc_nearest_int(v);
+    return l < 0 ? 0 : (l > 7 ? 7 : l);
+}
+
+static void nc_iq3xxs_tables_init(void) {
+    if (atomic_load_explicit(&g_nc_iq3xxs_ready, memory_order_acquire) == 2) return;
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&g_nc_iq3xxs_ready, &expected, 1)) {
+        const uint32_t *raw_grid = quants_iq3xxs_grid();
+        for (int i = 0; i < 4096; i++) g_nc_iq3xxs_map[i] = -1;
+        for (int k = 0; k < 256; k++) {
+            const uint8_t *rb = (const uint8_t *)(raw_grid + k);
+            uint8_t pos[4];
+            uint16_t u = 0;
+            for (int i = 0; i < 4; i++) {
+                int l = rb[i] >> 3;
+                pos[i] = (uint8_t)(2 * l + 1);
+                u |= (uint16_t)(l << (3 * i));
+            }
+            memcpy(g_nc_iq3xxs_qgrid + k, pos, 4);
+            g_nc_iq3xxs_map[u] = k;
+        }
+        int dist2[512];
+        int nb_pos = 0;
+        for (int i = 0; i < 4096; i++) {
+            if (g_nc_iq3xxs_map[i] >= 0) continue;
+            int8_t pos[4];
+            for (int k = 0; k < 4; k++) pos[k] = (int8_t)(2 * ((i >> (3 * k)) & 7) + 1);
+            for (int j = 0; j < 256; j++) {
+                const int8_t *pg = (const int8_t *)(g_nc_iq3xxs_qgrid + j);
+                int d2 = 0;
+                for (int k = 0; k < 4; k++) {
+                    int diff = pg[k] - pos[k];
+                    d2 += diff * diff;
+                }
+                dist2[2 * j + 0] = d2;
+                dist2[2 * j + 1] = j;
+            }
+            qsort(dist2, 256, 2 * sizeof(int), nc_iq3_cmp_pair);
+            g_nc_iq3xxs_map[i] = -(nb_pos + 1);
+            int start = nb_pos++;
+            int d2 = dist2[0], n = 0, nhave = 1;
+            for (int j = 0; j < 256; j++) {
+                if (dist2[2 * j] > d2) {
+                    if (nhave == 2) break;
+                    d2 = dist2[2 * j];
+                    nhave++;
+                }
+                g_nc_iq3xxs_nb[nb_pos++] = (uint16_t)dist2[2 * j + 1];
+                n++;
+            }
+            g_nc_iq3xxs_nb[start] = (uint16_t)n;
+        }
+        atomic_store_explicit(&g_nc_iq3xxs_ready, 2, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_nc_iq3xxs_ready, memory_order_acquire) != 2) {}
+    }
+}
+
+static void nc_iq3s_tables_init(void) {
+    if (atomic_load_explicit(&g_nc_iq3s_ready, memory_order_acquire) == 2) return;
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&g_nc_iq3s_ready, &expected, 1)) {
+        const uint32_t *raw_grid = quants_iq3s_grid();
+        for (int i = 0; i < 4096; i++) g_nc_iq3s_map[i] = -1;
+        for (int k = 0; k < 512; k++) {
+            const uint8_t *rb = (const uint8_t *)(raw_grid + k);
+            uint8_t pos[4];
+            uint16_t u = 0;
+            for (int i = 0; i < 4; i++) {
+                int l = rb[i] >> 1;
+                pos[i] = (uint8_t)(2 * l + 1);
+                u |= (uint16_t)(l << (3 * i));
+            }
+            memcpy(g_nc_iq3s_qgrid + k, pos, 4);
+            g_nc_iq3s_map[u] = k;
+        }
+        int dist2[1024];
+        int nb_pos = 0;
+        for (int i = 0; i < 4096; i++) {
+            if (g_nc_iq3s_map[i] >= 0) continue;
+            int8_t pos[4];
+            for (int k = 0; k < 4; k++) pos[k] = (int8_t)(2 * ((i >> (3 * k)) & 7) + 1);
+            for (int j = 0; j < 512; j++) {
+                const int8_t *pg = (const int8_t *)(g_nc_iq3s_qgrid + j);
+                int d2 = 0;
+                for (int k = 0; k < 4; k++) {
+                    int diff = pg[k] - pos[k];
+                    d2 += diff * diff;
+                }
+                dist2[2 * j + 0] = d2;
+                dist2[2 * j + 1] = j;
+            }
+            qsort(dist2, 512, 2 * sizeof(int), nc_iq3_cmp_pair);
+            g_nc_iq3s_map[i] = -(nb_pos + 1);
+            int start = nb_pos++;
+            int d2 = dist2[0], n = 0, nhave = 1;
+            for (int j = 0; j < 512; j++) {
+                if (dist2[2 * j] > d2) {
+                    if (nhave == 2) break;
+                    d2 = dist2[2 * j];
+                    nhave++;
+                }
+                g_nc_iq3s_nb[nb_pos++] = (uint16_t)dist2[2 * j + 1];
+                n++;
+            }
+            g_nc_iq3s_nb[start] = (uint16_t)n;
+        }
+        atomic_store_explicit(&g_nc_iq3s_ready, 2, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_nc_iq3s_ready, memory_order_acquire) != 2) {}
+    }
+}
+
+static int nc_iq3_find_best_neighbour(const uint32_t *qgrid, const uint16_t *neighbours,
+                                      const float *xval, const float *weight,
+                                      float scale, int8_t *L) {
+    int num_neighbors = neighbours[0];
+    float best_d2 = FLT_MAX;
+    int grid_index = neighbours[1];
+    for (int j = 1; j <= num_neighbors; j++) {
+        const int8_t *pg = (const int8_t *)(qgrid + neighbours[j]);
+        float d2 = 0.0f;
+        for (int i = 0; i < 4; i++) {
+            float diff = scale * (float)pg[i] - xval[i];
+            d2 += weight[i] * diff * diff;
+        }
+        if (d2 < best_d2) { best_d2 = d2; grid_index = neighbours[j]; }
+    }
+    const int8_t *pg = (const int8_t *)(qgrid + grid_index);
+    for (int i = 0; i < 4; i++) L[i] = (int8_t)((pg[i] - 1) / 2);
+    return grid_index;
+}
+
+static void nc_quantize_row_iq3_xxs(const float *x, uint8_t *dst, int n) {
+    nc_iq3xxs_tables_init();
+    const int nbl = n / 256;
+    nc_iq3_xxs_block *y = (nc_iq3_xxs_block *)dst;
+    float scales[8], weight[32], xval[32], waux[32];
+    int8_t L[32], Laux[32];
+    bool is_on_grid[8], is_on_grid_aux[8];
+    uint8_t block_signs[4];
+    uint8_t q3[96];
+    uint32_t scales_and_signs[8];
+
+    for (int ibl = 0; ibl < nbl; ibl++, y++) {
+        y->d = f32_to_f16_soft(0.0f);
+        memset(q3, 0, sizeof q3);
+        memset(scales_and_signs, 0, sizeof scales_and_signs);
+        float max_scale = 0.0f;
+        const float *xbl = x + 256 * ibl;
+
+        for (int ib = 0; ib < 8; ib++) {
+            const float *xb = xbl + 32 * ib;
+            for (int i = 0; i < 32; i++) {
+                weight[i] = xb[i] * xb[i];
+                waux[i] = sqrtf(weight[i]);
+            }
+            for (int k = 0; k < 4; k++) {
+                int nflip = 0;
+                uint8_t s = 0;
+                for (int i = 0; i < 8; i++) {
+                    if (xb[8 * k + i] >= 0.0f) xval[8 * k + i] = xb[8 * k + i];
+                    else { xval[8 * k + i] = -xb[8 * k + i]; nflip++; s |= (uint8_t)(1u << i); }
+                }
+                if (nflip & 1) {
+                    int imin = 0;
+                    float minv = weight[8 * k] * xb[8 * k] * xb[8 * k];
+                    for (int i = 1; i < 8; i++) {
+                        float ax = weight[8 * k + i] * xb[8 * k + i] * xb[8 * k + i];
+                        if (ax < minv) { minv = ax; imin = i; }
+                    }
+                    xval[8 * k + imin] = -xval[8 * k + imin];
+                    s ^= (uint8_t)(1u << imin);
+                }
+                block_signs[k] = (uint8_t)(s & 127);
+            }
+            float vmax = xval[0];
+            for (int i = 1; i < 32; i++) if (xval[i] > vmax) vmax = xval[i];
+            memset(L, 0, sizeof L);
+            if (vmax < 1e-8f) {
+                scales[ib] = 0.0f;
+                continue;
+            }
+            float best = 0.0f;
+            float scale = vmax / 15.0f;
+            for (int k = 0; k < 8; k++) is_on_grid[k] = true;
+            for (int is = -15; is <= 15; is++) {
+                float id = (15.0f + (float)is * 0.2f) / vmax;
+                float this_scale = 1.0f / id;
+                for (int k = 0; k < 8; k++) {
+                    uint16_t u = 0;
+                    for (int i = 0; i < 4; i++) {
+                        int l = nc_iq3_round_l(0.5f * (id * xval[4 * k + i] - 1.0f));
+                        Laux[4 * k + i] = (int8_t)l;
+                        u |= (uint16_t)(l << (3 * i));
+                    }
+                    int grid_index = g_nc_iq3xxs_map[u];
+                    is_on_grid_aux[k] = true;
+                    if (grid_index < 0) {
+                        is_on_grid_aux[k] = false;
+                        const uint16_t *nb = g_nc_iq3xxs_nb - grid_index - 1;
+                        nc_iq3_find_best_neighbour(g_nc_iq3xxs_qgrid, nb,
+                                                   xval + 4 * k, waux + 4 * k,
+                                                   this_scale, Laux + 4 * k);
+                    }
+                }
+                float sumqx = 0.0f, sumq2 = 0.0f;
+                for (int i = 0; i < 32; i++) {
+                    float w = weight[i];
+                    float q = (float)(2 * Laux[i] + 1);
+                    sumqx += w * xval[i] * q;
+                    sumq2 += w * q * q;
+                }
+                if (sumq2 > 0.0f && sumqx * sumqx > best * sumq2) {
+                    scale = sumqx / sumq2;
+                    best = scale * sumqx;
+                    memcpy(L, Laux, 32);
+                    memcpy(is_on_grid, is_on_grid_aux, sizeof is_on_grid);
+                }
+            }
+            int n_not_ongrid = 0;
+            for (int k = 0; k < 8; k++) if (!is_on_grid[k]) n_not_ongrid++;
+            if (n_not_ongrid > 0 && scale > 0.0f) {
+                float id = 1.0f / scale;
+                for (int k = 0; k < 8; k++) {
+                    if (is_on_grid[k]) continue;
+                    uint16_t u = 0;
+                    for (int i = 0; i < 4; i++) {
+                        int l = nc_iq3_round_l(0.5f * (id * xval[4 * k + i] - 1.0f));
+                        u |= (uint16_t)(l << (3 * i));
+                    }
+                    int grid_index = g_nc_iq3xxs_map[u];
+                    if (grid_index < 0) {
+                        const uint16_t *nb = g_nc_iq3xxs_nb - grid_index - 1;
+                        grid_index = nc_iq3_find_best_neighbour(g_nc_iq3xxs_qgrid, nb,
+                                                                xval + 4 * k, waux + 4 * k,
+                                                                scale, L + 4 * k);
+                    }
+                    const int8_t *pg = (const int8_t *)(g_nc_iq3xxs_qgrid + grid_index);
+                    for (int i = 0; i < 4; i++) L[4 * k + i] = (int8_t)((pg[i] - 1) / 2);
+                }
+                float sumqx = 0.0f, sumq2 = 0.0f;
+                for (int i = 0; i < 32; i++) {
+                    float w = weight[i];
+                    float q = (float)(2 * L[i] + 1);
+                    sumqx += w * xval[i] * q;
+                    sumq2 += w * q * q;
+                }
+                if (sumq2 > 0.0f) scale = sumqx / sumq2;
+            }
+            if (scale < 0.0f) {
+                scale = -scale;
+                for (int k = 0; k < 4; k++) block_signs[k] = (uint8_t)((~block_signs[k]) & 127);
+            }
+            for (int k = 0; k < 8; k++) {
+                uint16_t u = 0;
+                for (int i = 0; i < 4; i++) u |= (uint16_t)(L[4 * k + i] << (3 * i));
+                int grid_index = g_nc_iq3xxs_map[u];
+                q3[8 * ib + k] = (uint8_t)(grid_index >= 0 ? grid_index : 0);
+            }
+            scales_and_signs[ib] = (uint32_t)block_signs[0]
+                                 | ((uint32_t)block_signs[1] << 7)
+                                 | ((uint32_t)block_signs[2] << 14)
+                                 | ((uint32_t)block_signs[3] << 21);
+            scales[ib] = scale;
+            if (scale > max_scale) max_scale = scale;
+        }
+        if (max_scale == 0.0f) {
+            memset(y->qs, 0, sizeof y->qs);
+            continue;
+        }
+        float d = max_scale / 31.0f;
+        y->d = f32_to_f16_soft(d * 1.0125f);
+        float id = 1.0f / d;
+        for (int ib = 0; ib < 8; ib++) {
+            float v = 0.5f * (id * scales[ib] - 1.0f);
+            int l = v <= 0.0f ? 0 : (v >= 15.0f ? 15 : nc_nearest_int(v));
+            if (l < 0) l = 0;
+            if (l > 15) l = 15;
+            scales_and_signs[ib] |= ((uint32_t)l << 28);
+        }
+        memcpy(q3 + 64, scales_and_signs, sizeof scales_and_signs);
+        memcpy(y->qs, q3, sizeof y->qs);
+    }
+}
+
+static void nc_quantize_row_iq3_s(const float *x, uint8_t *dst, int n) {
+    nc_iq3s_tables_init();
+    const int nbl = n / 256;
+    nc_iq3_s_block *y = (nc_iq3_s_block *)dst;
+    float scales[8], weight[32], xval_all[8][32], waux_all[8][32];
+    int8_t L[32], Laux[32];
+    bool is_on_grid[8], is_on_grid_aux[8];
+
+    for (int ibl = 0; ibl < nbl; ibl++, y++) {
+        memset(y, 0, sizeof *y);
+        float max_scale = 0.0f;
+        const float *xbl = x + 256 * ibl;
+
+        for (int ib = 0; ib < 8; ib++) {
+            const float *xb = xbl + 32 * ib;
+            float *xval = xval_all[ib];
+            float *waux = waux_all[ib];
+            for (int i = 0; i < 32; i++) {
+                weight[i] = xb[i] * xb[i];
+                waux[i] = sqrtf(weight[i]);
+            }
+            for (int k = 0; k < 4; k++) {
+                uint8_t s = 0;
+                for (int i = 0; i < 8; i++) {
+                    if (xb[8 * k + i] >= 0.0f) xval[8 * k + i] = xb[8 * k + i];
+                    else { xval[8 * k + i] = -xb[8 * k + i]; s |= (uint8_t)(1u << i); }
+                }
+                y->signs[4 * ib + k] = s;
+            }
+            float vmax = xval[0];
+            for (int i = 1; i < 32; i++) if (xval[i] > vmax) vmax = xval[i];
+            memset(L, 0, sizeof L);
+            if (vmax < 1e-8f) {
+                scales[ib] = 0.0f;
+                continue;
+            }
+            float best = 0.0f;
+            float scale = vmax / 15.0f;
+            for (int k = 0; k < 8; k++) is_on_grid[k] = true;
+            for (int is = -15; is <= 15; is++) {
+                float id = (15.0f + (float)is * 0.2f) / vmax;
+                float this_scale = 1.0f / id;
+                for (int k = 0; k < 8; k++) {
+                    uint16_t u = 0;
+                    for (int i = 0; i < 4; i++) {
+                        int l = nc_iq3_round_l(0.5f * (id * xval[4 * k + i] - 1.0f));
+                        Laux[4 * k + i] = (int8_t)l;
+                        u |= (uint16_t)(l << (3 * i));
+                    }
+                    int grid_index = g_nc_iq3s_map[u];
+                    is_on_grid_aux[k] = true;
+                    if (grid_index < 0) {
+                        is_on_grid_aux[k] = false;
+                        const uint16_t *nb = g_nc_iq3s_nb - grid_index - 1;
+                        nc_iq3_find_best_neighbour(g_nc_iq3s_qgrid, nb,
+                                                   xval + 4 * k, waux + 4 * k,
+                                                   this_scale, Laux + 4 * k);
+                    }
+                }
+                float sumqx = 0.0f, sumq2 = 0.0f;
+                for (int i = 0; i < 32; i++) {
+                    float w = weight[i];
+                    float q = (float)(2 * Laux[i] + 1);
+                    sumqx += w * xval[i] * q;
+                    sumq2 += w * q * q;
+                }
+                if (sumq2 > 0.0f && sumqx * sumqx > best * sumq2) {
+                    scale = sumqx / sumq2;
+                    best = scale * sumqx;
+                    memcpy(L, Laux, 32);
+                    memcpy(is_on_grid, is_on_grid_aux, sizeof is_on_grid);
+                }
+            }
+            int n_not_ongrid = 0;
+            for (int k = 0; k < 8; k++) if (!is_on_grid[k]) n_not_ongrid++;
+            if (n_not_ongrid > 0 && scale > 0.0f) {
+                float id = 1.0f / scale;
+                for (int k = 0; k < 8; k++) {
+                    if (is_on_grid[k]) continue;
+                    uint16_t u = 0;
+                    for (int i = 0; i < 4; i++) {
+                        int l = nc_iq3_round_l(0.5f * (id * xval[4 * k + i] - 1.0f));
+                        u |= (uint16_t)(l << (3 * i));
+                    }
+                    int grid_index = g_nc_iq3s_map[u];
+                    if (grid_index < 0) {
+                        const uint16_t *nb = g_nc_iq3s_nb - grid_index - 1;
+                        grid_index = nc_iq3_find_best_neighbour(g_nc_iq3s_qgrid, nb,
+                                                                xval + 4 * k, waux + 4 * k,
+                                                                scale, L + 4 * k);
+                    }
+                    const int8_t *pg = (const int8_t *)(g_nc_iq3s_qgrid + grid_index);
+                    for (int i = 0; i < 4; i++) L[4 * k + i] = (int8_t)((pg[i] - 1) / 2);
+                }
+                float sumqx = 0.0f, sumq2 = 0.0f;
+                for (int i = 0; i < 32; i++) {
+                    float w = weight[i];
+                    float q = (float)(2 * L[i] + 1);
+                    sumqx += w * xval[i] * q;
+                    sumq2 += w * q * q;
+                }
+                if (sumq2 > 0.0f) scale = sumqx / sumq2;
+            }
+            scales[ib] = scale > 0.0f ? scale : 0.0f;
+            if (scales[ib] > max_scale) max_scale = scales[ib];
+        }
+
+        if (max_scale == 0.0f) {
+            memset(y, 0, sizeof *y);
+            continue;
+        }
+        float d = max_scale / 31.0f;
+        y->d = f32_to_f16_soft(d);
+        float d_f16 = f16_to_f32(y->d);
+        if (d_f16 == 0.0f) {
+            memset(y, 0, sizeof *y);
+            continue;
+        }
+        float id = 1.0f / d_f16;
+        for (int ib = 0; ib < 8; ib++) {
+            float v = 0.5f * (id * scales[ib] - 1.0f);
+            int nib = v <= 0.0f ? 0 : (v >= 15.0f ? 15 : nc_nearest_int(v));
+            if (nib < 0) nib = 0;
+            if (nib > 15) nib = 15;
+            y->scales[ib / 2] |= (uint8_t)(nib << (4 * (ib & 1)));
+
+            float dl = d_f16 * (float)(1 + 2 * nib);
+            float idl = 1.0f / dl;
+            const float *xval = xval_all[ib];
+            const float *waux = waux_all[ib];
+            for (int k = 0; k < 8; k++) {
+                uint16_t u = 0;
+                for (int i = 0; i < 4; i++) {
+                    int l = nc_iq3_round_l(0.5f * (idl * xval[4 * k + i] - 1.0f));
+                    u |= (uint16_t)(l << (3 * i));
+                }
+                int grid_index = g_nc_iq3s_map[u];
+                if (grid_index < 0) {
+                    int8_t tmp_l[4];
+                    const uint16_t *nb = g_nc_iq3s_nb - grid_index - 1;
+                    grid_index = nc_iq3_find_best_neighbour(g_nc_iq3s_qgrid, nb,
+                                                            xval + 4 * k, waux + 4 * k,
+                                                            dl, tmp_l);
+                }
+                y->qs[8 * ib + k] = (uint8_t)(grid_index & 255);
+                y->qh[ib] |= (uint8_t)(((grid_index >> 8) & 1) << k);
+            }
+        }
     }
 }
 
@@ -1473,7 +2264,11 @@ typedef struct {
 
 static void nc_mat2d_worker(void *ctx, int r0, int r1) {
     nc_mat2d_job *j = (nc_mat2d_job *)ctx;
-    unsigned csr = nc_ftz_clear();
+    nc_fp_state csr = nc_ftz_clear();
+    float *row_f32 = NULL;
+    if (j->out_type == T_Q4_K || j->out_type == T_Q5_K || j->out_type == T_Q6_K) {
+        row_f32 = malloc((size_t)j->cols * sizeof(float));
+    }
     for (int r = r0; r < r1; r++) {
         int src_r = r;
         if (j->reorder_gdp) {
@@ -1489,10 +2284,16 @@ static void nc_mat2d_worker(void *ctx, int r0, int r1) {
         uint8_t *dp = j->dst + (size_t)r * j->dst_row_bytes;
         if (j->out_type == T_Q8_0) {
             nc_quantize_bf16_row_q8_0(sp, dp, j->cols);
+        } else if (j->out_type == T_Q4_K || j->out_type == T_Q5_K || j->out_type == T_Q6_K) {
+            for (int k = 0; k < j->cols; k++) row_f32[k] = bf16_to_f32(sp[k]);
+            if (j->out_type == T_Q4_K) nc_quantize_row_q4_K(row_f32, dp, j->cols);
+            else if (j->out_type == T_Q5_K) nc_quantize_row_q5_K(row_f32, dp, j->cols);
+            else nc_quantize_row_q6_K(row_f32, dp, j->cols);
         } else {
             memcpy(dp, sp, (size_t)j->cols * 2);
         }
     }
+    free(row_f32);
     nc_ftz_restore(csr);
 }
 
@@ -1503,15 +2304,43 @@ typedef struct {
     int64_t                     rows;
     int64_t                     cols;
     size_t                      slice_bytes;
+    int                         out_type;
 } nc_mxfp4_job;
 
 static void nc_mxfp4_worker(void *ctx, int i0, int i1) {
     nc_mxfp4_job *j = (nc_mxfp4_job *)ctx;
-    for (int i = i0; i < i1; i++) {
-        nc_repack_mxfp4_matrix(j->w_src[i]->data, j->s_src[i]->data,
-                               j->dst + (size_t)i * j->slice_bytes,
-                               j->rows, j->cols);
+    if (j->out_type == T_MXFP4) {
+        for (int i = i0; i < i1; i++) {
+            nc_repack_mxfp4_matrix(j->w_src[i]->data, j->s_src[i]->data,
+                                   j->dst + (size_t)i * j->slice_bytes,
+                                   j->rows, j->cols);
+        }
+        return;
     }
+    nc_fp_state csr = nc_ftz_clear();
+    const size_t mx_row_bytes = ggml_row_size(T_MXFP4, j->cols);
+    const size_t dst_row_bytes = ggml_row_size(j->out_type, j->cols);
+    uint8_t *tmp_mx = malloc(mx_row_bytes);
+    float *row_f32 = malloc((size_t)j->cols * sizeof(float));
+    if (tmp_mx && row_f32) {
+        for (int i = i0; i < i1; i++) {
+            const uint8_t *wp = j->w_src[i]->data;
+            const uint8_t *sp = j->s_src[i]->data;
+            uint8_t *slice_dst = j->dst + (size_t)i * j->slice_bytes;
+            for (int64_t r = 0; r < j->rows; r++) {
+                nc_repack_mxfp4_matrix(wp + r * (j->cols / 2),
+                                       sp + r * (j->cols / 32),
+                                       tmp_mx, 1, j->cols);
+                dequant_row_mxfp4_ref(tmp_mx, row_f32, (int)j->cols);
+                uint8_t *dp = slice_dst + (size_t)r * dst_row_bytes;
+                if (j->out_type == T_IQ3_XXS) nc_quantize_row_iq3_xxs(row_f32, dp, (int)j->cols);
+                else                          nc_quantize_row_iq3_s(row_f32, dp, (int)j->cols);
+            }
+        }
+    }
+    free(tmp_mx);
+    free(row_f32);
+    nc_ftz_restore(csr);
 }
 
 // ------------------------------------------------------------------
@@ -1599,13 +2428,28 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
     if (!opts || !opts->src_path || !opts->out_path) return 1;
     int dense_quant = opts->dense_quant ? opts->dense_quant : T_Q8_0;
     int gate_quant = opts->gate_quant ? opts->gate_quant : T_BF16;
-    if (dense_quant != T_Q8_0 && dense_quant != T_BF16) {
-        fprintf(stderr, "error: nemochonk bulk dense/shared quantization supports q8_0 or bf16 (got %s)\n",
+    int warm_quant = opts->warm_quant ? opts->warm_quant : T_MXFP4;
+    int embd_quant = opts->embd_quant ? opts->embd_quant
+                   : ((dense_quant == T_Q4_K || dense_quant == T_Q5_K) ? T_Q6_K : dense_quant);
+    if (dense_quant != T_Q8_0 && dense_quant != T_BF16 &&
+        dense_quant != T_Q6_K && dense_quant != T_Q5_K && dense_quant != T_Q4_K) {
+        fprintf(stderr, "error: nemochonk bulk dense/shared quantization supports bf16, q8_0, q6_k, q5_k, or q4_k (got %s)\n",
                 ggml_type_name(dense_quant));
+        return 1;
+    }
+    if (embd_quant != T_Q8_0 && embd_quant != T_BF16 &&
+        embd_quant != T_Q6_K && embd_quant != T_Q5_K && embd_quant != T_Q4_K) {
+        fprintf(stderr, "error: nemochonk --embd-quant supports bf16, q8_0, q6_k, q5_k, or q4_k (got %s)\n",
+                ggml_type_name(embd_quant));
         return 1;
     }
     if (gate_quant != T_BF16 && gate_quant != T_Q8_0) {
         fprintf(stderr, "error: nemochonk GDP alpha/beta and indexer projections must stay >= 8-bit (bf16 or q8_0)\n");
+        return 1;
+    }
+    if (warm_quant != T_MXFP4 && warm_quant != T_IQ3_XXS && warm_quant != T_IQ3_S) {
+        fprintf(stderr, "error: nemochonk --warm-quant supports mxfp4, iq3_xxs, or iq3_s (got %s)\n",
+                ggml_type_name(warm_quant));
         return 1;
     }
 
@@ -1622,6 +2466,19 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
     snprintf(params_path, sizeof params_path, "%s/params.json", st.dir);
     nc_hparams hp;
     if (!nc_parse_params_json(params_path, opts->no_mtp, &hp)) {
+        nc_st_close(&st);
+        return 1;
+    }
+
+    const bool dense_k256 = (dense_quant == T_Q4_K || dense_quant == T_Q5_K || dense_quant == T_Q6_K);
+    const bool embd_k256  = (embd_quant  == T_Q4_K || embd_quant  == T_Q5_K || embd_quant  == T_Q6_K);
+    const int gdp_vdim_chk = hp.gdp_v_heads * hp.gdp_v_dim;
+    const int mqa_qdim_chk = hp.n_heads * hp.head_dim;
+    if ((embd_k256 && (hp.dim & 255) != 0) ||
+        (dense_k256 && (((hp.dim | hp.hidden_dim | hp.moe_latent_dim | hp.expert_hidden_dim |
+                          gdp_vdim_chk | mqa_qdim_chk) & 255) != 0)) ||
+        (warm_quant != T_MXFP4 && (((hp.moe_latent_dim | hp.expert_hidden_dim) & 255) != 0))) {
+        fprintf(stderr, "error: 256-element K-quant/IQ3 quantization requires NemoChonk matrix inner dimensions divisible by 256\n");
         nc_st_close(&st);
         return 1;
     }
@@ -1698,9 +2555,9 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
 
     if (ok) {
         nc_out_tensor *t;
-        t = nc_plan_push(&plan, "token_embd.weight", dense_quant, 2, (uint64_t)hp.dim, (uint64_t)hp.vocab_size, 1, false, NC_OP_DIRECT_2D);
+        t = nc_plan_push(&plan, "token_embd.weight", embd_quant, 2, (uint64_t)hp.dim, (uint64_t)hp.vocab_size, 1, false, NC_OP_DIRECT_2D);
         if (t) t->src0 = st_tok; else ok = false;
-        t = nc_plan_push(&plan, "output.weight", dense_quant, 2, (uint64_t)hp.dim, (uint64_t)hp.vocab_size, 1, false, NC_OP_DIRECT_2D);
+        t = nc_plan_push(&plan, "output.weight", embd_quant, 2, (uint64_t)hp.dim, (uint64_t)hp.vocab_size, 1, false, NC_OP_DIRECT_2D);
         if (t) t->src0 = st_out; else ok = false;
         t = nc_plan_push(&plan, "output_norm.weight", T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
         if (t) t->src0 = st_norm; else ok = false;
@@ -1708,8 +2565,8 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
         if (t) { t->src0 = st_hcr; t->op_scale = 1.0f; } else ok = false;
     }
 
-    uint64_t n_q8_matrices = (dense_quant == T_Q8_0) ? 2 : 0;
-    uint64_t n_bf16_tensors = (dense_quant == T_BF16) ? 4 : 2;
+    uint64_t n_q8_matrices = (embd_quant == T_Q8_0) ? 2 : 0;
+    uint64_t n_bf16_tensors = (embd_quant == T_BF16) ? 4 : 2;
     uint64_t n_f32_tensors = 0;
     uint64_t n_mxfp4_experts_trunk = 0, n_mxfp4_experts_mtp = 0;
 
@@ -1751,7 +2608,7 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
                 !nc_check_src(sn, "nextn.shared_head.norm.weight", NC_ST_BF16, 1, hp.dim, 1)) { ok = false; break; }
             snprintf(nm, sizeof nm, "blk.%d.nextn.eh_proj.weight", b);
             t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)(2 * hp.dim), (uint64_t)hp.dim, 1, false, NC_OP_DIRECT_2D);
-            if (t) { t->src0 = eh; if (dense_quant == T_Q8_0) n_q8_matrices++; else n_bf16_tensors++; } else ok = false;
+            if (t) { t->src0 = eh; if (dense_quant == T_Q8_0) n_q8_matrices++; else if (dense_quant == T_BF16) n_bf16_tensors++; } else ok = false;
             snprintf(nm, sizeof nm, "blk.%d.nextn.enorm.weight", b);
             t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
             if (t) { t->src0 = en; n_bf16_tensors++; } else ok = false;
@@ -1816,7 +2673,7 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
             snprintf(nm, sizeof nm, "blk.%d.attn_output.weight", b);
             t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)vdim, (uint64_t)hp.dim, 1, false, NC_OP_DIRECT_2D);
             if (t) t->src0 = wo; else ok = false;
-            if (dense_quant == T_Q8_0) n_q8_matrices += 5; else n_bf16_tensors += 5;
+            if (dense_quant == T_Q8_0) n_q8_matrices += 5; else if (dense_quant == T_BF16) n_bf16_tensors += 5;
 
             snprintf(nm, sizeof nm, "blk.%d.ssm_conv1d.weight", b);
             t = nc_plan_push(&plan, nm, T_BF16, 2, (uint64_t)hp.gdp_conv_k, (uint64_t)cdim, 1, false, NC_OP_SSM_CONV1D);
@@ -1882,7 +2739,7 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
             snprintf(nm, sizeof nm, "blk.%d.attn_output.weight", b);
             t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)qdim, (uint64_t)hp.dim, 1, false, NC_OP_DIRECT_2D);
             if (t) t->src0 = wo; else ok = false;
-            if (dense_quant == T_Q8_0) n_q8_matrices += 4; else n_bf16_tensors += 4;
+            if (dense_quant == T_Q8_0) n_q8_matrices += 4; else if (dense_quant == T_BF16) n_bf16_tensors += 4;
 
             snprintf(nm, sizeof nm, "blk.%d.indexer.q_norm.weight", b);
             t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
@@ -1948,7 +2805,7 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
             snprintf(nm, sizeof nm, "blk.%d.ffn_down.weight", b);
             t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.hidden_dim, (uint64_t)hp.dim, 1, false, NC_OP_DIRECT_2D);
             if (t) t->src0 = w2; else ok = false;
-            if (dense_quant == T_Q8_0) n_q8_matrices += 2; else n_bf16_tensors += 2;
+            if (dense_quant == T_Q8_0) n_q8_matrices += 2; else if (dense_quant == T_BF16) n_bf16_tensors += 2;
         } else if (hp.block_ffn[b] == 'E') {
             if (!is_mtp) {
                 const nc_st_tensor *mr = nc_find_blk_src(&st, &hp, b, "shortcut_moe_reader.read_logit");
@@ -2007,7 +2864,7 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
             snprintf(nm, sizeof nm, "blk.%d.ffn_down_shexp.weight", b);
             t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.dim, 1, false, NC_OP_DIRECT_2D);
             if (t) t->src0 = sw2; else ok = false;
-            if (dense_quant == T_Q8_0) n_q8_matrices += 4; else n_bf16_tensors += 4;
+            if (dense_quant == T_Q8_0) n_q8_matrices += 4; else if (dense_quant == T_BF16) n_bf16_tensors += 4;
 
             // Compute deterministic uint16_t[E] router permutation for block b
             uint16_t *bperm  = perm_all  + (size_t)b * (size_t)hp.n_expert;
@@ -2054,15 +2911,16 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
             // GPU MTP drafting has zero CPU/PCIe wait; trunk MoE splits `hot_trunk` / `E - hot_trunk`.
             int b_hot = is_mtp ? hp.n_expert : hot_trunk;
             int b_warm = hp.n_expert - b_hot;
+            int b_warm_type = is_mtp ? T_MXFP4 : warm_quant;
             hot_arr[b] = (uint16_t)b_hot;
 
             if (b_hot == 0) {
                 // Unsplit GGUF-compatible tensor names in warm DDR5 region
                 snprintf(nm, sizeof nm, "blk.%d.ffn_up_exps.weight", b);
-                t = nc_plan_push(&plan, nm, T_MXFP4, 3, (uint64_t)hp.moe_latent_dim, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.n_expert, true, NC_OP_MXFP4_STACK);
+                t = nc_plan_push(&plan, nm, b_warm_type, 3, (uint64_t)hp.moe_latent_dim, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.n_expert, true, NC_OP_MXFP4_STACK);
                 if (t) { t->block_idx = b; t->is_w2 = false; t->slot_start = 0; t->slot_count = hp.n_expert; } else ok = false;
                 snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps.weight", b);
-                t = nc_plan_push(&plan, nm, T_MXFP4, 3, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.moe_latent_dim, (uint64_t)hp.n_expert, true, NC_OP_MXFP4_STACK);
+                t = nc_plan_push(&plan, nm, b_warm_type, 3, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.moe_latent_dim, (uint64_t)hp.n_expert, true, NC_OP_MXFP4_STACK);
                 if (t) { t->block_idx = b; t->is_w2 = true; t->slot_start = 0; t->slot_count = hp.n_expert; } else ok = false;
             } else {
                 snprintf(nm, sizeof nm, "blk.%d.ffn_up_exps_hot.weight", b);
@@ -2073,10 +2931,10 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
                 if (t) { t->block_idx = b; t->is_w2 = true; t->slot_start = 0; t->slot_count = b_hot; } else ok = false;
                 if (b_warm > 0) {
                     snprintf(nm, sizeof nm, "blk.%d.ffn_up_exps_warm.weight", b);
-                    t = nc_plan_push(&plan, nm, T_MXFP4, 3, (uint64_t)hp.moe_latent_dim, (uint64_t)hp.expert_hidden_dim, (uint64_t)b_warm, true, NC_OP_MXFP4_STACK);
+                    t = nc_plan_push(&plan, nm, b_warm_type, 3, (uint64_t)hp.moe_latent_dim, (uint64_t)hp.expert_hidden_dim, (uint64_t)b_warm, true, NC_OP_MXFP4_STACK);
                     if (t) { t->block_idx = b; t->is_w2 = false; t->slot_start = b_hot; t->slot_count = b_warm; } else ok = false;
                     snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps_warm.weight", b);
-                    t = nc_plan_push(&plan, nm, T_MXFP4, 3, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.moe_latent_dim, (uint64_t)b_warm, true, NC_OP_MXFP4_STACK);
+                    t = nc_plan_push(&plan, nm, b_warm_type, 3, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.moe_latent_dim, (uint64_t)b_warm, true, NC_OP_MXFP4_STACK);
                     if (t) { t->block_idx = b; t->is_w2 = true; t->slot_start = b_hot; t->slot_count = b_warm; } else ok = false;
                 }
             }
@@ -2174,8 +3032,14 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
         nc_gw_kv_str (&gw, "general.name", "NemoChonk-Nano-95B-A7B-Preview");
         nc_gw_kv_str (&gw, "general.license", lic);
         nc_gw_kv_str (&gw, "general.base_model.0.repo_url", repo);
+        uint32_t g_ftype = dense_quant == T_Q4_K ? 15u
+                         : dense_quant == T_Q5_K ? 17u
+                         : dense_quant == T_Q6_K ? 18u
+                         : dense_quant == T_BF16 ? 32u
+                         : warm_quant == T_IQ3_XXS ? 23u
+                         : warm_quant == T_IQ3_S   ? 26u : 7u;
         nc_gw_kv_u32 (&gw, "general.alignment", 32u);
-        nc_gw_kv_u32 (&gw, "general.file_type", dense_quant == T_Q8_0 ? 7u : 32u);
+        nc_gw_kv_u32 (&gw, "general.file_type", g_ftype);
 
         nc_gw_kv_u32 (&gw, "nemochonk.block_count", (uint32_t)hp.n_blocks);
         if (hp.n_mtp > 0)
@@ -2409,10 +3273,13 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
             const nc_st_tensor * const *ss = (t->is_w2 ? exp_s2_src[b] : exp_s1_src[b]) + t->slot_start;
             int64_t cols = (int64_t)t->ne[0];
             int64_t rows = (int64_t)t->ne[1];
-            size_t slice_b = (size_t)rows * ggml_row_size(T_MXFP4, cols);
+            size_t slice_b = (size_t)rows * ggml_row_size(t->type, cols);
+            if (t->type == T_IQ3_XXS) nc_iq3xxs_tables_init();
+            else if (t->type == T_IQ3_S) nc_iq3s_tables_init();
             nc_mxfp4_job job = {
                 .w_src = ws, .s_src = ss, .dst = work_buf,
                 .rows = rows, .cols = cols, .slice_bytes = slice_b,
+                .out_type = t->type,
             };
             if (tp && t->slot_count > 1) tpool_run(tp, nc_mxfp4_worker, &job, t->slot_count);
             else nc_mxfp4_worker(&job, 0, t->slot_count);
@@ -2563,15 +3430,16 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
                         "- License: `%s`\n"
                         "- Vision tower stripped: %" PRIu64 " tensors (%.2f GiB)\n"
                         "- Companion MXFP8 `.qscale_weight` skipped on BF16 matrices: %" PRIu64 " tensors\n"
-                        "- Shared/Dense matrices quantized to `%s`: %" PRIu64 "\n"
-                        "- Routed experts preserved in native `MXFP4` (`4.25 bpw`): %" PRIu64 " trunk (`%d` `exps_hot` VRAM + `%d` `exps_warm` DDR5 per layer) + %" PRIu64 " MTP\n"
+                        "- Token embedding & LM head quantized to `%s`; shared/dense matrices to `%s`; GDP/DSA gates to `%s`\n"
+                        "- Routed experts: %" PRIu64 " trunk (`%d` `exps_hot` VRAM in `MXFP4` + `%d` `exps_warm` DDR5 in `%s` per layer) + %" PRIu64 " MTP (`MXFP4`)\n"
                         "- Output size: %.2f GiB (`%" PRIu64 "` bytes, SHA-256 `%s`)\n",
                         plat_path_base(opts->out_path),
                         hp.n_trunk, hp.n_mtp, hp.n_sublayers, lic,
                         n_vision_stripped, (double)bytes_vision_stripped / 1073741824.0,
-                        n_qscale_skipped, ggml_type_name(dense_quant), n_q8_matrices,
+                        n_qscale_skipped, ggml_type_name(embd_quant), ggml_type_name(dense_quant),
+                        ggml_type_name(gate_quant),
                         n_mxfp4_experts_trunk, hot_trunk, hp.n_expert - hot_trunk,
-                        n_mxfp4_experts_mtp,
+                        ggml_type_name(warm_quant), n_mxfp4_experts_mtp,
                         (double)final_bytes / 1073741824.0, final_bytes, fsha);
                 fclose(cf);
             }

@@ -8320,7 +8320,7 @@ k_gemm2_q4_0(const uchar *wb, const __half *xh, float *y, mv_args a, const float
 #define AD_SPLITS 32
 #define AD_TK 32
 #define AD_THREADS 256
-#define AD_GMAX 8   // query heads per KV head a block serves (larger: k_attn_dec)
+#define AD_GMAX 8   // query heads per block subgroup; G > AD_GMAX tiles across ceil(G / AD_GMAX) blocks per KV head
 
 // The body for one query column: q, the cache pair, part and pos are that
 // column's own, so k_attn_dec_gqa (the solo decode) and k_attn_dec_gqa_seq
@@ -8329,8 +8329,12 @@ __device__ __forceinline__ void
 attn_dec_gqa_body(const float *q, const unsigned char *kc, const unsigned char *vc,
                   float *part, const attn_args &a, const int pos) {
     extern __shared__ float ad_sm[];
-    const int kvh = blockIdx.x, sp = blockIdx.y, tid = threadIdx.x;
-    const int hd = a.head_dim, G = a.n_head / a.n_head_kv, h0 = kvh * G;
+    const int G_full = a.n_head / a.n_head_kv;
+    const int ngh = (G_full + AD_GMAX - 1) / AD_GMAX;
+    const int kvh = (int)blockIdx.x / ngh, hg = (int)blockIdx.x % ngh;
+    const int sp = blockIdx.y, tid = threadIdx.x;
+    const int hd = a.head_dim, h0 = kvh * G_full + hg * AD_GMAX;
+    const int G = G_full - hg * AD_GMAX < AD_GMAX ? G_full - hg * AD_GMAX : AD_GMAX;
     const int kv_dim = a.n_head_kv * hd;
     const ulong64 row_b = KV_ROW_BYTES(kv_dim, a.q8), row_v = KV_ROW_BYTES(kv_dim, a.vq8);
     const ulong64 base = a.l_off + kv_head_off(kvh, hd, a.q8);
@@ -13629,5 +13633,357 @@ extern "C" __global__ void k_qsa_gather_d1(const float *kraw, const float *kgrp,
         const float *sg = kgrp + ((ulong64)slot * (ulong64)G + (ulong64)g0) * (ulong64)D;
         float *dg = out + (ulong64)(gridDim.x + (unsigned)slot) * (ulong64)D;
         for (int i = tid; i < D; i += (int)blockDim.x) dg[i] = sg[i];
+    }
+}
+
+// ============================================================================
+// Vision Encoder (--mmproj) CUDA Kernels (SM75+ compatible exact FP32 math)
+// ============================================================================
+
+template <int WKIND> // 0=F32, 1=F16, 2=BF16
+__device__ __forceinline__ float vis_load_w(const void *W, ulong64 idx) {
+    if (WKIND == 0) return ((const float *)W)[idx];
+    if (WKIND == 1) return f16f((const uchar *)(((const ushort16 *)W) + idx));
+    unsigned int u = ((unsigned int)((const ushort16 *)W)[idx]) << 16;
+    return __uint_as_float(u);
+}
+
+// 32x32 shared-memory tiled GEMM: Y[N, O] = X[N, K] * W[O, K]^T + (bias ? bias[O] : 0)
+// Grid = ((O + 31)/32, (N + 31)/32, 1), Block = (16, 16, 1) -> each thread computes 2x2 outputs.
+template <int WKIND>
+__device__ __forceinline__ void vis_gemm_tile_body(
+    const float *X, const void *W, const float *bias, float *Y,
+    int N, int K, int O, int has_bias)
+{
+    __shared__ float As[32][33];
+    __shared__ float Bs[32][33];
+    const int tx = (int)threadIdx.x, ty = (int)threadIdx.y;
+    const int o0 = (int)blockIdx.x * 32;
+    const int n0 = (int)blockIdx.y * 32;
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        #pragma unroll
+        for (int dy = 0; dy < 2; dy++) {
+            int nr = n0 + ty * 2 + dy;
+            int wr = o0 + ty * 2 + dy;
+            #pragma unroll
+            for (int dx = 0; dx < 2; dx++) {
+                int kc = k0 + tx * 2 + dx;
+                As[ty * 2 + dy][tx * 2 + dx] = (nr < N && kc < K) ? X[(ulong64)nr * (ulong64)K + (ulong64)kc] : 0.0f;
+                Bs[ty * 2 + dy][tx * 2 + dx] = (wr < O && kc < K) ? vis_load_w<WKIND>(W, (ulong64)wr * (ulong64)K + (ulong64)kc) : 0.0f;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk++) {
+            float a0 = As[ty * 2 + 0][kk];
+            float a1 = As[ty * 2 + 1][kk];
+            float b0 = Bs[tx * 2 + 0][kk];
+            float b1 = Bs[tx * 2 + 1][kk];
+            acc00 = __fmaf_rn(a0, b0, acc00);
+            acc01 = __fmaf_rn(a0, b1, acc01);
+            acc10 = __fmaf_rn(a1, b0, acc10);
+            acc11 = __fmaf_rn(a1, b1, acc11);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int dy = 0; dy < 2; dy++) {
+        int nr = n0 + ty * 2 + dy;
+        if (nr < N) {
+            #pragma unroll
+            for (int dx = 0; dx < 2; dx++) {
+                int oc = o0 + tx * 2 + dx;
+                if (oc < O) {
+                    float v = (dy == 0) ? (dx == 0 ? acc00 : acc01) : (dx == 0 ? acc10 : acc11);
+                    if (has_bias) v += bias[oc];
+                    Y[(ulong64)nr * (ulong64)O + (ulong64)oc] = v;
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void k_vis_gemm_f32(const float *X, const void *W, const float *bias, float *Y,
+                                          int N, int K, int O, int has_bias) {
+    vis_gemm_tile_body<0>(X, W, bias, Y, N, K, O, has_bias);
+}
+extern "C" __global__ void k_vis_gemm_f16(const float *X, const void *W, const float *bias, float *Y,
+                                          int N, int K, int O, int has_bias) {
+    vis_gemm_tile_body<1>(X, W, bias, Y, N, K, O, has_bias);
+}
+extern "C" __global__ void k_vis_gemm_bf16(const float *X, const void *W, const float *bias, float *Y,
+                                           int N, int K, int O, int has_bias) {
+    vis_gemm_tile_body<2>(X, W, bias, Y, N, K, O, has_bias);
+}
+
+// mode: 0 = LayerNorm (with w and optional b), 1 = weighted RMSNorm, 2 = unweighted RMSNorm
+extern "C" __global__ void k_vis_norm(const float *x, const float *w, const float *b, float *y,
+                                      int D, float eps, int mode, int has_b) {
+    __shared__ double sm[256];
+    const int row = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const float *xr = x + (ulong64)row * (ulong64)D;
+    float *yr = y + (ulong64)row * (ulong64)D;
+
+    if (mode == 0) {
+        double s = 0.0;
+        for (int i = tid; i < D; i += 256) s += (double)xr[i];
+        sm[tid] = s;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) sm[tid] += sm[tid + off];
+            __syncthreads();
+        }
+        float mean = (float)(sm[0] / (double)D);
+        double vs = 0.0;
+        for (int i = tid; i < D; i += 256) {
+            double df = (double)xr[i] - (double)mean;
+            vs += df * df;
+        }
+        sm[tid] = vs;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) sm[tid] += sm[tid + off];
+            __syncthreads();
+        }
+        float inv = rsqrtf((float)(sm[0] / (double)D) + eps);
+        for (int i = tid; i < D; i += 256) {
+            float v = (xr[i] - mean) * inv * w[i];
+            if (has_b) v += b[i];
+            yr[i] = v;
+        }
+    } else {
+        double ss = 0.0;
+        for (int i = tid; i < D; i += 256) ss += (double)xr[i] * (double)xr[i];
+        sm[tid] = ss;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) sm[tid] += sm[tid + off];
+            __syncthreads();
+        }
+        float inv = rsqrtf((float)(sm[0] / (double)D) + eps);
+        if (mode == 1) {
+            for (int i = tid; i < D; i += 256) yr[i] = xr[i] * inv * w[i];
+        } else {
+            for (int i = tid; i < D; i += 256) yr[i] = xr[i] * inv;
+        }
+    }
+}
+
+// In-place 2D RoPE on Q and K; Grid = (N, nh, 1), Block = (64, 1, 1)
+extern "C" __global__ void k_vis_rope_2d(float *Q, float *K, const float *cos_tab, const float *sin_tab,
+                                         int qkv_stride, int k_off, int hd, int pairwise) {
+    const int t = (int)blockIdx.x;
+    const int h = (int)blockIdx.y;
+    const int j = (int)threadIdx.x;
+    const int half = hd >> 1;
+    if (j >= half) return;
+    const float *ct = cos_tab + (ulong64)t * (ulong64)hd;
+    const float *st = sin_tab + (ulong64)t * (ulong64)hd;
+    float *qh = Q + (ulong64)t * (ulong64)qkv_stride + (ulong64)h * (ulong64)hd;
+    float *kh = K + (ulong64)t * (ulong64)qkv_stride + (ulong64)k_off + (ulong64)h * (ulong64)hd;
+    int i0 = pairwise ? (2 * j) : j;
+    int i1 = pairwise ? (2 * j + 1) : (j + half);
+    float q0 = qh[i0], q1 = qh[i1];
+    qh[i0] = q0 * ct[i0] - q1 * st[i0];
+    qh[i1] = q1 * ct[i1] + q0 * st[i1];
+    float k0 = kh[i0], k1 = kh[i1];
+    kh[i0] = k0 * ct[i0] - k1 * st[i0];
+    kh[i1] = k1 * ct[i1] + k0 * st[i1];
+}
+
+// Online-softmax bidirectional MHA supporting full & windowed cu_seqlens (hd <= 128).
+// Grid = (max_win_len, nh, n_win), Block = (32, 1, 1) -> 1 warp per (query, head).
+extern "C" __global__ void k_vis_mha(const float *Q, const float *K, const float *V, float *O,
+                                     const int *cu_seqlens, int qkv_stride, int k_off, int v_off,
+                                     int nh, int hd, int D, float scale) {
+    const int q_rel = (int)blockIdx.x;
+    const int h     = (int)blockIdx.y;
+    const int w     = (int)blockIdx.z;
+    const int lane  = (int)threadIdx.x;
+    const int s0 = cu_seqlens[w], s1 = cu_seqlens[w + 1];
+    const int qi = s0 + q_rel;
+    if (qi >= s1) return;
+
+    const float *qh = Q + (ulong64)qi * (ulong64)qkv_stride + (ulong64)h * (ulong64)hd;
+    float qreg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int u = 0; u < 4; u++) {
+        int d = lane + u * 32;
+        if (d < hd) qreg[u] = qh[d];
+    }
+
+    float m = -1e30f;
+    float l = 0.0f;
+    for (int kj = s0; kj < s1; kj++) {
+        const float *kh = K + (ulong64)kj * (ulong64)qkv_stride + (ulong64)k_off + (ulong64)h * (ulong64)hd;
+        const float *vh = V + (ulong64)kj * (ulong64)qkv_stride + (ulong64)v_off + (ulong64)h * (ulong64)hd;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < 4; u++) {
+            int d = lane + u * 32;
+            if (d < hd) dot = __fmaf_rn(qreg[u], kh[d], dot);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        float sc = dot * scale;
+        float m_new = fmaxf(m, sc);
+        float alpha = (m > -1e29f) ? expf(m - m_new) : 0.0f;
+        float p     = expf(sc - m_new);
+        l = l * alpha + p;
+        #pragma unroll
+        for (int u = 0; u < 4; u++) {
+            int d = lane + u * 32;
+            if (d < hd) acc[u] = acc[u] * alpha + p * vh[d];
+        }
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float *oh = O + (ulong64)qi * (ulong64)D + (ulong64)h * (ulong64)hd;
+    #pragma unroll
+    for (int u = 0; u < 4; u++) {
+        int d = lane + u * 32;
+        if (d < hd) oh[d] = acc[u] * inv_l;
+    }
+}
+
+// mode: 0 = gelu_exact (in-place on A), 1 = gelu_tanh (in-place on A), 2 = SwiGLU (A = silu(B_gate) * A_up)
+extern "C" __global__ void k_vis_act(float *A, const float *B_gate, int n_elem, int mode) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n_elem) return;
+    if (mode == 0) {
+        float x = A[i];
+        A[i] = 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
+    } else if (mode == 1) {
+        float x = A[i];
+        A[i] = 0.5f * x * (1.0f + tanhf(0.79788456080286535588f * (x + 0.044715f * x * x * x)));
+    } else {
+        float g = B_gate[i];
+        A[i] = (g / (1.0f + expf(-g))) * A[i];
+    }
+}
+
+extern "C" __global__ void k_vis_res_add_ls(float *dst, const float *src, const float *ls,
+                                            int n_elem, int D, int has_ls) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n_elem) return;
+    float v = src[i];
+    if (has_ls) v *= ls[i % D];
+    dst[i] += v;
+}
+
+// ============================================================================
+// Qwen4 Interleaved 3D M-RoPE [11, 11, 10] Kernels (Multimodal Turns)
+// ============================================================================
+extern "C" __global__ void k_rope_mrope(float *v, const float *fr, rope_args a,
+                                        const int *posp, int vs,
+                                        const int *mrope_pos, int mrope_n, int mrope_delta) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int h = blockIdx.y;
+    if (j >= a.half_dim || h >= a.n_heads) return;
+    int pos = *posp + (int)blockIdx.z;
+    int rpos = (pos < mrope_n) ? mrope_pos[3 * pos + (j % 3)] : (pos + mrope_delta);
+    float ang = (float)rpos * fr[j];
+    float c = cosf(ang) * a.mscale, s = sinf(ang) * a.mscale;
+    float *p = v + (ulong64)blockIdx.z * vs + h * a.head_dim;
+    int i0 = a.neox ? j : 2 * j;
+    int i1 = a.neox ? j + a.half_dim : i0 + 1;
+    float x0 = p[i0], x1 = p[i1];
+    p[i0] = x0 * c - x1 * s;
+    p[i1] = x0 * s + x1 * c;
+}
+
+extern "C" __global__ void k_qsa_kgroup_mrope(const float *kraw, float *kgrp, const float *knorm,
+                                              const float *fr, rope_args a, float eps,
+                                              int g0, int R, int D, int kraw_cap,
+                                              const int *mrope_pos, int mrope_n, int mrope_delta) {
+    __shared__ float red[128];
+    const int g = g0 + (int)blockIdx.x;
+    const int tid = (int)threadIdx.x, tpg = (int)blockDim.x;
+    const int rbase = (int)(((ulong64)g * (ulong64)R) % (ulong64)kraw_cap);
+    const float *r0 = kraw + (ulong64)rbase * (ulong64)D;
+    float *kg = kgrp + (ulong64)g * (ulong64)D;
+    float ss = 0.0f;
+    for (int i = tid; i < D; i += tpg) {
+        float sum = r0[i];
+        for (int r = 1; r < R; r++) sum += r0[(ulong64)r * (ulong64)D + i];
+        float v = sum / (float)R;
+        kg[i] = v;
+        ss += v * v;
+    }
+    red[tid] = ss;
+    __syncthreads();
+    for (int off = tpg / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    float inv = rsqrtf(red[0] / (float)D + eps);
+    for (int i = tid; i < D; i += tpg) kg[i] = kg[i] * inv * knorm[i];
+    __syncthreads();
+    int pos = g * R;
+    for (int j = tid; j < a.half_dim; j += tpg) {
+        int rpos = (pos < mrope_n) ? mrope_pos[3 * pos + (j % 3)] : (pos + mrope_delta);
+        float ang = (float)rpos * fr[j];
+        float c = cosf(ang) * a.mscale, s = sinf(ang) * a.mscale;
+        int i0 = a.neox ? j : 2 * j;
+        int i1 = a.neox ? j + a.half_dim : i0 + 1;
+        float x0 = kg[i0], x1 = kg[i1];
+        kg[i0] = x0 * c - x1 * s;
+        kg[i1] = x0 * s + x1 * c;
+    }
+}
+
+extern "C" __global__ void k_qsa_prep_d1_mrope(const float *qsa_k, float *kraw, float *kgrp,
+                                               const float *knorm, const float *fr, rope_args a,
+                                               float eps, const int *pos_dev, int *cg_out,
+                                               int R, int D, int kraw_cap,
+                                               const int *mrope_pos, int mrope_n, int mrope_delta) {
+    __shared__ float red[128];
+    const int tid = (int)threadIdx.x, tpg = (int)blockDim.x;
+    const int pos = pos_dev[0];
+    const int p0 = pos % kraw_cap;
+    float *dst = kraw + (ulong64)p0 * (ulong64)D;
+    for (int i = tid; i < D; i += tpg) dst[i] = qsa_k[i];
+    const int g0 = pos / R, g1 = (pos + 1) / R;
+    if (tid == 0) cg_out[0] = g1;
+    if (g1 <= g0) return;
+    __syncthreads();
+    const int g = g0;
+    const int rbase = (int)(((ulong64)g * (ulong64)R) % (ulong64)kraw_cap);
+    const float *r0 = kraw + (ulong64)rbase * (ulong64)D;
+    float *kg = kgrp + (ulong64)g * (ulong64)D;
+    float ss = 0.0f;
+    for (int i = tid; i < D; i += tpg) {
+        float sum = r0[i];
+        for (int r = 1; r < R; r++) sum += r0[(ulong64)r * (ulong64)D + i];
+        float v = sum / (float)R;
+        kg[i] = v;
+        ss += v * v;
+    }
+    red[tid] = ss;
+    __syncthreads();
+    for (int off = tpg / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    float inv = rsqrtf(red[0] / (float)D + eps);
+    for (int i = tid; i < D; i += tpg) kg[i] = kg[i] * inv * knorm[i];
+    __syncthreads();
+    int rpos0 = g * R;
+    for (int j = tid; j < a.half_dim; j += tpg) {
+        int rpos = (rpos0 < mrope_n) ? mrope_pos[3 * rpos0 + (j % 3)] : (rpos0 + mrope_delta);
+        float ang = (float)rpos * fr[j];
+        float c = cosf(ang) * a.mscale, s = sinf(ang) * a.mscale;
+        int i0 = a.neox ? j : 2 * j;
+        int i1 = a.neox ? j + a.half_dim : i0 + 1;
+        float x0 = kg[i0], x1 = kg[i1];
+        kg[i0] = x0 * c - x1 * s;
+        kg[i1] = x0 * s + x1 * c;
     }
 }

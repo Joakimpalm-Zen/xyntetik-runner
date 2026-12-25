@@ -21,8 +21,10 @@ typedef struct {
     const char *hot_profile_path;  // optional expert activation frequency file
     const char *license;           // optional SPDX license override
     const char *base_model;        // optional publisher repo@revision
-    int         dense_quant;       // T_Q8_0 (default) or T_BF16
+    int         dense_quant;       // T_Q8_0 (default), T_BF16, T_Q6_K, T_Q5_K, or T_Q4_K
+    int         embd_quant;        // 0 = follow dense_quant (Q6_K for Q4_K/Q5_K), or explicit type
     int         gate_quant;        // T_BF16 (default) or T_Q8_0 (>= 8-bit)
+    int         warm_quant;        // T_MXFP4 (default), T_IQ3_XXS, or T_IQ3_S
     int         hot_experts;       // trunk hot experts/layer (-1 = auto 60 for 512)
     int         n_threads;         // worker pool threads (<= 0 = auto)
     bool        no_mtp;            // omit block 40 MTP drafter when true
@@ -66,6 +68,8 @@ typedef struct {
     char     block_ffn[NEMOCHONK_MAX_BLOCKS];   // 0 (none), '-' (Dense), 'E' (ShortcutMoE)
     uint16_t file_hot[NEMOCHONK_MAX_BLOCKS];    // stored exps_hot count per block
     uint16_t eff_hot[NEMOCHONK_MAX_BLOCKS];     // effective VRAM hot experts per block
+    uint8_t  hot_exp_type[NEMOCHONK_MAX_BLOCKS];
+    uint8_t  warm_exp_type[NEMOCHONK_MAX_BLOCKS];
     uint16_t perm[NEMOCHONK_MAX_BLOCKS * NEMOCHONK_MAX_EXPERTS];
     bool     has_perm;
     uint64_t warm_region_offset;
@@ -130,11 +134,14 @@ typedef struct {
     int      n_ctx, n_batch, max_chunk, max_picks;
     bool     on_device, mtp_bound, pcie;
     uint64_t w1_slice, w2_slice;               // one routed expert's W1 / W2 slice, MXFP4
+    uint64_t pcie_w1_slice, pcie_w2_slice;     // one staged warm expert's W1 / W2 slice
+    uint64_t w1_hot_slice[NEMOCHONK_MAX_BLOCKS], w2_hot_slice[NEMOCHONK_MAX_BLOCKS];
+    uint64_t w1_warm_slice[NEMOCHONK_MAX_BLOCKS], w2_warm_slice[NEMOCHONK_MAX_BLOCKS];
     // device arenas (bytes each allocation asks for)
     uint64_t dense;                            // shape's dense arena (+ the MTP block's when bound)
     uint64_t hot;                              // hot expert slices per MoE layer (+ the MTP block's experts)
     uint64_t gdp_s_layer, gdp_conv_layer, gdp_slot, gdp;
-    uint64_t mqa_k_layer, mqa_v_layer, mqa_scales_layer, idx_k_layer, idx_scale_layer, mtp_kv, mqa;
+    uint64_t mqa_k_layer, mqa_v_layer, mqa_scales_layer, idx_k_layer, idx_scale_layer, mtp_kv, mqa, mqa_host;
     uint64_t scr[NC_SCR_COUNT];                // each scratch buffer's offset (UINT64_MAX: not allocated)
     uint64_t scratch;
     uint64_t runtime;                          // the device runtime's own buffers (Metal: zero stand-in, error word)

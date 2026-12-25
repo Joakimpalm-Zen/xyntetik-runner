@@ -898,6 +898,8 @@ typedef struct {
     struct vram_lease *vram; // this instance's entry in the cross-process VRAM
                              // registry (NULL on CPU-only runs, which are never
                              // accounted and never refused)
+    struct runner_vision_model *vision;  // shared vision encoder (--mmproj), not owned by model_t
+    struct runner_mm_turn      *mm_turn; // active turn's image embeddings & M-RoPE table, owned per instance
     // The immutable half above is not owned by this instance: it belongs to a
     // refcounted record holding the mmap, the parsed metadata, the layer array
     // and every f32 conversion, shared by every model_t loaded from the same
@@ -1810,6 +1812,8 @@ bool   model_file_identity(const char *path, const char *registry,
 tpool *model_tpool_create(const model_t *m, int threads);
 uint64_t model_mv_scratch_bytes(const gguf_file *g, int threads);
 void   model_free(model_t *m); // frees everything incl. GPU context and mmap
+void   model_mm_clear(model_t *m);
+void   model_mm_set_turn(model_t *m, struct runner_mm_turn *mm);
 // process n tokens starting at position pos; returns logits of the last
 // token if want_logits, else NULL
 float *model_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
@@ -2136,6 +2140,8 @@ typedef struct {
     uint64_t    dev_qsa_fixed;   // qsa_kraw + qsa_kgrp + score/keep/meta bytes (per instance)
     uint64_t    dev_qsa_per_col; // (H + 1) * D * 4 bytes per window column
     uint64_t    host_qsa_bytes;  // host qsa_kraw + qsa_kgrp bytes (per instance)
+    bool        vram_kgrp_set;   // vram_kgrp_slots overrides n_slots for MGB_QSA_KGRP
+    uint64_t    vram_kgrp_slots; // leading QSA slots whose kgrp stays in VRAM (tail mapped on host)
     const char *why;
 } qsa_kv_plan;
 
@@ -2149,6 +2155,10 @@ qsa_kv_plan model_qsa_kv_plan(uint64_t n_slots, uint64_t n_ctx, uint64_t n_batch
                               uint64_t k_row_b, uint64_t v_row_b,
                               uint64_t flat_kv_all, uint64_t vram_budget,
                               uint64_t slots);
+void model_qsa_kv_plan_set_vram_kgrp(qsa_kv_plan *p, uint64_t n_slots, uint64_t vram_kgrp_slots,
+                                     uint64_t n_ctx, uint64_t ratio, uint64_t idx_dim);
+bool model_kv_host_mapped_wanted(bool ring, bool qsa_paged, uint64_t slots,
+                                 int n_swa_layers, int n_layer, uint64_t global_kv_bytes);
 // Ensure host QSA selection scratch (qsa_score, qsa_keep) is allocated when
 // QSA is live. Called at load for CPU/partial-split routes and at every
 // runtime GPU->CPU hand-over (gpu_release_to_cpu, hidden_rows_begin).
@@ -2230,8 +2240,10 @@ typedef struct {
     // Qwen4 sparse attention (QSA): offloaded QSA layers, indexer geometry,
     // bounded raw-key ring capacity, and (when paged) 1-layer K/V staging.
     uint64_t qsa_dev_slots, qsa_dim, qsa_heads, qsa_groups, qsa_kraw_cap, qsa_score_sub;
-    bool     qsa_paged, qsa_all_attn;
+    bool     qsa_paged, qsa_all_attn, qsa_vram_kgrp_set;
+    uint64_t qsa_vram_kgrp_slots;
     uint64_t qsa_dev_att_bytes, qsa_stage_rows, qsa_stage_k_row, qsa_stage_v_row, qsa_max_attend;
+    bool     att_unused, kv_host_mapped;
     uint64_t ple4_work, ple4_hist;
 } model_gpu_inst_shape;
 // Price the option after the full trunk has fit. Only a successful plan
