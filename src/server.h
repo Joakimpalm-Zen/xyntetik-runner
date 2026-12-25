@@ -31,6 +31,9 @@ void server_set_adapters(const char *const *names, const char *const *paths,
 // Call before server_run.
 void server_set_watermark(const wm_key *key);
 
+struct runner_vision_model;
+void server_set_vision(struct runner_vision_model *vm);
+
 // R3.39.4: --draft off: no request takes a draft source by default (a request
 // with draft_hints is then refused, as without --draft lookup). Call before
 // server_run.

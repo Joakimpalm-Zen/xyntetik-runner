@@ -33,6 +33,7 @@
 #include "derive.h"
 #include "nemochonk.h"
 #include "nemochonk_model.h"
+#include "vision.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -1250,6 +1251,12 @@ static void usage_to(FILE *f, const char *prog) {
         "                 refuses the load\n"
         "  --require-signed-model  refuse to load -m unless its OMS signature\n"
         "                 verifies with --model-pubkey\n"
+        "  --mmproj F     multimodal vision projector GGUF (Inkling 2, Qwen4,\n"
+        "                 NemoChonk / Pixtral, Muse-Glimmer-1.5) for --image\n"
+        "                 and HTTP image_url / input_image / image parts\n"
+        "  --image F      attach image file F (PNG, JPEG, PPM/PGM, BMP, or\n"
+        "                 data:image/...;base64,...; repeatable up to 16) to\n"
+        "                 the prompt; requires --mmproj\n"
         "  --lora-sig F   OMS bundle for the --lora adapter (default: its path\n"
         "                 + .sig when it exists); verified with --model-pubkey,\n"
         "                 and required by --require-signed-model like the model\n"
@@ -2907,6 +2914,9 @@ typedef struct {
     const char *export_pack, *pack_out, *check_pack, *pack_envelope;
     const char *pack_attach[PACK_MAX_ATTACH];
     int n_pack_attach;
+    const char *mmproj_path;
+    const char *image_paths[16];
+    int n_images;
     const char *trust_key, *model_sig, *model_pubkey, *sign_model, *model_key;
     bool require_signed, require_signed_model;
     const char *watermark_path, *watermark_keygen, *detect_path;
@@ -3189,6 +3199,7 @@ static const cli_opt CLI_OPTS[] = {
     { "--fit", NULL, OPT_STR, false, OPT_AT(const char *, fit_path), OPT_NONE, 0, 0 },
     { "--format", NULL, OPT_STR, false, OPT_AT(const char *, fit_format), OPT_NONE, 0, 0 },
     { "--roster", NULL, OPT_STR, false, OPT_AT(const char *, roster_path), OPT_NONE, 0, 0 },
+    { "--mmproj", NULL, OPT_STR, false, OPT_AT(const char *, mmproj_path), OPT_NONE, 0, 0 },
 };
 #undef OPT_AT
 
@@ -3327,6 +3338,15 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
                 return false;
             }
             o->pack_attach[o->n_pack_attach++] = f;
+        }
+        else if (!strcmp(a, "--image")) {
+            const char *f = cli_next(a, argc, argv, &i);
+            if (o->n_images >= 16) {
+                fprintf(stderr, "error: --image: at most 16 images per invocation\n");
+                *rc = 1;
+                return false;
+            }
+            o->image_paths[o->n_images++] = f;
         }
         else if (!strcmp(a, "--rope")) { if (!parse_rope(o, cli_next(a, argc, argv, &i))) { *rc = 1; return false; } }
         else if (!strcmp(a, "--gpu-route")) {
@@ -3976,12 +3996,13 @@ static int cli_expand_subcommand(int *argc, char ***argv) {
 // prompt change and then silently discard it. Validate before any model or
 // fit-check I/O so the caller gets the actionable error they caused.
 static bool cli_chat_flags_ok(const cli_opts *o) {
-    if (o->system_prompt && (!o->interactive || o->serve)) {
+    const bool chat_cli = o->interactive || o->n_images > 0;
+    if (o->system_prompt && (!chat_cli || o->serve)) {
         fprintf(stderr, "error: --system is only valid with interactive chat"
                         " (-i), without --serve\n");
         return false;
     }
-    if (o->thinking != THINK_DEFAULT && (!o->interactive || o->serve)) {
+    if (o->thinking != THINK_DEFAULT && (!chat_cli || o->serve)) {
         const char *flag = o->thinking == THINK_ON ? "--think" : "--no-think";
         fprintf(stderr, "error: %s is only valid with interactive chat (-i);"
                         " server requests use enable_thinking\n", flag);
@@ -5824,6 +5845,7 @@ static int run_serve(cli_opts *o, cli_run *rt, const wm_key *wmk, bool wm_on,
                      bool registry, int tmpl_override, const oms_policy *signing) {
     if (wm_on) server_set_watermark(wmk);
     server_set_draft_off(o->draft_off);
+    server_set_vision(rt->m.vision);
     if (o->n_adapters) server_set_adapters(o->adapter_names, o->adapter_paths,
                                         o->n_adapters, o->lora_scale);
     int rc = server_run(registry ? NULL : &rt->m, registry ? NULL : &rt->tok,
@@ -9609,13 +9631,134 @@ static int run_resume(cli_opts *o, cli_run *rt, session_image *simg, const char 
 }
 
 static int run_oneshot(cli_opts *o, cli_run *rt, const char *load_path, bool wm_on,
-                       const wm_key *wmk, const wm_state *cli_wm) {
+                       const wm_key *wmk, const wm_state *cli_wm, int tmpl_override) {
     double ptime, gtime, t0;
     int n_prompt, n_gen;
-    // one-shot completion
+    bool mm_chat_mode = false;
+    int mm_tmpl = -1;
+    render_state mm_rs = {0};
+    // one-shot completion (or multimodal vision turn when --image is given)
     char *p = prompt_copy(o->prompt);
-    n_prompt = tok_encode(&rt->tok, p, rt->toks, (int)rt->tok_cap, !o->no_bos,
-                              !rt->tok.literal_controls);
+    if (o->n_images > 0) {
+        if (!rt->m.vision) {
+            fprintf(stderr, "error: --image requires --mmproj FILE\n");
+            free(p);
+            return 1;
+        }
+        runner_vision_embed embs[16];
+        memset(embs, 0, sizeof embs);
+        char verr[256] = "";
+        for (int k = 0; k < o->n_images; k++) {
+            runner_vision_image img = {0};
+            if (!runner_vision_decode_image_file(o->image_paths[k], &img, verr, sizeof verr) ||
+                !runner_vision_encode_image(rt->m.vision, &img, &embs[k], verr, sizeof verr)) {
+                runner_vision_image_free(&img);
+                for (int j = 0; j <= k; j++) runner_vision_embed_free(&embs[j]);
+                fprintf(stderr, "error: --image %s: %s\n", o->image_paths[k], verr);
+                free(p);
+                return 1;
+            }
+            runner_vision_image_free(&img);
+        }
+
+        int32_t *base_toks = NULL;
+        int base_n = tok_encode_fit(&rt->tok, p, !o->no_bos, TOK_RAW, 0, &base_toks);
+        int32_t *exp_toks = NULL;
+        int exp_n = 0;
+        runner_mm_turn *mm_t = NULL;
+        bool expanded = (base_n > 0) &&
+                        runner_vision_expand_tokens(rt->m.vision, &rt->tok, base_toks, base_n,
+                                                    embs, o->n_images, &exp_toks, &exp_n, &mm_t,
+                                                    verr, sizeof verr);
+        free(base_toks);
+
+        if (!expanded) {
+            // Render a 1-turn multimodal chat prompt in the model's native chat template
+            mm_tmpl = tmpl_override >= 0 ? tmpl_override
+                    : template_detect(gguf_get_str(&rt->m.gf, "tokenizer.chat_template", NULL), &rt->tok);
+            template_bind_think_tags(mm_tmpl, &rt->m.think_open, &rt->m.think_close);
+            template_bind_tokenizer(mm_tmpl, &rt->tok);
+            template_bind_split_tags(mm_tmpl, &rt->tok, rt->m.think_open, &rt->m.split_open,
+                                     &rt->m.split_close);
+            engine_bind_think_tokens(&rt->e);
+
+            sbuf jb = {0};
+            sb_lit(&jb, "{\"role\":\"user\",\"content\":[");
+            for (int k = 0; k < o->n_images; k++) {
+                if (k > 0) sb_lit(&jb, ",");
+                sb_lit(&jb, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"img\"}}");
+            }
+            if (p && p[0]) {
+                sb_lit(&jb, ",{\"type\":\"text\",\"text\":\"");
+                sb_esc(&jb, p, strlen(p));
+                sb_lit(&jb, "\"}");
+            }
+            sb_lit(&jb, "]}");
+            jv *umsg = !jb.failed ? json_parse(jb.s, jb.n) : NULL;
+            free(jb.s);
+            if (!umsg) {
+                for (int j = 0; j < o->n_images; j++) runner_vision_embed_free(&embs[j]);
+                fprintf(stderr, "error: out of memory building multimodal message\n");
+                free(p);
+                return 1;
+            }
+            const char *sys_p = o->system_prompt
+                              ? o->system_prompt
+                              : template_default_system(mm_tmpl, gguf_get_str(&rt->m.gf, "tokenizer.chat_template", NULL), false);
+            chat_msg msgs[2];
+            int n_msgs = 0;
+            if (sys_p && sys_p[0])
+                msgs[n_msgs++] = (chat_msg){ .role = "system", .content = sys_p };
+            msgs[n_msgs++] = (chat_msg){ .role = "user", .content = "", .source = umsg };
+            if (mm_tmpl == TMPL_INKLING2 && o->thinking == THINK_OFF)
+                msgs[0].effort = template_inkling_effort_none();
+            char *rendered = render_prompt_state_alloc(mm_tmpl, msgs, n_msgs, true,
+                                                       o->thinking | THINK_VISION_OK, NULL,
+                                                       strlen(p) + 1024, &mm_rs);
+            jv_free(umsg);
+            if (!rendered) {
+                for (int j = 0; j < o->n_images; j++) runner_vision_embed_free(&embs[j]);
+                fprintf(stderr, "error: failed to render multimodal chat template (%s)\n", template_name(mm_tmpl));
+                free(p);
+                return 1;
+            }
+            base_toks = NULL;
+            base_n = tok_encode_fit(&rt->tok, rendered, !o->no_bos, TOK_PROMPT, 0, &base_toks);
+            free(rendered);
+            verr[0] = 0;
+            expanded = (base_n > 0) &&
+                       runner_vision_expand_tokens(rt->m.vision, &rt->tok, base_toks, base_n,
+                                                   embs, o->n_images, &exp_toks, &exp_n, &mm_t,
+                                                   verr, sizeof verr);
+            free(base_toks);
+            mm_chat_mode = true;
+        }
+        for (int j = 0; j < o->n_images; j++) runner_vision_embed_free(&embs[j]);
+        if (!expanded) {
+            fprintf(stderr, "error: multimodal token expansion failed: %s\n", verr);
+            free(p);
+            return 1;
+        }
+        if ((size_t)exp_n > rt->tok_cap) {
+            int32_t *nt = realloc(rt->toks, (size_t)exp_n * sizeof(int32_t));
+            if (!nt) {
+                free(exp_toks);
+                runner_mm_turn_free(mm_t);
+                fprintf(stderr, "error: out of memory growing prompt token buffer\n");
+                free(p);
+                return 1;
+            }
+            rt->toks = nt;
+            rt->tok_cap = (size_t)exp_n;
+        }
+        memcpy(rt->toks, exp_toks, (size_t)exp_n * sizeof(int32_t));
+        free(exp_toks);
+        n_prompt = exp_n;
+        model_mm_set_turn(&rt->m, mm_t);
+    } else {
+        n_prompt = tok_encode(&rt->tok, p, rt->toks, (int)rt->tok_cap, !o->no_bos,
+                                  !rt->tok.literal_controls);
+    }
     if (n_prompt < 0) { fprintf(stderr, "error: out of memory tokenizing prompt\n"); free(p); return 1; }
     if (n_prompt == 0) { fprintf(stderr, "error: empty prompt\n"); free(p); return 1; }
     if (n_prompt >= rt->m.n_ctx) {
@@ -9641,8 +9784,8 @@ static int run_oneshot(cli_opts *o, cli_run *rt, const char *load_path, bool wm_
         return 1;
     }
 
-    if (!o->prompt_file && !o->json_mode && !o->schema_file)
-        printf("%s", p); // don't echo file/json/schema prompts
+    if (!mm_chat_mode && !o->prompt_file && !o->json_mode && !o->schema_file)
+        printf("%s", p); // don't echo file/json/schema/multimodal-chat prompts
     fflush(stdout);
     // --transcript: the seed recorded is the value the sampler STARTS
     // from (it mutates as it draws), and the output bytes are captured
@@ -9673,6 +9816,32 @@ static int run_oneshot(cli_opts *o, cli_run *rt, const char *load_path, bool wm_
         // run's business, at its own end
         n_gen = suspended ? rt->e.gen_count : engine_gen_end(&rt->e, stdout_cb, NULL, NULL);
         gtime = now_s() - st0;
+    } else if (mm_chat_mode && !o->transcript_path) {
+        chat_out co = { .in_think = false };
+        if (mm_rs.reasoning_open)
+            think_init_reasoning(&co.ts, rt->m.think_open, rt->m.think_close);
+        else if (think_split_is_control(rt->m.think_open, rt->m.split_open, true,
+                                        rt->e.schema || rt->e.json_mode))
+            think_init(&co.ts, rt->m.split_open, rt->m.split_close);
+        else
+            think_init(&co.ts, rt->m.think_open, rt->m.think_close);
+        rt->e.spell_think = think_split_is_control(rt->m.think_open, rt->m.split_open, true,
+                                                   rt->e.schema || rt->e.json_mode);
+        rt->e.n_spell = 0;
+        if (!rt->e.schema && !rt->e.json_mode) {
+            engine_spell_control(&rt->e, rt->m.think_open);
+            engine_spell_control(&rt->e, rt->m.think_close);
+        }
+        if (mm_tmpl == TMPL_INKLING2 && !rt->e.schema && !rt->e.json_mode) {
+            int hdr_stops[4];
+            int nh = template_inkling_turn_header_stops(&rt->tok, hdr_stops, 4);
+            engine_set_request_stops(&rt->e, hdr_stops, nh);
+        }
+        think_trim_newlines(&co.ts, rt->m.think_trim_nl);
+        n_gen = engine_generate(&rt->e, logits, o->n_predict, chat_cb, &co, &gtime);
+        think_finish(&co.ts, chat_emit, &co);
+        if (co.in_think) fputs("\n[/thinking]", stdout);
+        think_free(&co.ts);
     } else {
         n_gen = engine_generate(&rt->e, logits, o->n_predict,
                                 o->transcript_path ? outcap_cb : stdout_cb,
@@ -10342,9 +10511,40 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     if (!cli_require_eval_ok(o, load_path)) return 1;
 
 
+    if (o->n_images > 0 && !o->mmproj_path) {
+        fprintf(stderr, "error: --image requires --mmproj FILE\n");
+        return 1;
+    }
     oms_policy signing = { o->model_sig, o->model_pubkey, o->require_signed_model };
     if (cli_load_model(o, rt, load_path, registry, tmpl_override, &signing, &rc))
         return rc;
+    runner_vision_model *vis_loaded = NULL;
+    if (o->mmproj_path) {
+        if (registry) {
+            fprintf(stderr, "error: --mmproj requires a single model (-m FILE), not a swap registry\n");
+            return 1;
+        }
+        char verr[256] = "";
+        vis_loaded = runner_vision_load(o->mmproj_path, o->n_threads,
+                                        o->mp.gpu_mode != GPU_OFF, verr, sizeof verr);
+        if (!vis_loaded) {
+            fprintf(stderr, "error: --mmproj %s: %s\n", o->mmproj_path, verr);
+            cli_cleanup(NULL, NULL, &rt->tok, &rt->m);
+            return 1;
+        }
+        if (vis_loaded->proj_dim != rt->m.n_embd) {
+            fprintf(stderr, "error: --mmproj projection_dim (%d) does not match model n_embd (%d)\n",
+                    vis_loaded->proj_dim, rt->m.n_embd);
+            runner_vision_free(vis_loaded);
+            cli_cleanup(NULL, NULL, &rt->tok, &rt->m);
+            return 1;
+        }
+        rt->m.vision = vis_loaded;
+        fprintf(stderr, "vision: %s (%s, %d layers, dim %d -> %d, %s)\n",
+                plat_path_base(o->mmproj_path), vis_loaded->proj_type,
+                vis_loaded->n_layers, vis_loaded->n_embd, vis_loaded->proj_dim,
+                vis_loaded->gpu ? "gpu" : "cpu");
+    }
     // R4.48.57: an image this model's --resume would refuse is never written: --session-out (and --suspend-after,
     // which needs it) refuse at the start, with the sentence --resume prints (model_state_resumable)
     // TEST-ONLY RUNNER_TEST_SESSION_WRITE_UNRESUMABLE=1 writes it anyway, as 1.22.0 and 1.22.1 did, so the tests hold
@@ -10358,7 +10558,10 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     }
 
     if (o->serve) {
-        return run_serve(o, rt, &wmk, wm_on, registry, tmpl_override, &signing);
+        int src = run_serve(o, rt, &wmk, wm_on, registry, tmpl_override, &signing);
+        server_set_vision(NULL);
+        runner_vision_free(vis_loaded);
+        return src;
     }
 
     // cli_wm outlives the engine that points at it
@@ -10378,7 +10581,7 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     else if (o->doctor) rc = run_doctor(o, rt, tmpl_override);
     else if (o->bench_json) rc = run_bench(o, rt);
     else if (o->resume_path) rc = run_resume(o, rt, simg, load_path);
-    else if (!o->interactive) rc = run_oneshot(o, rt, load_path, wm_on, &wmk, &cli_wm);
+    else if (!o->interactive) rc = run_oneshot(o, rt, load_path, wm_on, &wmk, &cli_wm, tmpl_override);
     else rc = run_chat(o, rt, tmpl_override);
     // Every failure from here on frees what the success paths free. Written
     // once so a new error return cannot forget it, and so `make debug` is the
@@ -10387,6 +10590,7 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     // 237,668 bytes in 19 allocations and an over-long prompt 30,186 in 21,
     // while the successful run was clean.
     cli_cleanup(&rt->e, rt->toks, &rt->tok, &rt->m);
+    runner_vision_free(vis_loaded);
     return rc;
 }
 

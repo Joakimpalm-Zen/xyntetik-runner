@@ -769,8 +769,24 @@ bool    gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
     (void)g; (void)kid; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)stream_id; (void)args;
     return false;
 }
+#include "vision.h"
+
+gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) { (void)vm; return NULL; }
+void gpu_vision_free(gpu_vision_ctx *vc) { (void)vc; }
+bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                       const float *chw, int img_h, int img_w, runner_vision_embed *out) {
+    (void)vc; (void)vm; (void)chw; (void)img_h; (void)img_w; (void)out;
+    return false;
+}
+
 bool    gpu_nc_sync_stream(gpu_nc *g, int stream_id) { (void)g; (void)stream_id; return false; }
 bool    gpu_nc_sync(gpu_nc *g) { (void)g; return false; }
+bool    gpu_nc_host_devptr(gpu_nc *g, void *hptr, uint64_t *dptr_out) {
+    (void)g; (void)hptr;
+    if (dptr_out) *dptr_out = 0;
+    return false;
+}
+size_t  gpu_nc_max_buffer_bytes(void) { return 0; }
 
 // Inkling 2 Mini's --train-gpu is Metal's (no device product here)
 int gpu_train_ink2_place(model_t *m, const float *data, size_t floats, const char *name) {

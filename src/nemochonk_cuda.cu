@@ -10,6 +10,108 @@
 
 #include <stdint.h>
 
+static __device__ __constant__ uint32_t c_nc_iq3xxs_grid[256] = {
+    0x04040404u, 0x04040414u, 0x04040424u, 0x04040c0cu, 0x04040c1cu, 0x04040c3eu, 0x04041404u, 0x04041414u,
+    0x04041c0cu, 0x04042414u, 0x04043e1cu, 0x04043e2cu, 0x040c040cu, 0x040c041cu, 0x040c0c04u, 0x040c0c14u,
+    0x040c140cu, 0x040c142cu, 0x040c1c04u, 0x040c1c14u, 0x040c240cu, 0x040c2c24u, 0x040c3e04u, 0x04140404u,
+    0x04140414u, 0x04140424u, 0x04140c0cu, 0x04141404u, 0x04141414u, 0x04141c0cu, 0x04141c1cu, 0x04141c3eu,
+    0x04142c0cu, 0x04142c3eu, 0x04143e2cu, 0x041c040cu, 0x041c043eu, 0x041c0c04u, 0x041c0c14u, 0x041c142cu,
+    0x041c3e04u, 0x04240c1cu, 0x04241c3eu, 0x04242424u, 0x04242c3eu, 0x04243e1cu, 0x04243e2cu, 0x042c040cu,
+    0x042c043eu, 0x042c1c14u, 0x042c2c14u, 0x04341c2cu, 0x04343424u, 0x043e0c04u, 0x043e0c24u, 0x043e0c34u,
+    0x043e241cu, 0x043e340cu, 0x0c04040cu, 0x0c04041cu, 0x0c040c04u, 0x0c040c14u, 0x0c04140cu, 0x0c04141cu,
+    0x0c041c04u, 0x0c041c14u, 0x0c041c24u, 0x0c04243eu, 0x0c042c04u, 0x0c0c0404u, 0x0c0c0414u, 0x0c0c0c0cu,
+    0x0c0c1404u, 0x0c0c1414u, 0x0c14040cu, 0x0c14041cu, 0x0c140c04u, 0x0c140c14u, 0x0c14140cu, 0x0c141c04u,
+    0x0c143e14u, 0x0c1c0404u, 0x0c1c0414u, 0x0c1c1404u, 0x0c1c1c0cu, 0x0c1c2434u, 0x0c1c3434u, 0x0c24040cu,
+    0x0c24042cu, 0x0c242c04u, 0x0c2c1404u, 0x0c2c1424u, 0x0c2c2434u, 0x0c2c3e0cu, 0x0c34042cu, 0x0c3e1414u,
+    0x0c3e2404u, 0x14040404u, 0x14040414u, 0x14040c0cu, 0x14040c1cu, 0x14041404u, 0x14041414u, 0x14041434u,
+    0x14041c0cu, 0x14042414u, 0x140c040cu, 0x140c041cu, 0x140c042cu, 0x140c0c04u, 0x140c0c14u, 0x140c140cu,
+    0x140c1c04u, 0x140c341cu, 0x140c343eu, 0x140c3e04u, 0x14140404u, 0x14140414u, 0x14140c0cu, 0x14140c3eu,
+    0x14141404u, 0x14141414u, 0x14141c3eu, 0x14142404u, 0x14142c2cu, 0x141c040cu, 0x141c0c04u, 0x141c0c24u,
+    0x141c3e04u, 0x141c3e24u, 0x14241c2cu, 0x14242c1cu, 0x142c041cu, 0x142c143eu, 0x142c240cu, 0x142c3e24u,
+    0x143e040cu, 0x143e041cu, 0x143e0c34u, 0x143e242cu, 0x1c04040cu, 0x1c040c04u, 0x1c040c14u, 0x1c04140cu,
+    0x1c04141cu, 0x1c042c04u, 0x1c04342cu, 0x1c043e14u, 0x1c0c0404u, 0x1c0c0414u, 0x1c0c1404u, 0x1c0c1c0cu,
+    0x1c0c2424u, 0x1c0c2434u, 0x1c14040cu, 0x1c14041cu, 0x1c140c04u, 0x1c14142cu, 0x1c142c14u, 0x1c143e14u,
+    0x1c1c0c0cu, 0x1c1c1c1cu, 0x1c241c04u, 0x1c24243eu, 0x1c243e14u, 0x1c2c0404u, 0x1c2c0434u, 0x1c2c1414u,
+    0x1c2c2c2cu, 0x1c340c24u, 0x1c341c34u, 0x1c34341cu, 0x1c3e1c1cu, 0x1c3e3404u, 0x24040424u, 0x24040c3eu,
+    0x24041c2cu, 0x24041c3eu, 0x24042c1cu, 0x24042c3eu, 0x240c3e24u, 0x24141404u, 0x24141c3eu, 0x24142404u,
+    0x24143404u, 0x24143434u, 0x241c043eu, 0x241c242cu, 0x24240424u, 0x24242c0cu, 0x24243424u, 0x242c142cu,
+    0x242c241cu, 0x242c3e04u, 0x243e042cu, 0x243e0c04u, 0x243e0c14u, 0x243e1c04u, 0x2c040c14u, 0x2c04240cu,
+    0x2c043e04u, 0x2c0c0404u, 0x2c0c0434u, 0x2c0c1434u, 0x2c0c2c2cu, 0x2c140c24u, 0x2c141c14u, 0x2c143e14u,
+    0x2c1c0414u, 0x2c1c2c1cu, 0x2c240c04u, 0x2c24141cu, 0x2c24143eu, 0x2c243e14u, 0x2c2c0414u, 0x2c2c1c0cu,
+    0x2c342c04u, 0x2c3e1424u, 0x2c3e2414u, 0x34041424u, 0x34042424u, 0x34042434u, 0x34043424u, 0x340c140cu,
+    0x340c340cu, 0x34140c3eu, 0x34143424u, 0x341c1c04u, 0x341c1c34u, 0x34242424u, 0x342c042cu, 0x342c2c14u,
+    0x34341c1cu, 0x343e041cu, 0x343e140cu, 0x3e04041cu, 0x3e04042cu, 0x3e04043eu, 0x3e040c04u, 0x3e041c14u,
+    0x3e042c14u, 0x3e0c1434u, 0x3e0c2404u, 0x3e140c14u, 0x3e14242cu, 0x3e142c14u, 0x3e1c0404u, 0x3e1c0c2cu,
+    0x3e1c1c1cu, 0x3e1c3404u, 0x3e24140cu, 0x3e24240cu, 0x3e2c0404u, 0x3e2c0414u, 0x3e2c1424u, 0x3e341c04u,
+};
+
+static __device__ __constant__ uint32_t c_nc_iq3s_grid[512] = {
+    0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
+    0x01010309u, 0x0101030du, 0x01010501u, 0x01010503u, 0x0101050bu, 0x01010707u, 0x01010901u, 0x01010905u,
+    0x0101090bu, 0x0101090fu, 0x01010b03u, 0x01010b07u, 0x01010d01u, 0x01010d05u, 0x01010f03u, 0x01010f09u,
+    0x01010f0fu, 0x01030101u, 0x01030103u, 0x01030105u, 0x01030109u, 0x01030301u, 0x01030303u, 0x0103030bu,
+    0x01030501u, 0x01030507u, 0x0103050fu, 0x01030703u, 0x0103070bu, 0x01030909u, 0x01030d03u, 0x01030d0bu,
+    0x01030f05u, 0x01050101u, 0x01050103u, 0x0105010bu, 0x0105010fu, 0x01050301u, 0x01050307u, 0x0105030du,
+    0x01050503u, 0x0105050bu, 0x01050701u, 0x01050709u, 0x01050905u, 0x0105090bu, 0x0105090fu, 0x01050b03u,
+    0x01050b07u, 0x01050f01u, 0x01050f07u, 0x01070107u, 0x01070303u, 0x0107030bu, 0x01070501u, 0x01070505u,
+    0x01070703u, 0x01070707u, 0x0107070du, 0x01070909u, 0x01070b01u, 0x01070b05u, 0x01070d0fu, 0x01070f03u,
+    0x01070f0bu, 0x01090101u, 0x01090307u, 0x0109030fu, 0x01090503u, 0x01090509u, 0x01090705u, 0x01090901u,
+    0x01090907u, 0x01090b03u, 0x01090f01u, 0x010b0105u, 0x010b0109u, 0x010b0501u, 0x010b0505u, 0x010b050du,
+    0x010b0707u, 0x010b0903u, 0x010b090bu, 0x010b090fu, 0x010b0d0du, 0x010b0f07u, 0x010d010du, 0x010d0303u,
+    0x010d0307u, 0x010d0703u, 0x010d0b05u, 0x010d0f03u, 0x010f0101u, 0x010f0105u, 0x010f0109u, 0x010f0501u,
+    0x010f0505u, 0x010f050du, 0x010f0707u, 0x010f0b01u, 0x010f0b09u, 0x03010101u, 0x03010103u, 0x03010105u,
+    0x03010109u, 0x03010301u, 0x03010303u, 0x03010307u, 0x0301030bu, 0x0301030fu, 0x03010501u, 0x03010505u,
+    0x03010703u, 0x03010709u, 0x0301070du, 0x03010b09u, 0x03010b0du, 0x03010d03u, 0x03010f05u, 0x03030101u,
+    0x03030103u, 0x03030107u, 0x0303010du, 0x03030301u, 0x03030309u, 0x03030503u, 0x03030701u, 0x03030707u,
+    0x03030903u, 0x03030b01u, 0x03030b05u, 0x03030f01u, 0x03030f0du, 0x03050101u, 0x03050305u, 0x0305030bu,
+    0x0305030fu, 0x03050501u, 0x03050509u, 0x03050705u, 0x03050901u, 0x03050907u, 0x03050b0bu, 0x03050d01u,
+    0x03050f05u, 0x03070103u, 0x03070109u, 0x0307010fu, 0x03070301u, 0x03070307u, 0x03070503u, 0x0307050fu,
+    0x03070701u, 0x03070709u, 0x03070903u, 0x03070d05u, 0x03070f01u, 0x03090107u, 0x0309010bu, 0x03090305u,
+    0x03090309u, 0x03090703u, 0x03090707u, 0x03090905u, 0x0309090du, 0x03090b01u, 0x03090b09u, 0x030b0103u,
+    0x030b0301u, 0x030b0307u, 0x030b0503u, 0x030b0701u, 0x030b0705u, 0x030b0b03u, 0x030d0501u, 0x030d0509u,
+    0x030d050fu, 0x030d0909u, 0x030d090du, 0x030f0103u, 0x030f0107u, 0x030f0301u, 0x030f0305u, 0x030f0503u,
+    0x030f070bu, 0x030f0903u, 0x030f0d05u, 0x030f0f01u, 0x05010101u, 0x05010103u, 0x05010107u, 0x0501010bu,
+    0x0501010fu, 0x05010301u, 0x05010305u, 0x05010309u, 0x0501030du, 0x05010503u, 0x05010507u, 0x0501050fu,
+    0x05010701u, 0x05010705u, 0x05010903u, 0x05010907u, 0x0501090bu, 0x05010b01u, 0x05010b05u, 0x05010d0fu,
+    0x05010f01u, 0x05010f07u, 0x05010f0bu, 0x05030101u, 0x05030105u, 0x05030301u, 0x05030307u, 0x0503030fu,
+    0x05030505u, 0x0503050bu, 0x05030703u, 0x05030709u, 0x05030905u, 0x05030b03u, 0x05050103u, 0x05050109u,
+    0x0505010fu, 0x05050503u, 0x05050507u, 0x05050701u, 0x0505070fu, 0x05050903u, 0x05050b07u, 0x05050b0fu,
+    0x05050f03u, 0x05050f09u, 0x05070101u, 0x05070105u, 0x0507010bu, 0x05070303u, 0x05070505u, 0x05070509u,
+    0x05070703u, 0x05070707u, 0x05070905u, 0x05070b01u, 0x05070d0du, 0x05090103u, 0x0509010fu, 0x05090501u,
+    0x05090507u, 0x05090705u, 0x0509070bu, 0x05090903u, 0x05090f05u, 0x05090f0bu, 0x050b0109u, 0x050b0303u,
+    0x050b0505u, 0x050b070fu, 0x050b0901u, 0x050b0b07u, 0x050b0f01u, 0x050d0101u, 0x050d0105u, 0x050d010fu,
+    0x050d0503u, 0x050d0b0bu, 0x050d0d03u, 0x050f010bu, 0x050f0303u, 0x050f050du, 0x050f0701u, 0x050f0907u,
+    0x050f0b01u, 0x07010105u, 0x07010303u, 0x07010307u, 0x0701030bu, 0x0701030fu, 0x07010505u, 0x07010703u,
+    0x07010707u, 0x0701070bu, 0x07010905u, 0x07010909u, 0x0701090fu, 0x07010b03u, 0x07010d07u, 0x07010f03u,
+    0x07030103u, 0x07030107u, 0x0703010bu, 0x07030309u, 0x07030503u, 0x07030507u, 0x07030901u, 0x07030d01u,
+    0x07030f05u, 0x07030f0du, 0x07050101u, 0x07050305u, 0x07050501u, 0x07050705u, 0x07050709u, 0x07050b01u,
+    0x07070103u, 0x07070301u, 0x07070309u, 0x07070503u, 0x07070507u, 0x0707050fu, 0x07070701u, 0x07070903u,
+    0x07070907u, 0x0707090fu, 0x07070b0bu, 0x07070f07u, 0x07090107u, 0x07090303u, 0x0709030du, 0x07090505u,
+    0x07090703u, 0x07090b05u, 0x07090d01u, 0x07090d09u, 0x070b0103u, 0x070b0301u, 0x070b0305u, 0x070b050bu,
+    0x070b0705u, 0x070b0909u, 0x070b0b0du, 0x070b0f07u, 0x070d030du, 0x070d0903u, 0x070f0103u, 0x070f0107u,
+    0x070f0501u, 0x070f0505u, 0x070f070bu, 0x09010101u, 0x09010109u, 0x09010305u, 0x09010501u, 0x09010509u,
+    0x0901050fu, 0x09010705u, 0x09010903u, 0x09010b01u, 0x09010f01u, 0x09030105u, 0x0903010fu, 0x09030303u,
+    0x09030307u, 0x09030505u, 0x09030701u, 0x0903070bu, 0x09030907u, 0x09030b03u, 0x09030b0bu, 0x09050103u,
+    0x09050107u, 0x09050301u, 0x0905030bu, 0x09050503u, 0x09050707u, 0x09050901u, 0x09050b0fu, 0x09050d05u,
+    0x09050f01u, 0x09070109u, 0x09070303u, 0x09070307u, 0x09070501u, 0x09070505u, 0x09070703u, 0x0907070bu,
+    0x09090101u, 0x09090105u, 0x09090509u, 0x0909070fu, 0x09090901u, 0x09090f03u, 0x090b010bu, 0x090b010fu,
+    0x090b0503u, 0x090b0d05u, 0x090d0307u, 0x090d0709u, 0x090d0d01u, 0x090f0301u, 0x090f030bu, 0x090f0701u,
+    0x090f0907u, 0x090f0b03u, 0x0b010105u, 0x0b010301u, 0x0b010309u, 0x0b010505u, 0x0b010901u, 0x0b010909u,
+    0x0b01090fu, 0x0b010b05u, 0x0b010d0du, 0x0b010f09u, 0x0b030103u, 0x0b030107u, 0x0b03010bu, 0x0b030305u,
+    0x0b030503u, 0x0b030705u, 0x0b030f05u, 0x0b050101u, 0x0b050303u, 0x0b050507u, 0x0b050701u, 0x0b05070du,
+    0x0b050b07u, 0x0b070105u, 0x0b07010fu, 0x0b070301u, 0x0b07050fu, 0x0b070909u, 0x0b070b03u, 0x0b070d0bu,
+    0x0b070f07u, 0x0b090103u, 0x0b090109u, 0x0b090501u, 0x0b090705u, 0x0b09090du, 0x0b0b0305u, 0x0b0b050du,
+    0x0b0b0b03u, 0x0b0b0b07u, 0x0b0d0905u, 0x0b0f0105u, 0x0b0f0109u, 0x0b0f0505u, 0x0d010303u, 0x0d010307u,
+    0x0d01030bu, 0x0d010703u, 0x0d010707u, 0x0d010d01u, 0x0d030101u, 0x0d030501u, 0x0d03050fu, 0x0d030d09u,
+    0x0d050305u, 0x0d050709u, 0x0d050905u, 0x0d050b0bu, 0x0d050d05u, 0x0d050f01u, 0x0d070101u, 0x0d070309u,
+    0x0d070503u, 0x0d070901u, 0x0d09050bu, 0x0d090907u, 0x0d090d05u, 0x0d0b0101u, 0x0d0b0107u, 0x0d0b0709u,
+    0x0d0b0d01u, 0x0d0d010bu, 0x0d0d0901u, 0x0d0f0303u, 0x0d0f0307u, 0x0f010101u, 0x0f010109u, 0x0f01010fu,
+    0x0f010501u, 0x0f010505u, 0x0f01070du, 0x0f010901u, 0x0f010b09u, 0x0f010d05u, 0x0f030105u, 0x0f030303u,
+    0x0f030509u, 0x0f030907u, 0x0f03090bu, 0x0f050103u, 0x0f050109u, 0x0f050301u, 0x0f05030du, 0x0f050503u,
+    0x0f050701u, 0x0f050b03u, 0x0f070105u, 0x0f070705u, 0x0f07070bu, 0x0f070b07u, 0x0f090103u, 0x0f09010bu,
+    0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u,
+};
+
 typedef struct {
     float   d;
     int32_t sum_q;
@@ -218,6 +320,93 @@ __device__ __forceinline__ void nc_quantize_one_q8_block(const float *xp, nc_q8_
     dst->sum_q = sq;
 }
 
+__device__ __forceinline__ uint16_t nc_u16_le(const unsigned char *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+__device__ __forceinline__ uint32_t nc_u32_le(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+__device__ __forceinline__ void nc_get_scale_min_k4(int j, const unsigned char *q, uint8_t *d, uint8_t *m) {
+    if (j < 4) {
+        *d = q[j] & 63u;
+        *m = q[j + 4] & 63u;
+    } else {
+        *d = (uint8_t)((q[j + 4] & 0xFu) | ((q[j - 4] >> 6) << 4));
+        *m = (uint8_t)((q[j + 4] >> 4)   | ((q[j - 0] >> 6) << 4));
+    }
+}
+
+__device__ __forceinline__ float nc_q4k_elem_f32(const unsigned char *blk, int ib, int l) {
+    float dall = nc_f16_to_f32(nc_u16_le(blk + 0));
+    float dmin = nc_f16_to_f32(nc_u16_le(blk + 2));
+    uint8_t sc, mn;
+    nc_get_scale_min_k4(ib, blk + 4, &sc, &mn);
+    float d = __fmul_rn(dall, (float)sc);
+    float m = __fmul_rn(dmin, (float)mn);
+    uint8_t qb = blk[16 + (ib >> 1) * 32 + l];
+    uint8_t qv = (ib & 1) ? (qb >> 4) : (qb & 0xFu);
+    return __fsub_rn(__fmul_rn(d, (float)qv), m);
+}
+
+__device__ __forceinline__ float nc_q5k_elem_f32(const unsigned char *blk, int ib, int l) {
+    float dall = nc_f16_to_f32(nc_u16_le(blk + 0));
+    float dmin = nc_f16_to_f32(nc_u16_le(blk + 2));
+    uint8_t sc, mn;
+    nc_get_scale_min_k4(ib, blk + 4, &sc, &mn);
+    float d = __fmul_rn(dall, (float)sc);
+    float m = __fmul_rn(dmin, (float)mn);
+    uint8_t qb = blk[48 + (ib >> 1) * 32 + l];
+    uint8_t qlo = (ib & 1) ? (qb >> 4) : (qb & 0xFu);
+    uint8_t qhi = (blk[16 + l] & (uint8_t)(1u << ib)) ? 16u : 0u;
+    return __fsub_rn(__fmul_rn(d, (float)(qlo + qhi)), m);
+}
+
+__device__ __forceinline__ float nc_q6k_elem_f32(const unsigned char *blk, int ib, int l) {
+    float dall = nc_f16_to_f32(nc_u16_le(blk + 208));
+    int half_i = ib >> 2;
+    int sub4   = ib & 3;
+    uint8_t qlb = blk[half_i * 64 + ((sub4 & 1) ? 32 : 0) + l];
+    uint8_t qhb = blk[128 + half_i * 32 + l];
+    uint8_t qlo = (sub4 >= 2) ? (qlb >> 4) : (qlb & 0xFu);
+    uint8_t qhi = (qhb >> (2 * sub4)) & 3u;
+    int qv = (int)(qlo | (qhi << 4)) - 32;
+    int sc = (int)(int8_t)blk[192 + ib * 2 + (l >> 4)];
+    return __fmul_rn(__fmul_rn(dall, (float)sc), (float)qv);
+}
+
+__device__ __forceinline__ float nc_emb_elem_val(const unsigned char *emb, int emb_type, int32_t tok, int D, int d) {
+    if (emb_type == 8) { // T_Q8_0 (34 bytes per 32 elements)
+        size_t row_bytes = (size_t)(D >> 5) * 34u;
+        const unsigned char *blk = emb + (size_t)tok * row_bytes + (size_t)(d >> 5) * 34u;
+        uint16_t dh = nc_u16_le(blk);
+        int8_t q = (int8_t)blk[2 + (d & 31)];
+        return __fmul_rn(nc_f16_to_f32(dh), (float)q);
+    }
+    if (emb_type == 12) { // T_Q4_K (144 bytes per 256 elements)
+        size_t row_bytes = (size_t)(D >> 8) * 144u;
+        const unsigned char *blk = emb + (size_t)tok * row_bytes + (size_t)(d >> 8) * 144u;
+        return nc_q4k_elem_f32(blk, (d >> 5) & 7, d & 31);
+    }
+    if (emb_type == 13) { // T_Q5_K (176 bytes per 256 elements)
+        size_t row_bytes = (size_t)(D >> 8) * 176u;
+        const unsigned char *blk = emb + (size_t)tok * row_bytes + (size_t)(d >> 8) * 176u;
+        return nc_q5k_elem_f32(blk, (d >> 5) & 7, d & 31);
+    }
+    if (emb_type == 14) { // T_Q6_K (210 bytes per 256 elements)
+        size_t row_bytes = (size_t)(D >> 8) * 210u;
+        const unsigned char *blk = emb + (size_t)tok * row_bytes + (size_t)(d >> 8) * 210u;
+        return nc_q6k_elem_f32(blk, (d >> 5) & 7, d & 31);
+    }
+    if (emb_type == 30) { // T_BF16
+        const uint16_t *row = (const uint16_t *)(emb + (size_t)tok * (size_t)D * 2u);
+        return nc_bf16_to_f32(row[d]);
+    }
+    const float *row = (const float *)(emb + (size_t)tok * (size_t)D * 4u);
+    return row[d];
+}
+
 // -----------------------------------------------------------------------------
 // 1. Token embedding lookup -> 3-stream Wide-Residual initialization
 // -----------------------------------------------------------------------------
@@ -233,20 +422,7 @@ extern "C" __global__ void nc_embed_init_streams(
     int d = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (t >= T || d >= D) return;
     int32_t tok = tokens[t];
-    float val = 0.0f;
-    if (emb_type == 8) { // T_Q8_0 (34 bytes per 32 elements)
-        size_t row_bytes = (size_t)(D / 32) * 34u;
-        const unsigned char *blk = emb + (size_t)tok * row_bytes + (size_t)(d >> 5) * 34u;
-        uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
-        int8_t q = (int8_t)blk[2 + (d & 31)];
-        val = __fmul_rn(nc_f16_to_f32(dh), (float)q);
-    } else if (emb_type == 30) { // T_BF16
-        const uint16_t *row = (const uint16_t *)(emb + (size_t)tok * (size_t)D * 2u);
-        val = nc_bf16_to_f32(row[d]);
-    } else { // T_F32
-        const float *row = (const float *)(emb + (size_t)tok * (size_t)D * 4u);
-        val = row[d];
-    }
+    float val = nc_emb_elem_val(emb, emb_type, tok, D, d);
     size_t base = (size_t)t * 3u * (size_t)D + (size_t)d;
     H_out[base]                  = val;
     H_out[base + (size_t)D]      = val;
@@ -482,6 +658,135 @@ extern "C" __global__ void nc_matvec_bf16(
         }
     }
 
+    for (int c = 0; c < nc; c++) {
+        float a = acc[c];
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 4, 8));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 2, 8));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 1, 8));
+        if (lane8 == 0) Y[(size_t)(t0 + c) * (size_t)n_out + (size_t)row] = a;
+    }
+}
+
+extern "C" __global__ void nc_matvec_q4_K(
+    const unsigned char *W,
+    const float *X,
+    float *Y,
+    int n_in,
+    int n_out,
+    int T)
+{
+    int lane8 = (int)(threadIdx.x & 7u);
+    int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3);
+    int t0 = (int)blockIdx.y * 8;
+    if (row >= n_out || t0 >= T) return;
+
+    int nc = (T - t0) < 8 ? (T - t0) : 8;
+    int n_blocks = n_in >> 5;
+    size_t row_bytes = (size_t)(n_in >> 8) * 144u;
+    const unsigned char *wrow = W + (size_t)row * row_bytes;
+
+    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (int b = lane8; b < n_blocks; b += 8) {
+        const unsigned char *blk = wrow + (size_t)(b >> 3) * 144u;
+        int ib = b & 7;
+        float wf[32];
+        #pragma unroll
+        for (int j = 0; j < 32; j++) wf[j] = nc_q4k_elem_f32(blk, ib, j);
+        const float *x_base = X + (size_t)t0 * (size_t)n_in + b * 32;
+        for (int c = 0; c < nc; c++) {
+            const float *xc = x_base + (size_t)c * (size_t)n_in;
+            float s = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 32; j++) s = __fadd_rn(s, __fmul_rn(wf[j], xc[j]));
+            acc[c] = __fadd_rn(acc[c], s);
+        }
+    }
+    for (int c = 0; c < nc; c++) {
+        float a = acc[c];
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 4, 8));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 2, 8));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 1, 8));
+        if (lane8 == 0) Y[(size_t)(t0 + c) * (size_t)n_out + (size_t)row] = a;
+    }
+}
+
+extern "C" __global__ void nc_matvec_q5_K(
+    const unsigned char *W,
+    const float *X,
+    float *Y,
+    int n_in,
+    int n_out,
+    int T)
+{
+    int lane8 = (int)(threadIdx.x & 7u);
+    int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3);
+    int t0 = (int)blockIdx.y * 8;
+    if (row >= n_out || t0 >= T) return;
+
+    int nc = (T - t0) < 8 ? (T - t0) : 8;
+    int n_blocks = n_in >> 5;
+    size_t row_bytes = (size_t)(n_in >> 8) * 176u;
+    const unsigned char *wrow = W + (size_t)row * row_bytes;
+
+    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (int b = lane8; b < n_blocks; b += 8) {
+        const unsigned char *blk = wrow + (size_t)(b >> 3) * 176u;
+        int ib = b & 7;
+        float wf[32];
+        #pragma unroll
+        for (int j = 0; j < 32; j++) wf[j] = nc_q5k_elem_f32(blk, ib, j);
+        const float *x_base = X + (size_t)t0 * (size_t)n_in + b * 32;
+        for (int c = 0; c < nc; c++) {
+            const float *xc = x_base + (size_t)c * (size_t)n_in;
+            float s = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 32; j++) s = __fadd_rn(s, __fmul_rn(wf[j], xc[j]));
+            acc[c] = __fadd_rn(acc[c], s);
+        }
+    }
+    for (int c = 0; c < nc; c++) {
+        float a = acc[c];
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 4, 8));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 2, 8));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 1, 8));
+        if (lane8 == 0) Y[(size_t)(t0 + c) * (size_t)n_out + (size_t)row] = a;
+    }
+}
+
+extern "C" __global__ void nc_matvec_q6_K(
+    const unsigned char *W,
+    const float *X,
+    float *Y,
+    int n_in,
+    int n_out,
+    int T)
+{
+    int lane8 = (int)(threadIdx.x & 7u);
+    int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3);
+    int t0 = (int)blockIdx.y * 8;
+    if (row >= n_out || t0 >= T) return;
+
+    int nc = (T - t0) < 8 ? (T - t0) : 8;
+    int n_blocks = n_in >> 5;
+    size_t row_bytes = (size_t)(n_in >> 8) * 210u;
+    const unsigned char *wrow = W + (size_t)row * row_bytes;
+
+    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (int b = lane8; b < n_blocks; b += 8) {
+        const unsigned char *blk = wrow + (size_t)(b >> 3) * 210u;
+        int ib = b & 7;
+        float wf[32];
+        #pragma unroll
+        for (int j = 0; j < 32; j++) wf[j] = nc_q6k_elem_f32(blk, ib, j);
+        const float *x_base = X + (size_t)t0 * (size_t)n_in + b * 32;
+        for (int c = 0; c < nc; c++) {
+            const float *xc = x_base + (size_t)c * (size_t)n_in;
+            float s = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 32; j++) s = __fadd_rn(s, __fmul_rn(wf[j], xc[j]));
+            acc[c] = __fadd_rn(acc[c], s);
+        }
+    }
     for (int c = 0; c < nc; c++) {
         float a = acc[c];
         a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 4, 8));
@@ -1111,6 +1416,226 @@ extern "C" __global__ void nc_mxfp4_hot_w2(
     }
 }
 
+__device__ __forceinline__ void nc_iq3xxs_unpack32_s8(
+    const unsigned char *blk, int ib, float *db_out, int32_t s8x4_out[8])
+{
+    float d = nc_f16_to_f32(nc_u16_le(blk));
+    uint32_t aux = nc_u32_le(blk + 66 + 4 * ib);
+    *db_out = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, (float)(aux >> 28))), 0.5f);
+    const unsigned char *qs = blk + 2 + 8 * ib;
+    #pragma unroll
+    for (int l = 0; l < 4; l++) {
+        uint32_t g1 = c_nc_iq3xxs_grid[qs[2 * l + 0]];
+        uint32_t g2 = c_nc_iq3xxs_grid[qs[2 * l + 1]];
+        uint32_t s7 = (aux >> (7 * l)) & 127u;
+        uint32_t signs = s7 | ((__popc(s7) & 1) ? 128u : 0u);
+        uint32_t p0 = 0u, p1 = 0u;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int m0 = (int)((g1 >> (8 * j)) & 0xFFu);
+            int m1 = (int)((g2 >> (8 * j)) & 0xFFu);
+            if (signs & (1u << j))       m0 = -m0;
+            if (signs & (1u << (j + 4))) m1 = -m1;
+            p0 |= ((uint32_t)(uint8_t)(int8_t)m0) << (8 * j);
+            p1 |= ((uint32_t)(uint8_t)(int8_t)m1) << (8 * j);
+        }
+        s8x4_out[2 * l + 0] = (int32_t)p0;
+        s8x4_out[2 * l + 1] = (int32_t)p1;
+    }
+}
+
+__device__ __forceinline__ void nc_iq3s_unpack32_s8(
+    const unsigned char *blk, int ib, float *db_out, int32_t s8x4_out[8])
+{
+    float d = nc_f16_to_f32(nc_u16_le(blk));
+    uint8_t scb = blk[106 + (ib >> 1)];
+    uint8_t nib = (ib & 1) ? (scb >> 4) : (scb & 0xFu);
+    *db_out = __fmul_rn(d, (float)(1 + 2 * (int)nib));
+    uint32_t hb = (uint32_t)blk[66 + ib];
+    const unsigned char *qs  = blk + 2 + 8 * ib;
+    const unsigned char *sgn = blk + 74 + 4 * ib;
+    #pragma unroll
+    for (int l = 0; l < 4; l++) {
+        uint32_t g1 = c_nc_iq3s_grid[(uint32_t)qs[2 * l + 0] | ((hb << (8 - 2 * l)) & 256u)];
+        uint32_t g2 = c_nc_iq3s_grid[(uint32_t)qs[2 * l + 1] | ((hb << (7 - 2 * l)) & 256u)];
+        uint32_t signs = (uint32_t)sgn[l];
+        uint32_t p0 = 0u, p1 = 0u;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int m0 = (int)((g1 >> (8 * j)) & 0xFFu);
+            int m1 = (int)((g2 >> (8 * j)) & 0xFFu);
+            if (signs & (1u << j))       m0 = -m0;
+            if (signs & (1u << (j + 4))) m1 = -m1;
+            p0 |= ((uint32_t)(uint8_t)(int8_t)m0) << (8 * j);
+            p1 |= ((uint32_t)(uint8_t)(int8_t)m1) << (8 * j);
+        }
+        s8x4_out[2 * l + 0] = (int32_t)p0;
+        s8x4_out[2 * l + 1] = (int32_t)p1;
+    }
+}
+
+__device__ __forceinline__ int32_t nc_s8x32_dot_i32(
+    const int32_t w_s8x4[8], const nc_q8_block_dev *xb)
+{
+    const int32_t *x32 = (const int32_t *)(xb->qs);
+    int32_t acc = 0;
+    #pragma unroll
+    for (int g = 0; g < 8; g++) acc = __dp4a(w_s8x4[g], x32[g], acc);
+    return acc;
+}
+
+extern "C" __global__ void nc_iq3_xxs_hot_w1_act(
+    const unsigned char *w1_hot,
+    const nc_q8_block_dev *zq,
+    const nc_hot_task_dev *tasks,
+    float *hot_h_out,
+    int moe_latent,
+    int n_ff_exp,
+    int n_tasks)
+{
+    int lane8 = (int)(threadIdx.x & 7u);
+    int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3);
+    int task_id = (int)blockIdx.y;
+    if (row >= n_ff_exp || task_id >= n_tasks) return;
+
+    nc_hot_task_dev tk = tasks[task_id];
+    int n_blocks = moe_latent >> 5;
+    size_t row_bytes = (size_t)(moe_latent >> 8) * 98u;
+    size_t slice_bytes = (size_t)n_ff_exp * row_bytes;
+    const unsigned char *wrow = w1_hot + (size_t)tk.slot * slice_bytes + (size_t)row * row_bytes;
+    const nc_q8_block_dev *xb_row = zq + (size_t)tk.tok_idx * (size_t)n_blocks;
+
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        float db;
+        int32_t ws8[8];
+        nc_iq3xxs_unpack32_s8(wrow + (size_t)(b >> 3) * 98u, b & 7, &db, ws8);
+        int32_t ib_dot = nc_s8x32_dot_i32(ws8, &xb_row[b]);
+        float sc = __fmul_rn(db, xb_row[b].d);
+        acc = __fadd_rn(acc, __fmul_rn((float)ib_dot, sc));
+    }
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8));
+    if (lane8 == 0) hot_h_out[(size_t)task_id * (size_t)n_ff_exp + (size_t)row] = nc_clamped_relu2_val(acc);
+}
+
+extern "C" __global__ void nc_iq3_xxs_hot_w2(
+    const unsigned char *w2_hot,
+    const nc_q8_block_dev *hot_hq,
+    const nc_hot_task_dev *tasks,
+    float *exp_out,
+    int n_ff_exp,
+    int moe_latent,
+    int K_used,
+    int n_tasks)
+{
+    int lane8 = (int)(threadIdx.x & 7u);
+    int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3);
+    int task_id = (int)blockIdx.y;
+    if (row >= moe_latent || task_id >= n_tasks) return;
+
+    nc_hot_task_dev tk = tasks[task_id];
+    int n_blocks = n_ff_exp >> 5;
+    size_t row_bytes = (size_t)(n_ff_exp >> 8) * 98u;
+    size_t slice_bytes = (size_t)moe_latent * row_bytes;
+    const unsigned char *wrow = w2_hot + (size_t)tk.slot * slice_bytes + (size_t)row * row_bytes;
+    const nc_q8_block_dev *xb_row = hot_hq + (size_t)task_id * (size_t)n_blocks;
+
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        float db;
+        int32_t ws8[8];
+        nc_iq3xxs_unpack32_s8(wrow + (size_t)(b >> 3) * 98u, b & 7, &db, ws8);
+        int32_t ib_dot = nc_s8x32_dot_i32(ws8, &xb_row[b]);
+        float sc = __fmul_rn(db, xb_row[b].d);
+        acc = __fadd_rn(acc, __fmul_rn((float)ib_dot, sc));
+    }
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8));
+    if (lane8 == 0) {
+        size_t dst_idx = ((size_t)tk.tok_idx * (size_t)K_used + (size_t)tk.pick_k) * (size_t)moe_latent + (size_t)row;
+        exp_out[dst_idx] = acc;
+    }
+}
+
+extern "C" __global__ void nc_iq3_s_hot_w1_act(
+    const unsigned char *w1_hot,
+    const nc_q8_block_dev *zq,
+    const nc_hot_task_dev *tasks,
+    float *hot_h_out,
+    int moe_latent,
+    int n_ff_exp,
+    int n_tasks)
+{
+    int lane8 = (int)(threadIdx.x & 7u);
+    int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3);
+    int task_id = (int)blockIdx.y;
+    if (row >= n_ff_exp || task_id >= n_tasks) return;
+
+    nc_hot_task_dev tk = tasks[task_id];
+    int n_blocks = moe_latent >> 5;
+    size_t row_bytes = (size_t)(moe_latent >> 8) * 110u;
+    size_t slice_bytes = (size_t)n_ff_exp * row_bytes;
+    const unsigned char *wrow = w1_hot + (size_t)tk.slot * slice_bytes + (size_t)row * row_bytes;
+    const nc_q8_block_dev *xb_row = zq + (size_t)tk.tok_idx * (size_t)n_blocks;
+
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        float db;
+        int32_t ws8[8];
+        nc_iq3s_unpack32_s8(wrow + (size_t)(b >> 3) * 110u, b & 7, &db, ws8);
+        int32_t ib_dot = nc_s8x32_dot_i32(ws8, &xb_row[b]);
+        float sc = __fmul_rn(db, xb_row[b].d);
+        acc = __fadd_rn(acc, __fmul_rn((float)ib_dot, sc));
+    }
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8));
+    if (lane8 == 0) hot_h_out[(size_t)task_id * (size_t)n_ff_exp + (size_t)row] = nc_clamped_relu2_val(acc);
+}
+
+extern "C" __global__ void nc_iq3_s_hot_w2(
+    const unsigned char *w2_hot,
+    const nc_q8_block_dev *hot_hq,
+    const nc_hot_task_dev *tasks,
+    float *exp_out,
+    int n_ff_exp,
+    int moe_latent,
+    int K_used,
+    int n_tasks)
+{
+    int lane8 = (int)(threadIdx.x & 7u);
+    int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3);
+    int task_id = (int)blockIdx.y;
+    if (row >= moe_latent || task_id >= n_tasks) return;
+
+    nc_hot_task_dev tk = tasks[task_id];
+    int n_blocks = n_ff_exp >> 5;
+    size_t row_bytes = (size_t)(n_ff_exp >> 8) * 110u;
+    size_t slice_bytes = (size_t)moe_latent * row_bytes;
+    const unsigned char *wrow = w2_hot + (size_t)tk.slot * slice_bytes + (size_t)row * row_bytes;
+    const nc_q8_block_dev *xb_row = hot_hq + (size_t)task_id * (size_t)n_blocks;
+
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        float db;
+        int32_t ws8[8];
+        nc_iq3s_unpack32_s8(wrow + (size_t)(b >> 3) * 110u, b & 7, &db, ws8);
+        int32_t ib_dot = nc_s8x32_dot_i32(ws8, &xb_row[b]);
+        float sc = __fmul_rn(db, xb_row[b].d);
+        acc = __fadd_rn(acc, __fmul_rn((float)ib_dot, sc));
+    }
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8));
+    if (lane8 == 0) {
+        size_t dst_idx = ((size_t)tk.tok_idx * (size_t)K_used + (size_t)tk.pick_k) * (size_t)moe_latent + (size_t)row;
+        exp_out[dst_idx] = acc;
+    }
+}
+
 // Deterministic top-K combination in k = 0..K_used-1 winner order
 extern "C" __global__ void nc_moe_combine_topk(
     const float *exp_out,
@@ -1703,22 +2228,6 @@ __device__ __forceinline__ uint16_t nc_f32_to_bf16_rne(float x) {
     if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
     u += 0x00007FFFu + ((u >> 16) & 1u);
     return (uint16_t)(u >> 16);
-}
-
-__device__ __forceinline__ float nc_emb_elem_val(const unsigned char *emb, int emb_type, int32_t tok, int D, int d) {
-    if (emb_type == 8) { // T_Q8_0
-        size_t row_bytes = (size_t)(D / 32) * 34u;
-        const unsigned char *blk = emb + (size_t)tok * row_bytes + (size_t)(d >> 5) * 34u;
-        uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
-        int8_t q = (int8_t)blk[2 + (d & 31)];
-        return __fmul_rn(nc_f16_to_f32(dh), (float)q);
-    }
-    if (emb_type == 30) { // T_BF16
-        const uint16_t *row = (const uint16_t *)(emb + (size_t)tok * (size_t)D * 2u);
-        return nc_bf16_to_f32(row[d]);
-    }
-    const float *row = (const float *)(emb + (size_t)tok * (size_t)D * 4u);
-    return row[d];
 }
 
 // Fuses [RMSNorm(tok_embd[tok], enorm) ; RMSNorm(h_src, hnorm)] into cat_out[T, 2*D]
@@ -3202,15 +3711,15 @@ extern "C" __global__ void nc_mxfp4_hot_w1_fast(
     for (int b = lane8; b < n_blocks; b += 8) {
         const unsigned char *wb = wrow + (size_t)b * 17u;
         int32_t ib = nc_mxfp4_block_dot_i32(wb + 1, &xb_row[b]);
-        float sc = nc_e8m0_half_to_f32(wb[0]) * xb_row[b].d;
-        acc += (float)ib * sc;
+        float sc = __fmul_rn(nc_e8m0_half_to_f32(wb[0]), xb_row[b].d);
+        acc = __fadd_rn(acc, __fmul_rn((float)ib, sc));
     }
 
-    acc += __shfl_down_sync(0xffffffffu, acc, 4, 8);
-    acc += __shfl_down_sync(0xffffffffu, acc, 2, 8);
-    acc += __shfl_down_sync(0xffffffffu, acc, 1, 8);
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8));
     if (lane8 == 0) {
-        hot_h_out[(size_t)task_id * (size_t)n_ff_exp + (size_t)row] = nc_fast_crelu2(acc);
+        hot_h_out[(size_t)task_id * (size_t)n_ff_exp + (size_t)row] = nc_clamped_relu2_val(acc);
     }
 }
 
@@ -3233,6 +3742,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_mxfp4_grouped_tc_w1(
     int tile_id = (int)blockIdx.y;
     if (tile_id >= n_tiles) return;
     nc_hot_tile_dev tl = tiles[tile_id];
+    if (tl.n_cols <= 0) return;
 
     int tid  = (int)threadIdx.x; // 0..127
     int warp = tid >> 5;         // 0..3 (16 rows x 16 cols per warp)
@@ -3368,6 +3878,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_mxfp4_grouped_tc_w2(
     int tile_id = (int)blockIdx.y;
     if (tile_id >= n_tiles) return;
     nc_hot_tile_dev tl = tiles[tile_id];
+    if (tl.n_cols <= 0) return;
 
     int tid  = (int)threadIdx.x;
     int warp = tid >> 5;
@@ -3498,3 +4009,536 @@ extern "C" __global__ void nc_scatter_warm_out(
     size_t dst_pick = (size_t)warm_pick_idx[wi];
     exp_out[dst_pick * (size_t)moe_latent + (size_t)d] = warm_compact[(size_t)wi * (size_t)moe_latent + (size_t)d];
 }
+
+// Device-side MoE task & 16-col tile builder for all-hot layers (eliminates PCIe sync/dtoh/htod on MTP!)
+extern "C" __global__ void nc_moe_tile_dev(
+    const uint16_t *slots,
+    nc_hot_task_dev *out_tasks,
+    nc_hot_tile_dev *out_tiles,
+    int E,
+    int K_used,
+    int T,
+    int max_tiles)
+{
+    __shared__ uint32_t cnt[512];
+    __shared__ uint32_t off[512];
+    __shared__ uint32_t base_off[512];
+    __shared__ uint32_t tile_off[513];
+
+    int tid = (int)threadIdx.x;
+    int total_picks = T * K_used;
+    if (max_tiles <= 0) {
+        for (int i = tid; i < total_picks; i += 256) {
+            int t = i / K_used;
+            int k = i - t * K_used;
+            out_tasks[i] = (nc_hot_task_dev){ t, k, (int32_t)slots[i], 0 };
+        }
+        return;
+    }
+
+    for (int s = tid; s < 512; s += 256) cnt[s] = 0u;
+    __syncthreads();
+
+    for (int i = tid; i < total_picks; i += 256) {
+        uint32_t sl = (uint32_t)slots[i];
+        if (sl < (uint32_t)E) atomicAdd(&cnt[sl], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t sum = 0u, tsum = 0u;
+        for (int s = 0; s < E; s++) {
+            uint32_t c = cnt[s];
+            base_off[s] = sum;
+            off[s] = sum;
+            tile_off[s] = tsum;
+            sum  += c;
+            tsum += (c + 15u) >> 4;
+        }
+        tile_off[E] = tsum;
+    }
+    __syncthreads();
+
+    int n_tiles = (int)tile_off[E];
+    for (int s = tid; s < E; s += 256) {
+        int c = (int)cnt[s];
+        if (c > 0) {
+            int b_off = (int)base_off[s];
+            int t_off = (int)tile_off[s];
+            for (int c0 = 0, ti = 0; c0 < c; c0 += 16, ti++) {
+                if (t_off + ti < max_tiles) {
+                    int nc = (c - c0) < 16 ? (c - c0) : 16;
+                    out_tiles[t_off + ti] = (nc_hot_tile_dev){ s, b_off + c0, nc, 0 };
+                }
+            }
+        }
+    }
+    for (int ti = n_tiles + tid; ti < max_tiles; ti += 256) {
+        out_tiles[ti] = (nc_hot_tile_dev){ 0, 0, 0, 0 };
+    }
+    for (int i = tid; i < total_picks; i += 256) {
+        int sl = (int)slots[i];
+        if ((uint32_t)sl < (uint32_t)E) {
+            uint32_t pos = atomicAdd(&off[sl], 1u);
+            int t = i / K_used;
+            int k = i - t * K_used;
+            out_tasks[pos] = (nc_hot_task_dev){ t, k, sl, 0 };
+        }
+    }
+}
+
+__device__ __forceinline__ void nc_q4k_lane8_f32(const unsigned char *blk, int lane, float wf[8]) {
+    int ib = lane >> 2;
+    int l0 = (lane & 3) * 8;
+    float dall = nc_f16_hw(nc_u16_le(blk + 0));
+    float dmin = nc_f16_hw(nc_u16_le(blk + 2));
+    uint8_t sc, mn;
+    nc_get_scale_min_k4(ib, blk + 4, &sc, &mn);
+    float d = dall * (float)sc;
+    float neg_m = -dmin * (float)mn;
+    const unsigned char *qp = blk + 16 + (ib >> 1) * 32 + l0;
+    uint32_t w0 = nc_u32_le(qp + 0);
+    uint32_t w1 = nc_u32_le(qp + 4);
+    int sh = (ib & 1) * 4;
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        wf[j + 0] = d * (float)((w0 >> (8 * j + sh)) & 0xFu) + neg_m;
+        wf[j + 4] = d * (float)((w1 >> (8 * j + sh)) & 0xFu) + neg_m;
+    }
+}
+
+__device__ __forceinline__ void nc_q5k_lane8_f32(const unsigned char *blk, int lane, float wf[8]) {
+    int ib = lane >> 2;
+    int l0 = (lane & 3) * 8;
+    float dall = nc_f16_hw(nc_u16_le(blk + 0));
+    float dmin = nc_f16_hw(nc_u16_le(blk + 2));
+    uint8_t sc, mn;
+    nc_get_scale_min_k4(ib, blk + 4, &sc, &mn);
+    float d = dall * (float)sc;
+    float neg_m = -dmin * (float)mn;
+    const unsigned char *qp = blk + 48 + (ib >> 1) * 32 + l0;
+    const unsigned char *hp = blk + 16 + l0;
+    uint32_t w0 = nc_u32_le(qp + 0), w1 = nc_u32_le(qp + 4);
+    uint32_t h0 = nc_u32_le(hp + 0), h1 = nc_u32_le(hp + 4);
+    int sh = (ib & 1) * 4;
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        uint32_t qlo0 = (w0 >> (8 * j + sh)) & 0xFu;
+        uint32_t qhi0 = ((h0 >> (8 * j + ib)) & 1u) << 4;
+        uint32_t qlo1 = (w1 >> (8 * j + sh)) & 0xFu;
+        uint32_t qhi1 = ((h1 >> (8 * j + ib)) & 1u) << 4;
+        wf[j + 0] = d * (float)(qlo0 | qhi0) + neg_m;
+        wf[j + 4] = d * (float)(qlo1 | qhi1) + neg_m;
+    }
+}
+
+__device__ __forceinline__ void nc_q6k_lane8_f32(const unsigned char *blk, int lane, float wf[8]) {
+    int ib = lane >> 2;
+    int l0 = (lane & 3) * 8;
+    float dall = nc_f16_hw(nc_u16_le(blk + 208));
+    int half_i = ib >> 2;
+    int sub4   = ib & 3;
+    float ds = dall * (float)(int)(int8_t)blk[192 + ib * 2 + (l0 >> 4)];
+    const unsigned char *qlp = blk + half_i * 64 + ((sub4 & 1) ? 32 : 0) + l0;
+    const unsigned char *qhp = blk + 128 + half_i * 32 + l0;
+    int lsh = (sub4 >= 2) ? 4 : 0;
+    int hsh = 2 * sub4;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        int qlo = (qlp[j] >> lsh) & 0xFu;
+        int qhi = (qhp[j] >> hsh) & 3u;
+        wf[j] = ds * (float)((qlo | (qhi << 4)) - 32);
+    }
+}
+
+#define NC_DEF_KQUANT_FAST(SUF, SBB, DEC_FN) \
+extern "C" __global__ void nc_gemv_##SUF##_fast( \
+    const unsigned char *W, const float *X, float *Y, int n_in, int n_out, int T) \
+{ \
+    int lane = (int)(threadIdx.x & 31u); \
+    int row = (int)blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5); \
+    if (row >= n_out || T <= 0) return; \
+    int nc = T < 8 ? T : 8; \
+    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }; \
+    size_t row_bytes = (size_t)(n_in >> 8) * (size_t)(SBB); \
+    const unsigned char *wrow = W + (size_t)row * row_bytes; \
+    for (int k0 = 0; k0 < n_in; k0 += 256) { \
+        const unsigned char *blk = wrow + (size_t)(k0 >> 8) * (size_t)(SBB); \
+        float wf[8]; \
+        DEC_FN(blk, lane, wf); \
+        int d = k0 + lane * 8; \
+        _Pragma("unroll") \
+        for (int c = 0; c < 8; c++) { \
+            if (c < nc) { \
+                const float *xc = X + (size_t)c * (size_t)n_in + d; \
+                float4 x0 = *(const float4 *)(xc + 0); \
+                float4 x1 = *(const float4 *)(xc + 4); \
+                acc[c] += wf[0] * x0.x + wf[1] * x0.y + wf[2] * x0.z + wf[3] * x0.w \
+                        + wf[4] * x1.x + wf[5] * x1.y + wf[6] * x1.z + wf[7] * x1.w; \
+            } \
+        } \
+    } \
+    _Pragma("unroll") \
+    for (int c = 0; c < 8; c++) { \
+        if (c < nc) { \
+            float v = acc[c]; \
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off); \
+            if (lane == 0) Y[(size_t)c * (size_t)n_out + (size_t)row] = v; \
+        } \
+    } \
+} \
+extern "C" __global__ void __launch_bounds__(128) nc_gemm_##SUF##_fast( \
+    const unsigned char *W, const float *X, float *Y, int n_in, int n_out, int T) \
+{ \
+    __shared__ float sX[32][256]; \
+    int tid = (int)threadIdx.x; \
+    int warp = tid >> 5; \
+    int lane = tid & 31; \
+    int row = (int)blockIdx.x * 4 + warp; \
+    int col0 = (int)blockIdx.y * 32; \
+    int nc = (T - col0) < 32 ? (T - col0) : 32; \
+    if (nc <= 0) return; \
+    float acc[32]; \
+    _Pragma("unroll") \
+    for (int c = 0; c < 32; c++) acc[c] = 0.0f; \
+    size_t row_bytes = (size_t)(n_in >> 8) * (size_t)(SBB); \
+    const unsigned char *wrow = (row < n_out) ? (W + (size_t)row * row_bytes) : NULL; \
+    for (int k0 = 0; k0 < n_in; k0 += 256) { \
+        _Pragma("unroll") \
+        for (int i = 0; i < 16; i++) { \
+            int idx = tid + i * 128; \
+            int c = idx >> 6; \
+            int f4 = (idx & 63) * 4; \
+            float4 v = (c < nc && (k0 + f4) < n_in) \
+                     ? *(const float4 *)(X + (size_t)(col0 + c) * (size_t)n_in + (size_t)(k0 + f4)) \
+                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f); \
+            *(float4 *)(&sX[c][f4]) = v; \
+        } \
+        __syncthreads(); \
+        if (wrow) { \
+            float wf[8]; \
+            DEC_FN(wrow + (size_t)(k0 >> 8) * (size_t)(SBB), lane, wf); \
+            int xoff = lane * 8; \
+            _Pragma("unroll") \
+            for (int c = 0; c < 32; c++) { \
+                if (c < nc) { \
+                    float4 x0 = *(const float4 *)(&sX[c][xoff + 0]); \
+                    float4 x1 = *(const float4 *)(&sX[c][xoff + 4]); \
+                    acc[c] += wf[0] * x0.x + wf[1] * x0.y + wf[2] * x0.z + wf[3] * x0.w \
+                            + wf[4] * x1.x + wf[5] * x1.y + wf[6] * x1.z + wf[7] * x1.w; \
+                } \
+            } \
+        } \
+        __syncthreads(); \
+    } \
+    if (row < n_out) { \
+        _Pragma("unroll") \
+        for (int c = 0; c < 32; c++) { \
+            if (c < nc) { \
+                float v = acc[c]; \
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off); \
+                if (lane == 0) Y[(size_t)(col0 + c) * (size_t)n_out + (size_t)row] = v; \
+            } \
+        } \
+    } \
+}
+
+NC_DEF_KQUANT_FAST(q4k, 144u, nc_q4k_lane8_f32)
+NC_DEF_KQUANT_FAST(q5k, 176u, nc_q5k_lane8_f32)
+NC_DEF_KQUANT_FAST(q6k, 210u, nc_q6k_lane8_f32)
+#undef NC_DEF_KQUANT_FAST
+
+extern "C" __global__ void nc_mxfp4_hot_w2_fast(
+    const unsigned char *w2_hot,
+    const nc_q8_block_dev *hot_hq,
+    const nc_hot_task_dev *tasks,
+    float *exp_out,
+    int n_ff_exp,
+    int moe_latent,
+    int K_used,
+    int n_tasks)
+{
+    int lane8 = (int)(threadIdx.x & 7u);
+    int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3);
+    int task_id = (int)blockIdx.y;
+    if (row >= moe_latent || task_id >= n_tasks) return;
+
+    nc_hot_task_dev tk = tasks[task_id];
+    int n_blocks = n_ff_exp >> 5;
+    size_t row_bytes = (size_t)n_blocks * 17u;
+    size_t slice_bytes = (size_t)moe_latent * row_bytes;
+    const unsigned char *wrow = w2_hot + (size_t)tk.slot * slice_bytes + (size_t)row * row_bytes;
+    const nc_q8_block_dev *xb_row = hot_hq + (size_t)task_id * (size_t)n_blocks;
+
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        const unsigned char *wb = wrow + (size_t)b * 17u;
+        int32_t ib = nc_mxfp4_block_dot_i32(wb + 1, &xb_row[b]);
+        float sc = __fmul_rn(nc_e8m0_half_to_f32(wb[0]), xb_row[b].d);
+        acc = __fadd_rn(acc, __fmul_rn((float)ib, sc));
+    }
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8));
+    if (lane8 == 0) {
+        size_t dst_idx = ((size_t)tk.tok_idx * (size_t)K_used + (size_t)tk.pick_k) * (size_t)moe_latent + (size_t)row;
+        exp_out[dst_idx] = acc;
+    }
+}
+
+#define NC_DEF_IQ3_FAST_AND_TC(TAG, SBB, UNPACK_FN) \
+extern "C" __global__ void nc_##TAG##_hot_w1_fast( \
+    const unsigned char *w1_hot, const nc_q8_block_dev *zq, const nc_hot_task_dev *tasks, \
+    float *hot_h_out, int moe_latent, int n_ff_exp, int n_tasks) \
+{ \
+    int lane8 = (int)(threadIdx.x & 7u); \
+    int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3); \
+    int task_id = (int)blockIdx.y; \
+    if (row >= n_ff_exp || task_id >= n_tasks) return; \
+    nc_hot_task_dev tk = tasks[task_id]; \
+    int n_blocks = moe_latent >> 5; \
+    size_t row_bytes = (size_t)(moe_latent >> 8) * (size_t)(SBB); \
+    size_t slice_bytes = (size_t)n_ff_exp * row_bytes; \
+    const unsigned char *wrow = w1_hot + (size_t)tk.slot * slice_bytes + (size_t)row * row_bytes; \
+    const nc_q8_block_dev *xb_row = zq + (size_t)tk.tok_idx * (size_t)n_blocks; \
+    float acc = 0.0f; \
+    for (int b = lane8; b < n_blocks; b += 8) { \
+        float db; int32_t ws8[8]; \
+        UNPACK_FN(wrow + (size_t)(b >> 3) * (size_t)(SBB), b & 7, &db, ws8); \
+        int32_t ib_dot = nc_s8x32_dot_i32(ws8, &xb_row[b]); \
+        acc = __fadd_rn(acc, __fmul_rn((float)ib_dot, __fmul_rn(db, xb_row[b].d))); \
+    } \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8)); \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8)); \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8)); \
+    if (lane8 == 0) hot_h_out[(size_t)task_id * (size_t)n_ff_exp + (size_t)row] = nc_clamped_relu2_val(acc); \
+} \
+extern "C" __global__ void nc_##TAG##_hot_w2_fast( \
+    const unsigned char *w2_hot, const nc_q8_block_dev *hot_hq, const nc_hot_task_dev *tasks, \
+    float *exp_out, int n_ff_exp, int moe_latent, int K_used, int n_tasks) \
+{ \
+    int lane8 = (int)(threadIdx.x & 7u); \
+    int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3); \
+    int task_id = (int)blockIdx.y; \
+    if (row >= moe_latent || task_id >= n_tasks) return; \
+    nc_hot_task_dev tk = tasks[task_id]; \
+    int n_blocks = n_ff_exp >> 5; \
+    size_t row_bytes = (size_t)(n_ff_exp >> 8) * (size_t)(SBB); \
+    size_t slice_bytes = (size_t)moe_latent * row_bytes; \
+    const unsigned char *wrow = w2_hot + (size_t)tk.slot * slice_bytes + (size_t)row * row_bytes; \
+    const nc_q8_block_dev *xb_row = hot_hq + (size_t)task_id * (size_t)n_blocks; \
+    float acc = 0.0f; \
+    for (int b = lane8; b < n_blocks; b += 8) { \
+        float db; int32_t ws8[8]; \
+        UNPACK_FN(wrow + (size_t)(b >> 3) * (size_t)(SBB), b & 7, &db, ws8); \
+        int32_t ib_dot = nc_s8x32_dot_i32(ws8, &xb_row[b]); \
+        acc = __fadd_rn(acc, __fmul_rn((float)ib_dot, __fmul_rn(db, xb_row[b].d))); \
+    } \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8)); \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8)); \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8)); \
+    if (lane8 == 0) { \
+        size_t dst_idx = ((size_t)tk.tok_idx * (size_t)K_used + (size_t)tk.pick_k) * (size_t)moe_latent + (size_t)row; \
+        exp_out[dst_idx] = acc; \
+    } \
+} \
+extern "C" __global__ void __launch_bounds__(128) nc_##TAG##_grouped_tc_w1( \
+    const unsigned char *w1_hot, const nc_q8_block_dev *zq, const nc_hot_task_dev *tasks, \
+    const nc_hot_tile_dev *tiles, float *hot_h_out, int moe_latent, int n_ff_exp, int n_tiles) \
+{ \
+    __shared__ __align__(16) int8_t sA[2][64 * 80]; \
+    __shared__ __align__(16) int8_t sB[2][16 * 80]; \
+    __shared__ float sWs[2][64 * 2]; \
+    __shared__ float sXd[2][16 * 2]; \
+    int tile_id = (int)blockIdx.y; \
+    if (tile_id >= n_tiles) return; \
+    nc_hot_tile_dev tl = tiles[tile_id]; \
+    if (tl.n_cols <= 0) return; \
+    int tid = (int)threadIdx.x; \
+    int warp = tid >> 5; \
+    int lane = tid & 31; \
+    int row0 = (int)blockIdx.x * 64; \
+    int n_blocks = moe_latent >> 5; \
+    int nst = moe_latent >> 6; \
+    size_t row_bytes = (size_t)(moe_latent >> 8) * (size_t)(SBB); \
+    size_t slice_bytes = (size_t)n_ff_exp * row_bytes; \
+    const unsigned char *wslice = w1_hot + (size_t)tl.slot * slice_bytes; \
+    int ar = tid >> 1; \
+    int ah = tid & 1; \
+    int gr = row0 + ar; \
+    auto stage_tile = [&](int st, int buf) { \
+        int ks_blk = st * 2; \
+        int8_t *dstA = &sA[buf][ar * 80 + ah * 32]; \
+        if (gr < n_ff_exp) { \
+            int b = ks_blk + ah; \
+            float db; int32_t ws8[8]; \
+            UNPACK_FN(wslice + (size_t)gr * row_bytes + (size_t)(b >> 3) * (size_t)(SBB), b & 7, &db, ws8); \
+            sWs[buf][ar * 2 + ah] = db; \
+            *(uint4 *)(dstA + 0)  = make_uint4((uint32_t)ws8[0], (uint32_t)ws8[1], (uint32_t)ws8[2], (uint32_t)ws8[3]); \
+            *(uint4 *)(dstA + 16) = make_uint4((uint32_t)ws8[4], (uint32_t)ws8[5], (uint32_t)ws8[6], (uint32_t)ws8[7]); \
+        } else { \
+            sWs[buf][ar * 2 + ah] = 0.0f; \
+            *(uint4 *)(dstA + 0)  = make_uint4(0u, 0u, 0u, 0u); \
+            *(uint4 *)(dstA + 16) = make_uint4(0u, 0u, 0u, 0u); \
+        } \
+        if (tid < 32) { \
+            int bc = tid >> 1; \
+            int bh = tid & 1; \
+            int8_t *dstB = &sB[buf][bc * 80 + bh * 32]; \
+            if (bc < tl.n_cols) { \
+                int tok = tasks[tl.task0 + bc].tok_idx; \
+                const nc_q8_block_dev *xb = zq + (size_t)tok * (size_t)n_blocks + (size_t)(ks_blk + bh); \
+                const uint32_t *x32 = (const uint32_t *)(xb->qs); \
+                sXd[buf][bc * 2 + bh] = xb->d; \
+                *(uint4 *)(dstB + 0)  = make_uint4(x32[0], x32[1], x32[2], x32[3]); \
+                *(uint4 *)(dstB + 16) = make_uint4(x32[4], x32[5], x32[6], x32[7]); \
+            } else { \
+                sXd[buf][bc * 2 + bh] = 0.0f; \
+                *(uint4 *)(dstB + 0)  = make_uint4(0u, 0u, 0u, 0u); \
+                *(uint4 *)(dstB + 16) = make_uint4(0u, 0u, 0u, 0u); \
+            } \
+        } \
+    }; \
+    float acc[2][4]; \
+    _Pragma("unroll") for (int nt = 0; nt < 2; nt++) _Pragma("unroll") for (int e = 0; e < 4; e++) acc[nt][e] = 0.0f; \
+    stage_tile(0, 0); \
+    __syncthreads(); \
+    for (int st = 0; st < nst; st++) { \
+        int cur = st & 1; \
+        if (st + 1 < nst) stage_tile(st + 1, cur ^ 1); \
+        _Pragma("unroll") \
+        for (int kb = 0; kb < 2; kb++) { \
+            unsigned af[4], bf[4]; \
+            nc_i8_ldsm_x4(af[0], af[1], af[2], af[3], &sA[cur][(warp * 16 + (lane & 15)) * 80 + kb * 32 + (lane >> 4) * 16]); \
+            nc_i8_ldsm_x4(bf[0], bf[1], bf[2], bf[3], &sB[cur][((lane & 7) + ((lane >> 4) << 3)) * 80 + kb * 32 + ((lane >> 3) & 1) * 16]); \
+            float ws0 = sWs[cur][(warp * 16 + (lane >> 2) + 0) * 2 + kb]; \
+            float ws1 = sWs[cur][(warp * 16 + (lane >> 2) + 8) * 2 + kb]; \
+            _Pragma("unroll") \
+            for (int nt = 0; nt < 2; nt++) { \
+                const unsigned *b = &bf[nt * 2]; \
+                int c[4] = { 0, 0, 0, 0 }; \
+                nc_i8_mma32(c, af[0], af[1], af[2], af[3], b[0], b[1]); \
+                float xd0 = sXd[cur][(nt * 8 + (lane & 3) * 2 + 0) * 2 + kb]; \
+                float xd1 = sXd[cur][(nt * 8 + (lane & 3) * 2 + 1) * 2 + kb]; \
+                acc[nt][0] += ws0 * xd0 * (float)c[0]; \
+                acc[nt][1] += ws0 * xd1 * (float)c[1]; \
+                acc[nt][2] += ws1 * xd0 * (float)c[2]; \
+                acc[nt][3] += ws1 * xd1 * (float)c[3]; \
+            } \
+        } \
+        __syncthreads(); \
+    } \
+    _Pragma("unroll") \
+    for (int nt = 0; nt < 2; nt++) { \
+        _Pragma("unroll") \
+        for (int e = 0; e < 4; e++) { \
+            int r = row0 + warp * 16 + (lane >> 2) + (e >> 1) * 8; \
+            int c = nt * 8 + (lane & 3) * 2 + (e & 1); \
+            if (r < n_ff_exp && c < tl.n_cols) \
+                hot_h_out[(size_t)(tl.task0 + c) * (size_t)n_ff_exp + (size_t)r] = nc_fast_crelu2(acc[nt][e]); \
+        } \
+    } \
+} \
+extern "C" __global__ void __launch_bounds__(128) nc_##TAG##_grouped_tc_w2( \
+    const unsigned char *w2_hot, const nc_q8_block_dev *hot_hq, const nc_hot_task_dev *tasks, \
+    const nc_hot_tile_dev *tiles, float *exp_out, int n_ff_exp, int moe_latent, int K_used, int n_tiles) \
+{ \
+    __shared__ __align__(16) int8_t sA[2][64 * 80]; \
+    __shared__ __align__(16) int8_t sB[2][16 * 80]; \
+    __shared__ float sWs[2][64 * 2]; \
+    __shared__ float sXd[2][16 * 2]; \
+    int tile_id = (int)blockIdx.y; \
+    if (tile_id >= n_tiles) return; \
+    nc_hot_tile_dev tl = tiles[tile_id]; \
+    if (tl.n_cols <= 0) return; \
+    int tid = (int)threadIdx.x; \
+    int warp = tid >> 5; \
+    int lane = tid & 31; \
+    int row0 = (int)blockIdx.x * 64; \
+    int n_blocks = n_ff_exp >> 5; \
+    int nst = n_ff_exp >> 6; \
+    size_t row_bytes = (size_t)(n_ff_exp >> 8) * (size_t)(SBB); \
+    size_t slice_bytes = (size_t)moe_latent * row_bytes; \
+    const unsigned char *wslice = w2_hot + (size_t)tl.slot * slice_bytes; \
+    int ar = tid >> 1; \
+    int ah = tid & 1; \
+    int gr = row0 + ar; \
+    auto stage_tile = [&](int st, int buf) { \
+        int ks_blk = st * 2; \
+        int8_t *dstA = &sA[buf][ar * 80 + ah * 32]; \
+        if (gr < moe_latent) { \
+            int b = ks_blk + ah; \
+            float db; int32_t ws8[8]; \
+            UNPACK_FN(wslice + (size_t)gr * row_bytes + (size_t)(b >> 3) * (size_t)(SBB), b & 7, &db, ws8); \
+            sWs[buf][ar * 2 + ah] = db; \
+            *(uint4 *)(dstA + 0)  = make_uint4((uint32_t)ws8[0], (uint32_t)ws8[1], (uint32_t)ws8[2], (uint32_t)ws8[3]); \
+            *(uint4 *)(dstA + 16) = make_uint4((uint32_t)ws8[4], (uint32_t)ws8[5], (uint32_t)ws8[6], (uint32_t)ws8[7]); \
+        } else { \
+            sWs[buf][ar * 2 + ah] = 0.0f; \
+            *(uint4 *)(dstA + 0)  = make_uint4(0u, 0u, 0u, 0u); \
+            *(uint4 *)(dstA + 16) = make_uint4(0u, 0u, 0u, 0u); \
+        } \
+        if (tid < 32) { \
+            int bc = tid >> 1; \
+            int bh = tid & 1; \
+            int8_t *dstB = &sB[buf][bc * 80 + bh * 32]; \
+            if (bc < tl.n_cols) { \
+                const nc_q8_block_dev *xb = hot_hq + (size_t)(tl.task0 + bc) * (size_t)n_blocks + (size_t)(ks_blk + bh); \
+                const uint32_t *x32 = (const uint32_t *)(xb->qs); \
+                sXd[buf][bc * 2 + bh] = xb->d; \
+                *(uint4 *)(dstB + 0)  = make_uint4(x32[0], x32[1], x32[2], x32[3]); \
+                *(uint4 *)(dstB + 16) = make_uint4(x32[4], x32[5], x32[6], x32[7]); \
+            } else { \
+                sXd[buf][bc * 2 + bh] = 0.0f; \
+                *(uint4 *)(dstB + 0)  = make_uint4(0u, 0u, 0u, 0u); \
+                *(uint4 *)(dstB + 16) = make_uint4(0u, 0u, 0u, 0u); \
+            } \
+        } \
+    }; \
+    float acc[2][4]; \
+    _Pragma("unroll") for (int nt = 0; nt < 2; nt++) _Pragma("unroll") for (int e = 0; e < 4; e++) acc[nt][e] = 0.0f; \
+    stage_tile(0, 0); \
+    __syncthreads(); \
+    for (int st = 0; st < nst; st++) { \
+        int cur = st & 1; \
+        if (st + 1 < nst) stage_tile(st + 1, cur ^ 1); \
+        _Pragma("unroll") \
+        for (int kb = 0; kb < 2; kb++) { \
+            unsigned af[4], bf[4]; \
+            nc_i8_ldsm_x4(af[0], af[1], af[2], af[3], &sA[cur][(warp * 16 + (lane & 15)) * 80 + kb * 32 + (lane >> 4) * 16]); \
+            nc_i8_ldsm_x4(bf[0], bf[1], bf[2], bf[3], &sB[cur][((lane & 7) + ((lane >> 4) << 3)) * 80 + kb * 32 + ((lane >> 3) & 1) * 16]); \
+            float ws0 = sWs[cur][(warp * 16 + (lane >> 2) + 0) * 2 + kb]; \
+            float ws1 = sWs[cur][(warp * 16 + (lane >> 2) + 8) * 2 + kb]; \
+            _Pragma("unroll") \
+            for (int nt = 0; nt < 2; nt++) { \
+                const unsigned *b = &bf[nt * 2]; \
+                int c[4] = { 0, 0, 0, 0 }; \
+                nc_i8_mma32(c, af[0], af[1], af[2], af[3], b[0], b[1]); \
+                float xd0 = sXd[cur][(nt * 8 + (lane & 3) * 2 + 0) * 2 + kb]; \
+                float xd1 = sXd[cur][(nt * 8 + (lane & 3) * 2 + 1) * 2 + kb]; \
+                acc[nt][0] += ws0 * xd0 * (float)c[0]; \
+                acc[nt][1] += ws0 * xd1 * (float)c[1]; \
+                acc[nt][2] += ws1 * xd0 * (float)c[2]; \
+                acc[nt][3] += ws1 * xd1 * (float)c[3]; \
+            } \
+        } \
+        __syncthreads(); \
+    } \
+    _Pragma("unroll") \
+    for (int nt = 0; nt < 2; nt++) { \
+        _Pragma("unroll") \
+        for (int e = 0; e < 4; e++) { \
+            int r = row0 + warp * 16 + (lane >> 2) + (e >> 1) * 8; \
+            int c = nt * 8 + (lane & 3) * 2 + (e & 1); \
+            if (r < moe_latent && c < tl.n_cols) { \
+                nc_hot_task_dev tk = tasks[tl.task0 + c]; \
+                size_t dst_idx = ((size_t)tk.tok_idx * (size_t)K_used + (size_t)tk.pick_k) * (size_t)moe_latent + (size_t)r; \
+                exp_out[dst_idx] = acc[nt][e]; \
+            } \
+        } \
+    } \
+}
+
+NC_DEF_IQ3_FAST_AND_TC(iq3_xxs, 98u,  nc_iq3xxs_unpack32_s8)
+NC_DEF_IQ3_FAST_AND_TC(iq3_s,   110u, nc_iq3s_unpack32_s8)
+#undef NC_DEF_IQ3_FAST_AND_TC

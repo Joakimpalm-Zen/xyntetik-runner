@@ -77,6 +77,8 @@ typedef struct {
     bool no_mtp;
     const char *hot_profile;
     const char *gate_quant;
+    const char *embd_quant;
+    const char *warm_quant;
 } derive_opts;
 
 // what sized_plan decided, for the record
@@ -167,7 +169,9 @@ static void derive_usage(FILE *f) {
         "nemochonk safetensors foundry (-m CHECKPOINT_DIR -o OUT.gguf):\n"
         "  --hot-experts N        hot routed experts/layer in GPU VRAM (default 60 of 512)\n"
         "  --hot-experts-profile FILE  optional JSON expert frequency table for permutation\n"
+        "  --embd-quant TYPE      precision for token_embd & output (bf16|q8_0|q6_k|q5_k|q4_k)\n"
         "  --gate-quant bf16|q8_0 precision for GDP alpha/beta & Sparse-MQA indexers (bf16)\n"
+        "  --warm-quant TYPE      precision for DDR5 warm experts (mxfp4|iq3_xxs|iq3_s)\n"
         "  --no-mtp               omit Depth-3 MTP block 40 from text-only build\n\n"
         "The parent must declare general.license: the card copies it.\n\n"
         "  runner derive --card-from OUT.derive.json [-o CARD.md]\n"
@@ -261,6 +265,8 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
         }
         else if (!strcmp(a, "--hot-experts-profile")) o->hot_profile = v;
         else if (!strcmp(a, "--gate-quant")) o->gate_quant = v;
+        else if (!strcmp(a, "--embd-quant")) o->embd_quant = v;
+        else if (!strcmp(a, "--warm-quant")) o->warm_quant = v;
         else if (!strcmp(a, "--high")) o->high = v;
         else if (!strcmp(a, "--low")) o->low = v;
         else if (!strcmp(a, "--mid")) o->mid = v;
@@ -2570,6 +2576,23 @@ int derive_main(int argc, char **argv) {
                 return 1;
             }
         }
+        int eq = 0;
+        if (d.o.embd_quant) {
+            eq = quantize_type_from_name(d.o.embd_quant);
+            if (eq < 0) {
+                fprintf(stderr, "error: unknown --embd-quant type '%s'\n", d.o.embd_quant);
+                return 1;
+            }
+        }
+        int wq = T_MXFP4;
+        if (d.o.warm_quant) {
+            wq = !strcmp(d.o.warm_quant, "iq3_s") ? T_IQ3_S
+               : quantize_type_from_name(d.o.warm_quant);
+            if (wq < 0) {
+                fprintf(stderr, "error: unknown --warm-quant type '%s'\n", d.o.warm_quant);
+                return 1;
+            }
+        }
         nemochonk_derive_opts nco = {
             .src_path = d.o.parent,
             .out_path = d.o.out,
@@ -2577,7 +2600,9 @@ int derive_main(int argc, char **argv) {
             .license = d.o.license,
             .base_model = d.o.base_model,
             .dense_quant = dq,
+            .embd_quant = eq,
             .gate_quant = gq,
+            .warm_quant = wq,
             .hot_experts = d.o.hot_experts_given ? d.o.hot_experts : -1,
             .n_threads = d.o.threads ? atoi(d.o.threads) : 0,
             .no_mtp = d.o.no_mtp,

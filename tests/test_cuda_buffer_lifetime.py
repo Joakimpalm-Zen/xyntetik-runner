@@ -26,6 +26,7 @@ OWN_RELEASE = {
     "lora_a": ("static void lora_dev_release(gpu_t *g) {", "lora_dev_release (the adapter tables, rebound per adapter)"),
     "lora_b": ("static void lora_dev_release(gpu_t *g) {", "lora_dev_release"),
     "lora_t": ("static void lora_dev_release(gpu_t *g) {", "lora_dev_release"),
+    "mrope_dev": ("static void gpu_ctx_free(model_t *m, gpu_t *g) {", "gpu_ctx_free (lazy Qwen4 3D multimodal M-RoPE position table)"),
     "stream_w": ("static void cuda_stream_free(gpu_t *g) {", "cuda_stream_free (partial-split prefill staging buffers)"),
 }
 

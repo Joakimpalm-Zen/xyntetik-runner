@@ -1,5 +1,6 @@
 // Generation and wire framing. Lifted out of server.c (RNR-019); see completion.h.
 #include "completion.h"
+#include "vision.h"
 #include "fpclass.h"
 #include "respstore.h"
 #include "gpu.h"
@@ -4292,6 +4293,7 @@ typedef struct {
     char pre_name[KVSNAP_AUTO_NAME];
     bool pre_loaded;
     bool omit_reasoning;
+    struct runner_mm_turn *mm_turn;
     req_diag diag;
 } completion_prep;
 
@@ -4404,6 +4406,8 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
     model_t *m = s->m;
     engine *e = &s->e;
     int ctx_tokens = 0;
+    runner_mm_turn *mm_turn = NULL;
+    p->mm_turn = NULL;
     // -1 is an allocation failure (a dropped segment, or no buffer): a 500,
     // never a prompt silently short by the missing piece. The buffer is
     // sized to the text, not guessed from its byte count (tok_encode_fit).
@@ -4482,7 +4486,41 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
         send_error(fd, 500, "out of memory tokenizing prompt");
         return false;
     }
+    if (m->vision && (api == API_CHAT || api == API_RESPONSES || api == API_MESSAGES)) {
+        const jv *marr = (api == API_RESPONSES) ? jv_get(req, "input") : jv_get(req, "messages");
+        runner_vision_embed *mm_embs = NULL;
+        int n_mm = 0;
+        char mm_err[256] = "";
+        if (!runner_vision_extract_json_images(m->vision, marr, "http", &mm_embs, &n_mm, mm_err, sizeof mm_err)) {
+            free(toks);
+            completion_cleanup(e, q->schema, NULL);
+            send_error(fd, 400, mm_err[0] ? mm_err : "invalid image content part");
+            return false;
+        }
+        if (n_mm > 0) {
+            int32_t *exp_toks = NULL;
+            int exp_n = 0;
+            runner_mm_turn *mm_t = NULL;
+            bool eok = runner_vision_expand_tokens(m->vision, s->tok, toks, n_prompt,
+                                                   mm_embs, n_mm, &exp_toks, &exp_n, &mm_t,
+                                                   mm_err, sizeof mm_err);
+            for (int k = 0; k < n_mm; k++) runner_vision_embed_free(&mm_embs[k]);
+            free(mm_embs);
+            free(toks);
+            if (!eok) {
+                completion_cleanup(e, q->schema, NULL);
+                send_error(fd, 400, mm_err[0] ? mm_err : "failed to expand vision tokens");
+                return false;
+            }
+            toks = exp_toks;
+            n_prompt = exp_n;
+            mm_turn = mm_t;
+            anchor = -1;
+            preamble = 0;
+        }
+    }
     if (n_prompt == 0 || n_prompt >= m->n_ctx) {
+        runner_mm_turn_free(mm_turn);
         free(toks);
         completion_cleanup(e, q->schema, NULL);
         if (n_prompt == 0) send_error(fd, 400, "empty prompt");
@@ -4510,6 +4548,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
                   "which score the whole prompt from position 0"
             : NULL;
         if (why) {
+            runner_mm_turn_free(mm_turn);
             free(toks);
             completion_cleanup(e, q->schema, NULL);
             send_error_detail(fd, 400, why, "context_id", "invalid_value");
@@ -4518,6 +4557,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
         int at = -1;
         int cn = prefix_context_check(e, q->ctx_id, toks, n_prompt, &at);
         if (cn < 0) {
+            runner_mm_turn_free(mm_turn);
             free(toks);
             completion_cleanup(e, q->schema, NULL);
             char msg[256];
@@ -4539,6 +4579,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
 
     if (q->cl_on) {
         if (!q->schema && !e->json_mode) {
+            runner_mm_turn_free(mm_turn);
             free(toks);
             completion_cleanup(e, q->schema, NULL);
             send_error(fd, 400, q->confirm_below > 0
@@ -4551,6 +4592,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
             return false;
         }
         if (e->dm) {
+            runner_mm_turn_free(mm_turn);
             free(toks);
             completion_cleanup(e, q->schema, NULL);
             send_error(fd, 400, "choice_logprobs is not supported with "
@@ -4560,6 +4602,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
         if (q->max_tokens > 0) {
             e->cl_recs  = malloc(sizeof(cl_rec) * (size_t)q->max_tokens);
             if (!e->cl_recs) {
+                runner_mm_turn_free(mm_turn);
                 free(toks);
                 completion_cleanup(e, q->schema, NULL);
                 send_error(fd, 500,
@@ -4573,6 +4616,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
         }
     }
     if (q->special_tokens && (q->schema || e->json_mode)) {
+        runner_mm_turn_free(mm_turn);
         free(toks);
         completion_cleanup(e, q->schema, NULL);
         send_error(fd, 400, "special_tokens cannot be combined with "
@@ -4591,6 +4635,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
         // would be dereferenced while collecting logprobs. Fail the request
         // cleanly instead. completion_cleanup frees whatever did allocate.
         if (!e->lp_chosen || !e->lp_ids || (q->lp_n && !e->lp_top)) {
+            runner_mm_turn_free(mm_turn);
             free(toks);
             completion_cleanup(e, q->schema, NULL);
             send_error(fd, 500, "out of memory allocating logprobs buffers");
@@ -4645,6 +4690,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
         int32_t *ids = NULL;
         int n = scripted_reply_tokens(s->tok, q->script_text, &ids);
         if (n < 0) {
+            runner_mm_turn_free(mm_turn);
             free(toks);
             completion_cleanup(e, q->schema, NULL);
             if (n == -2)
@@ -4669,6 +4715,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
     p->pre_loaded = false;
     if (preamble) kvsnap_auto_name(e, toks, preamble, p->pre_name);
     p->omit_reasoning = omit_reasoning;
+    p->mm_turn = mm_turn;
     p->diag = diag;
     return true;
 }
@@ -5317,8 +5364,16 @@ static float *turn_prefill(turn_result *t) {
     prep->diag.first_visible_s = -1;
     // Scoring the prompt reads every position's logits, so no prefix is
     // reused: the whole prompt is fed, one solo forward per token.
+    bool has_mm_turn = (prep->mm_turn != NULL);
+    if (has_mm_turn) {
+        model_mm_set_turn(e->m, prep->mm_turn);
+        prep->mm_turn = NULL;
+    } else if (e->m->mm_turn) {
+        model_mm_clear(e->m);
+        engine_reset(e);
+    }
     bool score_prompt = (q->echo && q->want_lp) || q->plp >= 0;
-    if (score_prompt)
+    if (score_prompt || has_mm_turn)
         engine_reset(e);
     else if (q->cache_prompt && q->share_prefix) {
         // what an earlier turn on this slot loaded is not this turn's
@@ -5413,7 +5468,7 @@ static float *turn_prefill(turn_result *t) {
     engine_set_prefill_yield(e, NULL, NULL);
     // Publish outside the device turn: it is a host-memory copy, and this
     // sequence is the only writer of its own KV between prefill and decode.
-    if (logits && q->cache_prompt && q->share_prefix)
+    if (logits && !has_mm_turn && q->cache_prompt && q->share_prefix)
         engine_prefix_publish(e, prep->toks, prep->n_prompt, prep->n_prompt - t->keep, prefill_s);
     free(prep->toks);
     if (!logits) {

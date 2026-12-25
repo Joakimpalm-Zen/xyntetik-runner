@@ -1481,7 +1481,7 @@ static void m15_tojson_esc(sbuf *b, const jv *v) {
 // render_content: a string escaped; a part list writes <|patch|> per image part, <|video|> per video part and each
 // text part escaped. A text-only file has no media encoder, so a media part is refused rather than written as a
 // placeholder nothing fills; so is any shape the template itself cannot iterate.
-static void m15_content(sbuf *b, const jv *c, bool *bad) {
+static void m15_content(sbuf *b, const jv *c, bool vision_ok, bool *bad) {
     if (!c || c->type == J_NULL) return;
     if (c->type == J_STR) { m15_esc(b, c->str, 0); return; }
     if (c->type != J_ARR) { *bad = true; return; }
@@ -1493,6 +1493,8 @@ static void m15_content(sbuf *b, const jv *c, bool *bad) {
             const jv *tx = jv_get((jv *)p, "text");
             if (tx && tx->type != J_STR) { *bad = true; return; }
             m15_esc(b, tx ? tx->str : "", 0);
+        } else if (vision_ok && (!strcmp(t, "image") || !strcmp(t, "input_image") || !strcmp(t, "image_url"))) {
+            pl_lit(b, "<|patch|>");
         } else if (!strcmp(t, "image") || !strcmp(t, "input_image") || !strcmp(t, "image_url") ||
                    !strcmp(t, "video") || !strcmp(t, "input_video") || !strcmp(t, "video_url")) {
             *bad = true;
@@ -2954,7 +2956,7 @@ static size_t q4_dt(char *out, size_t cap, size_t off, const char *text) {
 
 // _render_content: a string is one datum; a part list, one datum per text part.
 // Media parts have no text-export rendering here and fail the render.
-static size_t q4_content(char *out, size_t cap, size_t off, const jv *c, bool *bad) {
+static size_t q4_content(char *out, size_t cap, size_t off, const jv *c, bool vision_ok, bool *bad) {
     if (!c || c->type == J_NULL) return off;
     if (c->type == J_STR) return q4_dt(out, cap, off, c->str);
     if (c->type == J_ARR) {
@@ -2962,7 +2964,10 @@ static size_t q4_content(char *out, size_t cap, size_t off, const jv *c, bool *b
             const jv *part = c->items[i];
             if (part->type == J_STR) { off = q4_dt(out, cap, off, part->str); continue; }
             const char *ty = jv_str(jv_get((jv *)part, "type"), "");
-            if (!strcmp(ty, "text")) off = q4_dt(out, cap, off, jv_str(jv_get((jv *)part, "text"), ""));
+            if (!strcmp(ty, "text") || !strcmp(ty, "input_text") || !strcmp(ty, "output_text"))
+                off = q4_dt(out, cap, off, jv_str(jv_get((jv *)part, "text"), ""));
+            else if (vision_ok && (!strcmp(ty, "image") || !strcmp(ty, "input_image") || !strcmp(ty, "image_url")))
+                off = q4_sp(out, cap, off, "<|vision_start|><|image_pad|><|vision_end|>");
             else *bad = true;
         }
         return off;
@@ -3144,13 +3149,14 @@ static size_t render_qwen4(const chat_msg *msgs, int n_msgs, bool add_assistant,
         const jv *src = m->source;
         const char *role = !strcmp(m->role, "developer") ? "system" : m->role;
         const jv *content = src ? jv_get((jv *)src, "content") : NULL;
+        const bool vis_ok = (thinking & THINK_VISION_OK) != 0;
         if (!strcmp(role, "system") || !strcmp(role, "user")) {
             off = q4_sp(out, cap, off, !strcmp(role, "system") ? "<|im_start|>system\n" : "<|im_start|>user\n");
-            off = src ? q4_content(out, cap, off, content, &bad) : q4_dt(out, cap, off, m->content);
+            off = src ? q4_content(out, cap, off, content, vis_ok && !strcmp(role, "user"), &bad) : q4_dt(out, cap, off, m->content);
             off = q4_sp(out, cap, off, "<|im_end|>\n");
         } else if (!strcmp(role, "tool")) {
             off = q4_sp(out, cap, off, "<|im_start|>tool\n");
-            off = src ? q4_content(out, cap, off, content, &bad) : q4_dt(out, cap, off, m->content);
+            off = src ? q4_content(out, cap, off, content, vis_ok, &bad) : q4_dt(out, cap, off, m->content);
             off = q4_sp(out, cap, off, "\n<|im_end|>\n");
         } else if (!strcmp(role, "assistant")) {
             off = q4_sp(out, cap, off, "<|im_start|>assistant\n");
@@ -3186,7 +3192,7 @@ static size_t render_qwen4(const chat_msg *msgs, int n_msgs, bool add_assistant,
                     off = q4_dt_n(out, cap, off, cb, cn);
                 }
             } else if (content && content->type != J_NULL) {
-                off = q4_content(out, cap, off, content, &bad);
+                off = q4_content(out, cap, off, content, false, &bad);
             }
             const jv *calls = src ? jv_get((jv *)src, "tool_calls") : NULL;
             for (int c = 0; calls && calls->type == J_ARR && c < calls->n && !bad; c++) {
@@ -4156,10 +4162,11 @@ static size_t render_muse(int tmpl, const chat_msg *msgs, int n_msgs,
 // anything renders (a failed render reads as out of memory). The shapes are the template's own: content a string,
 // null or a list of part objects; no image or video part (the files are text trunks); reasoning, reasoning_content
 // and recipient strings when set; each call's arguments a JSON object.
-bool muse15_messages_check(const jv *msgs, char *why, size_t cap) {
+bool muse15_messages_check_ex(const jv *msgs, bool vision_ok, char *why, size_t cap) {
     for (int i = 0; msgs && msgs->type == J_ARR && i < msgs->n; i++) {
         const jv *m = msgs->items[i];
         if (m->type != J_OBJ) continue;   // the request validator answers for a message that is not an object
+        const char *role = jv_str(jv_get((jv *)m, "role"), "");
         const jv *c = jv_get((jv *)m, "content");
         if (c && c->type != J_NULL && c->type != J_STR && c->type != J_ARR) {
             snprintf(why, cap, "messages[%d].content must be a string, null or a list of parts for this model's "
@@ -4178,6 +4185,10 @@ bool muse15_messages_check(const jv *msgs, char *why, size_t cap) {
                 tx->type != J_STR) {
                 snprintf(why, cap, "messages[%d].content[%d].text must be a string", i, k);
                 return false;
+            }
+            if (vision_ok && (!strcmp(role, "user") || !strcmp(role, "tool")) &&
+                (!strcmp(t, "image") || !strcmp(t, "input_image") || !strcmp(t, "image_url"))) {
+                continue;
             }
             if (!strcmp(t, "image") || !strcmp(t, "input_image") || !strcmp(t, "image_url") ||
                 !strcmp(t, "video") || !strcmp(t, "input_video") || !strcmp(t, "video_url")) {
@@ -4218,6 +4229,10 @@ bool muse15_messages_check(const jv *msgs, char *why, size_t cap) {
         }
     }
     return true;
+}
+
+bool muse15_messages_check(const jv *msgs, char *why, size_t cap) {
+    return muse15_messages_check_ex(msgs, false, why, cap);
 }
 
 // TMPL_MUSE15.
@@ -4291,11 +4306,12 @@ static size_t render_muse15(const chat_msg *msgs, int n_msgs, bool add_assistant
     const char *strength = eb == THINK_EFFORT_LOW ? "8" : eb == THINK_EFFORT_MEDIUM ? "32"
                          : eb == MUSE15_EFFORT_HIGH ? "256" : "512";
     bool have_tools = tools && tools->type == J_ARR && tools->n > 0;
+    bool vis_ok = (thinking & THINK_VISION_OK) != 0;
     bool bad = false;
     sbuf b = {0}, instr = {0};
     int first = 0;
     if (n_msgs > 0 && (!strcmp(msgs[0].role, "system") || !strcmp(msgs[0].role, "developer"))) {
-        if (msgs[0].source) m15_content(&instr, jv_get((jv *)msgs[0].source, "content"), &bad);
+        if (msgs[0].source) m15_content(&instr, jv_get((jv *)msgs[0].source, "content"), false, &bad);
         else m15_esc_runs(&instr, msgs[0].content);
         m15_reasoning_words(&instr);
         first = 1;
@@ -4341,7 +4357,7 @@ static size_t render_muse15(const chat_msg *msgs, int n_msgs, bool add_assistant
             pl_lit(&b, "<|start|>");
             pl_lit(&b, role);
             pl_lit(&b, "<|message|>");
-            if (src) m15_content(&b, jv_get((jv *)src, "content"), &bad);
+            if (src) m15_content(&b, jv_get((jv *)src, "content"), false, &bad);
             else m15_esc_runs(&b, m->content);
             pl_lit(&b, "<|eot|>");
         } else if (!strcmp(role, "user")) {
@@ -4353,7 +4369,7 @@ static size_t render_muse15(const chat_msg *msgs, int n_msgs, bool add_assistant
                 m15_esc(&b, ts->str, 1);
                 pl_lit(&b, "] ");
             }
-            if (src) m15_content(&b, jv_get((jv *)src, "content"), &bad);
+            if (src) m15_content(&b, jv_get((jv *)src, "content"), vis_ok, &bad);
             else m15_esc_runs(&b, m->content);
             pl_lit(&b, "<|eot|>");
         } else if (!strcmp(role, "tool")) {
@@ -4364,7 +4380,7 @@ static size_t render_muse15(const chat_msg *msgs, int n_msgs, bool add_assistant
             pl_lit(&b, "<|message|><tool_output name=\"");
             m15_esc(&b, tname, 2);
             pl_lit(&b, "\">\n");
-            if (src) m15_content(&b, jv_get((jv *)src, "content"), &bad);
+            if (src) m15_content(&b, jv_get((jv *)src, "content"), vis_ok, &bad);
             else m15_esc_runs(&b, m->content);
             pl_lit(&b, "\n</tool_output><|eot|>");
         } else if (!strcmp(role, "assistant") && !src) {
@@ -4390,7 +4406,7 @@ static size_t render_muse15(const chat_msg *msgs, int n_msgs, bool add_assistant
                 pl_lit(&b, "<|eom|>");
             }
             sbuf body = {0};
-            m15_content(&body, jv_get((jv *)src, "content"), &bad);
+            m15_content(&body, jv_get((jv *)src, "content"), false, &bad);
             const jv *calls = jv_get((jv *)src, "tool_calls");
             if (m15_truthy(calls)) {
                 if (calls->type != J_ARR) bad = true;
@@ -5059,12 +5075,28 @@ static size_t render_mistral_v15(int tmpl, const chat_msg *msgs, int n_msgs,
         const chat_msg *m = &msgs[i];
         if (!strcmp(m->role, "system")) continue;
         if (!strcmp(m->role, "user")) {
-            sbuf ub = {0};
-            if (!msv15_msg_text(m, &ub)) { free(ub.s); return SIZE_MAX; }
-            off = emit_raw(out, cap, off, "[INST]", NULL, NULL);
-            off = emit(out, cap, off, "%s", ub.s ? ub.s : "", NULL);
-            off = emit_raw(out, cap, off, "[/INST]", NULL, NULL);
-            free(ub.s);
+            jv *uc = m->source ? jv_get((jv *)m->source, "content") : NULL;
+            if ((thinking & THINK_VISION_OK) && uc && uc->type == J_ARR) {
+                off = emit_raw(out, cap, off, "[INST]", NULL, NULL);
+                for (int k = 0; k < uc->n; k++) {
+                    jv *part = uc->items[k];
+                    const char *tp = jv_str(jv_get(part, "type"), "");
+                    if (!strcmp(tp, "text") || !strcmp(tp, "input_text") || !strcmp(tp, "output_text")) {
+                        const char *tx = jv_str(jv_get(part, "text"), NULL);
+                        if (tx && *tx) off = emit(out, cap, off, "%s", tx, NULL);
+                    } else if (!strcmp(tp, "image") || !strcmp(tp, "input_image") || !strcmp(tp, "image_url")) {
+                        off = emit_raw(out, cap, off, "[IMG]", NULL, NULL);
+                    }
+                }
+                off = emit_raw(out, cap, off, "[/INST]", NULL, NULL);
+            } else {
+                sbuf ub = {0};
+                if (!msv15_msg_text(m, &ub)) { free(ub.s); return SIZE_MAX; }
+                off = emit_raw(out, cap, off, "[INST]", NULL, NULL);
+                off = emit(out, cap, off, "%s", ub.s ? ub.s : "", NULL);
+                off = emit_raw(out, cap, off, "[/INST]", NULL, NULL);
+                free(ub.s);
+            }
         } else if (!strcmp(m->role, "assistant")) {
             if (m->source) {
                 const char *rc = jv_str(jv_get((jv *)m->source, "reasoning_content"), NULL);

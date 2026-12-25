@@ -160,9 +160,9 @@ def test_qwen4_fused_projections_and_split_engram(runner_bin, tmp_path):
             "RUNNER_TEST_QWEN4_DEVICE_ROUTE": "1"}
     p = run(runner_bin, "-m", str(part1), "--info", "fit", "-c", "128", env=seam)
     assert p.returncode == 0 and geo_note in p.stdout, p.stdout + p.stderr
-    # the CPU route admits the sparse attention up to the longest context checked (33,215)
-    p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "33216")
-    assert p.returncode != 0 and b"33215" in p.stdout + p.stderr
+    # the CPU and CUDA routes admit sparse attention up to 1,048,576 tokens
+    p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "1048577")
+    assert p.returncode != 0 and b"1048576" in p.stdout + p.stderr
 
     score_args = ("--score", "-p", "one two three four", "--gpu", "off", "-c", "128")
     load_env = {k: v for k, v in os.environ.items() if k != "RUNNER_ALLOW_UNVERIFIED_QWEN4"}

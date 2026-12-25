@@ -10,6 +10,9 @@
 
 #include <inttypes.h>
 #include <stdarg.h>
+#ifdef RUNNER_GPU_METAL
+#include <stdatomic.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +59,18 @@ static bool nc_is_norm_dtype(int t) {
 
 static bool nc_is_ge8bit_dtype(int t) {
     return t == T_Q8_0 || t == T_BF16 || t == T_F16 || t == T_F32;
+}
+
+static bool nc_is_kquant_dtype(int t) {
+    return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K;
+}
+
+static bool nc_is_dense_mat_dtype(int t, uint64_t n_in) {
+    return nc_is_ge8bit_dtype(t) || (nc_is_kquant_dtype(t) && (n_in & 255u) == 0u);
+}
+
+static bool nc_is_routed_exp_dtype(int t) {
+    return t == T_MXFP4 || t == T_IQ3_XXS || t == T_IQ3_S;
 }
 
 int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
@@ -156,8 +171,10 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
     const gguf_tensor *t_norm = nc_require_tensor(g, "output_norm.weight", 1, (uint64_t)s->n_embd, 1, 1, why, why_cap);
     const gguf_tensor *t_hcr  = nc_require_tensor(g, "hc_head_read.weight", 1, (uint64_t)s->hc_count, 1, 1, why, why_cap);
     if (!t_tok || !t_out || !t_norm || !t_hcr) return -1;
-    if (!nc_is_ge8bit_dtype((int)t_tok->type) || !nc_is_ge8bit_dtype((int)t_out->type))
-        return nc_fail(why, why_cap, "token_embd / output must stay >= 8-bit");
+    if (!nc_is_dense_mat_dtype((int)t_tok->type, t_tok->ne[0]) ||
+        !nc_is_dense_mat_dtype((int)t_out->type, t_out->ne[0]))
+        return nc_fail(why, why_cap, "token_embd / output have unsupported type (%s / %s)",
+                       ggml_type_name(t_tok->type), ggml_type_name(t_out->type));
     if (!nc_is_norm_dtype((int)t_norm->type) || !nc_is_norm_dtype((int)t_hcr->type))
         return nc_fail(why, why_cap, "output_norm / hc_head_read must stay float/BF16");
 
@@ -222,6 +239,8 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
             snprintf(nm, sizeof nm, "blk.%d.nextn.eh_proj.weight", b);
             t = nc_require_tensor(g, nm, 2, (uint64_t)(2 * s->n_embd), (uint64_t)s->n_embd, 1, why, why_cap);
             if (!t) return -1;
+            if (!nc_is_dense_mat_dtype((int)t->type, t->ne[0]))
+                return nc_fail(why, why_cap, "%s has unsupported type %s", nm, ggml_type_name(t->type));
             NC_ACC(t->nbytes);
             const char * const mtp_norms[3] = { "enorm", "hnorm", "shared_head.norm" };
             for (int k = 0; k < 3; k++) {
@@ -238,22 +257,25 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
             uint64_t vdim = (uint64_t)s->gdp_v_heads * (uint64_t)s->gdp_v_dim;
             uint64_t cdim = qdim + 3ULL * (qdim + vdim);
 
-            const struct { const char *suf; uint64_t n0, n1; bool ge8; } mats[] = {
-                { "attn_q.weight",      (uint64_t)s->n_embd, qdim, true },
-                { "attn_k.weight",      (uint64_t)s->n_embd, qdim * 3ULL, true },
-                { "attn_v.weight",      (uint64_t)s->n_embd, vdim * 3ULL, true },
-                { "attn_gate.weight",   (uint64_t)s->n_embd, vdim, true },
-                { "attn_output.weight", vdim, (uint64_t)s->n_embd, true },
-                { "ssm_conv1d.weight",  (uint64_t)s->gdp_conv_k, cdim, false },
-                { "ssm_alpha.weight",   (uint64_t)s->n_embd, (uint64_t)s->gdp_qk_heads, true },
-                { "ssm_beta.weight",    (uint64_t)s->n_embd, (uint64_t)s->gdp_qk_heads * 3ULL, true },
+            const struct { const char *suf; uint64_t n0, n1; int kind; } mats[] = {
+                { "attn_q.weight",      (uint64_t)s->n_embd, qdim, 1 },
+                { "attn_k.weight",      (uint64_t)s->n_embd, qdim * 3ULL, 1 },
+                { "attn_v.weight",      (uint64_t)s->n_embd, vdim * 3ULL, 1 },
+                { "attn_gate.weight",   (uint64_t)s->n_embd, vdim, 1 },
+                { "attn_output.weight", vdim, (uint64_t)s->n_embd, 1 },
+                { "ssm_conv1d.weight",  (uint64_t)s->gdp_conv_k, cdim, 0 },
+                { "ssm_alpha.weight",   (uint64_t)s->n_embd, (uint64_t)s->gdp_qk_heads, 2 },
+                { "ssm_beta.weight",    (uint64_t)s->n_embd, (uint64_t)s->gdp_qk_heads * 3ULL, 2 },
             };
             for (size_t k = 0; k < sizeof mats / sizeof mats[0]; k++) {
                 snprintf(nm, sizeof nm, "blk.%d.%s", b, mats[k].suf);
                 t = nc_require_tensor(g, nm, 2, mats[k].n0, mats[k].n1, 1, why, why_cap);
                 if (!t) return -1;
-                if (mats[k].ge8 && !nc_is_ge8bit_dtype((int)t->type))
+                if (mats[k].kind == 2 && !nc_is_ge8bit_dtype((int)t->type))
                     return nc_fail(why, why_cap, "%s has sub-8-bit type %s (forbidden)",
+                                   nm, ggml_type_name(t->type));
+                if (mats[k].kind == 1 && !nc_is_dense_mat_dtype((int)t->type, mats[k].n0))
+                    return nc_fail(why, why_cap, "%s has unsupported type %s",
                                    nm, ggml_type_name(t->type));
                 NC_ACC(t->nbytes);
             }
@@ -274,21 +296,24 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
             uint64_t qdim = (uint64_t)s->n_head * (uint64_t)s->head_dim;
             uint64_t kvdim = (uint64_t)kv_h * (uint64_t)s->head_dim;
             uint64_t iqdim = (uint64_t)s->idx_heads * (uint64_t)s->idx_dim;
-            const struct { const char *suf; uint64_t n0, n1; } mats[] = {
-                { "attn_q.weight",           (uint64_t)s->n_embd, qdim },
-                { "attn_k.weight",           (uint64_t)s->n_embd, kvdim },
-                { "attn_v.weight",           (uint64_t)s->n_embd, kvdim },
-                { "attn_output.weight",      qdim, (uint64_t)s->n_embd },
-                { "indexer.attn_q_b.weight", (uint64_t)s->n_embd, iqdim },
-                { "indexer.attn_k.weight",   (uint64_t)s->n_embd, (uint64_t)s->idx_dim },
-                { "indexer.proj.weight",     (uint64_t)s->n_embd, (uint64_t)s->idx_heads },
+            const struct { const char *suf; uint64_t n0, n1; bool ge8; } mats[] = {
+                { "attn_q.weight",           (uint64_t)s->n_embd, qdim, false },
+                { "attn_k.weight",           (uint64_t)s->n_embd, kvdim, false },
+                { "attn_v.weight",           (uint64_t)s->n_embd, kvdim, false },
+                { "attn_output.weight",      qdim, (uint64_t)s->n_embd, false },
+                { "indexer.attn_q_b.weight", (uint64_t)s->n_embd, iqdim, true },
+                { "indexer.attn_k.weight",   (uint64_t)s->n_embd, (uint64_t)s->idx_dim, true },
+                { "indexer.proj.weight",     (uint64_t)s->n_embd, (uint64_t)s->idx_heads, true },
             };
             for (size_t k = 0; k < sizeof mats / sizeof mats[0]; k++) {
                 snprintf(nm, sizeof nm, "blk.%d.%s", b, mats[k].suf);
                 t = nc_require_tensor(g, nm, 2, mats[k].n0, mats[k].n1, 1, why, why_cap);
                 if (!t) return -1;
-                if (!nc_is_ge8bit_dtype((int)t->type))
+                if (mats[k].ge8 && !nc_is_ge8bit_dtype((int)t->type))
                     return nc_fail(why, why_cap, "%s has sub-8-bit type %s (forbidden)",
+                                   nm, ggml_type_name(t->type));
+                if (!mats[k].ge8 && !nc_is_dense_mat_dtype((int)t->type, mats[k].n0))
+                    return nc_fail(why, why_cap, "%s has unsupported type %s",
                                    nm, ggml_type_name(t->type));
                 NC_ACC(t->nbytes);
             }
@@ -333,13 +358,13 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
         if (s->block_ffn[b] == '-') {
             snprintf(nm, sizeof nm, "blk.%d.ffn_up.weight", b);
             t = nc_require_tensor(g, nm, 2, (uint64_t)s->n_embd, (uint64_t)ff_d, 1, why, why_cap);
-            if (!t || !nc_is_ge8bit_dtype((int)t->type))
-                return why[0] ? -1 : nc_fail(why, why_cap, "%s must stay >= 8-bit", nm);
+            if (!t || !nc_is_dense_mat_dtype((int)t->type, (uint64_t)s->n_embd))
+                return why[0] ? -1 : nc_fail(why, why_cap, "%s has unsupported type %s", nm, ggml_type_name(t->type));
             NC_ACC(t->nbytes);
             snprintf(nm, sizeof nm, "blk.%d.ffn_down.weight", b);
             t = nc_require_tensor(g, nm, 2, (uint64_t)ff_d, (uint64_t)s->n_embd, 1, why, why_cap);
-            if (!t || !nc_is_ge8bit_dtype((int)t->type))
-                return why[0] ? -1 : nc_fail(why, why_cap, "%s must stay >= 8-bit", nm);
+            if (!t || !nc_is_dense_mat_dtype((int)t->type, (uint64_t)ff_d))
+                return why[0] ? -1 : nc_fail(why, why_cap, "%s has unsupported type %s", nm, ggml_type_name(t->type));
             NC_ACC(t->nbytes);
         } else if (s->block_ffn[b] == 'E') {
             *arena_acc += nc_a256(2u * (uint64_t)s->n_expert);   // the router permutation, uint16 per expert
@@ -392,8 +417,8 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
             for (size_t k = 0; k < sizeof moemats / sizeof moemats[0]; k++) {
                 snprintf(nm, sizeof nm, "blk.%d.%s", b, moemats[k].suf);
                 t = nc_require_tensor(g, nm, 2, moemats[k].n0, moemats[k].n1, 1, why, why_cap);
-                if (!t || !nc_is_ge8bit_dtype((int)t->type))
-                    return why[0] ? -1 : nc_fail(why, why_cap, "%s must stay >= 8-bit", nm);
+                if (!t || !nc_is_dense_mat_dtype((int)t->type, moemats[k].n0))
+                    return why[0] ? -1 : nc_fail(why, why_cap, "%s has unsupported type %s", nm, ggml_type_name(t->type));
                 NC_ACC(t->nbytes);
             }
 
@@ -402,6 +427,7 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
             const gguf_tensor *up_all = gguf_find_tensor(g, nm);
             uint64_t b_exp_bytes = 0;
             uint16_t f_hot = 0;
+            int hot_t = T_MXFP4, warm_t = T_MXFP4;
 
             if (up_all) {
                 if (!nc_require_tensor(g, nm, 3, (uint64_t)s->moe_latent, (uint64_t)ff_e, (uint64_t)s->n_expert, why, why_cap))
@@ -409,9 +435,12 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
                 snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps.weight", b);
                 const gguf_tensor *dn_all = nc_require_tensor(g, nm, 3, (uint64_t)ff_e, (uint64_t)s->moe_latent, (uint64_t)s->n_expert, why, why_cap);
                 if (!dn_all) return -1;
-                if (up_all->type != T_MXFP4 || dn_all->type != T_MXFP4)
-                    return nc_fail(why, why_cap, "blk.%d routed experts must be native MXFP4 (got %s)",
-                                   b, ggml_type_name(up_all->type));
+                if (up_all->type != dn_all->type || !nc_is_routed_exp_dtype((int)up_all->type))
+                    return nc_fail(why, why_cap, "blk.%d routed experts have unsupported type (%s / %s)",
+                                   b, ggml_type_name(up_all->type), ggml_type_name(dn_all->type));
+                if ((int)up_all->type != T_MXFP4 && (((s->moe_latent & 255) != 0) || ((ff_e & 255u) != 0u)))
+                    return nc_fail(why, why_cap, "blk.%d IQ3 routed experts require 256-multiple dims", b);
+                hot_t = warm_t = (int)up_all->type;
                 f_hot = (uint16_t)gguf_get_u32_idx(g, "nemochonk.expert_hot_count", (uint64_t)b, 0);
                 b_exp_bytes = up_all->nbytes + dn_all->nbytes;
             } else {
@@ -423,9 +452,12 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
                 snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps_hot.weight", b);
                 const gguf_tensor *dn_h = nc_require_tensor(g, nm, 3, (uint64_t)ff_e, (uint64_t)s->moe_latent, f_hot, why, why_cap);
                 if (!up_h || !dn_h) return -1;
-                if (up_h->type != T_MXFP4 || dn_h->type != T_MXFP4)
-                    return nc_fail(why, why_cap, "blk.%d exps_hot must be native MXFP4 (got %s)",
-                                   b, ggml_type_name(up_h->type));
+                if (up_h->type != dn_h->type || !nc_is_routed_exp_dtype((int)up_h->type))
+                    return nc_fail(why, why_cap, "blk.%d exps_hot has unsupported type (%s / %s)",
+                                   b, ggml_type_name(up_h->type), ggml_type_name(dn_h->type));
+                if ((int)up_h->type != T_MXFP4 && (((s->moe_latent & 255) != 0) || ((ff_e & 255u) != 0u)))
+                    return nc_fail(why, why_cap, "blk.%d IQ3 exps_hot requires 256-multiple dims", b);
+                hot_t = warm_t = (int)up_h->type;
                 b_exp_bytes = up_h->nbytes + dn_h->nbytes;
 
                 uint16_t f_warm = (uint16_t)(s->n_expert - f_hot);
@@ -435,30 +467,50 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
                     snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps_warm.weight", b);
                     const gguf_tensor *dn_w = nc_require_tensor(g, nm, 3, (uint64_t)ff_e, (uint64_t)s->moe_latent, f_warm, why, why_cap);
                     if (!up_w || !dn_w) return -1;
-                    if (up_w->type != T_MXFP4 || dn_w->type != T_MXFP4)
-                        return nc_fail(why, why_cap, "blk.%d exps_warm must be native MXFP4 (got %s)",
-                                       b, ggml_type_name(up_w->type));
+                    if (up_w->type != dn_w->type || !nc_is_routed_exp_dtype((int)up_w->type))
+                        return nc_fail(why, why_cap, "blk.%d exps_warm has unsupported type (%s / %s)",
+                                       b, ggml_type_name(up_w->type), ggml_type_name(dn_w->type));
+                    if ((int)up_w->type != T_MXFP4 && (((s->moe_latent & 255) != 0) || ((ff_e & 255u) != 0u)))
+                        return nc_fail(why, why_cap, "blk.%d IQ3 exps_warm requires 256-multiple dims", b);
                     if (up_h->ne[2] + up_w->ne[2] != (uint64_t)s->n_expert)
                         return nc_fail(why, why_cap, "blk.%d expert count pruned (%llu != %d)",
                                        b, (unsigned long long)(up_h->ne[2] + up_w->ne[2]), s->n_expert);
+                    warm_t = (int)up_w->type;
                     b_exp_bytes += up_w->nbytes + dn_w->nbytes;
                 }
             }
 
-            uint64_t one_exp = b_exp_bytes / (uint64_t)s->n_expert;
-            s->single_expert_bytes = one_exp;
+            uint64_t hot_one  = (uint64_t)ff_e * ggml_row_size(hot_t, s->moe_latent) +
+                                (uint64_t)s->moe_latent * ggml_row_size(hot_t, (int)ff_e);
+            uint64_t warm_one = (uint64_t)ff_e * ggml_row_size(warm_t, s->moe_latent) +
+                                (uint64_t)s->moe_latent * ggml_row_size(warm_t, (int)ff_e);
+            s->single_expert_bytes = hot_one;
             s->file_hot[b] = f_hot;
+            s->hot_exp_type[b]  = (uint8_t)hot_t;
+            s->warm_exp_type[b] = (uint8_t)warm_t;
 
             if (is_mtp) {
+                if (hot_t != warm_t)
+                    return nc_fail(why, why_cap, "blk.%d MTP experts must be homogeneous", b);
                 s->eff_hot[b] = charge_mtp ? (uint16_t)s->n_expert : 0;
                 s->mtp_exp_bytes += b_exp_bytes;
             } else {
                 uint16_t e_hot = hot_override >= 0 ? (uint16_t)hot_override
                                : (f_hot > 0 ? f_hot : (uint16_t)(s->n_expert == 512 ? 60 : s->n_expert / 8));
+                if (hot_t != warm_t && e_hot > f_hot)
+                    return nc_fail(why, why_cap,
+                                   "blk.%d --hot-experts %u exceeds stored exps_hot %u on heterogeneous %s/%s bank",
+                                   b, (unsigned)e_hot, (unsigned)f_hot,
+                                   ggml_type_name(hot_t), ggml_type_name(warm_t));
                 s->eff_hot[b] = e_hot;
                 s->trunk_routed_bytes += b_exp_bytes;
-                s->exps_hot_bytes  += (uint64_t)e_hot * one_exp;
-                s->exps_warm_bytes += (uint64_t)(s->n_expert - e_hot) * one_exp;
+                s->exps_hot_bytes  += (uint64_t)e_hot * hot_one;
+                if (hot_t == warm_t) {
+                    s->exps_warm_bytes += (uint64_t)(s->n_expert - e_hot) * warm_one;
+                } else {
+                    s->exps_warm_bytes += (uint64_t)(f_hot - e_hot) * hot_one +
+                                          (uint64_t)(s->n_expert - f_hot) * warm_one;
+                }
             }
         }
     }
@@ -487,6 +539,25 @@ void nemochonk_layout_compute(const nemochonk_shape *sh, int n_ctx, int n_batch,
     const uint64_t cdim = H_gdp * K_gdp + 3u * H_gdp * (K_gdp + V_gdp);
     L->w1_slice = (uint64_t)sh->n_ff_exp * ggml_row_size(T_MXFP4, sh->moe_latent);
     L->w2_slice = (uint64_t)sh->moe_latent * ggml_row_size(T_MXFP4, sh->n_ff_exp);
+    for (int b = 0; b < sh->n_blocks && b < NEMOCHONK_MAX_BLOCKS; b++) {
+        if (sh->block_ffn[b] != 'E') continue;
+        int ht = sh->hot_exp_type[b] ? (int)sh->hot_exp_type[b] : T_MXFP4;
+        int wt = sh->warm_exp_type[b] ? (int)sh->warm_exp_type[b] : ht;
+        L->w1_hot_slice[b]  = (uint64_t)sh->n_ff_exp * ggml_row_size(ht, sh->moe_latent);
+        L->w2_hot_slice[b]  = (uint64_t)sh->moe_latent * ggml_row_size(ht, sh->n_ff_exp);
+        L->w1_warm_slice[b] = (uint64_t)sh->n_ff_exp * ggml_row_size(wt, sh->moe_latent);
+        L->w2_warm_slice[b] = (uint64_t)sh->moe_latent * ggml_row_size(wt, sh->n_ff_exp);
+        if (b < sh->n_trunk) {
+            uint64_t pw1 = L->w1_warm_slice[b];
+            uint64_t pw2 = L->w2_warm_slice[b];
+            if (sh->file_hot[b] > sh->eff_hot[b] && L->w1_hot_slice[b] > pw1) pw1 = L->w1_hot_slice[b];
+            if (sh->file_hot[b] > sh->eff_hot[b] && L->w2_hot_slice[b] > pw2) pw2 = L->w2_hot_slice[b];
+            if (pw1 > L->pcie_w1_slice) L->pcie_w1_slice = pw1;
+            if (pw2 > L->pcie_w2_slice) L->pcie_w2_slice = pw2;
+        }
+    }
+    if (L->pcie_w1_slice == 0) L->pcie_w1_slice = L->w1_slice;
+    if (L->pcie_w2_slice == 0) L->pcie_w2_slice = L->w2_slice;
 
     if (on_device) {
         // 1. the dense arena (the packer's: the validator summed it tensor by tensor)
@@ -495,8 +566,8 @@ void nemochonk_layout_compute(const nemochonk_shape *sh, int n_ctx, int n_batch,
         const int hot_blk_lim = mtp_bound ? sh->n_blocks : sh->n_trunk;
         for (int b = 0; b < hot_blk_lim; b++) {
             if (sh->block_ffn[b] != 'E' || sh->eff_hot[b] == 0) continue;
-            L->hot = nc_a256(L->hot) + (uint64_t)sh->eff_hot[b] * L->w1_slice;
-            L->hot = nc_a256(L->hot) + (uint64_t)sh->eff_hot[b] * L->w2_slice;
+            L->hot = nc_a256(L->hot) + (uint64_t)sh->eff_hot[b] * L->w1_hot_slice[b];
+            L->hot = nc_a256(L->hot) + (uint64_t)sh->eff_hot[b] * L->w2_hot_slice[b];
         }
         // 3. the 5-slot GDP rings
         L->gdp_s_layer = nc_a256(4u * H_gdp * V_gdp * K_gdp);
@@ -510,9 +581,21 @@ void nemochonk_layout_compute(const nemochonk_shape *sh, int n_ctx, int n_batch,
         L->idx_k_layer = nc_a256(C * (uint64_t)sh->idx_dim);
         L->idx_scale_layer = nc_a256(4u * C);
         L->mtp_kv = nc_a256(2u * C * (uint64_t)sh->head_dim);
-        L->mqa = (uint64_t)sh->n_mqa_blocks * (L->mqa_k_layer + L->mqa_v_layer + L->mqa_scales_layer + L->idx_k_layer +
-                                               L->idx_scale_layer) +
-                 (mtp_bound ? 2u * L->mtp_kv + L->idx_k_layer + L->idx_scale_layer : 0u);
+        const uint64_t mqa_kv = (uint64_t)sh->n_mqa_blocks * (L->mqa_k_layer + L->mqa_v_layer + L->mqa_scales_layer);
+        const uint64_t mtp_kv_pair = mtp_bound ? 2u * L->mtp_kv : 0u;
+        const uint64_t mqa_idx_only = ((uint64_t)sh->n_mqa_blocks + (mtp_bound ? 1u : 0u)) *
+                                      (L->idx_k_layer + L->idx_scale_layer);
+#ifdef RUNNER_GPU_CUDA
+        const char *force_hmqa = getenv("RUNNER_TEST_NC_MQA_HOST");
+        if (mqa_kv >= (1536ULL << 20) || (force_hmqa && !strcmp(force_hmqa, "1") && mqa_kv > 0)) {
+            L->mqa_host = mqa_kv + mtp_kv_pair;
+            L->mqa = mqa_idx_only;
+        } else
+#endif
+        {
+            L->mqa_host = 0u;
+            L->mqa = mqa_kv + mtp_kv_pair + mqa_idx_only;
+        }
         // 5. the scratch arena for max_chunk tokens
         const uint64_t qdim_mqa = (uint64_t)sh->n_head * (uint64_t)sh->head_dim, qdim_gdp = H_gdp * K_gdp;
         const uint64_t q_max = qdim_mqa > qdim_gdp ? qdim_mqa : qdim_gdp;
@@ -569,8 +652,8 @@ void nemochonk_layout_compute(const nemochonk_shape *sh, int n_ctx, int n_batch,
         const uint64_t lg_mc = mc < 64 ? (uint64_t)mc : 64u;
         NC_SCR(NC_SCR_LOGITS,      4u * lg_mc * V);
         if (pcie) {
-            NC_SCR(NC_SCR_PCIE_W1,    NC_LAYOUT_PCIE_SLOTS * (L->w1_slice > 0 ? L->w1_slice : 256u));
-            NC_SCR(NC_SCR_PCIE_W2,    NC_LAYOUT_PCIE_SLOTS * (L->w2_slice > 0 ? L->w2_slice : 256u));
+            NC_SCR(NC_SCR_PCIE_W1,    NC_LAYOUT_PCIE_SLOTS * (L->pcie_w1_slice > 0 ? L->pcie_w1_slice : 256u));
+            NC_SCR(NC_SCR_PCIE_W2,    NC_LAYOUT_PCIE_SLOTS * (L->pcie_w2_slice > 0 ? L->pcie_w2_slice : 256u));
             NC_SCR(NC_SCR_PCIE_TASKS, NC_LAYOUT_HOT_TASK_BYTES * picks);
         }
         if (mtp_bound) {
@@ -597,9 +680,11 @@ void nemochonk_layout_compute(const nemochonk_shape *sh, int n_ctx, int n_batch,
     uint64_t h = 4u * V;                                                           // logits
     h += 4u * hp * nffw + NC_LAYOUT_Q8_BLOCK_BYTES * hp * (nffw >> 5) + NC_LAYOUT_WARM_PICK_BYTES * (hp + 1u);
     h += 2u * hp + 4u * hp + NC_LAYOUT_Q8_BLOCK_BYTES * M * (hlat >> 5) + 4u * hp * hlat + NC_LAYOUT_HOT_TASK_BYTES * hp;
+    if (on_device && L->mqa_host > 0)
+        h += L->mqa_host;
     if (on_device && pcie)
-        h += NC_LAYOUT_PCIE_SLOTS * (L->w1_slice > 0 ? L->w1_slice : 256u) +
-             NC_LAYOUT_PCIE_SLOTS * (L->w2_slice > 0 ? L->w2_slice : 256u) + NC_LAYOUT_HOT_TASK_BYTES * hp;
+        h += NC_LAYOUT_PCIE_SLOTS * (L->pcie_w1_slice > 0 ? L->pcie_w1_slice : 256u) +
+             NC_LAYOUT_PCIE_SLOTS * (L->pcie_w2_slice > 0 ? L->pcie_w2_slice : 256u) + NC_LAYOUT_HOT_TASK_BYTES * hp;
     if (mtp_bound) {
         const uint64_t qcap = (uint64_t)(nb > mc ? nb : mc);
         h += 4u * qcap * 2u + 4u * D + 4u * V;
@@ -657,8 +742,8 @@ void nemochonk_compute_fit_plan_ex(const nemochonk_shape *s, int n_ctx, int n_ba
         uint64_t trunk_hot = 0;   // the hot arena's trunk part (the MTP block's experts follow it)
         for (int b = 0; b < s->n_trunk; b++) {
             if (s->block_ffn[b] != 'E' || s->eff_hot[b] == 0) continue;
-            trunk_hot = nc_a256(trunk_hot) + (uint64_t)s->eff_hot[b] * L.w1_slice;
-            trunk_hot = nc_a256(trunk_hot) + (uint64_t)s->eff_hot[b] * L.w2_slice;
+            trunk_hot = nc_a256(trunk_hot) + (uint64_t)s->eff_hot[b] * L.w1_hot_slice[b];
+            trunk_hot = nc_a256(trunk_hot) + (uint64_t)s->eff_hot[b] * L.w2_hot_slice[b];
         }
         p->vram_dense_shared = s->dense_arena_bytes;
         p->vram_exps_hot     = trunk_hot;
@@ -754,9 +839,14 @@ int nemochonk_default_hot_override(gguf_file *g, const model_params *mp, int n_c
     size_t max_buf = gpu_nc_max_buffer_bytes();
     uint64_t ram_total = plat_ram_bytes();
     if (max_buf == 0 || !gpu_max_working_set(&ws) || ws == 0 || ram_total == 0) return -1;
-    gpu_nc *probe = gpu_nc_open();
-    bool fast_ok = probe && gpu_nc_fast_ok(probe);
-    if (probe) gpu_nc_close(probe);
+    static _Atomic int s_nc_fast_ok = 0;
+    bool fast_ok = s_nc_fast_ok != 0;
+    if (!fast_ok) {
+        gpu_nc *probe = gpu_nc_open();
+        fast_ok = probe && gpu_nc_fast_ok(probe);
+        if (probe) gpu_nc_close(probe);
+        if (fast_ok) s_nc_fast_ok = 1;
+    }
     if (!fast_ok) return -1;
 
     const bool charge_mtp = !(mp && mp->no_mtp);
@@ -1050,6 +1140,16 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         return overall_fits ? 0 : 1;
     }
 
+    const char *hot_dtype_label = "native MXFP4", *warm_dtype_label = "native MXFP4";
+    for (int b = 0; b < s.n_trunk; b++) {
+        if (s.block_ffn[b] == 'E') {
+            int ht = s.hot_exp_type[b] ? (int)s.hot_exp_type[b] : T_MXFP4;
+            int wt = s.warm_exp_type[b] ? (int)s.warm_exp_type[b] : ht;
+            if (ht != T_MXFP4) hot_dtype_label = ggml_type_name(ht);
+            if (wt != T_MXFP4) warm_dtype_label = ggml_type_name(wt);
+            break;
+        }
+    }
     const char *mtp_note = s.n_mtp <= 0 ? ""
                          : mtp_on ? ", 1 Depth-3 MTP block charged (bound by --draft mtp)"
                          : mp->no_mtp ? ", 1 Depth-3 MTP block skipped (--no-mtp)"
@@ -1080,9 +1180,9 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                (double)vram_ctx_arena / 1073741824.0,
                (double)vram_mqa_arena / 1073741824.0, plan.mqa_row_bytes,
                (double)vram_gdp_rings / 1073741824.0, s.n_gdp_blocks);
-        NC_TXT("    exps_hot    %.2f GiB (%d/%d = %.1f%% hot experts/layer in native MXFP4)\n",
+        NC_TXT("    exps_hot    %.2f GiB (%d/%d = %.1f%% hot experts/layer in %s)\n",
                (double)vram_exps_hot / 1073741824.0, hot_per_layer, s.n_expert,
-               100.0 * (double)hot_per_layer / (double)s.n_expert);
+               100.0 * (double)hot_per_layer / (double)s.n_expert, hot_dtype_label);
         if (dev_pairs) NC_TXT("    adapter     %" PRIu64 " bytes for device pairs, %" PRIu64 " temporary bytes in scratch\n",
                                dev_pairs, dev_temp);
         NC_TXT("    scratch     %.2f GiB (compute workspace%s%s)\n",
@@ -1094,8 +1194,8 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     NC_TXT("  ddr5 tier     %.2f GiB available / %.2f GiB total system RAM\n",
            (double)ram_avail / 1073741824.0, (double)ram_total / 1073741824.0);
     if (has_gpu)
-        NC_TXT("    exps_warm   %.2f GiB (%d/%d warm experts/layer in native MXFP4, 4K-aligned mlock @ offset %" PRIu64 ")\n",
-               (double)ram_exps_warm / 1073741824.0, warm_per_layer, s.n_expert, s.warm_region_offset);
+        NC_TXT("    exps_warm   %.2f GiB (%d/%d warm experts/layer in %s, 4K-aligned mlock @ offset %" PRIu64 ")\n",
+               (double)ram_exps_warm / 1073741824.0, warm_per_layer, s.n_expert, warm_dtype_label, s.warm_region_offset);
     else
         NC_TXT("    weights     %.2f GiB (every weight on the host: all %d/%d routed experts/layer, the dense core%s)\n",
                (double)ram_exps_warm / 1073741824.0, s.n_expert, s.n_expert, mtp_on ? ", the MTP block" : "");

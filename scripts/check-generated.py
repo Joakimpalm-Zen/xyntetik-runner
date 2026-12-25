@@ -29,6 +29,7 @@ TARGETS = [
     ("embed-metal-ink2.py", os.path.join("src", "kernels_metal_ink2.h")),   # R4.48.71: Inkling 2's library
     ("embed-metal-nc.py", os.path.join("src", "kernels_metal_nc.h")),       # NemoChonk's library
     ("embed-metal-mpp.py", os.path.join("src", "kernels_metal_mpp.h")),     # Metal 4 MPP TensorOps library
+    ("embed-metal-vision.py", os.path.join("src", "kernels_metal_vision.h")),
     ("embed-ptx.py", os.path.join("src", "kernels_ptx.h")),
 ]
 
@@ -37,6 +38,7 @@ SOURCES = {
     "embed-metal-ink2.py": os.path.join("src", "kernels_ink2.metal"),
     "embed-metal-nc.py": os.path.join("src", "kernels_nc.metal"),
     "embed-metal-mpp.py": os.path.join("src", "kernels_mpp.metal"),
+    "embed-metal-vision.py": os.path.join("src", "kernels_vision.metal"),
     "embed-ptx.py": os.path.join("src", "kernels.ptx"),
 }
 

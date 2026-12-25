@@ -736,6 +736,8 @@ typedef struct ink2_share {
     bool os_known, os_bound; size_t os_budget, os_usage, os_avail;   // R6.141: OS video-memory budget (WDDM / seam)
     uint64_t lad[2][4]; int lad_n;   // R4.48.59: the ladder's stacks on the host (ink2_rt.lad) and their count,
     size_t lad_b, lad_short;         // their raw bytes, and how many bytes short the whole placement was
+    uint64_t host_kv_mask;           // global applications whose K/V rings live in UVA zero-copy pinned host RAM
+    size_t host_kv_b; int host_kv_n;
     int refs;
     // 'C': the sentence each instance says. Sized for the longest: share_place's do-not-fit sentence, 182 fixed bytes
     // with a device name of up to 159 (cuda_bind's dev[160]) and its numbers, at most 363 bytes with the NUL, and 26 more
@@ -854,6 +856,7 @@ typedef struct {
     // R4.48.47 stage A: the resident prompt: its program width (0: today's route), its bytes, and why it is off
     int prompt_T; size_t prompt_b; const char *prompt_why;
     int lad_n; size_t lad_b, lad_short;   // R4.48.59: the ladder's stacks on the host, their raw bytes, the shortfall
+    int host_kv_n; size_t host_kv_b;      // global K/V rings mapped in UVA zero-copy pinned host RAM
     int reserve_pct; size_t reserve_b;   // R6.139: --reserve vram=P and P% of the device's total (0: none)
     bool os_known, os_bound; size_t os_budget, os_usage, os_avail;   // R6.141: OS video-memory budget (WDDM / seam)
 } ink2_dev_terms;
@@ -1043,6 +1046,48 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         else
             rw[0] = 0;
         if (k == 0) need_w = c.need;
+        size_t global_kv_vram = 0;
+        if (!INK2_METAL && attn_dev) {
+            const int kv_kind = r->c.kv == INK2_KV_Q8 ? INK2_KV_Q8 : INK2_KV_F32;
+            for (int a = 0; a < sp->n_app && a < 64; a++) {
+                if (!ink2_app_global(sp, a)) continue;
+                const size_t Cw = (size_t)ink2_app_kv_width(sp, a);
+                const size_t ring = ink2_kv_row_bytes((int)Cw, kv_kind) *
+                                    (size_t)ink2_kv_app_rows(sp, a, r->c.n_ctx, r->c.max_chunk);
+                global_kv_vram += (size_t)n_slots * 2u * dev_alloc_bytes(ring);
+            }
+        }
+        uint64_t kv_mask = 0;
+        size_t kv_host_b = 0;
+        int kv_host_n = 0;
+        // On discrete CUDA at long context (>= 256 MiB global K/V), spill global K/V rings to UVA zero-copy pinned
+        // host RAM before evicting O(W) expert weight stacks from GDDR7 VRAM, provided available host RAM permits.
+        if (c.need + small + inst + RES > fr && !INK2_METAL && attn_dev && global_kv_vram >= (256ULL << 20)) {
+            const int kv_kind = r->c.kv == INK2_KV_Q8 ? INK2_KV_Q8 : INK2_KV_F32;
+            const uint64_t avail_ram = plat_ram_available_bytes();
+            const uint64_t base_file = (uint64_t)c.dev_raw + (uint64_t)c.host_b + (uint64_t)c.lad_b;
+            size_t try_inst = inst, try_host_b = 0;
+            uint64_t try_mask = 0;
+            int try_n = 0;
+            for (int a = sp->n_app - 1; a >= 0 && c.need + small + try_inst + RES > fr; a--) {
+                if (a >= 64 || !ink2_app_global(sp, a)) continue;
+                const size_t Cw = (size_t)ink2_app_kv_width(sp, a);
+                const size_t ring = ink2_kv_row_bytes((int)Cw, kv_kind) *
+                                    (size_t)ink2_kv_app_rows(sp, a, r->c.n_ctx, r->c.max_chunk);
+                const size_t dv = (size_t)n_slots * 2u * dev_alloc_bytes(ring);
+                try_inst = try_inst > dv ? try_inst - dv : 0;
+                try_host_b += (size_t)n_slots * 2u * ring;
+                try_mask |= 1ULL << a;
+                try_n++;
+            }
+            if (c.need + small + try_inst + RES <= fr &&
+                (!avail_ram || base_file + (uint64_t)try_host_b + (2ULL << 30) <= avail_ram)) {
+                inst = try_inst;
+                kv_mask = try_mask;
+                kv_host_b = try_host_b;
+                kv_host_n = try_n;
+            }
+        }
         sh->fit_free = fr;
         if (dry) {   // field by field: a later placement's terms must not wipe the whole placement's
             dry->placed = 'C'; dry->weights = c.need; dry->small = small; dry->slots = inst; dry->kept = RES;
@@ -1053,6 +1098,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             dry->dev_raw = c.dev_raw; dry->host_b = c.host_b; dry->host_n = c.host_n; dry->host_exp = c.host_exp;
             dry->host_types = c.host_types; dry->host_exp_types = c.host_exp_types; dry->host_scaled = c.host_scaled;
             dry->lad_n = c.lad_n; dry->lad_b = c.lad_b; dry->lad_short = lad_short;
+            dry->host_kv_n = kv_host_n; dry->host_kv_b = kv_host_b;
             dry->reserve_pct = reserve_pct; dry->reserve_b = rsv;
             dry->os_known = bi.os_known; dry->os_bound = bi.os_bound;
             dry->os_budget = (size_t)bi.os_budget; dry->os_usage = (size_t)bi.os_usage; dry->os_avail = (size_t)bi.os_avail;
@@ -1117,6 +1163,11 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         sh->host_exp = c.host_exp; sh->exp_all = c.exp_all; sh->host_exp_layers = mask_count(c.host_exp_layers);
         memcpy(sh->lad, r->lad, sizeof sh->lad);
         sh->lad_n = r->lad_n; sh->lad_b = c.lad_b; sh->lad_short = lad_short;
+        sh->host_kv_mask = kv_mask; sh->host_kv_b = kv_host_b; sh->host_kv_n = kv_host_n;
+        if (kv_host_n > 0)
+            fprintf(stderr, "note: inkling2_loop: %d global K/V ring%s (%.2f GiB) mapped in zero-copy pinned host RAM "
+                            "so weights and sliding rings stay in VRAM at -c %d\n",
+                    kv_host_n, kv_host_n > 1 ? "s" : "", kv_host_b / 1073741824.0, n_ctx);
         if (k == 1)
             fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free%s on %s for %d slot%s at "
                             "a chunk of %zu (-b), %.0f MiB short; %d of its %d expert stacks stay on the host, the ones "
@@ -1450,9 +1501,9 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
                *umv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE")),
                *rbv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DENSE_RB"));
     char key[1280];
-    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|rsv %d|osb %s|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s|um %s|rb %s",
+    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|kv %d|slots %d|rsv %d|osb %s|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s|um %s|rb %s",
              m->path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, p->cpu_moe ? 1 : 0, dev,
-             m->n_ctx, m->n_batch, n_slots, p->reserve_vram_pct, osbv ? osbv : "", pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
+             m->n_ctx, m->n_batch, r->c.kv, n_slots, p->reserve_vram_pct, osbv ? osbv : "", pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
              step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap(), phv ? phv : "", ppv ? ppv : "", atv ? atv : "",
              dcv ? dcv : "", dwv, dgv, umv, rbv);
     pthread_mutex_lock(&g_share_mu);
@@ -1531,10 +1582,17 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     // the device holds the only copy, so a device failure refuses (never a host core with a missing cache)
     if (sh->attn_dev) {
         int *rows = malloc(sizeof(int) * (size_t)r->s.n_app), *cw = malloc(sizeof(int) * (size_t)r->s.n_app);
-        // R4.48.8.5: the rings in the cache's kind, each slot's sliding ones packed into one allocation per side
+        // R4.48.8.5: the rings in the cache's kind, each slot's sliding ones packed into one allocation per side,
+        // and any spilled global rings mapped in UVA zero-copy pinned host RAM (pack == 2); free the host cache rings
+        // first so long-context pinned allocations never double-hold 17 GiB transiently.
+        for (int a = 0; a < r->s.n_app; a++) {
+            free(r->c.k[a]); r->c.k[a] = NULL;
+            free(r->c.v[a]); r->c.v[a] = NULL;
+        }
         unsigned char *pack = malloc((size_t)r->s.n_app);
         for (int a = 0; rows && cw && pack && a < r->s.n_app; a++) {
-            rows[a] = r->c.rows[a]; cw[a] = app_c(&r->s, a); pack[a] = !ink2_app_global(&r->s, a);
+            rows[a] = r->c.rows[a]; cw[a] = app_c(&r->s, a);
+            pack[a] = !ink2_app_global(&r->s, a) ? 1 : (a < 64 && ((sh->host_kv_mask >> a) & 1ULL)) ? 2 : 0;
         }
         if (r->c.kv == INK2_KV_Q8 && !gpu_ink2_kvq8_ok(r->gpu))
             fprintf(stderr, "error: inkling2_loop --kv q8: this build's " INK2_DEV " library has no q8 ring kernels\n");
@@ -1545,10 +1603,6 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             fprintf(stderr, "error: inkling2_loop: this instance's K/V rings could not be put on %s after the fit "
                             "counted them; the load is refused (never a CPU instance beside device ones)\n", dev);
             return -1;
-        }
-        for (int a = 0; a < r->s.n_app; a++) {
-            free(r->c.k[a]); r->c.k[a] = NULL;
-            free(r->c.v[a]); r->c.v[a] = NULL;
         }
         const char *af = getenv("RUNNER_INKLING2_CUDA_TEST_ATTN_FAIL");
         r->attn_fail_at = af && *af ? atol(af) : -1;
@@ -2067,6 +2121,7 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
     // Two server slots run safely without a global thread-count lock: tpool_run serializes on shared_pool, and
     // distinct pools run concurrently on their own threads with identical bit outputs.
     tpool *prev_tp = ink2_set_tpool(m->tp);
+    r->c.mm_turn = m->mm_turn;
     ink2_lora lcb = { m, ink2_lora_slot_cb, &r->n_lora_host };
     const ink2_lora *lora = (m->lora && (!INK2_METAL || ink2_lora_has_nonzero_scale(m, r->s.n_block))) ? &lcb : NULL;
     r->lora_active = (lora != NULL);

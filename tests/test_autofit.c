@@ -1754,7 +1754,7 @@ static void test_qsa_paged_mtp_fit(void) {
            !f.qsa_paged[FIT_KV_Q8] && f.gpu_inst_raw > 1000000000ull,
            "paged MTP: resident plan retains full-context scratch");
     }
-    plat_setenv("RUNNER_QWEN4_CTX_CAP", "33215");
+    plat_setenv("RUNNER_QWEN4_CTX_CAP", "1048576");
     plat_setenv("RUNNER_TEST_QSA_PAGED", "auto");
     gguf_close(&g);
 }

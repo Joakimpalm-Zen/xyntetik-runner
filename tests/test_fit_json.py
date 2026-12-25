@@ -342,10 +342,10 @@ def test_the_gated_family_names_the_switch_and_the_cap(runner_bin, tmp_path):
     # the gate is not a refusal: the file fits, and inference is held by a switch. The CPU route is checked
     # for the checked geometries only (R22.11); this toy is another, so it is gated on every route (the
     # seam stands in for a device). The CPU route admits the sparse attention up to 33,215 tokens.
-    gate = [{"code": "qwen4_unverified", "switch": "RUNNER_ALLOW_UNVERIFIED_QWEN4=1", "context_cap": 33215,
+    gate = [{"code": "qwen4_unverified", "switch": "RUNNER_ALLOW_UNVERIFIED_QWEN4=1", "context_cap": 1048576,
              "message": "Qwen4 inference is gated for this file: its geometry is not one checked against the publisher's reference"}]
     assert obj["refusal"] is None and obj["verdict"]["code"] == "fits", obj["verdict"]
-    assert obj["gates"] == gate and obj["context"]["cap"] == 33215
+    assert obj["gates"] == gate and obj["context"]["cap"] == 1048576
     _parity(text, obj)
     dev = {**budget, "RUNNER_TEST_QWEN4_DEVICE_ROUTE": "1"}
     dargs = ["--info", "fit", "-m", str(model), "-c", "128"]
@@ -355,10 +355,10 @@ def test_the_gated_family_names_the_switch_and_the_cap(runner_bin, tmp_path):
     assert obj["refusal"] is None and obj["gates"] == gate, obj
     _parity(text, obj)
     # past the cap the loader refuses, which is a refusal and not the gate: CUDA now admits QSA up to
-    # the checked cap (33,215, R22.13), matching CPU (and Metal declines qwen4exp to CPU)
-    dev_cap = "33215"
+    # the 1M trained cap (1,048,576), matching CPU (and Metal declines qwen4exp to CPU)
+    dev_cap = "1048576"
     declined = {**dev, "RUNNER_TEST_GPU_DECLINE": "1"}
-    for a, env, cap in ((dargs, dev, dev_cap), (list(dargs), declined, "33215"), (args, budget, "33215")):
+    for a, env, cap in ((dargs, dev, dev_cap), (list(dargs), declined, "1048576"), (args, budget, "1048576")):
         a[-1] = str(int(cap) + 1)
         text = _run(runner_bin, a, env)
         p, obj = _json(runner_bin, a, env)
@@ -370,7 +370,7 @@ def test_the_gated_family_names_the_switch_and_the_cap(runner_bin, tmp_path):
 def test_a_header_the_loader_refuses_reads_as_its_words(runner_bin, tmp_path):
     """The plan's refusal (R6.68.29) is the JSON's refusal message, word for word."""
     model = _qwen4(tmp_path)
-    args = ["--info", "fit", "-m", str(model), "--gpu", "off", "-c", "40000"]
+    args = ["--info", "fit", "-m", str(model), "--gpu", "off", "-c", "1100000"]
     text = _run(runner_bin, args)
     p, obj = _json(runner_bin, args)
     assert p.returncode == text.returncode == 1

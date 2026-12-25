@@ -311,6 +311,7 @@ typedef struct {
     size_t work_route_cap;
     void *dev;               // R4.48.9 G2b step 2a: the device binder's instance whose rings hold this cache's K/V
                              // (its ink2_dev_hdr's ops get it), or NULL: the host rings above
+    const struct runner_mm_turn *mm_turn; // active multimodal embeddings (post-embed_norm override), or NULL
 } ink2_cache;
 int  ink2_cache_init(ink2_cache *c, const ink2_shape *s, int n_ctx);
 // The same with each SLIDING application's K and V held for the window only: window - 1 + max_chunk rows that slide

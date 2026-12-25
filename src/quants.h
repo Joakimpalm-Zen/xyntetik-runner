@@ -176,6 +176,8 @@ int   quantize_type_from_name(const char *s);
 const char *quantize_imatrix_type_names(void);
 // Read-only accessor for IQ3_XXS's 256-entry 4-magnitude grid (defined in quants_iq_grids.h).
 const uint32_t *quants_iq3xxs_grid(void);
+const uint32_t *quants_iq3s_grid(void);
+const uint8_t  *quants_ksigns_iq2xs(void);
 // dot(row, x) over n elements
 float vec_dot(int type, const void *row, const float *x, int n);
 // out[b] = dot(w, x + b*x_stride) for nb columns sharing one weight row

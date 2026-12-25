@@ -1228,6 +1228,7 @@ void       gpu_ink2_free(gpu_ink2 *h);
 
 // NemoChonk ("nemochonk") sm_120 CUDA device interface (implemented in cuda.c,
 // stubbed on non-CUDA builds).
+#define GPU_NC_HAS_MIXED_QUANTS 1
 typedef struct gpu_nc gpu_nc;
 enum {
     GPU_NC_K_EMBED = 0,
@@ -1257,8 +1258,15 @@ enum {
     GPU_NC_K_MTP_PREP,
     GPU_NC_K_MTP_STORE_BF16,
     GPU_NC_K_MTP_ATTN_BF16,
+    GPU_NC_K_MV_Q4K,
+    GPU_NC_K_MV_Q5K,
+    GPU_NC_K_MV_Q6K,
+    GPU_NC_K_IQ3XXS_W1,
+    GPU_NC_K_IQ3XXS_W2,
+    GPU_NC_K_IQ3S_W1,
+    GPU_NC_K_IQ3S_W2,
     GPU_NC_K_COUNT,
-    // CUDA-only sm_120 fast-path kernels (kept past GPU_NC_K_COUNT so Metal's launch table stays untouched)
+    // CUDA-only / fast-path kernels (kept past GPU_NC_K_COUNT)
     GPU_NC_K_QUANT_Q8_FAST = GPU_NC_K_COUNT,
     GPU_NC_K_GEMV_Q8_DP4A,
     GPU_NC_K_GEMM_I8_Q8,
@@ -1279,6 +1287,20 @@ enum {
     GPU_NC_K_MXFP4_TC_W2,
     GPU_NC_K_SCATTER_WARM,
     GPU_NC_K_MOE_TILE_DEV,
+    GPU_NC_K_GEMV_Q4K_FAST,
+    GPU_NC_K_GEMM_Q4K_FAST,
+    GPU_NC_K_GEMV_Q5K_FAST,
+    GPU_NC_K_GEMM_Q5K_FAST,
+    GPU_NC_K_GEMV_Q6K_FAST,
+    GPU_NC_K_GEMM_Q6K_FAST,
+    GPU_NC_K_IQ3XXS_W1_FAST,
+    GPU_NC_K_IQ3XXS_W2_FAST,
+    GPU_NC_K_IQ3XXS_TC_W1,
+    GPU_NC_K_IQ3XXS_TC_W2,
+    GPU_NC_K_IQ3S_W1_FAST,
+    GPU_NC_K_IQ3S_W2_FAST,
+    GPU_NC_K_IQ3S_TC_W1,
+    GPU_NC_K_IQ3S_TC_W2,
     GPU_NC_K_CUDA_COUNT
 };
 
@@ -1315,6 +1337,9 @@ bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes);
 void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr);
 void   *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out);
 void    gpu_nc_host_free(gpu_nc *g, void *ptr, bool pinned);
+#ifndef RUNNER_GPU_METAL
+bool    gpu_nc_host_devptr(gpu_nc *g, void *hptr, uint64_t *dptr_out);
+#endif
 bool    gpu_nc_htod(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes);
 bool    gpu_nc_htod_async(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes, int stream_id);
 bool    gpu_nc_dtoh(gpu_nc *g, void *dst, uint64_t src, size_t nbytes);
