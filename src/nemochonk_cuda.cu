@@ -3711,15 +3711,15 @@ extern "C" __global__ void nc_mxfp4_hot_w1_fast(
     for (int b = lane8; b < n_blocks; b += 8) {
         const unsigned char *wb = wrow + (size_t)b * 17u;
         int32_t ib = nc_mxfp4_block_dot_i32(wb + 1, &xb_row[b]);
-        float sc = nc_e8m0_half_to_f32(wb[0]) * xb_row[b].d;
-        acc += (float)ib * sc;
+        float sc = __fmul_rn(nc_e8m0_half_to_f32(wb[0]), xb_row[b].d);
+        acc = __fadd_rn(acc, __fmul_rn((float)ib, sc));
     }
 
-    acc += __shfl_down_sync(0xffffffffu, acc, 4, 8);
-    acc += __shfl_down_sync(0xffffffffu, acc, 2, 8);
-    acc += __shfl_down_sync(0xffffffffu, acc, 1, 8);
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8));
     if (lane8 == 0) {
-        hot_h_out[(size_t)task_id * (size_t)n_ff_exp + (size_t)row] = nc_fast_crelu2(acc);
+        hot_h_out[(size_t)task_id * (size_t)n_ff_exp + (size_t)row] = nc_clamped_relu2_val(acc);
     }
 }
 
@@ -4274,12 +4274,12 @@ extern "C" __global__ void nc_mxfp4_hot_w2_fast(
     for (int b = lane8; b < n_blocks; b += 8) {
         const unsigned char *wb = wrow + (size_t)b * 17u;
         int32_t ib = nc_mxfp4_block_dot_i32(wb + 1, &xb_row[b]);
-        float sc = nc_e8m0_half_to_f32(wb[0]) * xb_row[b].d;
-        acc += (float)ib * sc;
+        float sc = __fmul_rn(nc_e8m0_half_to_f32(wb[0]), xb_row[b].d);
+        acc = __fadd_rn(acc, __fmul_rn((float)ib, sc));
     }
-    acc += __shfl_down_sync(0xffffffffu, acc, 4, 8);
-    acc += __shfl_down_sync(0xffffffffu, acc, 2, 8);
-    acc += __shfl_down_sync(0xffffffffu, acc, 1, 8);
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8));
     if (lane8 == 0) {
         size_t dst_idx = ((size_t)tk.tok_idx * (size_t)K_used + (size_t)tk.pick_k) * (size_t)moe_latent + (size_t)row;
         exp_out[dst_idx] = acc;
@@ -4306,12 +4306,12 @@ extern "C" __global__ void nc_##TAG##_hot_w1_fast( \
         float db; int32_t ws8[8]; \
         UNPACK_FN(wrow + (size_t)(b >> 3) * (size_t)(SBB), b & 7, &db, ws8); \
         int32_t ib_dot = nc_s8x32_dot_i32(ws8, &xb_row[b]); \
-        acc += (float)ib_dot * (db * xb_row[b].d); \
+        acc = __fadd_rn(acc, __fmul_rn((float)ib_dot, __fmul_rn(db, xb_row[b].d))); \
     } \
-    acc += __shfl_down_sync(0xffffffffu, acc, 4, 8); \
-    acc += __shfl_down_sync(0xffffffffu, acc, 2, 8); \
-    acc += __shfl_down_sync(0xffffffffu, acc, 1, 8); \
-    if (lane8 == 0) hot_h_out[(size_t)task_id * (size_t)n_ff_exp + (size_t)row] = nc_fast_crelu2(acc); \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8)); \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8)); \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8)); \
+    if (lane8 == 0) hot_h_out[(size_t)task_id * (size_t)n_ff_exp + (size_t)row] = nc_clamped_relu2_val(acc); \
 } \
 extern "C" __global__ void nc_##TAG##_hot_w2_fast( \
     const unsigned char *w2_hot, const nc_q8_block_dev *hot_hq, const nc_hot_task_dev *tasks, \
@@ -4332,11 +4332,11 @@ extern "C" __global__ void nc_##TAG##_hot_w2_fast( \
         float db; int32_t ws8[8]; \
         UNPACK_FN(wrow + (size_t)(b >> 3) * (size_t)(SBB), b & 7, &db, ws8); \
         int32_t ib_dot = nc_s8x32_dot_i32(ws8, &xb_row[b]); \
-        acc += (float)ib_dot * (db * xb_row[b].d); \
+        acc = __fadd_rn(acc, __fmul_rn((float)ib_dot, __fmul_rn(db, xb_row[b].d))); \
     } \
-    acc += __shfl_down_sync(0xffffffffu, acc, 4, 8); \
-    acc += __shfl_down_sync(0xffffffffu, acc, 2, 8); \
-    acc += __shfl_down_sync(0xffffffffu, acc, 1, 8); \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 4, 8)); \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 2, 8)); \
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1, 8)); \
     if (lane8 == 0) { \
         size_t dst_idx = ((size_t)tk.tok_idx * (size_t)K_used + (size_t)tk.pick_k) * (size_t)moe_latent + (size_t)row; \
         exp_out[dst_idx] = acc; \
