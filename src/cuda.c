@@ -20441,17 +20441,31 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
         free_vram >= small_b + w_total + (1536ULL << 20) &&
         cu.MemAlloc(&vc->d_w_arena, w_total) == 0) {
         vc->resident = true;
+        upload_report vrep;
+        upload_report_begin(&vrep, w_total, plat_now());
         size_t woff = 0;
         for (int i = 0; i < vc->n_ents; i++) {
             const gguf_tensor *t = vc->ents[i].t;
             if (t->n_dims < 2) continue;
             vc->ents[i].d_w = vc->d_w_arena + woff;
-            if (cu.MemcpyHtoD(vc->ents[i].d_w, t->data, (size_t)t->nbytes) != 0) {
-                gpu_vision_free(vc);
-                return NULL;
+            size_t len = (size_t)t->nbytes, done = 0;
+            const uint8_t *wsrc = (const uint8_t *)t->data;
+            char line[192];
+            while (done < len) {
+                size_t chunk = upload_chunk(len, done);
+                if (cu.MemcpyHtoD(vc->ents[i].d_w + done, wsrc + done, chunk) != 0) {
+                    gpu_vision_free(vc);
+                    return NULL;
+                }
+                done += chunk;
+                if (upload_report_step(&vrep, chunk, plat_now(), line, sizeof line))
+                    fprintf(stderr, "gpu: %s\n", line);
             }
             woff += vc->ents[i].nbytes;
         }
+        char end_line[192];
+        if (upload_report_end(&vrep, plat_now(), end_line, sizeof end_line))
+            fprintf(stderr, "gpu: %s\n", end_line);
     } else {
         vc->resident = false;
         vc->w_stage_cap = w_max > 4096 ? w_max : 4096;
@@ -20498,7 +20512,18 @@ static bool vis_cuda_linear(gpu_vision_ctx *vc, const gguf_tensor *W, const gguf
     if (!d_W) {
         d_W = vc->d_w_stage;
         if (wk >= 0) {
-            if (cu.MemcpyHtoD(d_W, W->data, (size_t)W->nbytes) != 0) return false;
+            upload_report srep;
+            size_t len = (size_t)W->nbytes, done = 0;
+            const uint8_t *wsrc = (const uint8_t *)W->data;
+            char line[192];
+            upload_report_begin(&srep, len, plat_now());
+            while (done < len) {
+                size_t chunk = upload_chunk(len, done);
+                if (cu.MemcpyHtoD(d_W + done, wsrc + done, chunk) != 0) return false;
+                done += chunk;
+                if (upload_report_step(&srep, chunk, plat_now(), line, sizeof line))
+                    fprintf(stderr, "gpu: %s\n", line);
+            }
         } else {
             size_t rb = ggml_row_size((int)W->type, K);
             for (int r = 0; r < O; r++)
