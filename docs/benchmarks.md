@@ -1,4 +1,70 @@
-# GPU benchmarks — Runner vs llama.cpp (CUDA)
+# GPU and Apple Silicon benchmarks
+
+First published 2026-07-29 on runner `94ce01f`, and updated chronologically as
+new hardware backends, kernel routes and Tier 1 model families landed. Each
+section below records the exact Runner commit, hardware, file SHA-256 digests
+and command line used; older sections stay in place as historical records.
+
+## Results, 2026-12-25: Four flagship Tier 1 families (Apple M5 Metal 4 & GeForce RTX 5060 Ti 16 GB CUDA, up to 1,048,576 context)
+
+Measured on `main` (`STRICT=1` builds `265a288d` for the Metal 4 & 1st-generation
+selective-GGUF campaign and `ead9aae6` for native 4-family `--mmproj` vision,
+`1,048,576`-token hybrid context admittance, and selective mixed-precision
+NemoChonk). All runs ran under `RUNNER_GPU_FALLBACK=fail` and zero swap rise.
+
+### Hosts
+
+| Host | Hardware & OS | GPU memory / working set | Build |
+|---|---|---|---|
+| **Apple M5** | Apple M5, 128 GB unified memory, macOS ARM64 (`MTLGPUFamilyMetal4` / `mpp::tensor_ops`) | Unified memory (`maxBufferLength` 36.00 GiB on 64 GB Macs; dual-buffer placement verified) | `make STRICT=1` (`265a288d` / `0fd95135`) |
+| **RTX 5060 Ti 16 GB** | Linux x86-64, AMD Ryzen 9 9900X, 64 GB DDR5, NVIDIA GeForce RTX 5060 Ti 16 GB | `15.69–15.93 GB` usable VRAM budget (desktop session active) | `make STRICT=1` (`265a288d` / `ead9aae6`) |
+
+### 1. Text prefill, decode, `1M` (`1,048,576`) context and float32 fidelity
+
+| Family & file (`sha256` prefix) | Size | Apple M5 Metal 4 prefill (`tok/s`) | Apple M5 Metal 4 decode (`tok/s`) | RTX 5060 Ti 16 GB CUDA prefill (`tok/s`) | RTX 5060 Ti 16 GB CUDA decode (`tok/s`) | RTX 5060 Ti 16 GB live `1M` (`-c 1048576`) decode (`tok/s`) | Mean KLD vs float32 ref | Margin-qualified top-1 vs float32 ref |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Inkling 2 Mini** [`Inkling-2-Mini-selective-q4_k-expnvfp4.gguf`](https://huggingface.co/Joakimpalm-Zen/Inkling-2-Mini-selective-Q4_K-expNVFP4-GGUF) (`a628d6d6...`) | 14.89 GB | **1,327.2** (`--serve` PP515; `915.1` CLI) | **64.3** CLI (`62.5` `--serve` TG64) | **1,084.7** (`-c 32768 --kv q8 --kv-ring on -b 256`, `24/24` `step=on`) | **67.8** (`65.6` at `-c 4096`) | **69.8** (`--kv q8`, weights + SWA in VRAM, `17.00 GiB` UVA host global rings) | `0.0140` chat / `0.0232` raw | `99.43%` chat / `99.07%` raw |
+| **Qwen4-35B-A3B** [`Qwen4-35B-A3B-Q4_0-PLE-Q4_K-IQ3-recovered.gguf`](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-Q4_0-PLE-Q4_K-IQ3-recovered-GGUF) (`64c703f9...`) | 26.09 GB | **2,119.9** (`--serve` PP516, `40/40` `qwen4_fast_graph`) | **110.7** short CLI (`101.9` `--serve` TG64) | **941.0** (`-c 4096 -b 512`, `40/40` `graph=replay`) | **80.5** (`-c 4096`) / **85.2** (`-c 640000 --kv fp4`) | **85.6** (`40/40` on GPU, `--kv fp4`, paged QSA index `663 MiB` VRAM + `1.25 GiB` RAM) | `0.0574` (`32K` code, F16 KV) | `96.94%` (`28,095 / 28,981`) |
+| **NemoChonk Nano 95B-A7B** [`NemoChonk-Nano-95B-A7B-Preview-selective-Q4_K-MXFP4-IQ3_XXS.gguf`](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-selective-Q4_K-MXFP4-IQ3_XXS-GGUF) (`2fb5e8d4...`) | 41.70 GB | `512/512` unified (`d_hot_arena` + `d_warm_cache < 36 GiB`) | — | **152.4** (multimodal prefill, `hot=80/512` VRAM + `432` warm DDR5) | **50.5** plain / **53.9** `--draft mtp` chat (`44.2` raw) | **48.1** `--draft mtp` chat / **41.3** raw (`13.66 GiB` VRAM, `32.39 GiB` RAM, host FP8 MQA) | `0.0974` (`2,047` pos, full-vocab `f64`) | `95.27%` (`1,411 / 1,481` at `>= 0.50` nats) |
+| **NemoChonk Nano 95B-A7B** [`NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf`](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF) (`5a02145b...`) | 55.11 GB | `512/512` unified (96+ GB Macs) | — | — | **42.3** plain (`hot=60/512` VRAM + `452` warm DDR5) | **44.1** plain (`hot=60/512`, `12.06 GiB` VRAM, `43.65 GiB` RAM) | `0.0034` (`2,047` pos, full-vocab `f64`) | `99.05%` (`1,885 / 1,903` at `>= 0.10` nats) |
+| **Muse Glimmer 1.5 30B** [`Muse-Glimmer-1.5-30B-derive-18GB.gguf`](https://huggingface.co/Joakimpalm-Zen/Muse-Glimmer-1.5-30B-derive-GGUF) (`cd438291...`) | 17.95 GB | **837.0** (PP488, `52/52` whole, `fusion=on`) | **26.0** (`52/52` whole) | **554.7** (`-c 4096`, `50/52` GPU + async PCIe `TC2`) | **13.9** (`50/52` GPU; `16.49 GB` `Q4_K` `52/52` decodes at **23.2**) | **12.9** (`49/52` GPU, `--kv fp4`; `16.49 GB` `Q4_K` `52/52` decodes at **22.9**) | `0.0150` (vs `BF16` parent, `1,500` pos) | `99.83%` vs `BF16` (`99.57%` vs publisher float32) |
+
+### 2. Native multimodal vision encoders (`--mmproj`) across CPU, CUDA and Apple M5 Metal 4
+
+Verified against `transformers` float32 reference vision towers + multimodal
+mergers (`tests/test_vision_encoders.c`, `tests/test_vision_metal.m`,
+`tests/test_vision_multimodal.py`):
+
+| Family & vision architecture | Cosine similarity vs `transformers` float32 (CPU / CUDA / Metal 4) | Max `|diff|` (Metal 4) | Apple M5 Metal 4 encoder latency |
+|---|---:|---:|---:|
+| **Inkling 2 Mini** (`inkling2v`) | `1.00000000` / `1.00000000` / `1.000000000` | `3.46e-06` | **16.6 ms** |
+| **Qwen4-35B-A3B** (`qwen3vl_merger` + deepstack + 3D M-RoPE) | `1.00000000` / `1.00000000` / `1.000000000` | `5.93e-05` | **35.0 ms** |
+| **NemoChonk Nano 95B-A7B** (`pixtral` 30-layer 2D RoPE + 2x2 merger, [`mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-selective-Q4_K-MXFP4-IQ3_XXS-GGUF) `4de468cd...`) | `1.00000000` / `1.00000000` / `1.000000000` | `2.30e-05` | **113.0 ms** |
+| **Muse Glimmer 1.5 30B** (`muse-glimmer-1.5` pairwise 2D RoPE + bicubic `ij` pos_emb + SwiGLU merger) | `1.00000000` / `1.00000000` / `0.999999999` | `1.67e-03` | **118.1 ms** |
+
+### 3. Reproduction commands
+
+```sh
+# Inkling 2 Mini: whole-device 32K CUDA (or drop RUNNER_INKLING2_CUDA=1 and use -c 65536 on Apple Silicon)
+RUNNER_INKLING2_CUDA=1 RUNNER_GPU_FALLBACK=fail \
+  ./runner -m Inkling-2-Mini-selective-q4_k-expnvfp4.gguf --bench-json -c 32768 --kv q8 --kv-ring on -b 256
+
+# Qwen4-35B-A3B: 40/40 GPU layers at 1,048,576 (1M) FP4 context on a 16 GB CUDA GPU + 32+ GB RAM
+RUNNER_GPU_FALLBACK=fail \
+  ./runner -m Qwen4-35B-A3B-Q4_0-PLE-Q4_K-IQ3-recovered.gguf -c 1048576 --kv fp4 --temp 0 -n 32 -p "Hello"
+
+# NemoChonk Nano 95B-A7B: 1,048,576 (1M) context + Depth-3 MTP on a 16 GB CUDA GPU + 64 GB RAM
+RUNNER_GPU_FALLBACK=fail \
+  ./runner -m NemoChonk-Nano-95B-A7B-Preview-selective-Q4_K-MXFP4-IQ3_XXS.gguf -c 1048576 -b 256 -t 16 --draft mtp --temp 0 -n 64 -p "Hello"
+
+# Muse Glimmer 1.5 30B: 52/52 Apple Silicon Metal 4 benchmark
+RUNNER_GPU_FALLBACK=fail \
+  ./runner -m Muse-Glimmer-1.5-30B-derive-18GB.gguf --bench-json -c 8192 -b 512
+```
+
+---
+
+## Historical baseline, 2026-07-29: Runner vs llama.cpp (CUDA)
 
 First published 2026-07-29, runner `94ce01f`; MoE rows updated the same day
 on runner `26cf7e6` after the device-routing work landed. One machine, one

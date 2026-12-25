@@ -213,24 +213,24 @@ chmod +x runner-macos-arm64 &amp;&amp; mv runner-macos-arm64 runner
       <h2><img class="hf-logo" src="https://huggingface.co/front/assets/huggingface_logo-noborder.svg" width="38" height="35" alt="Hugging Face"> Model files, with the measurements behind them.</h2>
     </div>
     <div class="grid-3">
-      <a class="card card-link reveal" href="{{hf}}/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF" rel="noopener">
-        <h3>Qwen4-35B-A3B on a 16 GB card</h3>
-        <p>All 40 layers on an RTX 5060 Ti, at 640,000 configured positions.</p>
+      <a class="card card-link reveal" href="{{hf}}/Qwen4-35B-A3B-Q4_0-PLE-Q4_K-IQ3-recovered-GGUF" rel="noopener">
+        <h3>Qwen4-35B-A3B on a 16 GB card or 32 GB Mac</h3>
+        <p>One 26.1 GB file: all 40 layers on GPU with Q4_0 host embeddings, reaching 1,048,576 FP4 positions on CUDA.</p>
         <span class="more">Get the file &rarr;</span>
       </a>
-      <a class="card card-link reveal" href="{{hf}}/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF" rel="noopener">
-        <h3>Inkling 2 Mini, whole on a 16 GB card</h3>
-        <p>12.2 GB with a 102,400-token context, inside the fidelity bar against the publisher's float32 model.</p>
+      <a class="card card-link reveal" href="{{hf}}/Inkling-2-Mini-selective-Q4_K-expNVFP4-GGUF" rel="noopener">
+        <h3>Inkling 2 Mini, uniform NVFP4 on a 16 GB card</h3>
+        <p>14.9 GB with all 48 expert applications in NVFP4 for resident GPU execution, inside the float32 fidelity bar.</p>
         <span class="more">Get the file &rarr;</span>
       </a>
-      <a class="card card-link reveal" href="{{hf}}/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF" rel="noopener">
-        <h3>NemoChonk Nano, a 95B model beside a 16 GB card</h3>
-        <p>One 55 GB file: 60 of each layer's 512 experts on the card, the rest in about 40 GiB of system memory.</p>
+      <a class="card card-link reveal" href="{{hf}}/NemoChonk-Nano-95B-A7B-Preview-selective-Q4_K-MXFP4-IQ3_XXS-GGUF" rel="noopener">
+        <h3>NemoChonk Nano 95B + Pixtral vision</h3>
+        <p>41.7 GB unpruned 512-expert build plus lossless BF16 Pixtral mmproj: fits 64 GB Macs and 1M context beside a 16 GB card.</p>
         <span class="more">Get the file &rarr;</span>
       </a>
-      <a class="card card-link reveal" href="{{hf}}/Qwen3.8-27B-GSQ-RCO-IQ3_S-recovered-GGUF" rel="noopener">
-        <h3>A 3-bit Qwen3.8-27B that fits a 16 GB card whole</h3>
-        <p>Every block scale retrained against the original; the lab's most downloaded file so far, shown side by side with its source.</p>
+      <a class="card card-link reveal" href="{{hf}}/Muse-Glimmer-1.5-30B-derive-GGUF" rel="noopener">
+        <h3>Muse Glimmer 1.5 30B, ranked by runner derive</h3>
+        <p>18.0 GB block-ranked Q5_K/Q4_K build keeping fused 0-ULP SwiGLU decode on all 52 layers at 0.0150 parent KLD.</p>
         <span class="more">Get the file &rarr;</span>
       </a>
       <a class="card card-link reveal" href="https://huggingface.co/collections/Joakimpalm-Zen/xyntetik-kvist-distilled-agents-6ab9f930af19ca84df9ebf6b" rel="noopener">
@@ -238,10 +238,10 @@ chmod +x runner-macos-arm64 &amp;&amp; mv runner-macos-arm64 runner
         <p>Distilled from a 30B model for tool-calling agents on a 24 GB card; it solves 57 of the 60 held-out tasks its parent solves.</p>
         <span class="more">Meet Kvist &rarr;</span>
       </a>
-      <a class="card card-link reveal" href="https://huggingface.co/collections/Joakimpalm-Zen/xyntetik-research-model-surgery-and-scale-recovery-6aa98bab0ecb9723f310c770" rel="noopener">
-        <h3>What survives surgery on a 30B model</h3>
-        <p>Nine preregistered cuts on one frozen Muse-Glimmer-30B; two run with up to 6% of the decoder gone and still pass the fidelity bar.</p>
-        <span class="more">See the surgery &rarr;</span>
+      <a class="card card-link reveal" href="{{hf}}/Qwen3.8-27B-GSQ-RCO-IQ3_S-recovered-GGUF" rel="noopener">
+        <h3>A 3-bit Qwen3.8-27B that fits a 16 GB card whole</h3>
+        <p>Every block scale retrained against the original; the lab's most downloaded file so far, shown side by side with its source.</p>
+        <span class="more">Get the file &rarr;</span>
       </a>
     </div>
     <div class="btn-row">
