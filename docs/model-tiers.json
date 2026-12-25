@@ -177,7 +177,7 @@
       "model": "Qwen3.8-27B",
       "family": "Qwen3.8",
       "tier": "tier2",
-      "claim": "Unsloth’s dynamic Q4_K_M of Qwen3.8-27B passed the earlier text comparison against the Q8_0 sibling. Both CPU and Metal missed the direct publisher fidelity target on the longer sample. CUDA measurements on this architecture used other quantizations.",
+      "claim": "Unsloth\u2019s dynamic Q4_K_M of Qwen3.8-27B passed the earlier text comparison against the Q8_0 sibling. Both CPU and Metal missed the direct publisher fidelity target on the longer sample. CUDA measurements on this architecture used other quantizations.",
       "architecture": "qwen35",
       "upstream": {
         "checkpoint": "Qwen/Qwen3.8-27B",
@@ -205,7 +205,7 @@
         "fp32_reference": "measured",
         "anchor": "On gold-corpus-2k, single-row Metal, batched Metal, batched CPU and batched Metal without prefill GEMMs all missed the publisher fidelity targets. Against Qwen/Qwen3.8-27B@1d4bf0f2 in float32 on CPU (300 samples from position 8 at stride 15, top 20 by token ID), mean KLDs were 0.20586, 0.20492, 0.20602 and 0.20606 respectively. Each run matched 272/300 predictions and 224/234 with a reference margin above 0.5 nats. All four missed the same ten high-margin positions. Positions 2,243, 3,068 and 4,298 account for 50.3% of the single-row KLD total. On the same file and token IDs, CPU llama.cpp b344b48 (256-token batches) matched single-row Metal on 279/300 top predictions, 285/300 within 0.5 nats on both sides. Of the three largest outliers, the two engines agreed only at 3,068. Family: Qwen3.5-0.8B bf16 against Qwen's float32 reference, 100% margin-qualified top-1 (1.5.0 golden pass). This file: UD-Q4_K_M vs Q8_0 bar PASS (100 positions, mean KLD 0.0016, top-1 100%); tokenizer 0/721, template 21/21.",
         "context": null,
-        "limitations": "The Metal tool-protocol check used the served preset and a 400-token limit. Cases A, B and C passed in buffered and streaming modes. With the embedded head enabled, Metal accepted 19 of 26 proposals at draft width 2. A 32-token greedy run produced identical output on CPU and Metal, including after an injected draft failure. A two-layer offload request kept the head on CPU. Metal ran all 64 blocks. Mean absolute logit error was 8.84e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 9.84e-07). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 138/143 positions exactly and 143/143 within 0.5 nats on both sides. Over 4,509 predictions on the same corpus, single-row Metal, batched Metal and batched Metal without prefill GEMMs agreed with batched CPU on 4,508, 4,503 and 4,508 top tokens respectively. Only position 507 exceeded the 0.5-nat disagreement margin. Batched Metal picked `0` at both batch sizes 16 and 64, moving the target log probability by 10.2 nats relative to batched CPU. CPU, single-row Metal and `RUNNER_METAL_MM=0` picked `core`. A separate publisher check at positions 496–527 and CPU llama.cpp both picked `8` there (publisher margin 0.469 nats). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 497 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
+        "limitations": "The Metal tool-protocol check used the served preset and a 400-token limit. Cases A, B and C passed in buffered and streaming modes. With the embedded head enabled, Metal accepted 19 of 26 proposals at draft width 2. A 32-token greedy run produced identical output on CPU and Metal, including after an injected draft failure. A two-layer offload request kept the head on CPU. Metal ran all 64 blocks. Mean absolute logit error was 8.84e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 9.84e-07). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 138/143 positions exactly and 143/143 within 0.5 nats on both sides. Over 4,509 predictions on the same corpus, single-row Metal, batched Metal and batched Metal without prefill GEMMs agreed with batched CPU on 4,508, 4,503 and 4,508 top tokens respectively. Only position 507 exceeded the 0.5-nat disagreement margin. Batched Metal picked `0` at both batch sizes 16 and 64, moving the target log probability by 10.2 nats relative to batched CPU. CPU, single-row Metal and `RUNNER_METAL_MM=0` picked `core`. A separate publisher check at positions 496\u2013527 and CPU llama.cpp both picked `8` there (publisher margin 0.469 nats). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 497 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/granite-42-qwen38-cert-2026-09-06.md",
           "docs/golden-pass-2026-10-22.md",
@@ -2477,7 +2477,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Metal against Qwen/Qwen3-Coder-30B-A3B-Instruct at b2cff646eb4b (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). The reference retains all 128 experts. Differences include both pruning and quantization. Single-row scoring gave mean KLD 0.026267, 1,856/2,000 matching top tokens and 1,492/1,501 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.025805, 1,855/2,000 matching top tokens and 1,491/1,501 matches with a reference margin above 0.5 nats. On this pruned file both CPU and Metal passed the five HTTP checks from tests/test_qwen3_coder_tools.py using the detected template. The checks cover call structure and streaming, including truncation handling. On Metal, the requested text and count in a save_note call matched in required and auto mode. On CPU, the requested text and count in a save_note call matched in required and auto mode. Batched CPU gave mean KLD 0.026072 and 1,493/1,501 high-margin matches. Batched Metal with dense and expert prefill GEMMs disabled (`RUNNER_METAL_MM=0 RUNNER_METAL_MOE_MM=0`) gave mean KLD 0.026091 and 1,491/1,501 high-margin matches. For a second float32 reference, the published keep-120 plan at 3fd968c75417 selected rows in Qwen’s unquantized router and both expert banks before scoring. All 5,760 router rows matched the GGUF exactly. Single-row Metal against that pruned reference gave mean KLD 0.025803 and 1,482/1,489 high-margin matches. Batched Metal against that pruned reference gave mean KLD 0.025443 and 1,481/1,489 high-margin matches. The earlier comparison used an unpruned quantized parent.",
+        "anchor": "Metal against Qwen/Qwen3-Coder-30B-A3B-Instruct at b2cff646eb4b (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). The reference retains all 128 experts. Differences include both pruning and quantization. Single-row scoring gave mean KLD 0.026267, 1,856/2,000 matching top tokens and 1,492/1,501 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.025805, 1,855/2,000 matching top tokens and 1,491/1,501 matches with a reference margin above 0.5 nats. On this pruned file both CPU and Metal passed the five HTTP checks from tests/test_qwen3_coder_tools.py using the detected template. The checks cover call structure and streaming, including truncation handling. On Metal, the requested text and count in a save_note call matched in required and auto mode. On CPU, the requested text and count in a save_note call matched in required and auto mode. Batched CPU gave mean KLD 0.026072 and 1,493/1,501 high-margin matches. Batched Metal with dense and expert prefill GEMMs disabled (`RUNNER_METAL_MM=0 RUNNER_METAL_MOE_MM=0`) gave mean KLD 0.026091 and 1,491/1,501 high-margin matches. For a second float32 reference, the published keep-120 plan at 3fd968c75417 selected rows in Qwen\u2019s unquantized router and both expert banks before scoring. All 5,760 router rows matched the GGUF exactly. Single-row Metal against that pruned reference gave mean KLD 0.025803 and 1,482/1,489 high-margin matches. Batched Metal against that pruned reference gave mean KLD 0.025443 and 1,481/1,489 high-margin matches. The earlier comparison used an unpruned quantized parent.",
         "context": null,
         "limitations": "Metal ran all 48 blocks. Mean absolute logit error divided by the mean logit range was 0.00153 with independent routing and 1.1e-05 with the CPU choices fixed (pinned limit 0.001). The device chose different experts in 17/36,480 slots. On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 142/143 single-row and 140/143 batched predictions (batched mean top-20 KLD 0.00129). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 134/143 positions exactly and 142/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 4,549 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
@@ -3439,7 +3439,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Metal missed the fidelity bar against the reconstructed adapted parent (mean KLD at most 0.05 and margin-qualified top-1 at least 97%) with single-row and batched scoring. The reference used Qwen/Qwen3-4B at 1cfa9a720891 (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). For this reconstructed reference, the published rank-8 adapter was applied to the unquantized Qwen parent in float32. Each of the 252 attention and MLP projections adds 2 × B(A(x)) before the next operation. Runner reproduced the published Q8_0 merge byte for byte from the Q4_K_M base and this adapter. To isolate the merge step, the Q8_0 file was compared with the same base serving the adapter on Metal. Over 4,095 predictions, single-row and batched scoring matched 4,042 and 4,049 top tokens respectively. All other picks were within 0.5 nats of the live adapter’s best token. Mean top-20 KLD was 0.001094 and 0.001086 respectively (scripts/kld-compare-raw.py). Against the reconstructed parent, single-row scoring gave mean KLD 0.050511, 1,789/2,000 matching top tokens and 1,474/1,522 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.050491, 1,788/2,000 matching top tokens and 1,473/1,522 matches with a reference margin above 0.5 nats. On the 29 held-out prompts from the tool-use training record at 199ae554eef5 (data/eval.jsonl, raw completions at temperature 0, up to 64 tokens, no tools executed), the extracted JSON matched the expected calls for 29/29 Metal and 29/29 CPU replies. Scoring the entire text as JSON gave 0/29 and 0/29 respectively. The two backends returned identical bytes on 29/29. Replies hit the token limit in 29/29 Metal and 29/29 CPU cases. The merged and live-adapter Metal replies matched byte for byte on all 29 prompts. Batched CPU gave mean KLD 0.050521 and 1,474/1,522 high-margin matches. Batched Metal with dense prefill GEMM disabled (`RUNNER_METAL_MM=0`) gave mean KLD 0.050516 and 1,474/1,522 high-margin matches.",
+        "anchor": "Metal missed the fidelity bar against the reconstructed adapted parent (mean KLD at most 0.05 and margin-qualified top-1 at least 97%) with single-row and batched scoring. The reference used Qwen/Qwen3-4B at 1cfa9a720891 (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). For this reconstructed reference, the published rank-8 adapter was applied to the unquantized Qwen parent in float32. Each of the 252 attention and MLP projections adds 2 \u00d7 B(A(x)) before the next operation. Runner reproduced the published Q8_0 merge byte for byte from the Q4_K_M base and this adapter. To isolate the merge step, the Q8_0 file was compared with the same base serving the adapter on Metal. Over 4,095 predictions, single-row and batched scoring matched 4,042 and 4,049 top tokens respectively. All other picks were within 0.5 nats of the live adapter\u2019s best token. Mean top-20 KLD was 0.001094 and 0.001086 respectively (scripts/kld-compare-raw.py). Against the reconstructed parent, single-row scoring gave mean KLD 0.050511, 1,789/2,000 matching top tokens and 1,474/1,522 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.050491, 1,788/2,000 matching top tokens and 1,473/1,522 matches with a reference margin above 0.5 nats. On the 29 held-out prompts from the tool-use training record at 199ae554eef5 (data/eval.jsonl, raw completions at temperature 0, up to 64 tokens, no tools executed), the extracted JSON matched the expected calls for 29/29 Metal and 29/29 CPU replies. Scoring the entire text as JSON gave 0/29 and 0/29 respectively. The two backends returned identical bytes on 29/29. Replies hit the token limit in 29/29 Metal and 29/29 CPU cases. The merged and live-adapter Metal replies matched byte for byte on all 29 prompts. Batched CPU gave mean KLD 0.050521 and 1,474/1,522 high-margin matches. Batched Metal with dense prefill GEMM disabled (`RUNNER_METAL_MM=0`) gave mean KLD 0.050516 and 1,474/1,522 high-margin matches.",
         "context": null,
         "limitations": "The Q8_0 merge includes quantization of the original Q4_K_M base. The fidelity comparison uses an unquantized parent with the adapter applied. The held-out check scores the extracted call even if generation continues. Metal ran all 36 blocks. The mean absolute logit difference from CPU was 2.16e-05 of the mean logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 5.09e-06). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 142/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 253 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
@@ -3604,7 +3604,7 @@
           "adapters"
         ],
         "fp32_reference": "measured",
-        "anchor": "Metal missed the fidelity bar against the reconstructed adapted parent (mean KLD at most 0.05 and margin-qualified top-1 at least 97%) with single-row and batched scoring. The reference used Qwen/Qwen3-4B at 1cfa9a720891 (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). For this reconstructed reference, the published rank-8 adapter was applied to the unquantized Qwen parent in float32. Each of the 252 attention and MLP projections adds 2 × B(A(x)) before the next operation. Runner reproduced the published Q8_0 merge byte for byte from the Q4_K_M base and this adapter. To isolate the merge step, the Q8_0 file was compared with the same base serving the adapter on Metal. Over 4,095 predictions, single-row and batched scoring matched 4,042 and 4,049 top tokens respectively. All other picks were within 0.5 nats of the live adapter’s best token. Mean top-20 KLD was 0.001094 and 0.001086 respectively (scripts/kld-compare-raw.py). Against the reconstructed parent, single-row scoring gave mean KLD 0.049976, 1,785/2,000 matching top tokens and 1,475/1,522 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.049974, 1,786/2,000 matching top tokens and 1,475/1,522 matches with a reference margin above 0.5 nats. On the 29 held-out prompts from the tool-use training record at 199ae554eef5 (data/eval.jsonl, raw completions at temperature 0, up to 64 tokens, no tools executed), the extracted JSON matched the expected calls for 29/29 Metal and 29/29 CPU replies. Scoring the entire text as JSON gave 0/29 and 0/29 respectively. The two backends returned identical bytes on 29/29. Replies hit the token limit in 29/29 Metal and 29/29 CPU cases. The merged and live-adapter Metal replies matched byte for byte on all 29 prompts. Batched CPU gave mean KLD 0.049973 and 1,475/1,522 high-margin matches. Batched Metal with dense prefill GEMM disabled (`RUNNER_METAL_MM=0`) gave mean KLD 0.049974 and 1,475/1,522 high-margin matches.",
+        "anchor": "Metal missed the fidelity bar against the reconstructed adapted parent (mean KLD at most 0.05 and margin-qualified top-1 at least 97%) with single-row and batched scoring. The reference used Qwen/Qwen3-4B at 1cfa9a720891 (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). For this reconstructed reference, the published rank-8 adapter was applied to the unquantized Qwen parent in float32. Each of the 252 attention and MLP projections adds 2 \u00d7 B(A(x)) before the next operation. Runner reproduced the published Q8_0 merge byte for byte from the Q4_K_M base and this adapter. To isolate the merge step, the Q8_0 file was compared with the same base serving the adapter on Metal. Over 4,095 predictions, single-row and batched scoring matched 4,042 and 4,049 top tokens respectively. All other picks were within 0.5 nats of the live adapter\u2019s best token. Mean top-20 KLD was 0.001094 and 0.001086 respectively (scripts/kld-compare-raw.py). Against the reconstructed parent, single-row scoring gave mean KLD 0.049976, 1,785/2,000 matching top tokens and 1,475/1,522 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.049974, 1,786/2,000 matching top tokens and 1,475/1,522 matches with a reference margin above 0.5 nats. On the 29 held-out prompts from the tool-use training record at 199ae554eef5 (data/eval.jsonl, raw completions at temperature 0, up to 64 tokens, no tools executed), the extracted JSON matched the expected calls for 29/29 Metal and 29/29 CPU replies. Scoring the entire text as JSON gave 0/29 and 0/29 respectively. The two backends returned identical bytes on 29/29. Replies hit the token limit in 29/29 Metal and 29/29 CPU cases. The merged and live-adapter Metal replies matched byte for byte on all 29 prompts. Batched CPU gave mean KLD 0.049973 and 1,475/1,522 high-margin matches. Batched Metal with dense prefill GEMM disabled (`RUNNER_METAL_MM=0`) gave mean KLD 0.049974 and 1,475/1,522 high-margin matches.",
         "context": 512,
         "limitations": "The Q8_0 merge includes quantization of the original Q4_K_M base. The fidelity comparison uses an unquantized parent with the adapter applied. The held-out check scores the extracted call even if generation continues. Metal ran all 36 blocks. The mean absolute logit difference from CPU was 2.37e-05 of the mean logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 1.78e-05). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 140/143 positions exactly and 143/143 within 0.5 nats on both sides. Training continued the published adapter with `--initial-adapter`. Both its initial effect and the subsequent update changed scores. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 253 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
@@ -4393,7 +4393,7 @@
       "model": "Mistral-7B-Instruct-v0.3 (Mistral AI)",
       "family": "Mistral",
       "tier": "tier2",
-      "claim": "bartowski's Q8_0 of Mistral AI's Mistral-7B-Instruct-v0.3, the fidelity file of the two: against the publisher's BF16 checkpoint computed in float32 it reads 0.0011 ± 0.0002 mean KLD and 100% margin-qualified top-1 over 543 positions (two windows: 0.0015 and 0.0008; plain top-1 98.5%, CPU), against a bar of 0.05 and 97%.",
+      "claim": "bartowski's Q8_0 of Mistral AI's Mistral-7B-Instruct-v0.3, the fidelity file of the two: against the publisher's BF16 checkpoint computed in float32 it reads 0.0011 \u00b1 0.0002 mean KLD and 100% margin-qualified top-1 over 543 positions (two windows: 0.0015 and 0.0008; plain top-1 98.5%, CPU), against a bar of 0.05 and 97%.",
       "architecture": "llama",
       "upstream": {
         "checkpoint": "mistralai/Mistral-7B-Instruct-v0.3",
@@ -4419,7 +4419,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Both of bartowski's files (revision 61fd4167, with bartowski's importance matrix) against Mistral AI's BF16 checkpoint at c170c708 computed in float32 on the CPU (transformers 5.16.1, the native MistralForCausalLM on the HF-format shards (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 (272 positions) and from 15 (271: with the BOS the 4,096-token file ends one short), token-id keyed with 0 mismatches, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0011 ± 0.0002 mean KLD (SE, 543 positions; bootstrap 95% 0.0009 to 0.0014; windows 0.0015 and 0.0008) / 98.5% top-1 / 100% margin-qualified (391/391); Q4_K_M pooled 0.0219 ± 0.0013 (bootstrap 95% 0.0193 to 0.0245; windows 0.0222 and 0.0216) / 93.7% / 99.23% (388/391). lmstudio-community/Mistral-7B-Instruct-v0.3-GGUF carries byte-identical files (the same LFS sha256), so this measurement covers both repositories. Tokenizer: 0 of 721 corpus strings differ from Mistral AI's SentencePiece model at c170c708 (the gated reference); against the repository's tokenizer.json 44 of 721 differ, 40 of them strings that begin with whitespace, where tokenizer.json drops or shifts one leading space (informational, as R6.2.2 found). Template family mistral, conformance 18/18 in text and tokens against the publisher's current template (3 cases not expressible by the family); the file embeds an older v0.1-form template, which Runner does not serve (it detects v0.3 by the vocabulary). Record: docs/compat-reports/mistral-7b-instruct-v0.3-2026-11-13/README.md.",
+        "anchor": "Both of bartowski's files (revision 61fd4167, with bartowski's importance matrix) against Mistral AI's BF16 checkpoint at c170c708 computed in float32 on the CPU (transformers 5.16.1, the native MistralForCausalLM on the HF-format shards (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 (272 positions) and from 15 (271: with the BOS the 4,096-token file ends one short), token-id keyed with 0 mismatches, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0011 \u00b1 0.0002 mean KLD (SE, 543 positions; bootstrap 95% 0.0009 to 0.0014; windows 0.0015 and 0.0008) / 98.5% top-1 / 100% margin-qualified (391/391); Q4_K_M pooled 0.0219 \u00b1 0.0013 (bootstrap 95% 0.0193 to 0.0245; windows 0.0222 and 0.0216) / 93.7% / 99.23% (388/391). lmstudio-community/Mistral-7B-Instruct-v0.3-GGUF carries byte-identical files (the same LFS sha256), so this measurement covers both repositories. Tokenizer: 0 of 721 corpus strings differ from Mistral AI's SentencePiece model at c170c708 (the gated reference); against the repository's tokenizer.json 44 of 721 differ, 40 of them strings that begin with whitespace, where tokenizer.json drops or shifts one leading space (informational, as R6.2.2 found). Template family mistral, conformance 18/18 in text and tokens against the publisher's current template (3 cases not expressible by the family); the file embeds an older v0.1-form template, which Runner does not serve (it detects v0.3 by the vocabulary). Record: docs/compat-reports/mistral-7b-instruct-v0.3-2026-11-13/README.md.",
         "context": 4096,
         "limitations": "On a CUDA MIG slice (1g.24gb, sm_120), all 32 layers of the 7.70 GB file fit on the device. Fidelity is measured inside 4,096 tokens only (the trained context is 32,768). On load the file resolves to architecture llama, template mistral, the native mistral_json tool protocol ([AVAILABLE_TOOLS], [TOOL_CALLS]), and the mistral sampling preset. Licence: apache-2.0. All 32 layers ran on Metal. In the device identity check, the mean absolute logit difference was 1.13e-05 of the logit range (limit 0.001). Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions on `tests/fixtures/gold-corpus-2k.txt` (batched mean top-20 KLD 3.01e-05). In window 1, Metal matched the top token by decoded spelling at 267/272 positions against the publisher's float32 reference and 272/272 against the archived CPU run. In window 2, Metal matched the top token by decoded spelling at 268/271 positions against the publisher's float32 reference and 271/271 against the archived CPU run. Against llama.cpp b344b48 on CPU, 141/143 Metal predictions matched exactly and 143/143 agreed within 0.5 nats on both sides. After the leading BOS, all 4,095 input IDs matched the publisher's `tokenizer.json` at c170c708. In the corpus this tokenizer treats the literal `[INST]` as one token, while raw SentencePiece splits it into three. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 225 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
@@ -4545,7 +4545,7 @@
       "model": "Mistral-7B-Instruct-v0.3 (Mistral AI)",
       "family": "Mistral",
       "tier": "tier2",
-      "claim": "bartowski's Q4_K_M of Mistral AI's Mistral-7B-Instruct-v0.3: against the publisher's BF16 checkpoint computed in float32 it reads 0.0219 ± 0.0013 mean KLD (bootstrap 95% interval 0.0193 to 0.0245) and 99.23% margin-qualified top-1 over 543 positions (two windows: 0.0222 and 0.0216; plain top-1 93.7%, CPU), against a bar of 0.05 and 97%. The Q8_0 is the fidelity file.",
+      "claim": "bartowski's Q4_K_M of Mistral AI's Mistral-7B-Instruct-v0.3: against the publisher's BF16 checkpoint computed in float32 it reads 0.0219 \u00b1 0.0013 mean KLD (bootstrap 95% interval 0.0193 to 0.0245) and 99.23% margin-qualified top-1 over 543 positions (two windows: 0.0222 and 0.0216; plain top-1 93.7%, CPU), against a bar of 0.05 and 97%. The Q8_0 is the fidelity file.",
       "architecture": "llama",
       "upstream": {
         "checkpoint": "mistralai/Mistral-7B-Instruct-v0.3",
@@ -4571,7 +4571,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Both of bartowski's files (revision 61fd4167, with bartowski's importance matrix) against Mistral AI's BF16 checkpoint at c170c708 computed in float32 on the CPU (transformers 5.16.1, the native MistralForCausalLM on the HF-format shards (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 (272 positions) and from 15 (271: with the BOS the 4,096-token file ends one short), token-id keyed with 0 mismatches, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0011 ± 0.0002 mean KLD (SE, 543 positions; bootstrap 95% 0.0009 to 0.0014; windows 0.0015 and 0.0008) / 98.5% top-1 / 100% margin-qualified (391/391); Q4_K_M pooled 0.0219 ± 0.0013 (bootstrap 95% 0.0193 to 0.0245; windows 0.0222 and 0.0216) / 93.7% / 99.23% (388/391). lmstudio-community/Mistral-7B-Instruct-v0.3-GGUF carries byte-identical files (the same LFS sha256), so this measurement covers both repositories. Tokenizer: 0 of 721 corpus strings differ from Mistral AI's SentencePiece model at c170c708 (the gated reference); against the repository's tokenizer.json 44 of 721 differ, 40 of them strings that begin with whitespace, where tokenizer.json drops or shifts one leading space (informational, as R6.2.2 found). Template family mistral, conformance 18/18 in text and tokens against the publisher's current template (3 cases not expressible by the family); the file embeds an older v0.1-form template, which Runner does not serve (it detects v0.3 by the vocabulary). Record: docs/compat-reports/mistral-7b-instruct-v0.3-2026-11-13/README.md.",
+        "anchor": "Both of bartowski's files (revision 61fd4167, with bartowski's importance matrix) against Mistral AI's BF16 checkpoint at c170c708 computed in float32 on the CPU (transformers 5.16.1, the native MistralForCausalLM on the HF-format shards (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 (272 positions) and from 15 (271: with the BOS the 4,096-token file ends one short), token-id keyed with 0 mismatches, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0011 \u00b1 0.0002 mean KLD (SE, 543 positions; bootstrap 95% 0.0009 to 0.0014; windows 0.0015 and 0.0008) / 98.5% top-1 / 100% margin-qualified (391/391); Q4_K_M pooled 0.0219 \u00b1 0.0013 (bootstrap 95% 0.0193 to 0.0245; windows 0.0222 and 0.0216) / 93.7% / 99.23% (388/391). lmstudio-community/Mistral-7B-Instruct-v0.3-GGUF carries byte-identical files (the same LFS sha256), so this measurement covers both repositories. Tokenizer: 0 of 721 corpus strings differ from Mistral AI's SentencePiece model at c170c708 (the gated reference); against the repository's tokenizer.json 44 of 721 differ, 40 of them strings that begin with whitespace, where tokenizer.json drops or shifts one leading space (informational, as R6.2.2 found). Template family mistral, conformance 18/18 in text and tokens against the publisher's current template (3 cases not expressible by the family); the file embeds an older v0.1-form template, which Runner does not serve (it detects v0.3 by the vocabulary). Record: docs/compat-reports/mistral-7b-instruct-v0.3-2026-11-13/README.md.",
         "context": 4096,
         "limitations": "On a CUDA MIG slice (1g.24gb, sm_120), all 32 layers of the 4.37 GB file fit on the device. Fidelity is measured inside 4,096 tokens only (the trained context is 32,768). On load the file resolves to architecture llama, template mistral, the native mistral_json tool protocol ([AVAILABLE_TOOLS], [TOOL_CALLS]), and the mistral sampling preset. Licence: apache-2.0. All 32 layers ran on Metal. In the device identity check, the mean absolute logit difference was 1.16e-05 of the logit range (limit 0.001). Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions on `tests/fixtures/gold-corpus-2k.txt` (batched mean top-20 KLD 1.84e-06). In window 1, Metal matched the top token by decoded spelling at 253/272 positions against the publisher's float32 reference and 272/272 against the archived CPU run. In window 2, Metal matched the top token by decoded spelling at 255/271 positions against the publisher's float32 reference and 270/271 against the archived CPU run. Against llama.cpp b344b48 on CPU, 140/143 Metal predictions matched exactly and 143/143 agreed within 0.5 nats on both sides. After the leading BOS, all 4,095 input IDs matched the publisher's `tokenizer.json` at c170c708. In the corpus this tokenizer treats the literal `[INST]` as one token, while raw SentencePiece splits it into three. At position 210 in the second window, both current CPU and Metal preferred ` and` over the archived ` guide` by less than 0.001 nats. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 225 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
@@ -4697,7 +4697,7 @@
       "model": "SmolLM2-135M-Instruct (Hugging Face)",
       "family": "SmolLM",
       "tier": "tier2",
-      "claim": "bartowski's Q8_0 of HuggingFaceTB's SmolLM2-135M-Instruct, the file the CI anchors, the sanitizer default and the demos run: against the publisher's BF16 checkpoint computed in float32 it reads 0.0074 ± 0.0005 mean KLD and 100% margin-qualified top-1 over 595 positions (two windows: 0.0071 and 0.0077; plain top-1 98.5%, CPU), against a bar of 0.05 and 97%.",
+      "claim": "bartowski's Q8_0 of HuggingFaceTB's SmolLM2-135M-Instruct, the file the CI anchors, the sanitizer default and the demos run: against the publisher's BF16 checkpoint computed in float32 it reads 0.0074 \u00b1 0.0005 mean KLD and 100% margin-qualified top-1 over 595 positions (two windows: 0.0071 and 0.0077; plain top-1 98.5%, CPU), against a bar of 0.05 and 97%.",
       "architecture": "llama",
       "upstream": {
         "checkpoint": "HuggingFaceTB/SmolLM2-135M-Instruct",
@@ -4723,7 +4723,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Metal against the publisher's BF16 checkpoint computed in float32 on CPU (Transformers 4.57.1, SDPA, upcast per block). Two 300-position windows of gold-corpus-2k at stride 15, starting at 8 and 15, used token IDs and the top 20 predictions. Single-row Metal scored 0.007408 mean KLD and 395/395 high-margin matches. Batched Metal scored 0.007457 mean KLD and 395/395 high-margin matches. Both met the 0.05 and 97% targets with a 0.5-nat margin. bartowski's Q8_0 (revision 09816acd) against HuggingFaceTB's BF16 checkpoint at 12fd25f7 computed in float32 on the CPU (transformers 4.57.1 (5.16.1 reads this tokenizer without its Digits pre-tokenizer, 8,911 corpus tokens against the file's 8,909; 4.57.1 reads it as written), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0074 ± 0.0005 mean KLD (SE, 595 positions; windows 0.0071 and 0.0077) / 98.5% top-1 / 100% margin-qualified (392/392). The September golden pass read the same file at 0.0080 over 1,983 positions. unsloth's Q8_0 (revision 9e6855bc) carries the same tensor data, 272 of 272 tensors byte-equal; only the metadata differs. bartowski's Q4_K_M of the same repository was measured and not admitted: 0.0623 ± 0.0030, bootstrap 95% wholly over 0.05, 97.96% margin-qualified (384/392). Tokenizer pre smollm (digits one by one): 0 of 721 corpus strings and 0 of 48,821 vocabulary entries differ from HuggingFaceTB's tokenizer.json; template family chatml (smollm2), conformance 16/16 in text and tokens against the publisher's chat template, which the 135M and 1.7B checkpoints carry byte for byte. Record: docs/compat-reports/smollm2-2026-11-13/README.md.",
+        "anchor": "Metal against the publisher's BF16 checkpoint computed in float32 on CPU (Transformers 4.57.1, SDPA, upcast per block). Two 300-position windows of gold-corpus-2k at stride 15, starting at 8 and 15, used token IDs and the top 20 predictions. Single-row Metal scored 0.007408 mean KLD and 395/395 high-margin matches. Batched Metal scored 0.007457 mean KLD and 395/395 high-margin matches. Both met the 0.05 and 97% targets with a 0.5-nat margin. bartowski's Q8_0 (revision 09816acd) against HuggingFaceTB's BF16 checkpoint at 12fd25f7 computed in float32 on the CPU (transformers 4.57.1 (5.16.1 reads this tokenizer without its Digits pre-tokenizer, 8,911 corpus tokens against the file's 8,909; 4.57.1 reads it as written), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0074 \u00b1 0.0005 mean KLD (SE, 595 positions; windows 0.0071 and 0.0077) / 98.5% top-1 / 100% margin-qualified (392/392). The September golden pass read the same file at 0.0080 over 1,983 positions. unsloth's Q8_0 (revision 9e6855bc) carries the same tensor data, 272 of 272 tensors byte-equal; only the metadata differs. bartowski's Q4_K_M of the same repository was measured and not admitted: 0.0623 \u00b1 0.0030, bootstrap 95% wholly over 0.05, 97.96% margin-qualified (384/392). Tokenizer pre smollm (digits one by one): 0 of 721 corpus strings and 0 of 48,821 vocabulary entries differ from HuggingFaceTB's tokenizer.json; template family chatml (smollm2), conformance 16/16 in text and tokens against the publisher's chat template, which the 135M and 1.7B checkpoints carry byte for byte. Record: docs/compat-reports/smollm2-2026-11-13/README.md.",
         "context": 4096,
         "limitations": "CPU, CUDA and Metal for this file (145 MB: on a CUDA MIG slice, 1g.24gb, sm_120, all 30 layers on the device; on Metal, an Apple M1, where the pinned reply is byte for byte the CPU's and CUDA's). bartowski's Q4_K_M of this model (0.062 mean KLD) was measured and not admitted. On load the file resolves to architecture llama, tokenizer pre smollm, template chatml, tool family qwen_json and sampling preset smollm2 (temperature 0.2, top_p 0.9, repeat_penalty 1.1, chosen by general.name). Tool calls use Runner's generic JSON protocol; the publisher's template declares no tool format. Licence: apache-2.0. The three SmolLM2 rows are the validated files of the llama architecture, which SmolLM2 uses; no Llama-named file is validated, because the publisher's Llama 3.2 checkpoints are licence-gated. Metal ran 30/30 layers and matched CPU top tokens at 143/143 single-row and 142/143 batched positions. All were within 0.5 nats. The identity test measured 6.84e-05 mean absolute logit difference relative to range (limit 0.001). On the same IDs, CPU llama.cpp `b344b48` matched 138/143 single-row top tokens, 143/143 within 0.5 nats on both sides. As a control, llama.cpp expanded the same quantized weights to float32 and matched 143/143. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 211 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores.",
         "evidence": [
@@ -4895,7 +4895,7 @@
       "model": "SmolLM2-1.7B-Instruct (Hugging Face)",
       "family": "SmolLM",
       "tier": "tier2",
-      "claim": "bartowski's Q8_0 of HuggingFaceTB's SmolLM2-1.7B-Instruct, the fidelity file of the 1.7B: against the publisher's BF16 checkpoint computed in float32 it reads 0.0041 ± 0.0003 mean KLD and 100% margin-qualified top-1 over 595 positions (two windows: 0.0038 and 0.0045; plain top-1 97.6%, CPU), against a bar of 0.05 and 97%. The publisher's own GGUF of this model (a q4_k_m) was measured and not admitted: 0.102 mean KLD.",
+      "claim": "bartowski's Q8_0 of HuggingFaceTB's SmolLM2-1.7B-Instruct, the fidelity file of the 1.7B: against the publisher's BF16 checkpoint computed in float32 it reads 0.0041 \u00b1 0.0003 mean KLD and 100% margin-qualified top-1 over 595 positions (two windows: 0.0038 and 0.0045; plain top-1 97.6%, CPU), against a bar of 0.05 and 97%. The publisher's own GGUF of this model (a q4_k_m) was measured and not admitted: 0.102 mean KLD.",
       "architecture": "llama",
       "upstream": {
         "checkpoint": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
@@ -4921,7 +4921,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Metal against the publisher's BF16 checkpoint computed in float32 on CPU (Transformers 4.57.1, SDPA, upcast per block). Two 300-position windows of gold-corpus-2k at stride 15, starting at 8 and 15, used token IDs and the top 20 predictions. Single-row Metal scored 0.004281 mean KLD and 432/432 high-margin matches. Batched Metal scored 0.004078 mean KLD and 432/432 high-margin matches. Both met the 0.05 and 97% targets with a 0.5-nat margin. bartowski's Q8_0 (revision 1f034647) against HuggingFaceTB's BF16 checkpoint at 31b70e2e computed in float32 on the CPU (transformers 4.57.1 (5.16.1 reads this tokenizer without its Digits pre-tokenizer, 8,911 corpus tokens against the file's 8,909; 4.57.1 reads it as written), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0041 ± 0.0003 mean KLD (SE, 595 positions; windows 0.0038 and 0.0045) / 97.6% top-1 / 100% margin-qualified (427/427). The publisher's own GGUF (HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF at 2d4a76a3, a q4_k_m with no importance matrix) was measured and not admitted: 0.1021 ± 0.0047, 94.38% margin-qualified (403/427); llama.cpp 73a43d1 reads the same file at 0.1248 against Runner's 0.1032 on the same 300 positions, so the error is the file's. Tokenizer pre smollm (digits one by one): 0 of 721 corpus strings and 0 of 48,821 vocabulary entries differ from HuggingFaceTB's tokenizer.json; template family chatml (smollm2), conformance 16/16 in text and tokens against the publisher's chat template, which the 135M and 1.7B checkpoints carry byte for byte. Record: docs/compat-reports/smollm2-2026-11-13/README.md.",
+        "anchor": "Metal against the publisher's BF16 checkpoint computed in float32 on CPU (Transformers 4.57.1, SDPA, upcast per block). Two 300-position windows of gold-corpus-2k at stride 15, starting at 8 and 15, used token IDs and the top 20 predictions. Single-row Metal scored 0.004281 mean KLD and 432/432 high-margin matches. Batched Metal scored 0.004078 mean KLD and 432/432 high-margin matches. Both met the 0.05 and 97% targets with a 0.5-nat margin. bartowski's Q8_0 (revision 1f034647) against HuggingFaceTB's BF16 checkpoint at 31b70e2e computed in float32 on the CPU (transformers 4.57.1 (5.16.1 reads this tokenizer without its Digits pre-tokenizer, 8,911 corpus tokens against the file's 8,909; 4.57.1 reads it as written), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0041 \u00b1 0.0003 mean KLD (SE, 595 positions; windows 0.0038 and 0.0045) / 97.6% top-1 / 100% margin-qualified (427/427). The publisher's own GGUF (HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF at 2d4a76a3, a q4_k_m with no importance matrix) was measured and not admitted: 0.1021 \u00b1 0.0047, 94.38% margin-qualified (403/427); llama.cpp 73a43d1 reads the same file at 0.1248 against Runner's 0.1032 on the same 300 positions, so the error is the file's. Tokenizer pre smollm (digits one by one): 0 of 721 corpus strings and 0 of 48,821 vocabulary entries differ from HuggingFaceTB's tokenizer.json; template family chatml (smollm2), conformance 16/16 in text and tokens against the publisher's chat template, which the 135M and 1.7B checkpoints carry byte for byte. Record: docs/compat-reports/smollm2-2026-11-13/README.md.",
         "context": 4096,
         "limitations": "CPU, CUDA and Metal for this file (1.82 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 24 layers on the device; on Metal, an Apple M1, where the pinned reply is byte for byte the CPU's and CUDA's). The publisher's own GGUF of this model, a q4_k_m, was measured and not admitted (0.102 mean KLD, also 0.125 on llama.cpp). On load the file resolves to architecture llama, tokenizer pre smollm, template chatml, tool family qwen_json and sampling preset smollm2 (temperature 0.2, top_p 0.9, repeat_penalty 1.1, chosen by general.name). Tool calls use Runner's generic JSON protocol; the publisher's template declares no tool format. Licence: apache-2.0. Metal ran 24/24 layers and matched CPU top tokens at 143/143 single-row and 143/143 batched positions. All were within 0.5 nats. The identity test measured 2.43e-05 mean absolute logit difference relative to range (limit 0.001). On the same IDs, CPU llama.cpp `b344b48` matched 137/143 single-row top tokens, 142/143 within 0.5 nats on both sides. As a control, llama.cpp expanded the same quantized weights to float32 and matched 143/143. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 169 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores.",
         "evidence": [
@@ -5049,7 +5049,7 @@
       "model": "SmolLM2-1.7B-Instruct (Hugging Face)",
       "family": "SmolLM",
       "tier": "tier2",
-      "claim": "bartowski's Q4_K_M of HuggingFaceTB's SmolLM2-1.7B-Instruct, a file that sits on the fidelity bar: against the publisher's BF16 checkpoint computed in float32 it reads 0.0494 ± 0.0023 mean KLD over 595 positions (bootstrap 95% interval 0.0450 to 0.0542, 39% of resamples over the bar) against a bar of 0.05, with 98.6% margin-qualified top-1 (plain top-1 89.6%, CPU); its two windows read 0.0493 and 0.0495. The publisher's own q4_k_m, with no importance matrix, reads 0.102. The Q8_0 is the fidelity file.",
+      "claim": "bartowski's Q4_K_M of HuggingFaceTB's SmolLM2-1.7B-Instruct, a file that sits on the fidelity bar: against the publisher's BF16 checkpoint computed in float32 it reads 0.0494 \u00b1 0.0023 mean KLD over 595 positions (bootstrap 95% interval 0.0450 to 0.0542, 39% of resamples over the bar) against a bar of 0.05, with 98.6% margin-qualified top-1 (plain top-1 89.6%, CPU); its two windows read 0.0493 and 0.0495. The publisher's own q4_k_m, with no importance matrix, reads 0.102. The Q8_0 is the fidelity file.",
       "architecture": "llama",
       "upstream": {
         "checkpoint": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
@@ -5075,9 +5075,9 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Metal against the publisher's BF16 checkpoint computed in float32 on CPU (Transformers 4.57.1, SDPA, upcast per block). Two 300-position windows of gold-corpus-2k at stride 15, starting at 8 and 15, used token IDs and the top 20 predictions. Single-row Metal scored 0.049379 mean KLD and 426/432 high-margin matches. Batched Metal scored 0.049391 mean KLD and 426/432 high-margin matches. Both met the 0.05 and 97% targets with a 0.5-nat margin. Both of bartowski's files (revision 1f034647, with bartowski's importance matrix) against HuggingFaceTB's BF16 checkpoint at 31b70e2e computed in float32 on the CPU (transformers 4.57.1 (5.16.1 reads this tokenizer without its Digits pre-tokenizer, 8,911 corpus tokens against the file's 8,909; 4.57.1 reads it as written), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): Q8_0 pooled 0.0041 ± 0.0003 mean KLD (SE, 595 positions; windows 0.0038 and 0.0045) / 97.6% top-1 / 100% margin-qualified (427/427); Q4_K_M pooled 0.0494 ± 0.0023 (bootstrap 95% interval 0.0450 to 0.0542; windows 0.0493 and 0.0495) / 89.6% / 98.6% (421/427). The publisher's own q4_k_m (HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF at 2d4a76a3, no importance matrix) was measured and not admitted: 0.1021 ± 0.0047 / 84.7% / 94.38% (403/427); llama.cpp 73a43d1 reads it at 0.1248 against Runner's 0.1032 on the same 300 positions. Tokenizer pre smollm (digits one by one): 0 of 721 corpus strings and 0 of 48,821 vocabulary entries differ from HuggingFaceTB's tokenizer.json; template family chatml (smollm2), conformance 16/16 in text and tokens against the publisher's chat template, which the 135M and 1.7B checkpoints carry byte for byte. Record: docs/compat-reports/smollm2-2026-11-13/README.md.",
+        "anchor": "Metal against the publisher's BF16 checkpoint computed in float32 on CPU (Transformers 4.57.1, SDPA, upcast per block). Two 300-position windows of gold-corpus-2k at stride 15, starting at 8 and 15, used token IDs and the top 20 predictions. Single-row Metal scored 0.049379 mean KLD and 426/432 high-margin matches. Batched Metal scored 0.049391 mean KLD and 426/432 high-margin matches. Both met the 0.05 and 97% targets with a 0.5-nat margin. Both of bartowski's files (revision 1f034647, with bartowski's importance matrix) against HuggingFaceTB's BF16 checkpoint at 31b70e2e computed in float32 on the CPU (transformers 4.57.1 (5.16.1 reads this tokenizer without its Digits pre-tokenizer, 8,911 corpus tokens against the file's 8,909; 4.57.1 reads it as written), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): Q8_0 pooled 0.0041 \u00b1 0.0003 mean KLD (SE, 595 positions; windows 0.0038 and 0.0045) / 97.6% top-1 / 100% margin-qualified (427/427); Q4_K_M pooled 0.0494 \u00b1 0.0023 (bootstrap 95% interval 0.0450 to 0.0542; windows 0.0493 and 0.0495) / 89.6% / 98.6% (421/427). The publisher's own q4_k_m (HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF at 2d4a76a3, no importance matrix) was measured and not admitted: 0.1021 \u00b1 0.0047 / 84.7% / 94.38% (403/427); llama.cpp 73a43d1 reads it at 0.1248 against Runner's 0.1032 on the same 300 positions. Tokenizer pre smollm (digits one by one): 0 of 721 corpus strings and 0 of 48,821 vocabulary entries differ from HuggingFaceTB's tokenizer.json; template family chatml (smollm2), conformance 16/16 in text and tokens against the publisher's chat template, which the 135M and 1.7B checkpoints carry byte for byte. Record: docs/compat-reports/smollm2-2026-11-13/README.md.",
         "context": 4096,
-        "limitations": "CPU, CUDA and Metal for this file (1.06 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 24 layers on the device; on Metal, an Apple M1, where the pinned reply is byte for byte the CPU's and CUDA's). It sits on the fidelity bar (0.0494 ± 0.0023 against 0.05); the Q8_0 is the fidelity file. The publisher's own q4_k_m of this model was measured and not admitted (0.102 mean KLD). On load the file resolves to architecture llama, tokenizer pre smollm, template chatml, tool family qwen_json and sampling preset smollm2 (temperature 0.2, top_p 0.9, repeat_penalty 1.1, chosen by general.name). Tool calls use Runner's generic JSON protocol; the publisher's template declares no tool format. Licence: apache-2.0. Metal ran 24/24 layers and matched CPU top tokens at 143/143 single-row and 143/143 batched positions. All were within 0.5 nats. The identity test measured 2.83e-05 mean absolute logit difference relative to range (limit 0.001). On the same IDs, CPU llama.cpp `b344b48` matched 135/143 single-row top tokens, 142/143 within 0.5 nats on both sides. As a control, llama.cpp expanded the same quantized weights to float32 and matched 143/143. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 169 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores.",
+        "limitations": "CPU, CUDA and Metal for this file (1.06 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 24 layers on the device; on Metal, an Apple M1, where the pinned reply is byte for byte the CPU's and CUDA's). It sits on the fidelity bar (0.0494 \u00b1 0.0023 against 0.05); the Q8_0 is the fidelity file. The publisher's own q4_k_m of this model was measured and not admitted (0.102 mean KLD). On load the file resolves to architecture llama, tokenizer pre smollm, template chatml, tool family qwen_json and sampling preset smollm2 (temperature 0.2, top_p 0.9, repeat_penalty 1.1, chosen by general.name). Tool calls use Runner's generic JSON protocol; the publisher's template declares no tool format. Licence: apache-2.0. Metal ran 24/24 layers and matched CPU top tokens at 143/143 single-row and 143/143 batched positions. All were within 0.5 nats. The identity test measured 2.83e-05 mean absolute logit difference relative to range (limit 0.001). On the same IDs, CPU llama.cpp `b344b48` matched 135/143 single-row top tokens, 142/143 within 0.5 nats on both sides. As a control, llama.cpp expanded the same quantized weights to float32 and matched 143/143. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 169 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores.",
         "evidence": [
           "docs/compat-reports/1.17.0-2026-11-13-linux-x86_64-smollm2.json",
           "docs/compat-reports/smollm2-2026-11-13/README.md",
@@ -5203,7 +5203,7 @@
       "model": "StableLM 2 1.6B Chat (Stability AI)",
       "family": "StableLM",
       "tier": "tier2",
-      "claim": "mradermacher's Q8_0 of Stability AI's StableLM 2 1.6B Chat, under the Stability AI Non-Commercial Research Community License (not for commercial use), runs on CPU and Metal. Against the publisher's float32 checkpoint it reads 0.0041 ± 0.0003 mean KLD and 100% margin-qualified top-1 over 544 positions inside the model's 4,096-token context (two windows of 272: 0.0043 and 0.0039; plain top-1 98.2%, CPU), against a bar of 0.05 and 97%.",
+      "claim": "mradermacher's Q8_0 of Stability AI's StableLM 2 1.6B Chat, under the Stability AI Non-Commercial Research Community License (not for commercial use), runs on CPU and Metal. Against the publisher's float32 checkpoint it reads 0.0041 \u00b1 0.0003 mean KLD and 100% margin-qualified top-1 over 544 positions inside the model's 4,096-token context (two windows of 272: 0.0043 and 0.0039; plain top-1 98.2%, CPU), against a bar of 0.05 and 97%.",
       "architecture": "stablelm",
       "upstream": {
         "checkpoint": "stabilityai/stablelm-2-1_6b-chat",
@@ -5229,9 +5229,9 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Metal against the publisher's checkpoint computed in float32 on CPU (Transformers 5.16.1, SDPA). Two 272-position windows of gold-corpus-2k at stride 15, starting at 8 and 15, used token IDs and the top 20 predictions. Single-row Metal scored 0.004183 mean KLD and 380/380 high-margin matches. Batched Metal scored 0.003994 mean KLD and 380/380 high-margin matches. Both met the 0.05 and 97% targets with a 0.5-nat margin. mradermacher's Q8_0 (revision 037d59f7, the plain repository) against Stability AI's float32 checkpoint at f3fe6705 on the CPU (transformers 5.16.1, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, inside the model's trained 4,096-token context, token-id keyed, Runner CPU score files of 4,096 tokens from the batched prefill route): pooled 0.0041 ± 0.0003 mean KLD (SE, 544 positions; windows 0.0043 and 0.0039) / 98.2% top-1 / 100% margin-qualified (380/380). Measured and not admitted: mradermacher's Q4_K_M of the same repository (0.1114 ± 0.0077 mean KLD, 93.95% margin-qualified) and mradermacher's i1 Q4_K_M with an importance matrix (0.0662 ± 0.0037, 97.37%; the KLD point estimate is over 0.05). Tokenizer pre stablelm2: 0 of 721 corpus strings and 0 of 99,474 vocabulary entries differ from the publisher's tokenizer.json at f3fe6705; template family chatml (stablelm2), conformance 16/16 in text and tokens against the publisher's chat template, including its default system turn ('You are a helpful assistant.'), which Runner writes since R4.39.3. The publisher's own GGUF exists only for the 12B chat model (stabilityai/stablelm-2-12b-chat-GGUF), not this size. Record: docs/compat-reports/stablelm-2-1.6b-chat-2026-11-13/README.md.",
+        "anchor": "Metal against the publisher's checkpoint computed in float32 on CPU (Transformers 5.16.1, SDPA). Two 272-position windows of gold-corpus-2k at stride 15, starting at 8 and 15, used token IDs and the top 20 predictions. Single-row Metal scored 0.004183 mean KLD and 380/380 high-margin matches. Batched Metal scored 0.003994 mean KLD and 380/380 high-margin matches. Both met the 0.05 and 97% targets with a 0.5-nat margin. mradermacher's Q8_0 (revision 037d59f7, the plain repository) against Stability AI's float32 checkpoint at f3fe6705 on the CPU (transformers 5.16.1, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, inside the model's trained 4,096-token context, token-id keyed, Runner CPU score files of 4,096 tokens from the batched prefill route): pooled 0.0041 \u00b1 0.0003 mean KLD (SE, 544 positions; windows 0.0043 and 0.0039) / 98.2% top-1 / 100% margin-qualified (380/380). Measured and not admitted: mradermacher's Q4_K_M of the same repository (0.1114 \u00b1 0.0077 mean KLD, 93.95% margin-qualified) and mradermacher's i1 Q4_K_M with an importance matrix (0.0662 \u00b1 0.0037, 97.37%; the KLD point estimate is over 0.05). Tokenizer pre stablelm2: 0 of 721 corpus strings and 0 of 99,474 vocabulary entries differ from the publisher's tokenizer.json at f3fe6705; template family chatml (stablelm2), conformance 16/16 in text and tokens against the publisher's chat template, including its default system turn ('You are a helpful assistant.'), which Runner writes since R4.39.3. The publisher's own GGUF exists only for the 12B chat model (stabilityai/stablelm-2-12b-chat-GGUF), not this size. Record: docs/compat-reports/stablelm-2-1.6b-chat-2026-11-13/README.md.",
         "context": 4096,
-        "limitations": "The CUDA build still uses the CPU for this architecture. The model's trained context is 4,096 tokens; a larger -c applies YaRN. Measured and not admitted: mradermacher's Q4_K_M of the same repository (0.1114 ± 0.0077 mean KLD, 93.95% margin-qualified) and mradermacher's i1 Q4_K_M with an importance matrix (0.0662 ± 0.0037, 97.37%; the KLD point estimate is over 0.05). On load the file resolves to architecture stablelm, tokenizer pre stablelm2, template chatml, tool family qwen_json and the generic sampling preset (there is no StableLM preset). Licence: the Stability AI Non-Commercial Research Community License (the model card says 'other' and ships the licence text). Metal ran 24/24 layers and matched CPU top tokens at 143/143 single-row and 142/143 batched positions. All were within 0.5 nats. The identity test measured 1.89e-05 mean absolute logit difference relative to range (limit 0.001). On the same IDs, CPU llama.cpp `b344b48` matched 139/143 single-row top tokens, 143/143 within 0.5 nats on both sides. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 169 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores. The saved reply lists the Sun before Mercury. The smoke checks repeatable bytes and the presence of Mercury, without grading the list.",
+        "limitations": "The CUDA build still uses the CPU for this architecture. The model's trained context is 4,096 tokens; a larger -c applies YaRN. Measured and not admitted: mradermacher's Q4_K_M of the same repository (0.1114 \u00b1 0.0077 mean KLD, 93.95% margin-qualified) and mradermacher's i1 Q4_K_M with an importance matrix (0.0662 \u00b1 0.0037, 97.37%; the KLD point estimate is over 0.05). On load the file resolves to architecture stablelm, tokenizer pre stablelm2, template chatml, tool family qwen_json and the generic sampling preset (there is no StableLM preset). Licence: the Stability AI Non-Commercial Research Community License (the model card says 'other' and ships the licence text). Metal ran 24/24 layers and matched CPU top tokens at 143/143 single-row and 142/143 batched positions. All were within 0.5 nats. The identity test measured 1.89e-05 mean absolute logit difference relative to range (limit 0.001). On the same IDs, CPU llama.cpp `b344b48` matched 139/143 single-row top tokens, 143/143 within 0.5 nats on both sides. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 169 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores. The saved reply lists the Sun before Mercury. The smoke checks repeatable bytes and the presence of Mercury, without grading the list.",
         "evidence": [
           "docs/compat-reports/1.18.0-2026-11-13-linux-x86_64-stablelm-2-1.6b-chat.json",
           "docs/compat-reports/stablelm-2-1.6b-chat-2026-11-13/README.md",
@@ -5337,7 +5337,7 @@
       "model": "Qwen2.5-1.5B-Instruct (Qwen)",
       "family": "Qwen2",
       "tier": "tier2",
-      "claim": "bartowski's Q8_0 of Qwen's Qwen2.5-1.5B-Instruct, the fidelity file of the model: against the publisher's BF16 checkpoint computed in float32 it reads 0.0033 ± 0.0003 mean KLD and 100% margin-qualified top-1 over 600 positions (two windows of 300: 0.0032 and 0.0034; plain top-1 98.3%, CPU), against a bar of 0.05 and 97%. Its tensors are byte for byte a Q8_0 converted from the checkpoint with llama.cpp's own converter.",
+      "claim": "bartowski's Q8_0 of Qwen's Qwen2.5-1.5B-Instruct, the fidelity file of the model: against the publisher's BF16 checkpoint computed in float32 it reads 0.0033 \u00b1 0.0003 mean KLD and 100% margin-qualified top-1 over 600 positions (two windows of 300: 0.0032 and 0.0034; plain top-1 98.3%, CPU), against a bar of 0.05 and 97%. Its tensors are byte for byte a Q8_0 converted from the checkpoint with llama.cpp's own converter.",
       "architecture": "qwen2",
       "upstream": {
         "checkpoint": "Qwen/Qwen2.5-1.5B-Instruct",
@@ -5363,9 +5363,9 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Metal against Qwen2ForCausalLM in float32 on CPU (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, `scripts/gold-logits.py`, top 20, stride 15, two windows from positions 8 and 15). Single-row scoring gave mean KLD 0.0032935, 589/600 matching top tokens and 394/394 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.0033722, 590/600 matching top tokens and 394/394 matches with reference margin above 0.5 nats. bartowski's Q8_0 (revision 9eadc661) against Qwen's BF16 checkpoint at 989aa798 computed in float32 on the CPU (transformers 5.16.1, float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 300 positions at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0033 ± 0.0003 mean KLD (SE, 600 positions; windows 0.0032 and 0.0034) / 98.3% top-1 / 100% margin-qualified (394/394). The publisher's own q8_0 reads 0.0297 ± 0.0012. The publisher's GGUF differs from the checkpoint it is converted from: each layer norm is the checkpoint's times a per-channel factor (mean 1.54 to 1.74 in layers 0, 10 and 27) and q_proj is divided by it, the product equal to the checkpoint's within 0.4 to 0.6% (Q8_0's error), and the file carries an untied output.weight (339 tensors against 338); consistent with an equalization pass before quantizing. In exact arithmetic the same model, the rescaled weights quantize worse: a Q8_0 converted here from the checkpoint with llama.cpp's converter reads 0.0033 (its BF16 0.00011), and bartowski's Q8_0 is byte-identical to that conversion in all 338 tensors. Measured and not admitted: the publisher's q4_k_m (0.0798 ± 0.0036, 96.95% margin-qualified; llama.cpp 0.0931 on window 1) and bartowski's Q4_K_M with its importance matrix (0.0516 ± 0.0025, 97.97%; 73% of bootstrap resamples over 0.05). Tokenizer pre qwen2: 0 of 721 corpus strings and 0 of 150,186 vocabulary entries differ from Qwen's tokenizer.json at 989aa798 (the same tokenizer files as Qwen2.5-7B-Instruct's); template family chatml, conformance 21/21 in text and tokens against the publisher's chat template, the same template as Qwen2.5-7B-Instruct's. Record: docs/compat-reports/qwen2.5-1.5b-instruct-2026-11-13/README.md.",
+        "anchor": "Metal against Qwen2ForCausalLM in float32 on CPU (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, `scripts/gold-logits.py`, top 20, stride 15, two windows from positions 8 and 15). Single-row scoring gave mean KLD 0.0032935, 589/600 matching top tokens and 394/394 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.0033722, 590/600 matching top tokens and 394/394 matches with reference margin above 0.5 nats. bartowski's Q8_0 (revision 9eadc661) against Qwen's BF16 checkpoint at 989aa798 computed in float32 on the CPU (transformers 5.16.1, float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 300 positions at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0033 \u00b1 0.0003 mean KLD (SE, 600 positions; windows 0.0032 and 0.0034) / 98.3% top-1 / 100% margin-qualified (394/394). The publisher's own q8_0 reads 0.0297 \u00b1 0.0012. The publisher's GGUF differs from the checkpoint it is converted from: each layer norm is the checkpoint's times a per-channel factor (mean 1.54 to 1.74 in layers 0, 10 and 27) and q_proj is divided by it, the product equal to the checkpoint's within 0.4 to 0.6% (Q8_0's error), and the file carries an untied output.weight (339 tensors against 338); consistent with an equalization pass before quantizing. In exact arithmetic the same model, the rescaled weights quantize worse: a Q8_0 converted here from the checkpoint with llama.cpp's converter reads 0.0033 (its BF16 0.00011), and bartowski's Q8_0 is byte-identical to that conversion in all 338 tensors. Measured and not admitted: the publisher's q4_k_m (0.0798 \u00b1 0.0036, 96.95% margin-qualified; llama.cpp 0.0931 on window 1) and bartowski's Q4_K_M with its importance matrix (0.0516 \u00b1 0.0025, 97.97%; 73% of bootstrap resamples over 0.05). Tokenizer pre qwen2: 0 of 721 corpus strings and 0 of 150,186 vocabulary entries differ from Qwen's tokenizer.json at 989aa798 (the same tokenizer files as Qwen2.5-7B-Instruct's); template family chatml, conformance 21/21 in text and tokens against the publisher's chat template, the same template as Qwen2.5-7B-Instruct's. Record: docs/compat-reports/qwen2.5-1.5b-instruct-2026-11-13/README.md.",
         "context": 4096,
-        "limitations": "CPU, CUDA and Metal for this file (1.65 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 28 layers on the device; on Metal the pinned reply is byte for byte the CUDA pin's, and the CPU's differs from both after about 30 tokens). The publisher's own Q8_0 reads nine times this file's KLD. Measured and not admitted: the publisher's q4_k_m (0.0798 ± 0.0036, 96.95% margin-qualified; llama.cpp 0.0931 on window 1) and bartowski's Q4_K_M with its importance matrix (0.0516 ± 0.0025, 97.97%; 73% of bootstrap resamples over 0.05). On load the file resolves to architecture qwen2, tokenizer pre qwen2, template chatml, tool family qwen_json and sampling preset qwen2.5 (temperature 0.7, top_p 0.8, top_k 20, repeat_penalty 1.05). Tool calls use the chatml family's Qwen JSON protocol. Licence: apache-2.0. Metal ran all 28 blocks. Mean absolute logit error was 1.99e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 141/143 batched predictions (batched mean top-20 KLD 0.000152). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 141/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 197 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
+        "limitations": "CPU, CUDA and Metal for this file (1.65 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 28 layers on the device; on Metal the pinned reply is byte for byte the CUDA pin's, and the CPU's differs from both after about 30 tokens). The publisher's own Q8_0 reads nine times this file's KLD. Measured and not admitted: the publisher's q4_k_m (0.0798 \u00b1 0.0036, 96.95% margin-qualified; llama.cpp 0.0931 on window 1) and bartowski's Q4_K_M with its importance matrix (0.0516 \u00b1 0.0025, 97.97%; 73% of bootstrap resamples over 0.05). On load the file resolves to architecture qwen2, tokenizer pre qwen2, template chatml, tool family qwen_json and sampling preset qwen2.5 (temperature 0.7, top_p 0.8, top_k 20, repeat_penalty 1.05). Tool calls use the chatml family's Qwen JSON protocol. Licence: apache-2.0. Metal ran all 28 blocks. Mean absolute logit error was 1.99e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 141/143 batched predictions (batched mean top-20 KLD 0.000152). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 141/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 197 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/1.18.0-2026-11-13-linux-x86_64-qwen2.5-1.5b-instruct.json",
           "docs/compat-reports/qwen2.5-1.5b-instruct-2026-11-13/README.md",
@@ -5491,7 +5491,7 @@
       "model": "Qwen2.5-1.5B-Instruct (Qwen)",
       "family": "Qwen2",
       "tier": "tier2",
-      "claim": "The publisher's own q8_0 of Qwen2.5-1.5B-Instruct reads 0.030 mean KLD, nine times bartowski's Q8_0 on the same checkpoint: the publisher folded a per-channel rescaling of the layer norms into the projections before quantizing; in exact arithmetic the same model, but the rescaled weights quantize worse. Against the publisher's BF16 checkpoint computed in float32: 0.0297 ± 0.0012 mean KLD and 99.75% margin-qualified top-1 over 600 positions (two windows of 300: 0.0307 and 0.0287; plain top-1 91.7%, CPU), against a bar of 0.05 and 97%. llama.cpp reads the same file at 0.0324 on window 1 against Runner's 0.0307, so it is the file, not the engine. bartowski's Q8_0 is the fidelity file.",
+      "claim": "The publisher's own q8_0 of Qwen2.5-1.5B-Instruct reads 0.030 mean KLD, nine times bartowski's Q8_0 on the same checkpoint: the publisher folded a per-channel rescaling of the layer norms into the projections before quantizing; in exact arithmetic the same model, but the rescaled weights quantize worse. Against the publisher's BF16 checkpoint computed in float32: 0.0297 \u00b1 0.0012 mean KLD and 99.75% margin-qualified top-1 over 600 positions (two windows of 300: 0.0307 and 0.0287; plain top-1 91.7%, CPU), against a bar of 0.05 and 97%. llama.cpp reads the same file at 0.0324 on window 1 against Runner's 0.0307, so it is the file, not the engine. bartowski's Q8_0 is the fidelity file.",
       "architecture": "qwen2",
       "upstream": {
         "checkpoint": "Qwen/Qwen2.5-1.5B-Instruct",
@@ -5517,9 +5517,9 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Metal against Qwen2ForCausalLM in float32 on CPU (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, `scripts/gold-logits.py`, top 20, stride 15, two windows from positions 8 and 15). Single-row scoring gave mean KLD 0.029601, 550/600 matching top tokens and 393/394 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.029588, 550/600 matching top tokens and 393/394 matches with reference margin above 0.5 nats. The publisher's q8_0 (Qwen/Qwen2.5-1.5B-Instruct-GGUF at 91cad511) against Qwen's BF16 checkpoint at 989aa798 computed in float32 on the CPU (transformers 5.16.1, float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 300 positions at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0297 ± 0.0012 mean KLD (SE, 600 positions; windows 0.0307 and 0.0287) / 91.7% top-1 / 99.75% margin-qualified (393/394); llama.cpp 73a43d1 on window 1: 0.0324 / 100%. The publisher's GGUF differs from the checkpoint it is converted from: each layer norm is the checkpoint's times a per-channel factor (mean 1.54 to 1.74 in layers 0, 10 and 27) and q_proj is divided by it, the product equal to the checkpoint's within 0.4 to 0.6% (Q8_0's error), and the file carries an untied output.weight (339 tensors against 338); consistent with an equalization pass before quantizing. In exact arithmetic the same model, the rescaled weights quantize worse: a Q8_0 converted here from the checkpoint with llama.cpp's converter reads 0.0033 (its BF16 0.00011), and bartowski's Q8_0 is byte-identical to that conversion in all 338 tensors. Measured and not admitted: the publisher's q4_k_m (0.0798 ± 0.0036, 96.95% margin-qualified; llama.cpp 0.0931 on window 1) and bartowski's Q4_K_M with its importance matrix (0.0516 ± 0.0025, 97.97%; 73% of bootstrap resamples over 0.05). Tokenizer pre qwen2: 0 of 721 corpus strings and 0 of 150,186 vocabulary entries differ from Qwen's tokenizer.json at 989aa798 (the same tokenizer files as Qwen2.5-7B-Instruct's); template family chatml, conformance 21/21 in text and tokens against the publisher's chat template, the same template as Qwen2.5-7B-Instruct's. Record: docs/compat-reports/qwen2.5-1.5b-instruct-2026-11-13/README.md.",
+        "anchor": "Metal against Qwen2ForCausalLM in float32 on CPU (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, `scripts/gold-logits.py`, top 20, stride 15, two windows from positions 8 and 15). Single-row scoring gave mean KLD 0.029601, 550/600 matching top tokens and 393/394 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.029588, 550/600 matching top tokens and 393/394 matches with reference margin above 0.5 nats. The publisher's q8_0 (Qwen/Qwen2.5-1.5B-Instruct-GGUF at 91cad511) against Qwen's BF16 checkpoint at 989aa798 computed in float32 on the CPU (transformers 5.16.1, float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 300 positions at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0297 \u00b1 0.0012 mean KLD (SE, 600 positions; windows 0.0307 and 0.0287) / 91.7% top-1 / 99.75% margin-qualified (393/394); llama.cpp 73a43d1 on window 1: 0.0324 / 100%. The publisher's GGUF differs from the checkpoint it is converted from: each layer norm is the checkpoint's times a per-channel factor (mean 1.54 to 1.74 in layers 0, 10 and 27) and q_proj is divided by it, the product equal to the checkpoint's within 0.4 to 0.6% (Q8_0's error), and the file carries an untied output.weight (339 tensors against 338); consistent with an equalization pass before quantizing. In exact arithmetic the same model, the rescaled weights quantize worse: a Q8_0 converted here from the checkpoint with llama.cpp's converter reads 0.0033 (its BF16 0.00011), and bartowski's Q8_0 is byte-identical to that conversion in all 338 tensors. Measured and not admitted: the publisher's q4_k_m (0.0798 \u00b1 0.0036, 96.95% margin-qualified; llama.cpp 0.0931 on window 1) and bartowski's Q4_K_M with its importance matrix (0.0516 \u00b1 0.0025, 97.97%; 73% of bootstrap resamples over 0.05). Tokenizer pre qwen2: 0 of 721 corpus strings and 0 of 150,186 vocabulary entries differ from Qwen's tokenizer.json at 989aa798 (the same tokenizer files as Qwen2.5-7B-Instruct's); template family chatml, conformance 21/21 in text and tokens against the publisher's chat template, the same template as Qwen2.5-7B-Instruct's. Record: docs/compat-reports/qwen2.5-1.5b-instruct-2026-11-13/README.md.",
         "context": 4096,
-        "limitations": "CPU, CUDA and Metal for this file (1.89 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 28 layers on the device; on Metal the pinned reply is byte for byte the CPU's and CUDA's). It reads nine times the KLD of bartowski's Q8_0 of the same checkpoint: the publisher's GGUF carries a rescaling folded into the weights before quantizing. Measured and not admitted: the publisher's q4_k_m (0.0798 ± 0.0036, 96.95% margin-qualified; llama.cpp 0.0931 on window 1) and bartowski's Q4_K_M with its importance matrix (0.0516 ± 0.0025, 97.97%; 73% of bootstrap resamples over 0.05). On load the file resolves to architecture qwen2, tokenizer pre qwen2, template chatml, tool family qwen_json and sampling preset qwen2.5 (temperature 0.7, top_p 0.8, top_k 20, repeat_penalty 1.05). Tool calls use the chatml family's Qwen JSON protocol. Licence: apache-2.0. Metal ran all 28 blocks. Mean absolute logit error was 2.43e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 2.55e-05). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 136/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 197 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
+        "limitations": "CPU, CUDA and Metal for this file (1.89 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 28 layers on the device; on Metal the pinned reply is byte for byte the CPU's and CUDA's). It reads nine times the KLD of bartowski's Q8_0 of the same checkpoint: the publisher's GGUF carries a rescaling folded into the weights before quantizing. Measured and not admitted: the publisher's q4_k_m (0.0798 \u00b1 0.0036, 96.95% margin-qualified; llama.cpp 0.0931 on window 1) and bartowski's Q4_K_M with its importance matrix (0.0516 \u00b1 0.0025, 97.97%; 73% of bootstrap resamples over 0.05). On load the file resolves to architecture qwen2, tokenizer pre qwen2, template chatml, tool family qwen_json and sampling preset qwen2.5 (temperature 0.7, top_p 0.8, top_k 20, repeat_penalty 1.05). Tool calls use the chatml family's Qwen JSON protocol. Licence: apache-2.0. Metal ran all 28 blocks. Mean absolute logit error was 2.43e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 2.55e-05). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 136/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 197 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/1.18.0-2026-11-13-linux-x86_64-qwen2.5-1.5b-instruct.json",
           "docs/compat-reports/qwen2.5-1.5b-instruct-2026-11-13/README.md",
@@ -5662,7 +5662,7 @@
       "model": "Phi-3.5-mini-instruct (Microsoft)",
       "family": "Phi-3",
       "tier": "tier2",
-      "claim": "bartowski's Q8_0 of Microsoft's Phi-3.5-mini-instruct, the fidelity file of the two: against the publisher's BF16 checkpoint computed in float32 it reads 0.0038 ± 0.0003 mean KLD and 100% margin-qualified top-1 over 544 positions inside the original 4,096-token context (two windows of 272: 0.0042 and 0.0033; plain top-1 98.5%, CPU), against a bar of 0.05 and 97%. With every sequence on the long-context factors (llama.cpp, and CUDA before R4.40.2) a context above 4,096 tokens reads markedly worse (0.205 at -c 8192); on the CPU, the Apple GPU and CUDA the factors follow the sequence and a text within 4,096 tokens reads as at -c 4096.",
+      "claim": "bartowski's Q8_0 of Microsoft's Phi-3.5-mini-instruct, the fidelity file of the two: against the publisher's BF16 checkpoint computed in float32 it reads 0.0038 \u00b1 0.0003 mean KLD and 100% margin-qualified top-1 over 544 positions inside the original 4,096-token context (two windows of 272: 0.0042 and 0.0033; plain top-1 98.5%, CPU), against a bar of 0.05 and 97%. With every sequence on the long-context factors (llama.cpp, and CUDA before R4.40.2) a context above 4,096 tokens reads markedly worse (0.205 at -c 8192); on the CPU, the Apple GPU and CUDA the factors follow the sequence and a text within 4,096 tokens reads as at -c 4096.",
       "architecture": "phi3",
       "upstream": {
         "checkpoint": "microsoft/Phi-3.5-mini-instruct",
@@ -5688,7 +5688,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Metal against Phi3ForCausalLM in float32 on CPU (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, `scripts/gold-logits.py`, top 20, stride 15, two windows from positions 8 and 15). Single-row scoring gave mean KLD 0.003753, 536/544 matching top tokens and 389/389 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.003689, 536/544 matching top tokens and 389/389 matches with reference margin above 0.5 nats. Past 4,096 tokens, a separate window started at position 4,300. Batched CPU also matched all high-margin predictions (mean KLD 0.0045305). Single-row scoring gave mean KLD 0.0045085, 113/114 matching top tokens and 84/84 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.0047379, 113/114 matching top tokens and 84/84 matches with reference margin above 0.5 nats. Both of bartowski's files (revision 6d70da17, with bartowski's importance matrix) against Microsoft's BF16 checkpoint at 2fe19245 computed in float32 on the CPU (transformers 5.16.1, the native Phi3ForCausalLM (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, inside the original 4,096-token context so both sides use LongRoPE's short factors, token-id keyed, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0038 ± 0.0003 mean KLD (SE, 544 positions; windows 0.0042 and 0.0033) / 98.5% top-1 / 100% margin-qualified (389/389); Q4_K_M pooled 0.0423 ± 0.0025 (bootstrap 95% 0.0375 to 0.0474; windows 0.0424 and 0.0421) / 91.4% / 98.97% (385/389). LongRoPE's two factor sets: the publisher's reference uses the short factors until the sequence itself passes 4,096 tokens and the long ones for a longer sequence. Measured with the long factors applied from the first token, which is what CUDA did before R4.40.2 with a context above 4,096 and what llama.cpp does: on the same 272 positions of a 4,096-token text the Q8_0 reads 0.0042 mean KLD at -c 4096 (short factors) and 0.2052 at -c 8192 (long factors); llama.cpp 73a43d1 reads 0.0073 and 0.2071. On the CPU and the Apple GPU the set follows the sequence (R4.40.1): on the Q4_K_M at -c 4608 a 1,186-token text scores bit for bit as at -c 4096 (the engine before the change differed at 1,182 of 1,185 positions, 0.61 mean absolute log-probability), and a 4,343-token text scores bit for bit as the long factors alone score it; Apple GPU, Runner against itself, record docs/compat-reports/phi-3.5-mini-instruct-longrope-2026-11-13/per-sequence-2026-11-14.md. Runner's default context, 4,096, uses the short factors. Tokenizer: 0 of 721 corpus strings differ from Microsoft's tokenizer.json at 2fe19245; template family phi3, conformance 16/16 in text and tokens against the publisher's chat template. Record: docs/compat-reports/phi-3.5-mini-instruct-2026-11-13/README.md.",
+        "anchor": "Metal against Phi3ForCausalLM in float32 on CPU (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, `scripts/gold-logits.py`, top 20, stride 15, two windows from positions 8 and 15). Single-row scoring gave mean KLD 0.003753, 536/544 matching top tokens and 389/389 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.003689, 536/544 matching top tokens and 389/389 matches with reference margin above 0.5 nats. Past 4,096 tokens, a separate window started at position 4,300. Batched CPU also matched all high-margin predictions (mean KLD 0.0045305). Single-row scoring gave mean KLD 0.0045085, 113/114 matching top tokens and 84/84 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.0047379, 113/114 matching top tokens and 84/84 matches with reference margin above 0.5 nats. Both of bartowski's files (revision 6d70da17, with bartowski's importance matrix) against Microsoft's BF16 checkpoint at 2fe19245 computed in float32 on the CPU (transformers 5.16.1, the native Phi3ForCausalLM (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, inside the original 4,096-token context so both sides use LongRoPE's short factors, token-id keyed, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0038 \u00b1 0.0003 mean KLD (SE, 544 positions; windows 0.0042 and 0.0033) / 98.5% top-1 / 100% margin-qualified (389/389); Q4_K_M pooled 0.0423 \u00b1 0.0025 (bootstrap 95% 0.0375 to 0.0474; windows 0.0424 and 0.0421) / 91.4% / 98.97% (385/389). LongRoPE's two factor sets: the publisher's reference uses the short factors until the sequence itself passes 4,096 tokens and the long ones for a longer sequence. Measured with the long factors applied from the first token, which is what CUDA did before R4.40.2 with a context above 4,096 and what llama.cpp does: on the same 272 positions of a 4,096-token text the Q8_0 reads 0.0042 mean KLD at -c 4096 (short factors) and 0.2052 at -c 8192 (long factors); llama.cpp 73a43d1 reads 0.0073 and 0.2071. On the CPU and the Apple GPU the set follows the sequence (R4.40.1): on the Q4_K_M at -c 4608 a 1,186-token text scores bit for bit as at -c 4096 (the engine before the change differed at 1,182 of 1,185 positions, 0.61 mean absolute log-probability), and a 4,343-token text scores bit for bit as the long factors alone score it; Apple GPU, Runner against itself, record docs/compat-reports/phi-3.5-mini-instruct-longrope-2026-11-13/per-sequence-2026-11-14.md. Runner's default context, 4,096, uses the short factors. Tokenizer: 0 of 721 corpus strings differ from Microsoft's tokenizer.json at 2fe19245; template family phi3, conformance 16/16 in text and tokens against the publisher's chat template. Record: docs/compat-reports/phi-3.5-mini-instruct-2026-11-13/README.md.",
         "context": 4096,
         "limitations": "Applying the model's long-context position factors from the first token, as llama.cpp does and as CUDA did before R4.40.2, reads about fifty times further from the publisher's with a context over 4,096 (0.205 against 0.004 mean KLD on the same text, measured on the CPU while it did the same); the publisher's code applies them only once a sequence passes 4,096 tokens. On the CPU, the Apple GPU and CUDA the factors follow the sequence, as in the publisher's code; a reply that grows past 4,096 tokens pauses once while the conversation is computed again with the long factors. CPU, CUDA and Metal for this file (4.06 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 32 layers on the device). LongRoPE's two factor sets: the publisher's reference uses the short factors until the sequence itself passes 4,096 tokens and the long ones for a longer sequence. Measured with the long factors applied from the first token, which is what CUDA did with a context above 4,096 before R4.40.2 and what llama.cpp does: on the same 272 positions of a 4,096-token text the Q8_0 reads 0.0042 mean KLD at -c 4096 (short factors) and 0.2052 at -c 8192 (long factors); llama.cpp 73a43d1 reads 0.0073 and 0.2071. On the CPU and the Apple GPU the set follows the sequence (R4.40.1): on the Q4_K_M at -c 4608 a 1,186-token text scores bit for bit as at -c 4096 (the engine before the change differed at 1,182 of 1,185 positions, 0.61 mean absolute log-probability), and a 4,343-token text scores bit for bit as the long factors alone score it; Apple GPU, Runner against itself, record docs/compat-reports/phi-3.5-mini-instruct-longrope-2026-11-13/per-sequence-2026-11-14.md. Runner's default context, 4,096, uses the short factors. On load the file resolves to architecture phi3, template phi3, sampling preset phi3, and the generic tool protocol (Runner has no native tool format for this model). Licence: mit. Metal ran all 32 blocks. Mean absolute logit error was 2.06e-05 of the logit range (limit 0.001). With LongRoPE, single-row Metal matched the CPU top token on 114/114 sampled long positions and 6,197/6,199 overall (all within 0.5 nats). With LongRoPE, batched Metal matched the CPU top token on 114/114 sampled long positions and 6,196/6,199 overall (all within 0.5 nats). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 4.23e-05). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 139/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 225 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
@@ -5818,7 +5818,7 @@
       "model": "Phi-3.5-mini-instruct (Microsoft)",
       "family": "Phi-3",
       "tier": "tier2",
-      "claim": "bartowski's Q4_K_M of Microsoft's Phi-3.5-mini-instruct: against the publisher's BF16 checkpoint computed in float32 it reads 0.0423 ± 0.0025 mean KLD (bootstrap 95% interval 0.0375 to 0.0474) and 98.97% margin-qualified top-1 over 544 positions inside the original 4,096-token context (two windows of 272: 0.0424 and 0.0421; plain top-1 91.4%, CPU), against a bar of 0.05 and 97%. Answers changed against the unquantized file on GSM8K (660 items): 9.85% (lost 35, gained 30). That reading covers one task and two families of about 4B parameters (Phi-3.5-mini and Qwen3.5-4B), its reference is the same checkpoint as a BF16 file run by Runner (1.19.0, CUDA, temperature 0) rather than computed in float32, an answer counts as changed when it is right on one file and wrong on the other, and accuracy alone can point the other way, which is why lost and gained are both shown. With every sequence on the long-context factors (llama.cpp, and CUDA before R4.40.2) a context above 4,096 tokens reads markedly worse (measured on the Q8_0); on the CPU, the Apple GPU and CUDA the factors follow the sequence and a text within 4,096 tokens reads as at -c 4096. The Q8_0 is the fidelity file.",
+      "claim": "bartowski's Q4_K_M of Microsoft's Phi-3.5-mini-instruct: against the publisher's BF16 checkpoint computed in float32 it reads 0.0423 \u00b1 0.0025 mean KLD (bootstrap 95% interval 0.0375 to 0.0474) and 98.97% margin-qualified top-1 over 544 positions inside the original 4,096-token context (two windows of 272: 0.0424 and 0.0421; plain top-1 91.4%, CPU), against a bar of 0.05 and 97%. Answers changed against the unquantized file on GSM8K (660 items): 9.85% (lost 35, gained 30). That reading covers one task and two families of about 4B parameters (Phi-3.5-mini and Qwen3.5-4B), its reference is the same checkpoint as a BF16 file run by Runner (1.19.0, CUDA, temperature 0) rather than computed in float32, an answer counts as changed when it is right on one file and wrong on the other, and accuracy alone can point the other way, which is why lost and gained are both shown. With every sequence on the long-context factors (llama.cpp, and CUDA before R4.40.2) a context above 4,096 tokens reads markedly worse (measured on the Q8_0); on the CPU, the Apple GPU and CUDA the factors follow the sequence and a text within 4,096 tokens reads as at -c 4096. The Q8_0 is the fidelity file.",
       "architecture": "phi3",
       "upstream": {
         "checkpoint": "microsoft/Phi-3.5-mini-instruct",
@@ -5844,7 +5844,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Metal against Phi3ForCausalLM in float32 on CPU (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, `scripts/gold-logits.py`, top 20, stride 15, two windows from positions 8 and 15). Single-row scoring gave mean KLD 0.042204, 497/544 matching top tokens and 385/389 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.042205, 498/544 matching top tokens and 386/389 matches with reference margin above 0.5 nats. Past 4,096 tokens, a separate window started at position 4,300. Both Metal routes and batched CPU (mean KLD 0.076352) missed the same five high-margin predictions. Single-row scoring gave mean KLD 0.076311, 96/114 matching top tokens and 79/84 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.076355, 97/114 matching top tokens and 79/84 matches with reference margin above 0.5 nats. Both of bartowski's files (revision 6d70da17, with bartowski's importance matrix) against Microsoft's BF16 checkpoint at 2fe19245 computed in float32 on the CPU (transformers 5.16.1, the native Phi3ForCausalLM (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, inside the original 4,096-token context so both sides use LongRoPE's short factors, token-id keyed, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0038 ± 0.0003 mean KLD (SE, 544 positions; windows 0.0042 and 0.0033) / 98.5% top-1 / 100% margin-qualified (389/389); Q4_K_M pooled 0.0423 ± 0.0025 (bootstrap 95% 0.0375 to 0.0474; windows 0.0424 and 0.0421) / 91.4% / 98.97% (385/389). LongRoPE's two factor sets: the publisher's reference uses the short factors until the sequence itself passes 4,096 tokens and the long ones for a longer sequence. Measured with the long factors applied from the first token, which is what CUDA did before R4.40.2 with a context above 4,096 and what llama.cpp does: on the same 272 positions of a 4,096-token text the Q8_0 reads 0.0042 mean KLD at -c 4096 (short factors) and 0.2052 at -c 8192 (long factors); llama.cpp 73a43d1 reads 0.0073 and 0.2071. On the CPU and the Apple GPU the set follows the sequence (R4.40.1): on the Q4_K_M at -c 4608 a 1,186-token text scores bit for bit as at -c 4096 (the engine before the change differed at 1,182 of 1,185 positions, 0.61 mean absolute log-probability), and a 4,343-token text scores bit for bit as the long factors alone score it; Apple GPU, Runner against itself, record docs/compat-reports/phi-3.5-mini-instruct-longrope-2026-11-13/per-sequence-2026-11-14.md. Runner's default context, 4,096, uses the short factors. Tokenizer: 0 of 721 corpus strings differ from Microsoft's tokenizer.json at 2fe19245; template family phi3, conformance 16/16 in text and tokens against the publisher's chat template. Record: docs/compat-reports/phi-3.5-mini-instruct-2026-11-13/README.md.",
+        "anchor": "Metal against Phi3ForCausalLM in float32 on CPU (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, `scripts/gold-logits.py`, top 20, stride 15, two windows from positions 8 and 15). Single-row scoring gave mean KLD 0.042204, 497/544 matching top tokens and 385/389 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.042205, 498/544 matching top tokens and 386/389 matches with reference margin above 0.5 nats. Past 4,096 tokens, a separate window started at position 4,300. Both Metal routes and batched CPU (mean KLD 0.076352) missed the same five high-margin predictions. Single-row scoring gave mean KLD 0.076311, 96/114 matching top tokens and 79/84 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.076355, 97/114 matching top tokens and 79/84 matches with reference margin above 0.5 nats. Both of bartowski's files (revision 6d70da17, with bartowski's importance matrix) against Microsoft's BF16 checkpoint at 2fe19245 computed in float32 on the CPU (transformers 5.16.1, the native Phi3ForCausalLM (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, inside the original 4,096-token context so both sides use LongRoPE's short factors, token-id keyed, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0038 \u00b1 0.0003 mean KLD (SE, 544 positions; windows 0.0042 and 0.0033) / 98.5% top-1 / 100% margin-qualified (389/389); Q4_K_M pooled 0.0423 \u00b1 0.0025 (bootstrap 95% 0.0375 to 0.0474; windows 0.0424 and 0.0421) / 91.4% / 98.97% (385/389). LongRoPE's two factor sets: the publisher's reference uses the short factors until the sequence itself passes 4,096 tokens and the long ones for a longer sequence. Measured with the long factors applied from the first token, which is what CUDA did before R4.40.2 with a context above 4,096 and what llama.cpp does: on the same 272 positions of a 4,096-token text the Q8_0 reads 0.0042 mean KLD at -c 4096 (short factors) and 0.2052 at -c 8192 (long factors); llama.cpp 73a43d1 reads 0.0073 and 0.2071. On the CPU and the Apple GPU the set follows the sequence (R4.40.1): on the Q4_K_M at -c 4608 a 1,186-token text scores bit for bit as at -c 4096 (the engine before the change differed at 1,182 of 1,185 positions, 0.61 mean absolute log-probability), and a 4,343-token text scores bit for bit as the long factors alone score it; Apple GPU, Runner against itself, record docs/compat-reports/phi-3.5-mini-instruct-longrope-2026-11-13/per-sequence-2026-11-14.md. Runner's default context, 4,096, uses the short factors. Tokenizer: 0 of 721 corpus strings differ from Microsoft's tokenizer.json at 2fe19245; template family phi3, conformance 16/16 in text and tokens against the publisher's chat template. Record: docs/compat-reports/phi-3.5-mini-instruct-2026-11-13/README.md.",
         "context": 4096,
         "limitations": "Use Q8_0 for longer inputs. On a 6,200-token text, Q4_K_M exceeded the 0.05 mean KLD limit and missed the 97% margin-qualified floor beyond 4,096 tokens on both CPU and Metal. Applying the model's long-context position factors from the first token, as llama.cpp does and as CUDA did before R4.40.2, reads about fifty times further from the publisher's with a context over 4,096 (0.205 against 0.004 mean KLD on the same text, measured on the CPU while it did the same); the publisher's code applies them only once a sequence passes 4,096 tokens. On the CPU, the Apple GPU and CUDA the factors follow the sequence, as in the publisher's code; a reply that grows past 4,096 tokens pauses once while the conversation is computed again with the long factors. CPU, CUDA and Metal for this file (2.39 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 32 layers on the device). LongRoPE's two factor sets: the publisher's reference uses the short factors until the sequence itself passes 4,096 tokens and the long ones for a longer sequence. Measured with the long factors applied from the first token, which is what CUDA did with a context above 4,096 before R4.40.2 and what llama.cpp does: on the same 272 positions of a 4,096-token text the Q8_0 reads 0.0042 mean KLD at -c 4096 (short factors) and 0.2052 at -c 8192 (long factors); llama.cpp 73a43d1 reads 0.0073 and 0.2071. On CUDA the set follows the sequence too (R4.40.2): on an RTX 5070 host this file at -c 8192 scores a 317-token text bit for bit as at -c 4096 and an 8,051-token text bit for bit as the long factors alone score it (Runner against itself), and several slots of it share one device microbatch with each column on its own set (R4.40.3; four short requests at once, --parallel 4 -c 8192 --kv q8: 348.6 tok/s aggregate, where main read 351.5 with every slot on the long set). On the CPU and the Apple GPU the set follows the sequence (R4.40.1): on the Q4_K_M at -c 4608 a 1,186-token text scores bit for bit as at -c 4096 (the engine before the change differed at 1,182 of 1,185 positions, 0.61 mean absolute log-probability), and a 4,343-token text scores bit for bit as the long factors alone score it; Apple GPU, Runner against itself, record docs/compat-reports/phi-3.5-mini-instruct-longrope-2026-11-13/per-sequence-2026-11-14.md. Runner's default context, 4,096, uses the short factors. On load the file resolves to architecture phi3, template phi3, sampling preset phi3, and the generic tool protocol (Runner has no native tool format for this model). Licence: mit. Metal ran all 32 blocks. Mean absolute logit error was 2.47e-05 of the logit range (limit 0.001). With LongRoPE, single-row Metal matched the CPU top token on 114/114 sampled long positions and 6,195/6,199 overall (all within 0.5 nats). With LongRoPE, batched Metal matched the CPU top token on 113/114 sampled long positions and 6,189/6,199 overall (all within 0.5 nats). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 142/143 batched predictions (batched mean top-20 KLD 2.7e-06). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 132/143 positions exactly and 138/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 225 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
@@ -5974,7 +5974,7 @@
       "model": "Apertus-8B-Instruct-2509 (Swiss AI)",
       "family": "Apertus",
       "tier": "tier2",
-      "claim": "Text path, bartowski's Q8_0 of swiss-ai's Apertus-8B-Instruct-2509, the fidelity file of the two: against the publisher's BF16 checkpoint computed in float32 it reads 0.0054 ± 0.0003 mean KLD and 100% margin-qualified top-1 over 600 positions (two windows of 300: 0.0050 and 0.0057; plain top-1 97.0%, CPU), against a bar of 0.05 and 97%.",
+      "claim": "Text path, bartowski's Q8_0 of swiss-ai's Apertus-8B-Instruct-2509, the fidelity file of the two: against the publisher's BF16 checkpoint computed in float32 it reads 0.0054 \u00b1 0.0003 mean KLD and 100% margin-qualified top-1 over 600 positions (two windows of 300: 0.0050 and 0.0057; plain top-1 97.0%, CPU), against a bar of 0.05 and 97%.",
       "architecture": "apertus",
       "upstream": {
         "checkpoint": "swiss-ai/Apertus-8B-Instruct-2509",
@@ -6000,7 +6000,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Both of bartowski's files (revision d2ffbcc4, with bartowski's importance matrix) against swiss-ai's BF16 checkpoint at b946d404 computed in float32 on the CPU (transformers 5.16.1, ApertusForCausalLM, float32 arithmetic cast at use per decoder block, gold-logits.py, two disjoint windows of 300 positions at stride 15 over gold-corpus-2k, token-id keyed, Runner CPU score files from the batched prefill route): Q8_0 pooled 0.0054 ± 0.0003 mean KLD (SE, 600 positions; windows 0.0050 and 0.0057) / 97.0% top-1 / 100% margin-qualified (419/419); Q4_K_M pooled 0.0492 ± 0.0024 (bootstrap 95% interval 0.0447 to 0.0540; windows 0.0459 and 0.0526) / 88.7% / 98.1% (411/419). Tokenizer 0/721 corpus strings and 0/128,635 vocabulary entries against the publisher's tokenizer.json; template conformance 20/20 in text and tokens against the publisher's chat_template.jinja at b946d404 (the apertus renderer; the template inside the GGUF is the publisher's earlier one and Runner does not render it). Record: docs/compat-reports/apertus-8b-instruct-2509-2026-11-12/README.md.",
+        "anchor": "Both of bartowski's files (revision d2ffbcc4, with bartowski's importance matrix) against swiss-ai's BF16 checkpoint at b946d404 computed in float32 on the CPU (transformers 5.16.1, ApertusForCausalLM, float32 arithmetic cast at use per decoder block, gold-logits.py, two disjoint windows of 300 positions at stride 15 over gold-corpus-2k, token-id keyed, Runner CPU score files from the batched prefill route): Q8_0 pooled 0.0054 \u00b1 0.0003 mean KLD (SE, 600 positions; windows 0.0050 and 0.0057) / 97.0% top-1 / 100% margin-qualified (419/419); Q4_K_M pooled 0.0492 \u00b1 0.0024 (bootstrap 95% interval 0.0447 to 0.0540; windows 0.0459 and 0.0526) / 88.7% / 98.1% (411/419). Tokenizer 0/721 corpus strings and 0/128,635 vocabulary entries against the publisher's tokenizer.json; template conformance 20/20 in text and tokens against the publisher's chat_template.jinja at b946d404 (the apertus renderer; the template inside the GGUF is the publisher's earlier one and Runner does not render it). Record: docs/compat-reports/apertus-8b-instruct-2509-2026-11-12/README.md.",
         "context": 4096,
         "limitations": "This file is 8.57 GB. All 32 layers fit on a CUDA MIG slice (1g.24gb, sm_120) at context 4096. On an M5 Mac 128 GB, Metal ran all 32 layers at context 512. On the first 144 tokens of `tests/fixtures/gold-corpus-2k.txt` (`--score 5 --score-tokens 144 -c 512 -b 64`), Metal and CPU chose the same top token at all 143 positions. The largest absolute difference in log probability was below 0.006125. This file alone exceeds 8 GB. In the R8.27 CPU training test, four steps at rank 8 wrote the same adapter twice on this file (Linux, 2026-11-14), and the adapter serves with --lora. CUDA serves concurrent requests one at a time because its batched forward requires a gated FFN. A system message after the conversation has started is refused, as the publisher's template refuses it. Not the publisher's file: bartowski's conversion, pinned by sha256 and repository revision. Licence: apache-2.0. On a turn without tools this file sometimes ends its answer with a display_answers call written as JSON text (14 of 27 replies over 9 prompts on one CUDA host, mostly on arithmetic word problems; none on 160 ordinary questions on another); Runner returns it in the content and ends the turn there, where the publisher's generation config ends generation. With enable_thinking on, the model opened no deliberation on any prompt tried, on Runner (9 prompts) or on the publisher's own stack (3), so reasoning_content is empty. Four rank-8 LoRA steps with `--train-gpu` used Metal for all 193 recorded weight tensors. The adapter matched the CPU run byte for byte. Both adapters reloaded on Metal. [Training report](compat-reports/metal-training/apertus-8b-instruct-2509-q8_0.json).",
         "evidence": [
@@ -6122,7 +6122,7 @@
       "model": "Apertus-8B-Instruct-2509 (Swiss AI)",
       "family": "Apertus",
       "tier": "tier2",
-      "claim": "Text path, bartowski's Q4_K_M of swiss-ai's Apertus-8B-Instruct-2509, a file that sits on the fidelity bar: against the publisher's BF16 checkpoint computed in float32 it reads 0.0492 ± 0.0024 mean KLD over 600 positions (bootstrap 95% interval 0.0447 to 0.0540) against a bar of 0.05, with 98.1% margin-qualified top-1 (plain top-1 88.7%, CPU); one of its two windows of 300 reads 0.0526, over the bar; a different conversion of the same model read 0.0507 at 2,000 positions in the golden pass. The Q8_0 is the fidelity file.",
+      "claim": "Text path, bartowski's Q4_K_M of swiss-ai's Apertus-8B-Instruct-2509, a file that sits on the fidelity bar: against the publisher's BF16 checkpoint computed in float32 it reads 0.0492 \u00b1 0.0024 mean KLD over 600 positions (bootstrap 95% interval 0.0447 to 0.0540) against a bar of 0.05, with 98.1% margin-qualified top-1 (plain top-1 88.7%, CPU); one of its two windows of 300 reads 0.0526, over the bar; a different conversion of the same model read 0.0507 at 2,000 positions in the golden pass. The Q8_0 is the fidelity file.",
       "architecture": "apertus",
       "upstream": {
         "checkpoint": "swiss-ai/Apertus-8B-Instruct-2509",
@@ -6148,7 +6148,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Both of bartowski's files (revision d2ffbcc4, with bartowski's importance matrix) against swiss-ai's BF16 checkpoint at b946d404 computed in float32 on the CPU (transformers 5.16.1, ApertusForCausalLM, float32 arithmetic cast at use per decoder block, gold-logits.py, two disjoint windows of 300 positions at stride 15 over gold-corpus-2k, token-id keyed, Runner CPU score files from the batched prefill route): Q8_0 pooled 0.0054 ± 0.0003 mean KLD (SE, 600 positions; windows 0.0050 and 0.0057) / 97.0% top-1 / 100% margin-qualified (419/419); Q4_K_M pooled 0.0492 ± 0.0024 (bootstrap 95% interval 0.0447 to 0.0540; windows 0.0459 and 0.0526) / 88.7% / 98.1% (411/419). Tokenizer 0/721 corpus strings and 0/128,635 vocabulary entries against the publisher's tokenizer.json; template conformance 20/20 in text and tokens against the publisher's chat_template.jinja at b946d404 (the apertus renderer; the template inside the GGUF is the publisher's earlier one and Runner does not render it). Record: docs/compat-reports/apertus-8b-instruct-2509-2026-11-12/README.md.",
+        "anchor": "Both of bartowski's files (revision d2ffbcc4, with bartowski's importance matrix) against swiss-ai's BF16 checkpoint at b946d404 computed in float32 on the CPU (transformers 5.16.1, ApertusForCausalLM, float32 arithmetic cast at use per decoder block, gold-logits.py, two disjoint windows of 300 positions at stride 15 over gold-corpus-2k, token-id keyed, Runner CPU score files from the batched prefill route): Q8_0 pooled 0.0054 \u00b1 0.0003 mean KLD (SE, 600 positions; windows 0.0050 and 0.0057) / 97.0% top-1 / 100% margin-qualified (419/419); Q4_K_M pooled 0.0492 \u00b1 0.0024 (bootstrap 95% interval 0.0447 to 0.0540; windows 0.0459 and 0.0526) / 88.7% / 98.1% (411/419). Tokenizer 0/721 corpus strings and 0/128,635 vocabulary entries against the publisher's tokenizer.json; template conformance 20/20 in text and tokens against the publisher's chat_template.jinja at b946d404 (the apertus renderer; the template inside the GGUF is the publisher's earlier one and Runner does not render it). Record: docs/compat-reports/apertus-8b-instruct-2509-2026-11-12/README.md.",
         "context": 4096,
         "limitations": "This file is 5.06 GB. All 32 layers fit on a CUDA MIG slice (1g.24gb, sm_120) at context 4096. On an M5 Mac 128 GB, Metal ran all 32 layers at context 512. On the first 144 tokens of `tests/fixtures/gold-corpus-2k.txt` (`--score 5 --score-tokens 144 -c 512 -b 64`), Metal and CPU chose the same top token at all 143 positions. The largest absolute difference in log probability was below 0.004273. On the 8 GB Mac tested earlier, available memory was too low and Runner used the CPU. In the R8.27 CPU training test, four steps at rank 8 wrote the same adapter twice on this file (Linux, 2026-11-14), and the adapter serves with --lora. CUDA serves concurrent requests one at a time because its batched forward requires a gated FFN. A system message after the conversation has started is refused, as the publisher's template refuses it. Not the publisher's file: bartowski's conversion, pinned by sha256 and repository revision. Licence: apache-2.0. On a turn without tools this file sometimes ends its answer with a display_answers call written as JSON text (14 of 27 replies over 9 prompts on one CUDA host, mostly on arithmetic word problems; none on 160 ordinary questions on another); Runner returns it in the content and ends the turn there, where the publisher's generation config ends generation. With enable_thinking on, the model opened no deliberation on any prompt tried, on Runner (9 prompts) or on the publisher's own stack (3), so reasoning_content is empty. Four rank-8 LoRA steps with `--train-gpu` used Metal for all 193 recorded weight tensors. The adapter matched the CPU run byte for byte. Both adapters reloaded on Metal. [Training report](compat-reports/metal-training/apertus-8b-instruct-2509-q4_k_m.json).",
         "evidence": [
@@ -6270,7 +6270,7 @@
       "model": "Apertus v1.5 8B (Swiss AI), a third party's text-only extraction",
       "family": "Apertus",
       "tier": "tier2",
-      "claim": "Text path only, and not the publisher's files: andreasmartin's Q8_0 of andreasmartin's text-only extraction of swiss-ai's Apertus-v1.5-8B. The publisher's model also reads images and audio; this file and Runner do not. Against the publisher's BF16 checkpoint computed in float32 it reads 0.0036 ± 0.0003 mean KLD and 100% margin-qualified top-1 over 600 positions (two windows of 300: 0.0035 and 0.0037; plain top-1 97.8%, CPU), against a bar of 0.05 and 97%.",
+      "claim": "Text path only, and not the publisher's files: andreasmartin's Q8_0 of andreasmartin's text-only extraction of swiss-ai's Apertus-v1.5-8B. The publisher's model also reads images and audio; this file and Runner do not. Against the publisher's BF16 checkpoint computed in float32 it reads 0.0036 \u00b1 0.0003 mean KLD and 100% margin-qualified top-1 over 600 positions (two windows of 300: 0.0035 and 0.0037; plain top-1 97.8%, CPU), against a bar of 0.05 and 97%.",
       "architecture": "apertus",
       "upstream": {
         "checkpoint": "swiss-ai/Apertus-v1.5-8B",
@@ -6296,9 +6296,9 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "andreasmartin's Q8_0 (revision 2028c318) of andreasmartin's text-only extraction (andreasmartin/apertus-v1.5-8b-text, gated, not read), against swiss-ai's BF16 checkpoint at 1519de0a computed in float32 on the CPU (swiss-ai/transformers at 3797303d, 5.14.0.dev0, the publisher's Apertus1p5ForConditionalGeneration driven with text only, float32 arithmetic cast at use per decoder block, gold-logits.py, two disjoint windows of 300 positions at stride 15 over gold-corpus-2k, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0036 ± 0.0003 mean KLD (SE, 600 positions; windows 0.0035 and 0.0037) / 97.8% top-1 / 100% margin-qualified (413/413). Every trunk tensor equals the publisher's within Q8_0's own error (251,561,878 of 251,683,840 blocks byte-equal to a Q8_0 of the publisher's values; the rest in near-zero special-token embedding rows, at most 1.1e-5). Colby's Q4_K_M of the same extraction was measured and not admitted: 0.1658 ± 0.0086 / 77.2% / 89.8% (371/413). Tokenizer 0/721 corpus strings and 2/128,637 vocabulary entries (<think> and </think>, which the publisher's normalizer rewrites) against the publisher's tokenizer.json; template conformance 25/25 in text and tokens against the publisher's chat_template.jinja at 1519de0a (the apertus15 renderer). Record: docs/compat-reports/apertus-v1.5-8b-text-2026-11-13/README.md.",
+        "anchor": "andreasmartin's Q8_0 (revision 2028c318) of andreasmartin's text-only extraction (andreasmartin/apertus-v1.5-8b-text, gated, not read), against swiss-ai's BF16 checkpoint at 1519de0a computed in float32 on the CPU (swiss-ai/transformers at 3797303d, 5.14.0.dev0, the publisher's Apertus1p5ForConditionalGeneration driven with text only, float32 arithmetic cast at use per decoder block, gold-logits.py, two disjoint windows of 300 positions at stride 15 over gold-corpus-2k, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0036 \u00b1 0.0003 mean KLD (SE, 600 positions; windows 0.0035 and 0.0037) / 97.8% top-1 / 100% margin-qualified (413/413). Every trunk tensor equals the publisher's within Q8_0's own error (251,561,878 of 251,683,840 blocks byte-equal to a Q8_0 of the publisher's values; the rest in near-zero special-token embedding rows, at most 1.1e-5). Colby's Q4_K_M of the same extraction was measured and not admitted: 0.1658 \u00b1 0.0086 / 77.2% / 89.8% (371/413). Tokenizer 0/721 corpus strings and 2/128,637 vocabulary entries (<think> and </think>, which the publisher's normalizer rewrites) against the publisher's tokenizer.json; template conformance 25/25 in text and tokens against the publisher's chat_template.jinja at 1519de0a (the apertus15 renderer). Record: docs/compat-reports/apertus-v1.5-8b-text-2026-11-13/README.md.",
         "context": 4096,
-        "limitations": "This file is 8.57 GB. All 32 layers fit on a CUDA MIG slice (1g.24gb, sm_120) at context 4096. On an M5 Mac 128 GB, Metal ran all 32 layers at context 512. On the first 144 tokens of `tests/fixtures/gold-corpus-2k.txt` (`--score 5 --score-tokens 144 -c 512 -b 64`), Metal and CPU chose the same top token at all 143 positions. The largest absolute difference in log probability was below 0.002839. This file alone exceeds 8 GB. In the R8.27 CPU training test, four steps at rank 8 wrote the same adapter twice on this file (Linux, 2026-11-14). Not the publisher's files: swiss-ai publishes no GGUF of v1.5. andreasmartin extracted the text model (keeping the publisher's first 131,272 vocabulary rows) and converted this Q8_0; its trunk equals the publisher's within Q8_0's error, tensor for tensor. Colby's Q4_K_M of the same extraction was measured and not admitted (0.166 ± 0.009 mean KLD, 89.8% margin-qualified top-1); its header carries no importance matrix. The extraction gave the publisher's 200 omni special tokens (ids 131072 to 131271) output rows the publisher's model does not have, untrained and near the mean row: with sampling at temperature 1, about one generated token in 3 million is one of these invisible control tokens (measured over teacher-forced corpus text, not the model's own generations); greedy decoding does not emit them, and nothing excludes them (a request's logit_bias is refused). The publisher's tokenizer rewrites eleven spelled patterns in input text into control tokens or removes them (<think>, <thought> and <|channel|>thought followed by a line break become <|inner_prefix|>; </think>, </thought> and <channel|> become <|inner_suffix|>; <answer> and </answer> are removed; <image> and <audio> become the media tokens; whitespace after <|inner_suffix|> is removed). Runner, like any engine reading this GGUF, tokenizes them as the characters they are; a user cannot inject a control token by typing it. With no system message the publisher's default persona (which claims images and audio) is not written. Thinking (enable_thinking, the Responses API's reasoning with it, the Messages API's thinking) is split from the answer since R2.15: measured on this file, the deliberation in reasoning_content and the answer in content, a stream sending the reasoning before the answer, and a stop string applying to the answer, not the deliberation. Tool calls, JSON schema and JSON mode generate the same tokens as before R2.15 (measured); tool results are framed as the publisher's template frames them (the apertus15 renderer). Serving an adapter (--lora) is supported. CUDA serves concurrent requests one at a time because its batched forward requires a gated FFN. A system message after the conversation has started is refused, as the publisher's template refuses it. Licence: apache-2.0. Four rank-8 LoRA steps with `--train-gpu` used Metal for all 193 recorded weight tensors. The adapter matched the CPU run byte for byte. Both adapters reloaded on Metal. [Training report](compat-reports/metal-training/apertus-v1.5-8b-text-q8_0.json).",
+        "limitations": "This file is 8.57 GB. All 32 layers fit on a CUDA MIG slice (1g.24gb, sm_120) at context 4096. On an M5 Mac 128 GB, Metal ran all 32 layers at context 512. On the first 144 tokens of `tests/fixtures/gold-corpus-2k.txt` (`--score 5 --score-tokens 144 -c 512 -b 64`), Metal and CPU chose the same top token at all 143 positions. The largest absolute difference in log probability was below 0.002839. This file alone exceeds 8 GB. In the R8.27 CPU training test, four steps at rank 8 wrote the same adapter twice on this file (Linux, 2026-11-14). Not the publisher's files: swiss-ai publishes no GGUF of v1.5. andreasmartin extracted the text model (keeping the publisher's first 131,272 vocabulary rows) and converted this Q8_0; its trunk equals the publisher's within Q8_0's error, tensor for tensor. Colby's Q4_K_M of the same extraction was measured and not admitted (0.166 \u00b1 0.009 mean KLD, 89.8% margin-qualified top-1); its header carries no importance matrix. The extraction gave the publisher's 200 omni special tokens (ids 131072 to 131271) output rows the publisher's model does not have, untrained and near the mean row: with sampling at temperature 1, about one generated token in 3 million is one of these invisible control tokens (measured over teacher-forced corpus text, not the model's own generations); greedy decoding does not emit them, and nothing excludes them (a request's logit_bias is refused). The publisher's tokenizer rewrites eleven spelled patterns in input text into control tokens or removes them (<think>, <thought> and <|channel|>thought followed by a line break become <|inner_prefix|>; </think>, </thought> and <channel|> become <|inner_suffix|>; <answer> and </answer> are removed; <image> and <audio> become the media tokens; whitespace after <|inner_suffix|> is removed). Runner, like any engine reading this GGUF, tokenizes them as the characters they are; a user cannot inject a control token by typing it. With no system message the publisher's default persona (which claims images and audio) is not written. Thinking (enable_thinking, the Responses API's reasoning with it, the Messages API's thinking) is split from the answer since R2.15: measured on this file, the deliberation in reasoning_content and the answer in content, a stream sending the reasoning before the answer, and a stop string applying to the answer, not the deliberation. Tool calls, JSON schema and JSON mode generate the same tokens as before R2.15 (measured); tool results are framed as the publisher's template frames them (the apertus15 renderer). Serving an adapter (--lora) is supported. CUDA serves concurrent requests one at a time because its batched forward requires a gated FFN. A system message after the conversation has started is refused, as the publisher's template refuses it. Licence: apache-2.0. Four rank-8 LoRA steps with `--train-gpu` used Metal for all 193 recorded weight tensors. The adapter matched the CPU run byte for byte. Both adapters reloaded on Metal. [Training report](compat-reports/metal-training/apertus-v1.5-8b-text-q8_0.json).",
         "evidence": [
           "docs/compat-reports/1.17.0-2026-11-13-linux-x86_64-apertus-v1.5-8b-text.json",
           "docs/compat-reports/apertus-v1.5-8b-text-2026-11-13/README.md",
@@ -6422,7 +6422,7 @@
       "model": "Granite 4.0 H Micro (IBM)",
       "family": "Granite 4",
       "tier": "tier2",
-      "claim": "IBM's own Q8_0 of Granite 4.0 H Micro: against the publisher's BF16 checkpoint computed in float32 it reads 0.0025 ± 0.0002 mean KLD and 100% margin-qualified top-1 over 544 positions (two windows of 272: 0.0024 and 0.0026; plain top-1 99.1%, CPU), against a bar of 0.05 and 97%. IBM's Q4_K_M from the same repository is not admitted (0.0854 mean KLD); unsloth's Q4_K_M is the 4-bit row.",
+      "claim": "IBM's own Q8_0 of Granite 4.0 H Micro: against the publisher's BF16 checkpoint computed in float32 it reads 0.0025 \u00b1 0.0002 mean KLD and 100% margin-qualified top-1 over 544 positions (two windows of 272: 0.0024 and 0.0026; plain top-1 99.1%, CPU), against a bar of 0.05 and 97%. IBM's Q4_K_M from the same repository is not admitted (0.0854 mean KLD); unsloth's Q4_K_M is the 4-bit row.",
       "architecture": "granitehybrid",
       "upstream": {
         "checkpoint": "ibm-granite/granite-4.0-h-micro",
@@ -6448,7 +6448,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "IBM's Q8_0 (revision dc1dd258) and unsloth's Q4_K_M (revision 0577b1ba, unsloth's importance matrix) against IBM's BF16 checkpoint at d5f01a3e computed in float32 on the CPU (transformers 5.16.1, the native GraniteMoeHybridForCausalLM (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0025 ± 0.0002 mean KLD (SE, 544 positions; bootstrap 95% 0.0021 to 0.0029; windows 0.0024 and 0.0026) / 99.1% top-1 / 100% margin-qualified (408/408); unsloth Q4_K_M pooled 0.0490 ± 0.0048 (bootstrap 95% 0.0407 to 0.0596; windows 0.0426 and 0.0553) / 91.9% / 98.28% (401/408). IBM's Q4_K_M from the same IBM revision fails both bars: 0.0854 ± 0.0048 (bootstrap 0.0763 to 0.0953) / 94.85% margin-qualified. Tokenizer: 0 of 721 corpus strings and 0 of 99,474 vocabulary entries differ from IBM's tokenizer.json at d5f01a3e; template family granite40h (the template is byte-equal to granite-4.0-h-small's), conformance 21/21 in text and tokens, the publisher's default system turn included. Record: docs/compat-reports/granite-4.0-h-micro-2026-11-13/README.md.",
+        "anchor": "IBM's Q8_0 (revision dc1dd258) and unsloth's Q4_K_M (revision 0577b1ba, unsloth's importance matrix) against IBM's BF16 checkpoint at d5f01a3e computed in float32 on the CPU (transformers 5.16.1, the native GraniteMoeHybridForCausalLM (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0025 \u00b1 0.0002 mean KLD (SE, 544 positions; bootstrap 95% 0.0021 to 0.0029; windows 0.0024 and 0.0026) / 99.1% top-1 / 100% margin-qualified (408/408); unsloth Q4_K_M pooled 0.0490 \u00b1 0.0048 (bootstrap 95% 0.0407 to 0.0596; windows 0.0426 and 0.0553) / 91.9% / 98.28% (401/408). IBM's Q4_K_M from the same IBM revision fails both bars: 0.0854 \u00b1 0.0048 (bootstrap 0.0763 to 0.0953) / 94.85% margin-qualified. Tokenizer: 0 of 721 corpus strings and 0 of 99,474 vocabulary entries differ from IBM's tokenizer.json at d5f01a3e; template family granite40h (the template is byte-equal to granite-4.0-h-small's), conformance 21/21 in text and tokens, the publisher's default system turn included. Record: docs/compat-reports/granite-4.0-h-micro-2026-11-13/README.md.",
         "context": 4096,
         "limitations": "IBM's own Q4_K_M, the file most people fetch, reads 0.0854 mean KLD and 94.85% margin-qualified top-1 against the publisher's float32 checkpoint and is not on the list (llama.cpp 73a43d1 reads the same file at 0.0888 and 94.97% on the first window, Runner 0.0805 and 95.48%: the loss is the file's). CPU and CUDA for this file (3.40 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 40 layers on the device). CPU and Metal support LoRA on the recurrent, attention and dense feed-forward projections. Fidelity is measured inside 4,096 tokens only. On load the file resolves to architecture granitehybrid (36 Mamba-2 and 4 attention layers), template granite4, the native qwen_json tool protocol, and the generic sampling preset. Licence: apache-2.0. All 40 layers ran on Metal. In the device identity check, the mean absolute logit difference was 2.95e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 1.32e-05). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 209 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.",
         "evidence": [
@@ -6574,7 +6574,7 @@
       "model": "Granite 4.0 H Micro (IBM)",
       "family": "Granite 4",
       "tier": "tier2",
-      "claim": "unsloth's Q4_K_M of IBM's Granite 4.0 H Micro, made with unsloth's importance matrix, a file that sits on the fidelity bar: against the publisher's BF16 checkpoint computed in float32 it reads 0.0490 ± 0.0048 mean KLD over 544 positions (bootstrap 95% interval 0.0407 to 0.0596, crossing the bar) against a bar of 0.05, with 98.28% margin-qualified top-1 (plain top-1 91.9%, CPU); one of its two windows of 272 reads 0.0553, over the bar. The Q8_0 is the fidelity file.",
+      "claim": "unsloth's Q4_K_M of IBM's Granite 4.0 H Micro, made with unsloth's importance matrix, a file that sits on the fidelity bar: against the publisher's BF16 checkpoint computed in float32 it reads 0.0490 \u00b1 0.0048 mean KLD over 544 positions (bootstrap 95% interval 0.0407 to 0.0596, crossing the bar) against a bar of 0.05, with 98.28% margin-qualified top-1 (plain top-1 91.9%, CPU); one of its two windows of 272 reads 0.0553, over the bar. The Q8_0 is the fidelity file.",
       "architecture": "granitehybrid",
       "upstream": {
         "checkpoint": "ibm-granite/granite-4.0-h-micro",
@@ -6600,7 +6600,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "IBM's Q8_0 (revision dc1dd258) and unsloth's Q4_K_M (revision 0577b1ba, unsloth's importance matrix) against IBM's BF16 checkpoint at d5f01a3e computed in float32 on the CPU (transformers 5.16.1, the native GraniteMoeHybridForCausalLM (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0025 ± 0.0002 mean KLD (SE, 544 positions; bootstrap 95% 0.0021 to 0.0029; windows 0.0024 and 0.0026) / 99.1% top-1 / 100% margin-qualified (408/408); unsloth Q4_K_M pooled 0.0490 ± 0.0048 (bootstrap 95% 0.0407 to 0.0596; windows 0.0426 and 0.0553) / 91.9% / 98.28% (401/408). IBM's Q4_K_M from the same IBM revision fails both bars: 0.0854 ± 0.0048 (bootstrap 0.0763 to 0.0953) / 94.85% margin-qualified. Tokenizer: 0 of 721 corpus strings and 0 of 99,474 vocabulary entries differ from IBM's tokenizer.json at d5f01a3e; template family granite40h (the template is byte-equal to granite-4.0-h-small's), conformance 21/21 in text and tokens, the publisher's default system turn included. Record: docs/compat-reports/granite-4.0-h-micro-2026-11-13/README.md.",
+        "anchor": "IBM's Q8_0 (revision dc1dd258) and unsloth's Q4_K_M (revision 0577b1ba, unsloth's importance matrix) against IBM's BF16 checkpoint at d5f01a3e computed in float32 on the CPU (transformers 5.16.1, the native GraniteMoeHybridForCausalLM (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0025 \u00b1 0.0002 mean KLD (SE, 544 positions; bootstrap 95% 0.0021 to 0.0029; windows 0.0024 and 0.0026) / 99.1% top-1 / 100% margin-qualified (408/408); unsloth Q4_K_M pooled 0.0490 \u00b1 0.0048 (bootstrap 95% 0.0407 to 0.0596; windows 0.0426 and 0.0553) / 91.9% / 98.28% (401/408). IBM's Q4_K_M from the same IBM revision fails both bars: 0.0854 \u00b1 0.0048 (bootstrap 0.0763 to 0.0953) / 94.85% margin-qualified. Tokenizer: 0 of 721 corpus strings and 0 of 99,474 vocabulary entries differ from IBM's tokenizer.json at d5f01a3e; template family granite40h (the template is byte-equal to granite-4.0-h-small's), conformance 21/21 in text and tokens, the publisher's default system turn included. Record: docs/compat-reports/granite-4.0-h-micro-2026-11-13/README.md.",
         "context": 4096,
         "limitations": "IBM's own Q4_K_M, the file most people fetch, reads 0.0854 mean KLD and 94.85% margin-qualified top-1 against the publisher's float32 checkpoint and is not on the list (llama.cpp 73a43d1 reads the same file at 0.0888 and 94.97% on the first window, Runner 0.0805 and 95.48%: the loss is the file's). CPU and CUDA for this file (1.94 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 40 layers on the device). CPU and Metal support LoRA on the recurrent, attention and dense feed-forward projections. Fidelity is measured inside 4,096 tokens only. On load the file resolves to architecture granitehybrid (36 Mamba-2 and 4 attention layers), template granite4, the native qwen_json tool protocol, and the generic sampling preset. Licence: apache-2.0. All 40 layers ran on Metal. In the device identity check, the mean absolute logit difference was 4.14e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 2.38e-05). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 209 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.",
         "evidence": [
@@ -8753,7 +8753,7 @@
       "model": "NVIDIA Nemotron 3.5 Super VL-120B-A12B (NVIDIA)",
       "family": "NVIDIA Nemotron 3.5 Super",
       "tier": "tier2",
-      "claim": "Text path only. CPU and Metal run ggml-org's Q4_0 conversion of NVIDIA Nemotron 3.5 Super VL-120B-A12B. CPU and Metal both passed with NVIDIA’s declared time-step limits and both missed the thresholds with the floor used by stock Transformers 5.16.1. Using NVIDIA's declared time-step limits over 300 positions, Metal gave mean KLD 0.034345, 237/242 margin-qualified matches and CPU gave mean KLD 0.033313, 237/242 margin-qualified matches. With the stock Transformers floor, Metal gave mean KLD 0.18779, 218/233 margin-qualified matches and CPU gave mean KLD 0.18622, 220/233 margin-qualified matches.",
+      "claim": "Text path only. CPU and Metal run ggml-org's Q4_0 conversion of NVIDIA Nemotron 3.5 Super VL-120B-A12B. CPU and Metal both passed with NVIDIA\u2019s declared time-step limits and both missed the thresholds with the floor used by stock Transformers 5.16.1. Using NVIDIA's declared time-step limits over 300 positions, Metal gave mean KLD 0.034345, 237/242 margin-qualified matches and CPU gave mean KLD 0.033313, 237/242 margin-qualified matches. With the stock Transformers floor, Metal gave mean KLD 0.18779, 218/233 margin-qualified matches and CPU gave mean KLD 0.18622, 220/233 margin-qualified matches.",
       "architecture": "nemotron_h_moe",
       "upstream": {
         "checkpoint": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
@@ -10678,13 +10678,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -10695,9 +10695,9 @@
           "ran": "runner -m NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=400 stream=false enable_thinking=false reasoning_effort=\"low\"",
           "evidence": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -10718,26 +10718,26 @@
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
             "gpu_backend": "cuda",
             "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
           },
-          "output_sha256": "d32bef9c88c7f978eb92ae5fb73702ba50e73e6c3039ef2c1945f47bd323aa27",
+          "output_sha256": "75bcab6c8176c8483c85baa2d270a16d6f40d434c8f8788ebc915f07de5db47d",
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=400 stream=false enable_thinking=false reasoning_effort=\"low\"",
           "evidence": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -10758,29 +10758,29 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.29.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
           },
-          "output_sha256": "731fb5792e53f4f718d714c36aac868bdf37942ecc2568e6c7ebad510b8e3739",
+          "output_sha256": "3310c36c1351c93a5d150e431f8bed8c0aa47c8e768010b097be77cf8a435ad1",
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf --serve -c 512 -b 64 --hot-experts 512; POST /v1/chat/completions temperature=0 max_tokens=400 stream=false enable_thinking=false reasoning_effort=\"low\"",
           "evidence": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "7d0b2354528cc6c023a92f5728cd99a691cc31badab3727eb8cb89b7e4b90847",
+            "binary_sha256": "fb743fb0c444aa0bf8743830c529e7bc6219823da3d6f7d28f4a2ef25d1966af",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "make STRICT=1 runner",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
             "release_asset": false,
             "provenance": "local build"
           }
@@ -10795,8 +10795,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.28.0",
-        "date": "2026-12-24"
+        "runner_version": "1.29.0",
+        "date": "2026-12-25"
       },
       "transitions": [
         {
@@ -12846,7 +12846,7 @@
       "model": "Qwen3.6-35B-A3B (Qwen)",
       "family": "Qwen 3.6",
       "tier": "tier2",
-      "claim": "Text only. On bartowski’s Q4_K_M, single-row Metal passed the original 300-position publisher check and batched Metal missed the KLD limit. On 2,000 positions both Metal modes and batched CPU exceeded that limit.",
+      "claim": "Text only. On bartowski\u2019s Q4_K_M, single-row Metal passed the original 300-position publisher check and batched Metal missed the KLD limit. On 2,000 positions both Metal modes and batched CPU exceeded that limit.",
       "architecture": "qwen35moe",
       "upstream": {
         "checkpoint": "Qwen/Qwen3.6-35B-A3B",
@@ -12872,7 +12872,7 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "New comparison against Qwen’s BF16 checkpoint at 995ad96e in CPU float32 with Transformers 5.16.1 and SDPA. Over the original 300 positions, single-row Metal met both thresholds (mean KLD 0.045569, 209/214 high-margin matches). Batched Metal missed on divergence (0.09656, 209/214). Over 2,000 positions single-row Metal, batched Metal and batched CPU all exceeded the 0.05 limit (mean KLD 0.072603, 0.075996 and 0.07265 respectively). Replaying the publisher’s expert selections on Metal gave 0.0397718 on that sample. This diagnostic uses information unavailable to independent generation. Earlier comparison follows. Both bartowski files against Qwen's BF16 parent at 995ad96e computed in float32 on the CPU (transformers 5.16.1 Qwen3_5MoeForCausalLM, float32 arithmetic cast at use per decoder block, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from CPU score files at a9eaca5f): Q4_K_M 0.0475 mean KLD / 89.0% top-1 / 97.2% margin-qualified, Q8_0 0.0349 / 94.7% / 99.1%. Tokenizer 0/721 corpus strings and 0/247,091 vocabulary entries against Qwen's tokenizer.json, template conformance 23/23 in text and tokens against the file's own chat_template.jinja (the repository's bytes). Record: docs/compat-reports/qwen3.6-35b-a3b-reference-2026-10-31/README.md.",
+        "anchor": "New comparison against Qwen\u2019s BF16 checkpoint at 995ad96e in CPU float32 with Transformers 5.16.1 and SDPA. Over the original 300 positions, single-row Metal met both thresholds (mean KLD 0.045569, 209/214 high-margin matches). Batched Metal missed on divergence (0.09656, 209/214). Over 2,000 positions single-row Metal, batched Metal and batched CPU all exceeded the 0.05 limit (mean KLD 0.072603, 0.075996 and 0.07265 respectively). Replaying the publisher\u2019s expert selections on Metal gave 0.0397718 on that sample. This diagnostic uses information unavailable to independent generation. Earlier comparison follows. Both bartowski files against Qwen's BF16 parent at 995ad96e computed in float32 on the CPU (transformers 5.16.1 Qwen3_5MoeForCausalLM, float32 arithmetic cast at use per decoder block, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from CPU score files at a9eaca5f): Q4_K_M 0.0475 mean KLD / 89.0% top-1 / 97.2% margin-qualified, Q8_0 0.0349 / 94.7% / 99.1%. Tokenizer 0/721 corpus strings and 0/247,091 vocabulary entries against Qwen's tokenizer.json, template conformance 23/23 in text and tokens against the file's own chat_template.jinja (the repository's bytes). Record: docs/compat-reports/qwen3.6-35b-a3b-reference-2026-10-31/README.md.",
         "context": 4096,
         "limitations": "CPU, CUDA and Metal for this file (CUDA since R4.27 A2, measured on a CUDA MIG slice, 1g.24gb, sm_120, with all 40 blocks on the device: its tier-smoke output is byte-identical to the CPU's). Text only: the vision tower Qwen ships beside it is not loaded. --mtp drafts from the file's NextN head with output unchanged, but is slower than plain decoding on the CPU (20.1 against 26.4 tok/s). Licence: Apache-2.0. Metal ran all 40 blocks, including routing and the experts. Mean absolute logit error divided by the mean logit range was 4.01e-06 with independent routing and 4.01e-06 with the CPU choices fixed (pinned limit 0.001). The device chose different experts in 0/30,400 slots. On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 0.00154). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 139/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 4,210 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
@@ -13667,13 +13667,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -13684,9 +13684,9 @@
           "ran": "runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -13707,13 +13707,13 @@
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -13724,9 +13724,9 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_INKLING2_CUDA=1 runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -13747,29 +13747,29 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.29.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
           },
-          "output_sha256": "fe50eaa7d85e32c5d3c1243f0e14e5b1a577f6b55bb246aaade90ac2294b0b26",
+          "output_sha256": "20737069d50095a959cb178a3a23a0f8ff9a18c677da9dd849cf6434431709e5",
           "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "7d0b2354528cc6c023a92f5728cd99a691cc31badab3727eb8cb89b7e4b90847",
+            "binary_sha256": "fb743fb0c444aa0bf8743830c529e7bc6219823da3d6f7d28f4a2ef25d1966af",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "make STRICT=1 runner",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
             "release_asset": false,
             "provenance": "local build"
           }
@@ -13784,8 +13784,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.28.0",
-        "date": "2026-12-24"
+        "runner_version": "1.29.0",
+        "date": "2026-12-25"
       },
       "transitions": [
         {
@@ -13858,13 +13858,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -13875,9 +13875,9 @@
           "ran": "runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -13898,13 +13898,13 @@
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -13915,9 +13915,9 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_INKLING2_CUDA=1 runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -13938,29 +13938,29 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.29.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
           },
-          "output_sha256": "334395d325053c4286812a900754775881c9c38e6df5bf5cae4cb9b784acede0",
+          "output_sha256": "a34e40e2dcd0e63e691a2e71318713987ab03799439c1422edfcd97e93ac47eb",
           "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "7d0b2354528cc6c023a92f5728cd99a691cc31badab3727eb8cb89b7e4b90847",
+            "binary_sha256": "fb743fb0c444aa0bf8743830c529e7bc6219823da3d6f7d28f4a2ef25d1966af",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "make STRICT=1 runner",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
             "release_asset": false,
             "provenance": "local build"
           }
@@ -13975,8 +13975,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.28.0",
-        "date": "2026-12-24"
+        "runner_version": "1.29.0",
+        "date": "2026-12-25"
       },
       "transitions": [
         {
@@ -14811,13 +14811,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -14828,9 +14828,9 @@
           "ran": "runner -m Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -14851,13 +14851,13 @@
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -14868,9 +14868,9 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -14891,29 +14891,29 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-23",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.29.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
           },
-          "output_sha256": "4adabaca0163deaf305d85d4825ca5fd940547b475939bd2d044dd1496ce1f87",
+          "output_sha256": "c59fd7161b6280d6c5f38cdb6c8728313a9fb7c052cfafb1d9259920eddb8718",
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "7d0b2354528cc6c023a92f5728cd99a691cc31badab3727eb8cb89b7e4b90847",
+            "binary_sha256": "fb743fb0c444aa0bf8743830c529e7bc6219823da3d6f7d28f4a2ef25d1966af",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "make STRICT=1 runner",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
             "release_asset": false,
             "provenance": "local build"
           }
@@ -14928,8 +14928,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.28.0",
-        "date": "2026-12-24"
+        "runner_version": "1.29.0",
+        "date": "2026-12-25"
       },
       "transitions": [
         {
@@ -15201,13 +15201,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -15218,9 +15218,9 @@
           "ran": "runner -m Qwen4-35B-A3B-Q2_K.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -15241,13 +15241,13 @@
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -15258,9 +15258,9 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Qwen4-35B-A3B-Q2_K.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -15281,29 +15281,29 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.29.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
           },
-          "output_sha256": "89e097d2a9cb27e938357eb2ceea5507d624adea07da4143d4321b0c15979207",
+          "output_sha256": "58adcdfed8f9c04a747c3bb6c53099598c448f694ce7b9ef0d924ec446337934",
           "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-Q2_K.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "7d0b2354528cc6c023a92f5728cd99a691cc31badab3727eb8cb89b7e4b90847",
+            "binary_sha256": "fb743fb0c444aa0bf8743830c529e7bc6219823da3d6f7d28f4a2ef25d1966af",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "make STRICT=1 runner",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
             "release_asset": false,
             "provenance": "local build"
           }
@@ -15318,8 +15318,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.28.0",
-        "date": "2026-12-24"
+        "runner_version": "1.29.0",
+        "date": "2026-12-25"
       },
       "transitions": [
         {
@@ -15574,7 +15574,7 @@
         "fp32_reference": "measured",
         "anchor": "The quantization missed the publisher fidelity bar on both CPU and Metal. Meta's weights at 4bc2b4050e6e were scored in float32 on CPU using Transformers 5.16.1 with eager attention. The comparison used the top 20 token IDs at 300 positions in gold-corpus-2k, starting at 8 with stride 12. Single-row Metal gave mean KLD 0.055403, 271/300 matching top tokens and 230/232 matching where the reference margin exceeded 0.5 nats. Batched Metal gave mean KLD 0.055436, 271/300 matching top tokens and 230/232 matching where the reference margin exceeded 0.5 nats. Over the final 100 positions, beyond the 2,048-token sliding window, mean KLD was 0.045068 and 0.045069, respectively. CPU (0.055406) and Metal with `RUNNER_METAL_MM=0` (0.055405) also exceeded the 0.05 mean KLD limit on the same 300 positions.",
         "context": null,
-        "limitations": "Text only. The tokenizer matched Meta on 721 corpus strings and 198,172 decodable vocabulary entries. The vocabulary comparison omits 1,828 partial UTF-8 entries. The pinned 1.5 template agreed on bytes and tokens in 59 supported cases, including namespaces, after accounting for the BOS and date conventions. The Metal tool-protocol check used the served preset and a 400-token limit. Cases A, B and C passed in buffered and streaming modes. Metal ran all 52 blocks. Mean absolute logit error was 5.33e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 2.74e-06). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 139/143 positions exactly and 143/143 within 0.5 nats on both sides. Single-row and batched Metal agreed on 3606/3,609 top tokens, including 1561/1,561 after the sliding window. Mean and maximum absolute differences in target log probability were 0.002516 and 2.4716 nats. The INT4 peak was at target 1,950 counting BOS as index zero. There the CPU and single-row Metal agreed within 0.01 nat. With `RUNNER_METAL_MM=0`, all 3,609 Metal top tokens agreed and the maximum difference fell to 0.008292 nat. At the peak, the default batched target log probability was closer to Meta’s float32 value. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 417 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
+        "limitations": "Text only. The tokenizer matched Meta on 721 corpus strings and 198,172 decodable vocabulary entries. The vocabulary comparison omits 1,828 partial UTF-8 entries. The pinned 1.5 template agreed on bytes and tokens in 59 supported cases, including namespaces, after accounting for the BOS and date conventions. The Metal tool-protocol check used the served preset and a 400-token limit. Cases A, B and C passed in buffered and streaming modes. Metal ran all 52 blocks. Mean absolute logit error was 5.33e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 2.74e-06). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 139/143 positions exactly and 143/143 within 0.5 nats on both sides. Single-row and batched Metal agreed on 3606/3,609 top tokens, including 1561/1,561 after the sliding window. Mean and maximum absolute differences in target log probability were 0.002516 and 2.4716 nats. The INT4 peak was at target 1,950 counting BOS as index zero. There the CPU and single-row Metal agreed within 0.01 nat. With `RUNNER_METAL_MM=0`, all 3,609 Metal top tokens agreed and the maximum difference fell to 0.008292 nat. At the peak, the default batched target log probability was closer to Meta\u2019s float32 value. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 417 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/metal-training/muse-glimmer-1.5-30b-int4-q4_k/gold-metal.json",
           "docs/compat-reports/metal-training/muse-glimmer-1.5-30b/reference.json",
@@ -15694,13 +15694,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -15711,9 +15711,9 @@
           "ran": "runner -m Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-ud-q5_k_xl.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -15734,13 +15734,13 @@
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.28.0",
-          "date": "2026-12-24",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -15751,9 +15751,9 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-ud-q5_k_xl.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "77a61b53443e17eb5b1e47d7f775d4dd5d3e53640a6df44abf29623684fcfd16",
+            "binary_sha256": "ee3c86c4e9cc801c93faa28dadc0c724f59c2c02551c58d12df3d9716c4622fc",
             "compiler": "13.3.0",
-            "commit": "9ad47a8fcc4f21bb59489a9a3d19e8d58f75b318",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -15774,13 +15774,13 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.27.0",
-          "date": "2026-12-21",
+          "runner_version": "1.29.0",
+          "date": "2026-12-25",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+          "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
           "caps": {
-            "version": "1.27.0",
+            "version": "1.29.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
@@ -15789,14 +15789,13 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-ud-q5_k_xl.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "7d0b2354528cc6c023a92f5728cd99a691cc31badab3727eb8cb89b7e4b90847",
+            "binary_sha256": "fb743fb0c444aa0bf8743830c529e7bc6219823da3d6f7d28f4a2ef25d1966af",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "54ac40c4b9ba179e6f22adf37b49e3b450a679d8",
+            "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "make STRICT=1 runner",
             "release_asset": false,
             "provenance": "local build"
           }
@@ -15811,8 +15810,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.28.0",
-        "date": "2026-12-24"
+        "runner_version": "1.29.0",
+        "date": "2026-12-25"
       },
       "transitions": [
         {
