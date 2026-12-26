@@ -1465,9 +1465,11 @@ static void test_derive_worker_alloc_refusal(void) {
         assert(sf && fwrite(sentinel, 1, sent_len, sf) == sent_len && fclose(sf) == 0);
     }
 
-    static const char *const seams[6] = { "mat2d", "mxfp4_tmp", "mxfp4_row", "sidecar", "rec_write", "card_write" };
+    static const char *const seams[7] = {
+        "mat2d", "mxfp4_tmp", "mxfp4_row", "sidecar", "rec_write", "card_write", "lock_unsupported"
+    };
     static const int threads[2] = { 1, 4 };
-    for (int si = 0; si < 6; si++) {
+    for (int si = 0; si < 7; si++) {
         for (int ti = 0; ti < 2; ti++) {
             assert(!plat_setenv("RUNNER_TEST_NC_DERIVE_ALLOC_FAIL", seams[si]));
             nemochonk_derive_opts dopts = {

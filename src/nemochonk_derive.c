@@ -3550,10 +3550,14 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
     // concurrent writers never interleave sidecars and GGUF payloads.
     void *pub_lock = NULL;
     if (ok) {
-        plat_lock_status lrc = plat_publish_lock(opts->out_path, &pub_lock);
-        if (lrc == PLAT_LOCK_ERROR) {
-            fprintf(stderr, "error: cannot lock %s for publish (destination unchanged)\n",
-                    opts->out_path);
+        plat_lock_status lrc = nc_derive_test_alloc_fail("lock_unsupported")
+                             ? PLAT_LOCK_UNSUPPORTED
+                             : plat_publish_lock(opts->out_path, &pub_lock);
+        if (lrc != PLAT_LOCK_OK) {
+            if (pub_lock) { plat_publish_unlock(pub_lock); pub_lock = NULL; }
+            fprintf(stderr, "error: cannot acquire exclusive publish lock for %s%s (destination unchanged)\n",
+                    opts->out_path,
+                    lrc == PLAT_LOCK_UNSUPPORTED ? " (filesystem locking unsupported)" : "");
             ok = false;
         }
     }
