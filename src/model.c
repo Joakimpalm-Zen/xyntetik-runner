@@ -1833,6 +1833,30 @@ void model_qsa_kv_plan_set_vram_kgrp(qsa_kv_plan *p, uint64_t n_slots, uint64_t 
                        (vram_kgrp_slots == 0 ? 256ull : 0ull);
 }
 
+void model_qsa_kv_plan_promote_paged(qsa_kv_plan *p, uint64_t n_slots, uint64_t n_ctx,
+                                     uint64_t n_head, uint64_t ratio, uint64_t budget,
+                                     uint64_t idx_dim) {
+    if (!p || !p->live || p->forced || p->mode == QSA_KV_PAGED || !ratio || !idx_dim) return;
+    uint64_t max_attend = budget + ratio;
+    uint64_t G = n_ctx / ratio + 1;
+    uint64_t sr = n_ctx < (uint64_t)QSA_STAGE_ROWS_MAX ? n_ctx : (uint64_t)QSA_STAGE_ROWS_MAX;
+    if (sr < max_attend) sr = max_attend;
+    p->mode = QSA_KV_PAGED;
+    p->stage_rows = (int)sr;
+    p->score_sub = QSA_PAGED_SCORE_SUB;
+    p->att_ctx = (int)max_attend;
+    p->dev_att_bytes = 4ull * (uint64_t)p->score_sub * n_head * max_attend;
+    p->stage_kv_bytes = (sr + (uint64_t)GPU_WINDOW_MAX) * (p->k_row_b + p->v_row_b) +
+                        2ull * 4ull * (uint64_t)p->score_sub * max_attend +
+                        4ull * (uint64_t)p->score_sub + 8ull;
+    p->dev_qsa_fixed = 4ull * n_slots * ((uint64_t)p->kraw_cap + G) * idx_dim +
+                       (4ull + 1ull) * (uint64_t)p->score_sub * G +
+                       (3ull * 4ull + 2ull * 4ull) * (uint64_t)p->score_sub;
+    p->vram_kgrp_set = false;
+    p->vram_kgrp_slots = n_slots;
+    p->why = "paged QSA K/V fits full layer offload";
+}
+
 bool model_kv_host_mapped_wanted(bool ring, bool qsa_paged, uint64_t slots,
                                  int n_swa_layers, int n_layer, uint64_t global_kv_bytes) {
     if (!ring || qsa_paged || slots != 1 || n_swa_layers <= 0 || n_swa_layers >= n_layer)
@@ -2835,22 +2859,21 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                                    (uint64_t)geo.qsa_heads, (uint64_t)geo.qsa_dim,
                                    max_kr, max_vr, qsa_flat_one, budget, slots);
             qp.all_attn = geo.qsa_all_attn;
-            if (qp.live) {
-                f->qsa_paged[k] = (qp.mode == QSA_KV_PAGED);
-                f->qsa_stage_rows[k] = qp.stage_rows;
-                f->qsa_stage_bytes[k] = qp.stage_kv_bytes;
-            }
         }
-        bool qsa_paged = qp.live && qp.mode == QSA_KV_PAGED;
-        bool kv_mapped = model_kv_host_mapped_wanted(ring, qsa_paged, slots,
-                                                     f->n_swa_layers, f->n_layer, global_kv);
-        bool kvg_k = kvg_on && !qsa_paged && !kv_mapped;
+        qsa_kv_plan init_qp = qp;
+        bool promoted_paged = false;
+        bool kgrp_exhausted = false;
+        bool qsa_paged = false, kv_mapped = false, kvg_k = false;
         int G = 0;
         uint64_t used = 0, dev_w = 0, fixed_k = 0;
         uint64_t raw0k = 0, allow0k = 0, raw_full = 0, allow_full = 0;
         bool is_full = false;
         model_gpu_inst_shape Sfull;
         for (;;) {
+            qsa_paged = qp.live && qp.mode == QSA_KV_PAGED;
+            kv_mapped = model_kv_host_mapped_wanted(ring, qsa_paged, slots,
+                                                    f->n_swa_layers, f->n_layer, global_kv);
+            kvg_k = kvg_on && !qsa_paged && !kv_mapped;
             const qsa_kv_plan *qpp = qp.live ? &qp : NULL;
             model_gpu_inst_shape S0k;
             model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
@@ -2917,24 +2940,36 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
             } else {
                 used = 0; dev_w = 0;
             }
-            if (!is_full && qsa_paged && !host_experts && max_layers == 0 &&
-                qp.vram_kgrp_slots > 0) {
-                model_qsa_kv_plan_set_vram_kgrp(&qp, (uint64_t)geo.qsa_slots,
-                                                qp.vram_kgrp_slots - 1,
-                                                (uint64_t)f->n_ctx, (uint64_t)geo.qsa_ratio,
-                                                (uint64_t)geo.qsa_dim);
-                continue;
-            }
-            if (!is_full && qp.vram_kgrp_set) {
-                // Spilling kgrp slots did not reach full offload; restore all slots in VRAM.
-                model_qsa_kv_plan_set_vram_kgrp(&qp, (uint64_t)geo.qsa_slots,
-                                                (uint64_t)geo.qsa_slots,
-                                                (uint64_t)f->n_ctx, (uint64_t)geo.qsa_ratio,
-                                                (uint64_t)geo.qsa_dim);
-                qp.vram_kgrp_set = false;
-                continue;
+            if (!is_full && qp.live && !host_experts && max_layers == 0) {
+                if (!qp.forced && qp.mode == QSA_KV_RESIDENT && !promoted_paged) {
+                    promoted_paged = true;
+                    model_qsa_kv_plan_promote_paged(&qp, (uint64_t)geo.qsa_slots, (uint64_t)f->n_ctx,
+                                                    geo.n_head, (uint64_t)geo.qsa_ratio,
+                                                    (uint64_t)geo.qsa_budget, (uint64_t)geo.qsa_dim);
+                    continue;
+                }
+                if (qsa_paged && !kgrp_exhausted && qp.vram_kgrp_slots > 0) {
+                    model_qsa_kv_plan_set_vram_kgrp(&qp, (uint64_t)geo.qsa_slots,
+                                                    qp.vram_kgrp_slots - 1,
+                                                    (uint64_t)f->n_ctx, (uint64_t)geo.qsa_ratio,
+                                                    (uint64_t)geo.qsa_dim);
+                    continue;
+                }
+                if (!kgrp_exhausted && (promoted_paged || qp.vram_kgrp_set)) {
+                    // Neither paged QSA promotion nor kgrp spilling reached full offload;
+                    // mark exhausted and restore the initial unspilled plan cleanly in one bounded pass.
+                    kgrp_exhausted = true;
+                    promoted_paged = true;
+                    qp = init_qp;
+                    continue;
+                }
             }
             break;
+        }
+        if (qp.live) {
+            f->qsa_paged[k] = (qp.mode == QSA_KV_PAGED);
+            f->qsa_stage_rows[k] = qp.mode == QSA_KV_PAGED ? qp.stage_rows : 0;
+            f->qsa_stage_bytes[k] = qp.mode == QSA_KV_PAGED ? qp.stage_kv_bytes : 0;
         }
         const qsa_kv_plan *qpp = qp.live ? &qp : NULL;
         f->gpu_fixed_k[k] = fixed_k;

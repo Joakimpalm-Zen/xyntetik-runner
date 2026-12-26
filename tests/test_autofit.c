@@ -1759,6 +1759,78 @@ static void test_qsa_paged_mtp_fit(void) {
     gguf_close(&g);
 }
 
+static void test_qsa_auto_promotion_and_bounded_fit(void) {
+    gguf_file g;
+    if (!gguf_open_header(&g, "test-fit-qwen4mtp-paged.gguf")) {
+        ck(0, "QSA auto-promote/bounded fit: fixture header opens");
+        return;
+    }
+    plat_setenv("RUNNER_QWEN4_CTX_CAP", "1048576");
+
+    // 1. Regression for non-terminating --fit loop when paged QSA cannot achieve
+    // full offload even after reducing vram_kgrp_slots to 0 (auto split, !cpu_moe,
+    // max_layers == 0, tiny VRAM budget that only admits a partial split).
+    {
+        model_fit full_p, tight_p;
+        plat_setenv("RUNNER_TEST_QSA_PAGED", "1");
+        ck(model_fit_report(&g, 1048576, 64, false, NULL, GPU_OFF, &full_p) &&
+           model_fit_gpu(&g, &full_p, 1ull << 40, 0, 0, false) &&
+           full_p.gpu_layers[FIT_KV_Q8] == 4,
+           "QSA bounded fit: full 1M paged reference succeeds");
+        // Budget well below full offload even with 0 kgrp slots on GPU, but enough for >= 0 partial split
+        uint64_t tiny_budget = full_p.gpu_weights[FIT_KV_Q8] / 2 + full_p.gpu_fixed;
+        ck(model_fit_report(&g, 1048576, 64, false, NULL, GPU_OFF, &tight_p) &&
+           model_fit_gpu(&g, &tight_p, tiny_budget, 0, 0, false) &&
+           tight_p.gpu_layers[FIT_KV_Q8] < 4,
+           "QSA bounded fit: tight VRAM budget terminates promptly with partial split instead of looping");
+    }
+
+    // 2. Auto-promotion from QSA_KV_RESIDENT to QSA_KV_PAGED when resident KV
+    // drops below full offload while paged QSA achieves full 4/4 offload.
+    {
+        const int ctx = 65536;
+        model_fit f_res, f_pag, f_auto_hi, f_auto_mid, f_forced_res;
+        plat_setenv("RUNNER_TEST_QSA_PAGED", "0");
+        ck(model_fit_report(&g, ctx, 64, false, NULL, GPU_OFF, &f_res) &&
+           model_fit_gpu(&g, &f_res, 1ull << 40, 0, 0, false) &&
+           !f_res.qsa_paged[FIT_KV_F16] && f_res.gpu_layers[FIT_KV_F16] == 4,
+           "QSA auto-promote: forced-resident 64K baseline fits on huge device");
+        plat_setenv("RUNNER_TEST_QSA_PAGED", "1");
+        ck(model_fit_report(&g, ctx, 64, false, NULL, GPU_OFF, &f_pag) &&
+           model_fit_gpu(&g, &f_pag, 1ull << 40, 0, 0, false) &&
+           f_pag.qsa_paged[FIT_KV_F16] && f_pag.gpu_layers[FIT_KV_F16] == 4 &&
+           f_pag.gpu_used[FIT_KV_F16] < f_res.gpu_used[FIT_KV_F16],
+           "QSA auto-promote: paged 64K uses strictly less VRAM than resident 64K");
+
+        const uint64_t res_need = f_res.gpu_used[FIT_KV_F16];
+        const uint64_t pag_need = f_pag.gpu_used[FIT_KV_F16];
+        // Plenty of VRAM (> 4x KV so initial heuristic picks QSA_KV_RESIDENT, and resident fits 4/4): stays resident
+        const uint64_t roomy = res_need * 8;
+        plat_setenv("RUNNER_TEST_QSA_PAGED", "auto");
+        ck(model_fit_report(&g, ctx, 64, false, NULL, GPU_OFF, &f_auto_hi) &&
+           model_fit_gpu(&g, &f_auto_hi, roomy, 0, 0, false) &&
+           f_auto_hi.gpu_layers[FIT_KV_F16] == 4 && !f_auto_hi.qsa_paged[FIT_KV_F16],
+           "QSA auto-promote: keeps QSA_KV_RESIDENT when resident already achieves full offload");
+
+        // Tighter VRAM (pag_need <= budget < res_need): resident spills layers, so auto promotes to QSA_KV_PAGED (4/4)!
+        const uint64_t mid_budget = pag_need + (res_need - pag_need) / 2;
+        ck(model_fit_report(&g, ctx, 64, false, NULL, GPU_OFF, &f_auto_mid) &&
+           model_fit_gpu(&g, &f_auto_mid, mid_budget, 0, 0, false) &&
+           f_auto_mid.gpu_layers[FIT_KV_F16] == 4 && f_auto_mid.qsa_paged[FIT_KV_F16],
+           "QSA auto-promote: promotes unforced QSA_KV_RESIDENT to QSA_KV_PAGED to recover full 4/4 offload");
+
+        // Forced RUNNER_TEST_QSA_PAGED=0 at the same mid_budget must NOT promote
+        plat_setenv("RUNNER_TEST_QSA_PAGED", "0");
+        ck(model_fit_report(&g, ctx, 64, false, NULL, GPU_OFF, &f_forced_res) &&
+           model_fit_gpu(&g, &f_forced_res, mid_budget, 0, 0, false) &&
+           f_forced_res.gpu_layers[FIT_KV_F16] < 4 && !f_forced_res.qsa_paged[FIT_KV_F16],
+           "QSA auto-promote: RUNNER_TEST_QSA_PAGED=0 suppresses promotion and keeps partial split");
+    }
+
+    plat_setenv("RUNNER_TEST_QSA_PAGED", "auto");
+    gguf_close(&g);
+}
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
     gpu_tables_rows_are_whole();
@@ -1767,6 +1839,7 @@ int main(int argc, char **argv) {
     test_gpu_qsa_inst_rows();
     test_qsa_kv_plan();
     test_qsa_paged_mtp_fit();
+    test_qsa_auto_promotion_and_bounded_fit();
     test_qsa_stage_delta();
     test_qsa_handover_scratch();
     moe_host_default_table();

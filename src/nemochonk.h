@@ -142,6 +142,10 @@ typedef struct {
     uint64_t hot;                              // hot expert slices per MoE layer (+ the MTP block's experts)
     uint64_t gdp_s_layer, gdp_conv_layer, gdp_slot, gdp;
     uint64_t mqa_k_layer, mqa_v_layer, mqa_scales_layer, idx_k_layer, idx_scale_layer, mtp_kv, mqa, mqa_host;
+    bool     mqa_paged;
+    int      mqa_chunk_shift, mqa_n_chunks;
+    uint64_t mqa_k_chunk_layer, mqa_v_chunk_layer, mqa_sc_chunk_layer, mqa_layer_chunk, mqa_chunk_bytes;
+    uint64_t mqa_pt_bytes, mqa_idx_mtp_pt, mqa_vram_kv;
     uint64_t scr[NC_SCR_COUNT];                // each scratch buffer's offset (UINT64_MAX: not allocated)
     uint64_t scratch;
     uint64_t runtime;                          // the device runtime's own buffers (Metal: zero stand-in, error word)
@@ -200,5 +204,12 @@ static inline bool nemochonk_host_adapter(const model_params *p) {
 
 int  model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                                const model_params *mp, int n_seq, struct fj *w);
+
+int  model_nemochonk_extra_hot_count(const model_t *m);
+int  model_nemochonk_max_extra_hot_count(const model_t *m);
+int  model_nemochonk_kv_vram_chunks(const model_t *m);
+int  model_nemochonk_kv_mapped_chunks(const model_t *m);
+long model_nemochonk_kv_evictions(const model_t *m);
+long model_nemochonk_kv_refills(const model_t *m);
 
 #endif

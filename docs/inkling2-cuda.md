@@ -3,12 +3,15 @@
 The fast text route runs on CUDA by default under `--gpu auto` whenever a CUDA
 build and usable GPU are present. Set `RUNNER_INKLING2_CUDA=0` or `--gpu off`
 to keep the fast route on the CPU (`RUNNER_INKLING2_ROUTE=reference` always
-runs on the CPU). At `-c 32768` (`-c 32k`) and above, Runner automatically
-selects `--kv q8` when `--kv` was not explicitly specified on the command line
-so 12–15 GB selective files stay device-resident on 16 GB cards without extra
-flags. This inference route has no speculative decoding or shared prefix cache
-for `inkling2_loop`; companion `--mmproj` (`inkling2v`) vision encoders and
-Vision LoRA adapters run alongside it on CPU and CUDA.
+runs on the CPU). When `--kv` was not explicitly specified on the command line,
+Runner automatically selects `--kv q8` at `-c 32768` (`-c 32k`) and above — and
+at shorter contexts (`-c < 32768`) whenever `f32` K/V would spill expert stacks
+off the GPU while `q8` K/V keeps every weight and the resident decode step in
+VRAM — so 12–15 GB selective files stay 100% device-resident on 16 GB cards
+from `-c 4k` through `-c 1m` without extra flags. This inference route has no
+speculative decoding or shared prefix cache for `inkling2_loop`; companion
+`--mmproj` (`inkling2v`) vision encoders and Vision LoRA adapters run alongside
+it on CPU and CUDA.
 
 ## Placement and execution
 

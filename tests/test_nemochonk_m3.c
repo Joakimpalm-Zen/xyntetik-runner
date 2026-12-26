@@ -1231,7 +1231,7 @@ static void test_end_to_end_hot_warm_invariance(void) {
     nc_m3_synth_clean(dir);
 }
 
-static void nc_m3_synth_256(const char *dir) {
+static void nc_m3_synth_256_ex(const char *dir, bool two_moe) {
     const int D = 256, FF = 512, V = M3_VOCAB;
     const int H_mqa = 8, HKV = 1, HD = 32;
     const int IDX_H = 2, IDX_D = 32;
@@ -1246,10 +1246,10 @@ static void nc_m3_synth_256(const char *dir) {
     assert(pf);
     fprintf(pf,
         "{\n"
-        "  \"dim\": %d, \"n_layers\": 4, \"hidden_dim\": %d, \"vocab_size\": %d,\n"
+        "  \"dim\": %d, \"n_layers\": %d, \"hidden_dim\": %d, \"vocab_size\": %d,\n"
         "  \"max_position_embeddings\": 2048, \"n_heads\": %d, \"n_kv_heads\": %d, \"head_dim\": %d,\n"
         "  \"norm_eps\": 1e-5, \"rope_theta\": 10000.0, \"squared_relu_tanh_clamp_scale\": 16.0,\n"
-        "  \"hybrid_layer_pattern\": \"M-*E\",\n"
+        "  \"hybrid_layer_pattern\": \"%s\",\n"
         "  \"residual\": {\"wide_residual\": {\"num_residuals\": 3, \"retention\": {\"max_forget\": 0.1}}},\n"
         "  \"moe\": {\"num_experts\": %d, \"num_experts_per_tok\": %d, \"num_shared_experts\": 1,\n"
         "            \"expert_hidden_dim\": %d, \"expert_latent_dim\": %d, \"routed_scale\": 3.16,\n"
@@ -1259,7 +1259,8 @@ static void nc_m3_synth_256(const char *dir) {
         "  \"dsa\": {\"n_heads\": %d, \"head_dim\": %d, \"topk\": 64, \"norm_eps\": 1e-6, \"rope_head_dim\": 0},\n"
         "  \"mtp\": {\"n_layers\": 1, \"depth\": 3, \"is_moe\": true, \"shortcut_moe\": true}\n"
         "}\n",
-        D, FF, V, H_mqa, HKV, HD, E, E_USED, E_FF, LAT, GDP_H, GDP_H, GDP_QK, GDP_V, GDP_K, IDX_H, IDX_D);
+        D, two_moe ? 6 : 4, FF, V, H_mqa, HKV, HD, two_moe ? "M-*EME" : "M-*E",
+        E, E_USED, E_FF, LAT, GDP_H, GDP_H, GDP_QK, GDP_V, GDP_K, IDX_H, IDX_D);
     fclose(pf);
 
     st_bld b = { 0 };
@@ -1268,10 +1269,12 @@ static void nc_m3_synth_256(const char *dir) {
     sb_add_bf16(&b, "norm.weight", 1, D, 1, 2102, 1.0f);
     sb_add_bf16(&b, "wide_residual_readout.read_logit", 1, 3, 1, 2103, 0.5f);
 
-    {
-        int sub = 0;
+    const int gdp_subs[2] = { 0, 4 };
+    const int n_gdp = two_moe ? 2 : 1;
+    for (int gi = 0; gi < n_gdp; gi++) {
+        int sub = gdp_subs[gi];
         char nm[160];
-        uint32_t sd = 2200u;
+        uint32_t sd = 2200u + (uint32_t)gi * 120u;
         snprintf(nm, sizeof nm, "layers.%d.attention_norm.weight", sub); sb_add_bf16(&b, nm, 1, D, 1, sd+1, 1.0f);
         snprintf(nm, sizeof nm, "layers.%d.attention_connection.reader.read_logit", sub); sb_add_bf16(&b, nm, 1, 3, 1, sd+2, 0.7f);
         snprintf(nm, sizeof nm, "layers.%d.attention_connection.writer.write_logit", sub); sb_add_bf16(&b, nm, 1, 3, 1, sd+3, 0.7f);
@@ -1322,13 +1325,16 @@ static void nc_m3_synth_256(const char *dir) {
         snprintf(nm, sizeof nm, "%s.attention.indexer.weights_proj.weight", pfx); sb_add_bf16(&b, nm, 2, IDX_H, D, sd+15, 0.3f);
     }
 
-    const char *moe_pfxs[2] = { "layers.3", "mtp_layers.0" };
-    for (int mi = 0; mi < 2; mi++) {
+    const char *moe_pfxs_1[2] = { "layers.3", "mtp_layers.0" };
+    const char *moe_pfxs_2[3] = { "layers.2", "layers.4", "mtp_layers.0" };
+    const char *const *moe_pfxs = two_moe ? moe_pfxs_2 : moe_pfxs_1;
+    const int n_moe_all = two_moe ? 3 : 2;
+    for (int mi = 0; mi < n_moe_all; mi++) {
         const char *pfx = moe_pfxs[mi];
         char nm[192];
         uint32_t sd = 2900u + (uint32_t)mi * 100u;
         snprintf(nm, sizeof nm, "%s.ffn_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+1, 1.0f);
-        if (mi == 0) {
+        if (mi < n_moe_all - 1) {
             snprintf(nm, sizeof nm, "%s.ffn_connection.reader.read_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+2, 0.5f);
             snprintf(nm, sizeof nm, "%s.ffn_connection.writer.write_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+3, 0.5f);
             snprintf(nm, sizeof nm, "%s.ffn_connection.writer.discount.retention_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+4, 0.5f);
@@ -1362,6 +1368,8 @@ static void nc_m3_synth_256(const char *dir) {
     sb_write(&b, st_path);
     sb_free(&b);
 }
+
+static void nc_m3_synth_256(const char *dir) { nc_m3_synth_256_ex(dir, false); }
 
 static void run_mixed_arm(const char *path, int hot_exp, bool gpu_off, bool solo,
                           const int32_t *toks, int n_toks, float *out, int n_vocab) {
@@ -1504,6 +1512,283 @@ static void test_mixed_precision_zero_ulp(void) {
            NC_TEST_DEVICE);
 }
 
+#ifdef RUNNER_GPU_CUDA
+static void test_kv_to_moe_elastic_lending(void) {
+    gpu_nc *probe = gpu_nc_open();
+    if (!probe) {
+        printf("skip: NemoChonk KV-to-MoE elastic lending (no sm_120 CUDA device)\n");
+        return;
+    }
+    gpu_nc_close(probe);
+
+    char dir_tmpl[] = "/tmp/test-nemochonk-kvlend-XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir);
+    nc_m3_synth_256_ex(dir, true);
+
+    char out_path[512];
+    snprintf(out_path, sizeof out_path, "%s/kvlend-mixed.gguf", dir);
+    nemochonk_derive_opts dopts = {
+        .src_path = dir,
+        .out_path = out_path,
+        .dense_quant = T_Q4_K,
+        .embd_quant = T_Q6_K,
+        .gate_quant = T_Q8_0,
+        .warm_quant = T_IQ3_XXS,
+        .hot_experts = 3,
+        .n_threads = 4,
+        .no_mtp = false,
+    };
+    assert(nemochonk_derive_ingest(&dopts) == 0);
+
+    enum { N_CTX = 80, N_TOKS = 72, V = M3_VOCAB };
+    int32_t toks[N_TOKS];
+    for (int t = 0; t < N_TOKS; t++) toks[t] = (int32_t)(t == 0 ? 1 : 2 + (t * 23 + 5) % (V - 2));
+    const size_t total_f = (size_t)N_TOKS * (size_t)V;
+    float *lg_cpu = calloc(total_f, sizeof(float));
+    float *lg_gpu = calloc(total_f, sizeof(float));
+    assert(lg_cpu && lg_gpu);
+
+    const long bufs_before = gpu_live_buffers();
+
+    // CPU reference across all 72 tokens (crosses DSA topk=64 at pos=64..71)
+    {
+        model_t mc = { 0 };
+        model_params mp = { .n_ctx = N_CTX, .n_batch = 36, .n_threads = 4, .gpu_mode = GPU_OFF };
+        assert(model_load(&mc, out_path, &mp));
+        for (int t = 0; t < N_TOKS; t++) {
+            float *lg = model_forward(&mc, toks[t], t);
+            assert(lg != NULL);
+            memcpy(lg_cpu + (size_t)t * V, lg, sizeof(float) * V);
+        }
+        for (size_t i = 0; i < total_f; i++) assert(isfinite(lg_cpu[i]));
+        model_free(&mc);
+    }
+
+    // Read exact rung_bytes and 16-token mqa_chunk_bytes from nemochonk_layout_compute
+    plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "16");
+    uint64_t rung_bytes = 0, chunk_bytes = 0;
+    {
+        gguf_file g;
+        assert(gguf_open(&g, out_path));
+        nemochonk_shape sh;
+        char why[512] = "";
+        assert(nemochonk_validate_gguf_header(&g, &sh, -1, false, why, sizeof why) == 0);
+        assert(sh.n_moe_blocks == 2 && sh.n_mqa_blocks == 1);
+        nemochonk_layout L;
+        nemochonk_layout_compute(&sh, N_CTX, 36, true, false, false, &L);
+        assert(L.mqa_paged && L.mqa_chunk_shift == 4 && L.mqa_n_chunks == 5 && L.mqa_chunk_bytes > 0);
+        chunk_bytes = L.mqa_chunk_bytes;
+        for (int b = 0; b < sh.n_trunk; b++)
+            if (sh.block_ffn[b] == 'E')
+                rung_bytes += L.w1_warm_slice[b] + L.w2_warm_slice[b];
+        assert(rung_bytes > 0);
+        gguf_close(&g);
+    }
+
+    gpu_tc_force(0);   // 0-ULP reference dot arithmetic across CPU and CUDA
+
+    // 1. Partial extra rungs (3 rungs/layer = 6 extra warm experts across 2 MoE blocks, 2 chunks slack):
+    // verifies >= 2 distinct extra slots across >= 2 mixed MXFP4/IQ3_XXS MoE blocks, chunk crossings
+    // (15/16/17, 31/32/33, 63/64/65 sparse), LIFO rung eviction, recurrent_mark protection & rollback
+    // refill, pos=0 fresh-turn refill, and multi-chunk batched prefill 0-ULP parity.
+    {
+        char eb[64];
+        snprintf(eb, sizeof eb, "%llu", (unsigned long long)(3 * rung_bytes + 2 * chunk_bytes));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb);
+
+        model_t m = { 0 };
+        model_params mp = { .n_ctx = N_CTX, .n_batch = 36, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+        assert(model_load(&m, out_path, &mp));
+        assert(model_nemochonk_max_extra_hot_count(&m) == 3);
+        assert(model_nemochonk_extra_hot_count(&m) == 3);
+        assert(model_nemochonk_kv_vram_chunks(&m) == 1);
+
+        for (int t = 0; t < N_TOKS; t++) {
+            float *lg = model_forward(&m, toks[t], t);
+            assert(lg != NULL);
+            memcpy(lg_gpu + (size_t)t * V, lg, sizeof(float) * V);
+            if (t == 15) {
+                assert(model_nemochonk_kv_vram_chunks(&m) == 1);
+                assert(model_nemochonk_extra_hot_count(&m) == 3);
+            } else if (t == 31) {
+                assert(model_nemochonk_kv_vram_chunks(&m) == 2);
+                assert(model_nemochonk_extra_hot_count(&m) == 3);
+                assert(model_nemochonk_kv_evictions(&m) == 0);
+            } else if (t == 32) {
+                assert(model_nemochonk_kv_vram_chunks(&m) == 3);
+                assert(model_nemochonk_extra_hot_count(&m) == 2);
+                assert(model_nemochonk_kv_evictions(&m) >= 1);
+            }
+        }
+        assert(model_nemochonk_kv_vram_chunks(&m) == 5);
+        assert(memcmp(lg_cpu, lg_gpu, sizeof(float) * total_f) == 0);
+
+        // Fresh sequence at pos=0 reclaims chunks 1..4 and refills all 3 extra rungs/layer
+        const long ref0 = model_nemochonk_kv_refills(&m);
+        float *lg0 = model_forward(&m, toks[0], 0);
+        assert(lg0 && memcmp(lg0, lg_cpu, sizeof(float) * V) == 0);
+        assert(model_nemochonk_kv_vram_chunks(&m) == 1);
+        assert(model_nemochonk_extra_hot_count(&m) == 3);
+        assert(model_nemochonk_kv_refills(&m) > ref0);
+
+        // Multi-chunk prefill (T=35 across 3 chunks, then T=19 into sparse top-64) + recurrent_mark protection
+        memset(lg_gpu, 0, sizeof(float) * total_f);
+        assert(model_forward_batch_keep(&m, toks, 18, 0));
+        for (int t = 0; t < 18; t++)
+            memcpy(lg_gpu + (size_t)t * V, model_spec_row_logits(&m, t), sizeof(float) * V);
+        assert(model_nemochonk_kv_vram_chunks(&m) == 2 && model_nemochonk_extra_hot_count(&m) == 3);
+        assert(model_recurrent_mark(&m, 18));
+
+        // Advance past chunk 2..3 to trigger eviction while mark at pos=18 protects chunks 0..1
+        assert(model_forward_batch_keep(&m, toks + 18, 35, 18));
+        assert(model_nemochonk_kv_vram_chunks(&m) == 4 && model_nemochonk_extra_hot_count(&m) == 2);
+
+        // Restore mark at pos=18: must drop chunks 2..3, keep chunks 0..1, and refill extra_hot_count back to 3!
+        const long ref1 = model_nemochonk_kv_refills(&m);
+        assert(model_recurrent_restore_mark(&m));
+        assert(model_nemochonk_kv_vram_chunks(&m) == 2 && model_nemochonk_extra_hot_count(&m) == 3);
+        assert(model_nemochonk_kv_refills(&m) > ref1);
+
+        // Continue prefill/decode from pos=18..71 and verify 0-ULP identity vs uninterrupted CPU run
+        assert(model_forward_batch_keep(&m, toks + 18, 35, 18));
+        for (int t = 0; t < 35; t++)
+            memcpy(lg_gpu + (size_t)(18 + t) * V, model_spec_row_logits(&m, t), sizeof(float) * V);
+        assert(model_forward_batch_keep(&m, toks + 53, 19, 53));
+        for (int t = 0; t < 19; t++)
+            memcpy(lg_gpu + (size_t)(53 + t) * V, model_spec_row_logits(&m, t), sizeof(float) * V);
+        assert(memcmp(lg_cpu, lg_gpu, sizeof(float) * total_f) == 0);
+
+        model_free(&m);
+    }
+
+    // 2. All 5/5 warm experts transiently cached in GDDR7 (eh + ex == E == 8 at chunk 0, then evicting to 4/5
+    // at chunk 1 so host VNNI h_zq seamlessly activates mid-sequence without stale DtoH):
+    {
+        char eb[64];
+        snprintf(eb, sizeof eb, "%llu", (unsigned long long)(5 * rung_bytes + chunk_bytes));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb);
+
+        model_t m = { 0 };
+        model_params mp = { .n_ctx = N_CTX, .n_batch = 36, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+        assert(model_load(&m, out_path, &mp));
+        assert(model_nemochonk_max_extra_hot_count(&m) == 5);
+        for (int t = 0; t < N_TOKS; t++) {
+            float *lg = model_forward(&m, toks[t], t);
+            assert(lg != NULL);
+            memcpy(lg_gpu + (size_t)t * V, lg, sizeof(float) * V);
+            if (t == 0) assert(model_nemochonk_extra_hot_count(&m) == 5);
+            if (t == 16) assert(model_nemochonk_extra_hot_count(&m) == 4);
+        }
+        assert(memcmp(lg_cpu, lg_gpu, sizeof(float) * total_f) == 0);
+        model_free(&m);
+    }
+
+    // 3. Mixed GDDR7 + zero-copy pinned-host KV chunks (RUNNER_TEST_NC_MQA_PAGED_HOST=1):
+    // chunks 0..1 (pos 0..31) in GDDR7, chunks 2..4 (pos 32..71) overflow to pinned host RAM,
+    // and sparse top-64 attention at pos 64..71 gathers across both memory types simultaneously!
+    {
+        char eb[64];
+        snprintf(eb, sizeof eb, "%llu", (unsigned long long)(2 * chunk_bytes));
+        plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "1");
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb);
+
+        model_t m = { 0 };
+        model_params mp = { .n_ctx = N_CTX, .n_batch = 36, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+        assert(model_load(&m, out_path, &mp));
+        for (int t = 0; t < N_TOKS; t++) {
+            float *lg = model_forward(&m, toks[t], t);
+            assert(lg != NULL);
+            memcpy(lg_gpu + (size_t)t * V, lg, sizeof(float) * V);
+        }
+        assert(model_nemochonk_kv_vram_chunks(&m) == 2);
+        assert(model_nemochonk_kv_mapped_chunks(&m) == 5);
+        assert(memcmp(lg_cpu, lg_gpu, sizeof(float) * total_f) == 0);
+        model_free(&m);
+
+        // Fast sparse kernel (nc_mqa_sparse_attn_fast_paged) over the same mixed GDDR7 + pinned-host chunks
+        gpu_tc_force(-1);
+        memset(&m, 0, sizeof m);
+        assert(model_load(&m, out_path, &mp));
+        for (int t = 0; t < N_TOKS; t++) {
+            float *lg = model_forward(&m, toks[t], t);
+            assert(lg != NULL);
+            memcpy(lg_gpu + (size_t)t * V, lg, sizeof(float) * V);
+        }
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < total_f; i++) {
+            dot += (double)lg_cpu[i] * (double)lg_gpu[i];
+            na  += (double)lg_cpu[i] * (double)lg_cpu[i];
+            nb  += (double)lg_gpu[i] * (double)lg_gpu[i];
+        }
+        assert(dot / (sqrt(na) * sqrt(nb)) > 0.99999);
+        model_free(&m);
+        gpu_tc_force(0);
+        plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "");
+    }
+
+    // 4. Explicit --hot-experts override (0 and 2) stays authoritative (extra_hot == 0), and 2 interleaved
+    // sibling slots share budget cleanly with 0-ULP bit-identity and 0 leaked buffers.
+    {
+        char eb[64];
+        snprintf(eb, sizeof eb, "%llu", (unsigned long long)(3 * rung_bytes + 2 * chunk_bytes));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb);
+
+        for (int h_exp = 0; h_exp <= 2; h_exp += 2) {
+            model_t mh = { 0 };
+            model_params mp = { .n_ctx = N_CTX, .n_batch = 16, .n_threads = 4, .gpu_mode = GPU_AUTO,
+                                .no_mtp = true, .hot_experts_given = true, .hot_experts = h_exp };
+            assert(model_load(&mh, out_path, &mp));
+            assert(model_nemochonk_max_extra_hot_count(&mh) == 0);
+            assert(model_nemochonk_extra_hot_count(&mh) == 0);
+            float *lg0 = model_forward(&mh, toks[0], 0);
+            assert(lg0 && memcmp(lg0, lg_cpu, sizeof(float) * V) == 0);
+            model_free(&mh);
+        }
+
+        model_t s0 = { 0 }, s1 = { 0 };
+        model_params mp0 = { .n_ctx = N_CTX, .n_batch = 24, .n_threads = 4, .gpu_mode = GPU_AUTO,
+                             .no_mtp = true, .n_seq = 2 };
+        model_params mp1 = mp0;
+        mp1.vram_sibling_slot = true;
+        mp1.nc_weights_from = &s0;
+        assert(model_load(&s0, out_path, &mp0));
+        assert(model_load(&s1, out_path, &mp1));
+        for (int t = 0; t < 40; t++) {
+            float *a = model_forward(&s0, toks[t], t);
+            assert(a && memcmp(a, lg_cpu + (size_t)t * V, sizeof(float) * V) == 0);
+            if (t < 20) {
+                float *b = model_forward(&s1, toks[t], t);
+                assert(b && memcmp(b, lg_cpu + (size_t)t * V, sizeof(float) * V) == 0);
+            } else if (t == 20) {
+                // Reset s1 to pos=0 while s0 is mid-eviction at chunk 2!
+                float *b = model_forward(&s1, toks[0], 0);
+                assert(b && memcmp(b, lg_cpu, sizeof(float) * V) == 0);
+            }
+        }
+        model_free(&s1);
+        model_free(&s0);
+    }
+
+    gpu_tc_force(-1);
+    plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", "");
+    plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "");
+    assert(gpu_live_buffers() == bufs_before);
+
+    free(lg_cpu);
+    free(lg_gpu);
+    char rm_path[600];
+    snprintf(rm_path, sizeof rm_path, "%s.derive.json", out_path); unlink(rm_path);
+    snprintf(rm_path, sizeof rm_path, "%s.README.md", out_path); unlink(rm_path);
+    unlink(out_path);
+    nc_m3_synth_clean(dir);
+    printf("ok: NemoChonk KV-to-MoE elastic GDDR7 lending: 0-ULP across 16-tok chunk crossings, LIFO eviction, "
+           "mark/reset refill, all-cached warm->host VNNI transition, mixed GDDR7+pinned-host sparse gather, "
+           "--hot-experts override, and 2-slot sibling isolation (live_buffers %ld -> %ld)\n",
+           bufs_before, gpu_live_buffers());
+}
+#endif
+
 // Optional published-file check. Each digest covers the sequence of binary SHA-256 digests of
 // the raw float32 rows, which lets the test release each batch without a 2.4 GB output file.
 // The CPU baseline and the separate formatter check are in the NemoChonk compatibility report.
@@ -1638,6 +1923,9 @@ int main(int argc, char **argv) {
     test_gdp_recurrence_and_wy();
     test_end_to_end_hot_warm_invariance();
     test_mixed_precision_zero_ulp();
+#ifdef RUNNER_GPU_CUDA
+    test_kv_to_moe_elastic_lending();
+#endif
 
     printf("test-nemochonk-m3: ALL PASSED\n");
     return 0;

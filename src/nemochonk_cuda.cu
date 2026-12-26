@@ -4570,3 +4570,319 @@ extern "C" __global__ void nc_lora_y(const float *tb, const float *B, float *y,
     for (int k = 0; k < r; k++) acc = __fmaf_rn(bj[k], tr[k], acc);
     yr[j] = __fmaf_rn(s, acc, yr[j]);
 }
+
+// -----------------------------------------------------------------------------
+// 11. Paged 16K-Chunk FP8 (E4M3FN) Sparse-MQA Store & Gather Kernels
+//     (Lossless KV-to-MoE VRAM lending: chunks may live in GDDR7 or pinned RAM)
+// -----------------------------------------------------------------------------
+extern "C" __global__ void nc_mqa_store_fp8_paged(
+    const float *k_in,
+    const float *v_in,
+    const float *idx_k_in,
+    const unsigned long long *chunk_bases,
+    unsigned long long layer_off,
+    unsigned long long k_layer_b,
+    unsigned long long v_layer_b,
+    unsigned char *idx_k_fp8_cache,
+    float *idx_k_scale_cache,
+    int head_dim,
+    int idx_dim,
+    int chunk_shift,
+    int pos,
+    int T)
+{
+    __shared__ float sm_abs[256];
+    __shared__ float sm_sc[5];
+    __shared__ float sm_isc[5];
+
+    int t   = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    if (t >= T) return;
+
+    int gw = head_dim < 128 ? head_dim : 128;
+    const float *kt  = k_in + (size_t)t * (size_t)head_dim;
+    const float *vt  = v_in + (size_t)t * (size_t)head_dim;
+    const float *ikt = idx_k_in + (size_t)t * (size_t)idx_dim;
+
+    sm_abs[tid] = (tid < head_dim) ? fabsf(kt[tid]) : 0.0f;
+    __syncthreads();
+    if (tid == 0) {
+        float a0 = 0.0f, a1 = 0.0f;
+        for (int i = 0; i < gw; i++) if (sm_abs[i] > a0) a0 = sm_abs[i];
+        for (int i = gw; i < head_dim; i++) if (sm_abs[i] > a1) a1 = sm_abs[i];
+        sm_sc[0]  = nc_fp8_group_scale(a0);
+        sm_sc[1]  = (head_dim > gw) ? nc_fp8_group_scale(a1) : 0.0f;
+        sm_isc[0] = (sm_sc[0] != 0.0f) ? __fdiv_rn(1.0f, sm_sc[0]) : 0.0f;
+        sm_isc[1] = (sm_sc[1] != 0.0f) ? __fdiv_rn(1.0f, sm_sc[1]) : 0.0f;
+    }
+    __syncthreads();
+
+    sm_abs[tid] = (tid < head_dim) ? fabsf(vt[tid]) : 0.0f;
+    __syncthreads();
+    if (tid == 0) {
+        float a0 = 0.0f, a1 = 0.0f;
+        for (int i = 0; i < gw; i++) if (sm_abs[i] > a0) a0 = sm_abs[i];
+        for (int i = gw; i < head_dim; i++) if (sm_abs[i] > a1) a1 = sm_abs[i];
+        sm_sc[2]  = nc_fp8_group_scale(a0);
+        sm_sc[3]  = (head_dim > gw) ? nc_fp8_group_scale(a1) : 0.0f;
+        sm_isc[2] = (sm_sc[2] != 0.0f) ? __fdiv_rn(1.0f, sm_sc[2]) : 0.0f;
+        sm_isc[3] = (sm_sc[3] != 0.0f) ? __fdiv_rn(1.0f, sm_sc[3]) : 0.0f;
+    }
+    __syncthreads();
+
+    sm_abs[tid] = (tid < idx_dim) ? fabsf(ikt[tid]) : 0.0f;
+    __syncthreads();
+    if (tid == 0) {
+        float ai = 0.0f;
+        for (int i = 0; i < idx_dim; i++) if (sm_abs[i] > ai) ai = sm_abs[i];
+        sm_sc[4]  = nc_fp8_group_scale(ai);
+        sm_isc[4] = (sm_sc[4] != 0.0f) ? __fdiv_rn(1.0f, sm_sc[4]) : 0.0f;
+    }
+    __syncthreads();
+
+    int abs_pos    = pos + t;
+    size_t row_pos = (size_t)abs_pos;
+    int cid        = abs_pos >> chunk_shift;
+    size_t crow    = (size_t)(abs_pos & ((1 << chunk_shift) - 1));
+    unsigned char *cbase = (unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+    unsigned char *k_dst = cbase + crow * (size_t)head_dim;
+    unsigned char *v_dst = cbase + (size_t)k_layer_b + crow * (size_t)head_dim;
+    float *sc_dst        = (float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+
+    if (tid < 4) {
+        sc_dst[tid] = sm_sc[tid];
+    }
+    if (tid == 0) {
+        idx_k_scale_cache[row_pos] = sm_sc[4];
+    }
+    for (int d = tid; d < head_dim; d += 256) {
+        int g = (d >= gw) ? 1 : 0;
+        k_dst[d] = nc_f32_to_e4m3fn(__fmul_rn(kt[d], sm_isc[g]));
+        v_dst[d] = nc_f32_to_e4m3fn(__fmul_rn(vt[d], sm_isc[2 + g]));
+    }
+    for (int d = tid; d < idx_dim; d += 256) {
+        idx_k_fp8_cache[row_pos * (size_t)idx_dim + (size_t)d] =
+            nc_f32_to_e4m3fn(__fmul_rn(ikt[d], sm_isc[4]));
+    }
+}
+
+extern "C" __global__ void nc_mqa_sparse_attn_paged(
+    const float *q_in,
+    const unsigned long long *chunk_bases,
+    unsigned long long layer_off,
+    unsigned long long k_layer_b,
+    unsigned long long v_layer_b,
+    const int32_t *sel_keys,
+    float *attn_out,
+    int n_head,
+    int head_dim,
+    int idx_topk,
+    int chunk_shift,
+    int pos,
+    int T)
+{
+    extern __shared__ float sm_scores[];
+    __shared__ float sm_wmax[8];
+    __shared__ float sm_gmax;
+    __shared__ float sm_inv_sum;
+
+    int h    = (int)blockIdx.x;
+    int t    = (int)blockIdx.y;
+    int tid  = (int)threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    if (h >= n_head || t >= T) return;
+
+    int seq_len    = pos + t + 1;
+    bool is_sparse = (seq_len > idx_topk);
+    int n_keys     = is_sparse ? idx_topk : seq_len;
+    int gw         = head_dim < 128 ? head_dim : 128;
+    int cmask      = (1 << chunk_shift) - 1;
+    float scale    = __fdiv_rn(1.0f, __fsqrt_rn((float)head_dim));
+
+    const float *qh = q_in + ((size_t)t * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+    const int32_t *tkeys = sel_keys + (size_t)t * (size_t)idx_topk;
+
+    float local_max = -1e38f;
+    for (int i = warp; i < n_keys; i += 8) {
+        int tau = is_sparse ? tkeys[i] : i;
+        int cid = tau >> chunk_shift;
+        size_t crow = (size_t)(tau & cmask);
+        const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+        const unsigned char *kt = cbase + crow * (size_t)head_dim;
+        const float *ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+        float ks0 = ksc[0];
+        float ks1 = ksc[1];
+
+        float dot = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) {
+            float kv = __fmul_rn(nc_e4m3fn_to_f32(kt[d]), (d >= gw) ? ks1 : ks0);
+            dot = __fadd_rn(dot, __fmul_rn(qh[d], kv));
+        }
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 16));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 8));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 4));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 2));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 1));
+        if (lane == 0) {
+            float sc = __fmul_rn(dot, scale);
+            sm_scores[i] = sc;
+            if (sc > local_max) local_max = sc;
+        }
+    }
+    if (lane == 0) sm_wmax[warp] = local_max;
+    __syncthreads();
+
+    if (tid == 0) {
+        float gm = sm_wmax[0];
+        for (int w = 1; w < 8; w++) if (sm_wmax[w] > gm) gm = sm_wmax[w];
+        sm_gmax = gm;
+    }
+    __syncthreads();
+
+    float gm = sm_gmax;
+    for (int i = tid; i < n_keys; i += 256) {
+        sm_scores[i] = nc_p_expf(__fsub_rn(sm_scores[i], gm));
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        double zsum = 0.0;
+        for (int i = 0; i < n_keys; i++) zsum = __dadd_rn(zsum, (double)sm_scores[i]);
+        sm_inv_sum = __fdiv_rn(1.0f, __double2float_rn(zsum));
+    }
+    __syncthreads();
+
+    float inv_z = sm_inv_sum;
+    float *odst = attn_out + ((size_t)t * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+    for (int d = tid; d < head_dim; d += 256) {
+        int vg = (d >= gw) ? 3 : 2;
+        float acc = 0.0f;
+        for (int i = 0; i < n_keys; i++) {
+            int tau = is_sparse ? tkeys[i] : i;
+            int cid = tau >> chunk_shift;
+            size_t crow = (size_t)(tau & cmask);
+            const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+            const float *ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+            float vs = ksc[vg];
+            const unsigned char *vt = cbase + (size_t)k_layer_b + crow * (size_t)head_dim;
+            float vv = __fmul_rn(nc_e4m3fn_to_f32(vt[d]), vs);
+            acc = __fadd_rn(acc, __fmul_rn(sm_scores[i], vv));
+        }
+        odst[d] = __fmul_rn(acc, inv_z);
+    }
+}
+
+extern "C" __global__ void nc_mqa_sparse_attn_fast_paged(
+    const float *q_in,
+    const unsigned long long *chunk_bases,
+    unsigned long long layer_off,
+    unsigned long long k_layer_b,
+    unsigned long long v_layer_b,
+    const int32_t *sel_keys,
+    float *attn_out,
+    int n_head,
+    int head_dim,
+    int idx_topk,
+    int chunk_shift,
+    int pos,
+    int T)
+{
+    extern __shared__ float sm_scores[];
+    __shared__ float sm_wmax[8];
+    __shared__ float sm_wsum[8];
+    __shared__ float sm_gmax;
+    __shared__ float sm_inv_sum;
+
+    int h    = (int)blockIdx.x;
+    int t    = (int)blockIdx.y;
+    int tid  = (int)threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    if (h >= n_head || t >= T) return;
+
+    int seq_len    = pos + t + 1;
+    bool is_sparse = (seq_len > idx_topk);
+    int n_keys     = is_sparse ? idx_topk : seq_len;
+    int gw         = head_dim < 128 ? head_dim : 128;
+    int cmask      = (1 << chunk_shift) - 1;
+    float scale    = rsqrtf((float)head_dim);
+
+    const float *qh = q_in + ((size_t)t * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+    const int32_t *tkeys = sel_keys + (size_t)t * (size_t)idx_topk;
+
+    float local_max = -1e38f;
+    for (int i = warp; i < n_keys; i += 8) {
+        int tau = is_sparse ? tkeys[i] : i;
+        int cid = tau >> chunk_shift;
+        size_t crow = (size_t)(tau & cmask);
+        const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+        const unsigned char *kt = cbase + crow * (size_t)head_dim;
+        const float *ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+        float ks0 = ksc[0];
+        float ks1 = ksc[1];
+
+        float dot = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) {
+            float kv = nc_e4m3fn_to_f32(kt[d]) * ((d >= gw) ? ks1 : ks0);
+            dot += qh[d] * kv;
+        }
+        for (int off = 16; off > 0; off >>= 1)
+            dot += __shfl_down_sync(0xffffffffu, dot, off);
+        if (lane == 0) {
+            float sc = dot * scale;
+            sm_scores[i] = sc;
+            if (sc > local_max) local_max = sc;
+        }
+    }
+    if (lane == 0) sm_wmax[warp] = local_max;
+    __syncthreads();
+
+    if (warp == 0) {
+        float gm = (lane < 8) ? sm_wmax[lane] : -1e38f;
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 4));
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 2));
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 1));
+        if (lane == 0) sm_gmax = gm;
+    }
+    __syncthreads();
+
+    float gm = sm_gmax;
+    float psum = 0.0f;
+    for (int i = tid; i < n_keys; i += 256) {
+        float p = nc_fast_expf(sm_scores[i] - gm);
+        sm_scores[i] = p;
+        psum += p;
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        psum += __shfl_xor_sync(0xffffffffu, psum, off);
+    if (lane == 0) sm_wsum[warp] = psum;
+    __syncthreads();
+
+    if (warp == 0) {
+        float zs = (lane < 8) ? sm_wsum[lane] : 0.0f;
+        zs += __shfl_xor_sync(0xffffffffu, zs, 4);
+        zs += __shfl_xor_sync(0xffffffffu, zs, 2);
+        zs += __shfl_xor_sync(0xffffffffu, zs, 1);
+        if (lane == 0) sm_inv_sum = 1.0f / zs;
+    }
+    __syncthreads();
+
+    float inv_z = sm_inv_sum;
+    float *odst = attn_out + ((size_t)t * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+    for (int d = tid; d < head_dim; d += 256) {
+        int vg = (d >= gw) ? 3 : 2;
+        float acc = 0.0f;
+        for (int i = 0; i < n_keys; i++) {
+            int tau = is_sparse ? tkeys[i] : i;
+            int cid = tau >> chunk_shift;
+            size_t crow = (size_t)(tau & cmask);
+            const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+            const float *ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+            float vs = ksc[vg];
+            const unsigned char *vt = cbase + (size_t)k_layer_b + crow * (size_t)head_dim;
+            acc += sm_scores[i] * (nc_e4m3fn_to_f32(vt[d]) * vs);
+        }
+        odst[d] = acc * inv_z;
+    }
+}

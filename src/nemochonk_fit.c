@@ -19,6 +19,25 @@
 
 static uint64_t nc_a256(uint64_t x) { return (x + 255u) & ~(uint64_t)255u; }
 
+#ifdef RUNNER_GPU_CUDA
+static int nc_mqa_chunk_shift_cfg(bool *forced_out) {
+    if (forced_out) *forced_out = false;
+    const char *lend = getenv("RUNNER_NC_KV_LEND");
+    if (lend && (!strcmp(lend, "0") || !strcmp(lend, "off"))) return 0;
+    const char *tc = getenv("RUNNER_TEST_NC_KV_CHUNK");
+    if (tc && *tc) {
+        long v = strtol(tc, NULL, 10);
+        if (v >= 8 && v <= 65536 && (v & (v - 1)) == 0) {
+            int sh = 0;
+            while ((1L << sh) < v) sh++;
+            if (forced_out) *forced_out = true;
+            return sh;
+        }
+    }
+    return 14; // 16,384 tokens per chunk (~66 MiB across 8 Sparse-MQA blocks)
+}
+#endif
+
 #if defined(__GNUC__)
 __attribute__((format(printf, 3, 4)))
 #endif
@@ -587,7 +606,39 @@ void nemochonk_layout_compute(const nemochonk_shape *sh, int n_ctx, int n_batch,
                                       (L->idx_k_layer + L->idx_scale_layer);
 #ifdef RUNNER_GPU_CUDA
         const char *force_hmqa = getenv("RUNNER_TEST_NC_MQA_HOST");
-        if (mqa_kv >= (1536ULL << 20) || (force_hmqa && !strcmp(force_hmqa, "1") && mqa_kv > 0)) {
+        const char *force_pmqa_h = getenv("RUNNER_TEST_NC_MQA_PAGED_HOST");
+        bool forced_chunk = false;
+        int cshift = (sh->n_mqa_blocks > 0 && !(force_hmqa && !strcmp(force_hmqa, "1")))
+                   ? nc_mqa_chunk_shift_cfg(&forced_chunk) : 0;
+        bool want_paged = cshift > 0 && (forced_chunk || (n_ctx > (1 << cshift) && mqa_kv >= (64ULL << 20)));
+        if (want_paged) {
+            uint64_t CT = 1ULL << cshift;
+            int n_chunks = (int)((C + CT - 1ULL) >> cshift);
+            if (n_chunks < 1) n_chunks = 1;
+            L->mqa_paged          = true;
+            L->mqa_chunk_shift    = cshift;
+            L->mqa_n_chunks       = n_chunks;
+            L->mqa_k_chunk_layer  = nc_a256(CT * (uint64_t)sh->head_dim);
+            L->mqa_v_chunk_layer  = nc_a256(CT * (uint64_t)sh->head_dim);
+            L->mqa_sc_chunk_layer = nc_a256(4u * CT * 4u);
+            L->mqa_layer_chunk    = L->mqa_k_chunk_layer + L->mqa_v_chunk_layer + L->mqa_sc_chunk_layer;
+            L->mqa_chunk_bytes    = (uint64_t)sh->n_mqa_blocks * L->mqa_layer_chunk;
+            L->mqa_pt_bytes       = nc_a256((uint64_t)n_chunks * sizeof(uint64_t));
+            uint64_t paged_kv_tot = (uint64_t)n_chunks * L->mqa_chunk_bytes;
+            bool host_backing = (mqa_kv >= (1536ULL << 20)) ||
+                                (force_pmqa_h && !strcmp(force_pmqa_h, "1"));
+            if (host_backing) {
+                L->mqa_host       = paged_kv_tot + mtp_kv_pair;
+                L->mqa_idx_mtp_pt = mqa_idx_only + L->mqa_pt_bytes;
+                L->mqa_vram_kv    = 0u;
+                L->mqa            = L->mqa_idx_mtp_pt;
+            } else {
+                L->mqa_host       = 0u;
+                L->mqa_idx_mtp_pt = mqa_idx_only + mtp_kv_pair + L->mqa_pt_bytes;
+                L->mqa_vram_kv    = paged_kv_tot;
+                L->mqa            = L->mqa_idx_mtp_pt + L->mqa_vram_kv;
+            }
+        } else if (mqa_kv >= (1536ULL << 20) || (force_hmqa && !strcmp(force_hmqa, "1") && mqa_kv > 0)) {
             L->mqa_host = mqa_kv + mtp_kv_pair;
             L->mqa = mqa_idx_only;
         } else
