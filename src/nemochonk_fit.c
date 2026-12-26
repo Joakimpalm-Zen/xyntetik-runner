@@ -952,8 +952,6 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     const char *reason = NULL;
     if (mp->fit_adapter_count && mp->lora_path)
         reason = "use either --lora or per-request --adapter";
-    else if (mp->fit_adapter_count && has_gpu && !unified)
-        reason = "per-request NemoChonk adapters on CUDA require --gpu off";
     const int count = mp->lora_path ? 1 : mp->fit_adapter_count;
     for (int i = 0; !reason && i < count; i++) {
         const char *file = mp->lora_path ? mp->lora_path : mp->fit_adapter_paths[i];

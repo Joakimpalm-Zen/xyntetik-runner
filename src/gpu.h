@@ -512,6 +512,7 @@ bool   gpu_train_res_head(model_t *m, int n, int pos, const int *run_b, const in
                           double *lse, float *z_target);
 bool   gpu_train_res_layer_bw(model_t *m, int l);
 bool   gpu_train_res_bw_end(model_t *m);
+bool   gpu_train_res_dx_pull(model_t *m, float *dx, int T);
 // R8.24.1 B R0, the kernel gate's entry: the residual add's twin (k_tadd),
 // x (a->rows host rows, a->x_stride apart) += y (a->y_stride apart) in
 // place. false: no context or no kernel in this PTX.
@@ -1301,6 +1302,8 @@ enum {
     GPU_NC_K_IQ3S_W2_FAST,
     GPU_NC_K_IQ3S_TC_W1,
     GPU_NC_K_IQ3S_TC_W2,
+    GPU_NC_K_LORA_T,
+    GPU_NC_K_LORA_Y,
     GPU_NC_K_CUDA_COUNT
 };
 
@@ -1321,18 +1324,10 @@ size_t    gpu_nc_max_buffer_bytes(void);
 #else
 static inline long long gpu_nc_live_bytes(void) { return -1; }
 #endif
-#ifndef RUNNER_GPU_CUDA
 // an adapter's delta on the device, y[T][n_out] += s * B (A x) through scratch t[T][r] (model.c lora_apply's chains),
-// queued with the engine's kernels; every operand a live buffer's span. Metal only: elsewhere false (the host serves)
+// queued with the engine's kernels; every operand a live buffer's span. Metal and sm_120 CUDA; elsewhere false.
 bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt, int r, int n_in,
                        int n_out, int T, float s);
-#else
-static inline bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt, int r,
-                                     int n_in, int n_out, int T, float s) {
-    (void)g; (void)dx; (void)dy; (void)dA; (void)dB; (void)dt; (void)r; (void)n_in; (void)n_out; (void)T; (void)s;
-    return false;
-}
-#endif
 bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes);
 void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr);
 void   *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out);

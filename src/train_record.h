@@ -35,7 +35,11 @@ typedef struct {
     float want_alpha;
     char  want_out_path[512];
     char  want_out_sha[65];
+    bool  has_images_sha;
+    char  want_images_sha[65];
     char  base_path[4096];
+    char  mmproj_path[4096];
+    char  vision_lora_mode[16];
     char  data_path[4096];
     char  from_path[4096];
     char  teacher_dir[4096];
@@ -60,6 +64,7 @@ typedef struct {
 
 typedef struct {
     const char *model_path;
+    const char *mmproj_path, *vision_lora_mode;
     const char *train_path, *train_out, *dpo_path;
     const char *train_teacher, *lora_path, *train_resume;
     const char *trust_key, *sign_key, *stop_file, *train_lp_path;

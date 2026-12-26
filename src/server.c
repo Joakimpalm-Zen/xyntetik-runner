@@ -41,6 +41,7 @@
 #include "session.h"
 #include "envelope.h"
 #include "gpu.h"
+#include "vision.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -1988,6 +1989,13 @@ static void handle_context_create(slot_t *s, sock_t fd, jv *req) {
             return;
         }
         context_pin_prompt(s, fd, prompt->str, false, req);
+        return;
+    }
+    if (runner_vision_json_has_images(jv_get(req, "messages"))) {
+        send_error_detail(fd, 400,
+                          "named contexts cannot pin multimodal image messages: pinned KV prefixes "
+                          "store token ids only, without vision embeddings or M-RoPE position state",
+                          "messages", "context_unsupported");
         return;
     }
     // rendered WITHOUT the assistant generation prompt: the context is what

@@ -533,3 +533,8 @@ test-inkling2-provider-bin
 /test-ink2-pool-bench-bin.exe
 /test-nemochonk-m*-bin
 /test-nemochonk-m*-bin.exe
+/test-nemochonk-metal-mixed-bin*
+/test-vision-encoders-bin*
+/test-vision-metal-bin*
+/test-vision-lora-grad-bin*
+/test-vision-lora-metal-bin*

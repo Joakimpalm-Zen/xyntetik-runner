@@ -279,6 +279,8 @@
 #define KPARAMS_k_ink2_kv_store_f32_p       6
 #define KPARAMS_k_ink2_kv_store_q8          6
 #define KPARAMS_k_ink2_kv_store_q8_p        6
+#define KPARAMS_k_ink2_lora_a               6
+#define KPARAMS_k_ink2_lora_b               7
 #define KPARAMS_k_ink2_msg_bf16_fg_d1       18
 #define KPARAMS_k_ink2_msg_bf16_wd_d1       10
 #define KPARAMS_k_ink2_msg_comb             6
@@ -689,9 +691,13 @@
 #define KPARAMS_k_trope                     3
 #define KPARAMS_k_tscale                    3
 #define KPARAMS_k_vis_act                   4
+#define KPARAMS_k_vis_bwd_x_bf16            6
+#define KPARAMS_k_vis_bwd_x_f16             6
+#define KPARAMS_k_vis_bwd_x_f32             6
 #define KPARAMS_k_vis_gemm_bf16             8
 #define KPARAMS_k_vis_gemm_f16              8
 #define KPARAMS_k_vis_gemm_f32              8
+#define KPARAMS_k_vis_lora_b_add            7
 #define KPARAMS_k_vis_mha                   12
 #define KPARAMS_k_vis_norm                  8
 #define KPARAMS_k_vis_res_add_ls            6

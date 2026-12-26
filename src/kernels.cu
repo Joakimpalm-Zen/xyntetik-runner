@@ -13719,6 +13719,113 @@ extern "C" __global__ void k_vis_gemm_bf16(const float *X, const void *W, const 
     vis_gemm_tile_body<2>(X, W, bias, Y, N, K, O, has_bias);
 }
 
+// Transposed base weight GEMM for Vision LoRA --train-gpu: dX[N, K] = dY[N, O] @ W[O, K]
+template <int WKIND>
+__device__ __forceinline__ void vis_bwd_x_tile_body(
+    const float *dY, const void *W, float *dX,
+    int N, int K, int O)
+{
+    __shared__ float As[32][33];
+    __shared__ float Bs[32][33];
+    const int tx = (int)threadIdx.x, ty = (int)threadIdx.y;
+    const int k0 = (int)blockIdx.x * 32;
+    const int n0 = (int)blockIdx.y * 32;
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+
+    for (int o0 = 0; o0 < O; o0 += 32) {
+        #pragma unroll
+        for (int dy = 0; dy < 2; dy++) {
+            int nr = n0 + ty * 2 + dy;
+            int wr = o0 + ty * 2 + dy;
+            #pragma unroll
+            for (int dx = 0; dx < 2; dx++) {
+                int oc = o0 + tx * 2 + dx;
+                int kc = k0 + tx * 2 + dx;
+                As[ty * 2 + dy][tx * 2 + dx] = (nr < N && oc < O) ? dY[(ulong64)nr * (ulong64)O + (ulong64)oc] : 0.0f;
+                Bs[ty * 2 + dy][tx * 2 + dx] = (wr < O && kc < K) ? vis_load_w<WKIND>(W, (ulong64)wr * (ulong64)K + (ulong64)kc) : 0.0f;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int oo = 0; oo < 32; oo++) {
+            float a0 = As[ty * 2 + 0][oo];
+            float a1 = As[ty * 2 + 1][oo];
+            float b0 = Bs[oo][tx * 2 + 0];
+            float b1 = Bs[oo][tx * 2 + 1];
+            acc00 = __fmaf_rn(a0, b0, acc00);
+            acc01 = __fmaf_rn(a0, b1, acc01);
+            acc10 = __fmaf_rn(a1, b0, acc10);
+            acc11 = __fmaf_rn(a1, b1, acc11);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int dy = 0; dy < 2; dy++) {
+        int nr = n0 + ty * 2 + dy;
+        if (nr < N) {
+            #pragma unroll
+            for (int dx = 0; dx < 2; dx++) {
+                int kc = k0 + tx * 2 + dx;
+                if (kc < K) {
+                    float v = (dy == 0) ? (dx == 0 ? acc00 : acc01) : (dx == 0 ? acc10 : acc11);
+                    dX[(ulong64)nr * (ulong64)K + (ulong64)kc] = v;
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void k_vis_bwd_x_f32(const float *dY, const void *W, float *dX, int N, int K, int O) {
+    vis_bwd_x_tile_body<0>(dY, W, dX, N, K, O);
+}
+extern "C" __global__ void k_vis_bwd_x_f16(const float *dY, const void *W, float *dX, int N, int K, int O) {
+    vis_bwd_x_tile_body<1>(dY, W, dX, N, K, O);
+}
+extern "C" __global__ void k_vis_bwd_x_bf16(const float *dY, const void *W, float *dX, int N, int K, int O) {
+    vis_bwd_x_tile_body<2>(dY, W, dX, N, K, O);
+}
+
+// Vision LoRA B-stage accumulate: Y[N, O] += scale * (T_mid[N, r] @ B[O, r]^T)
+extern "C" __global__ void k_vis_lora_b_add(const float *T_mid, const float *B, float *Y,
+                                            int N, int r, int O, float scale) {
+    const int o = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n = (int)blockIdx.y;
+    if (o >= O || n >= N) return;
+    const float *tr = T_mid + (ulong64)n * (ulong64)r;
+    const float *br = B + (ulong64)o * (ulong64)r;
+    float acc = 0.0f;
+    for (int k = 0; k < r; k++) acc = __fmaf_rn(br[k], tr[k], acc);
+    float *yd = Y + (ulong64)n * (ulong64)O + (ulong64)o;
+    *yd = __fmaf_rn(scale, acc, *yd);
+}
+
+// Inkling 2 0-ULP host-chain twin LoRA kernels (matching ink2_lora_apply and kernels_ink2.metal)
+extern "C" __global__ void k_ink2_lora_a(const float *A, const float *x, float *tmp,
+                                         int r, int n_in, int T) {
+    const int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int t = (int)blockIdx.y;
+    if (k >= r || t >= T) return;
+    const float *ak = A + (ulong64)k * (ulong64)n_in;
+    const float *xt = x + (ulong64)t * (ulong64)n_in;
+    float acc = 0.0f;
+    for (int i = 0; i < n_in; i++) acc = __fmaf_rn(ak[i], xt[i], acc);
+    tmp[(ulong64)t * (ulong64)r + (ulong64)k] = acc;
+}
+
+extern "C" __global__ void k_ink2_lora_b(const float *B, const float *tmp, float *y,
+                                         int r, int n_out, int T, float scale) {
+    const int j = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int t = (int)blockIdx.y;
+    if (j >= n_out || t >= T) return;
+    const float *bj = B + (ulong64)j * (ulong64)r;
+    const float *tt = tmp + (ulong64)t * (ulong64)r;
+    float *yt = y + (ulong64)t * (ulong64)n_out;
+    float acc = 0.0f;
+    for (int k = 0; k < r; k++) acc = __fmaf_rn(bj[k], tt[k], acc);
+    yt[j] = __fmaf_rn(scale, acc, yt[j]);
+}
+
 // mode: 0 = LayerNorm (with w and optional b), 1 = weighted RMSNorm, 2 = unweighted RMSNorm
 extern "C" __global__ void k_vis_norm(const float *x, const float *w, const float *b, float *y,
                                       int D, float eps, int mode, int has_b) {

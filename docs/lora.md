@@ -49,6 +49,7 @@ the design, numerical contracts and gates are in
 | Admission check | Says whether this model can serve and train an adapter, and why not | `--info adapter` |
 | Train from text | Fits an adapter to a plain-text corpus | `runner train corpus.txt` |
 | Train from prompt and completion pairs | Learns the completions only; the prompt is context | `runner train data.jsonl` |
+| Multimodal & Vision LoRA | Trains text (`blk.*`), vision tower (`v.blk.*`) and projector (`mm.*`) together on image+text JSONL rows across all 4 VLM families | `runner train vlm.jsonl -m model.gguf --mmproj mmproj.gguf [--vision-lora all\|projector\|off]` |
 | Weighted examples | Weights each example, negative weights included | `"weight"` on a line |
 | Train on token ids | Trains on exact token ids, with no re-tokenization | `"prompt_tokens"`, `"completion_tokens"` |
 | Teach the model to stop | Adds the end-of-turn token as a target | `--eot`, `"end_of_turn"` |
@@ -167,6 +168,49 @@ character decodes to U+FFFD, and a word the model happened to spell in two
 tokens need not be split the way the tokenizer would split it. A text round
 trip can therefore train on tokens the model never produced. The id form
 removes that gap.
+
+### Multimodal image and text rows (`--mmproj`)
+
+When `--mmproj FILE` is passed to `runner train`, each `.jsonl` line can carry
+`"image"` (a single string) or `"images"` (an array of up to 16 strings) beside
+`"prompt"` and `"completion"`:
+
+```json
+{"image": "charts/q3.png", "prompt": "What is the peak throughput?", "completion": " 2,119.9 tok/s."}
+```
+
+Each image entry may be a path relative to the `.jsonl` file's directory
+(resolved strictly against the dataset's directory, never shadowed by the
+caller's working directory), an absolute path, a `file://` URI, or an inline
+`data:image/...;base64,...` URI (PNG, JPEG, PPM or BMP). If `"prompt"` does not
+already contain the model family's explicit image placeholder token(s), Runner
+inserts one marker per image at the start of the prompt automatically.
+
+`--vision-lora` selects which parameters train alongside the text backbone:
+
+- `--vision-lora all` (the default when `--mmproj` is loaded): adapts the text
+  backbone (`blk.*`), every vision encoder block (`v.blk.*`: `attn_qkv` or split
+  `attn_q`/`k`/`v`, `attn_out`, and `ffn_up`/`gate`/`down`), and the multimodal
+  projector (`mm.patch_merger`, `mm.0`, `mm.1`, `mm.2`) into one joint
+  `adapter.gguf`.
+- `--vision-lora projector`: freezes `v.blk.*` and adapts text `blk.*` plus the
+  multimodal projector `mm.*` (when continuing from `--lora`, any loaded
+  `v.blk.*` tensors stay active in the forward pass and frozen byte-for-byte).
+- `--vision-lora off`: freezes the entire vision tower and projector while still
+  encoding images into the multimodal forward pass and adapting text `blk.*`.
+
+All four vision architectures (`inkling2v`, non-deepstack `qwen3vl_merger` with
+3D M-RoPE, `pixtral` 2D RoPE, and `muse-glimmer-1.5` pairwise 2D RoPE + bicubic
+position embeddings; projectors declaring deepstack visual residual layers are
+refused at load) differentiate end-to-end from the language loss back into the
+visual token stream (`runner_mm_accum_dx`) and through the taped vision encoder
+(`runner_vision_lora_backward`). Adding `--train-gpu` offloads the frozen base
+vision linear GEMMs (`gpu_vision_linear_fwd` and `gpu_vision_linear_bwd_x`) to
+CUDA or Apple Silicon Metal across all four families (on Metal, text backbone
+products also offload across all four families; on CUDA, dense/Muse text
+products offload while Inkling 2, Qwen4, and NemoChonk text trunks stay on CPU,
+with exact vision call counts recorded under `products.vision`), while keeping
+LoRA gradient accumulation and AdamW updates deterministic on the host.
 
 ### Teach the model to stop
 
@@ -813,24 +857,35 @@ server.
   usual names. Nemotron-H MoE supports adapters on the recurrent and
   attention blocks, including on LatentMoE models with different expert
   widths per block. On CUDA builds, use `--gpu off` for these adapters.
-- **NemoChonk Nano.** The CPU route serves adapters on each Gated Delta
+- **Inkling 2 Mini (`inkling2_loop`).** Both CUDA (default-on under `--gpu auto`)
+  and Apple Silicon Metal apply fixed `--lora` and per-request `--adapter`
+  updates on the attention projections (`attn_q`, `attn_k`, `attn_v`,
+  `attn_output`) directly on the device in exact host-chain float32 order
+  (0-ULP byte-identical to host adapter evaluation when base views match;
+  `backend_detail` reports `lora=dev:N,host:M,pairs:P,bytes:B`). An active
+  adapter uses the per-op device decode route (`step=off`). Companion
+  `inkling2v` `--mmproj` Vision LoRA tensors (`v.blk.*`, `mm.*`) also run on
+  CPU, CUDA and Metal.
+- **NemoChonk Nano.** CPU, `sm_120+` CUDA, and Apple Silicon Metal serve
+  adapters on each Gated Delta
   Product block's seven projections (`attn_q`, `attn_k`, `attn_v`,
   `attn_gate`, `attn_output`, `ssm_alpha`, `ssm_beta`), the Sparse-MQA
   blocks' `attn_q`, `attn_k`, `attn_v` and `attn_output`, the dense
   feed-forward `ffn_up` and `ffn_down`, and each MoE block's shared expert
-  under its own names, `ffn_up_shexp` and `ffn_down_shexp`. The routed
+  under its own names, `ffn_up_shexp` and `ffn_down_shexp` (plus Pixtral
+  `v.blk.*` and `mm.*` when a Pixtral `--mmproj` is loaded). The routed
   experts, the router, the latent projections, the DSA indexer and the MTP
-  block do not accept adapters. Metal applies the deltas on the
+  block do not accept adapters. Both `sm_120+` CUDA (`nc_lora_t`, `nc_lora_y`)
+  and Metal apply the deltas directly on the
   device for both `--lora` and per-request `--adapter`. In `--score`,
   `backend_detail` reports device and host projection calls, resident
   pairs and device bytes in `lora=dev:N,host:N,pairs:P,bytes:B`.
   With `--lora` or one or more `--adapter NAME=PATH` options, `--info fit`
-  counts all the host pairs and slots. Metal needs room for the largest
-  active adapter including temporary storage. The estimate uses the
+  counts all the host pairs, slots and device adapter buffers (the largest
+  active adapter plus temporary scratch). The estimate uses the
   adapter headers and assumes the weights pass load-time validation.
-  CUDA falls back to CPU for `--lora`. For per-request adapters on a
-  CUDA build, start the server with `--gpu off`.
-  `--merge-lora` folds the same projections into the weights.
+  `--merge-lora` folds the same projections into `model.gguf` (or vision
+  projections into `mmproj.gguf`).
 
   `--train` updates the adapter on CPU using cross-entropy. Base weights
   stay frozen. The backward pass keeps the selected keys and experts
@@ -901,17 +956,23 @@ server.
   (`tests/test_adapter_routing.py`).
 - Serve one model by path and choose either `--adapter` or `--lora`.
   `--lora-scale` applies to every adapter. Use `--gpu off` for standard
-  transformer models. The separate Metal routes for Inkling 2, NemoChonk
-  and Qwen4 text exports can apply per-request updates on the device.
+  transformer models. The device routes for Inkling 2 (CUDA and Metal),
+  NemoChonk (`sm_120+` CUDA and Metal) and Qwen4 text exports (Metal)
+  apply per-request updates directly on the GPU.
 
 ## 11. Merge an adapter into a standalone file
 
 ```sh
 ./runner -m base-Q4_K_M.gguf --lora adapter.gguf \
   --rewrite merged-Q8_0.gguf --merge-lora --quant q8_0
+# Merge vision LoRA tensors (v.blk.*, mm.*) from a joint or vision adapter into mmproj.gguf:
+./runner -m mmproj-BF16.gguf --lora vlm-adapter.gguf \
+  --rewrite mmproj-merged-BF16.gguf --merge-lora --quant keep
 ```
 
-A merge computes `W' = W + (alpha/r) · B · A` for every adapted projection and
+A merge computes `W' = W + (alpha/r) · B · A` for every adapted projection in
+the target GGUF (`blk.*` when `-m` is a language model, or `v.blk.*` and `mm.*`
+when `-m` is a `"clip"` vision projector GGUF) and
 writes a standalone GGUF that runs in any GGUF runtime, with no adapter
 needed. Each merged tensor is written at its own type, or at `--quant T`
 (`q8_0`, `q4_0`, `q5_1`, `q3_k`, `q4_k`, `q5_k`, `q6_k`, `iq4_nl`, `mxfp4`, `f16`,
@@ -962,6 +1023,7 @@ Every adapter is written with `ADAPTER.gguf.train.json`
 | `model_overrides` | The model overrides the run took, each of which moves a forward: `rope_base`, `rope_scale`, `yarn_factor` (absent when none; `--mtp` moves no training bytes, the predictor is never read by training) |
 | `environment` | The run's `RUNNER_` variables outside the inert set, and `XR_SSM_CHUNK` / `XR_SSM_SERIAL`, by name and value; a name that may be a credential shows `(set)` (absent when none) |
 | `base` | The base model's path and sha256, and its own record when it has one |
+| `mmproj`, `vision_lora`, `images_sha256` | Present on multimodal runs (`--mmproj`): the vision projector's path and sha256, the effective trainable Vision LoRA scope (`all`, `projector`, or `off`), and the chained SHA-256 digest of all decoded dataset images |
 | `from_adapter` | The adapter a continued run started from (absent for a fresh one) |
 | `objective` | `weighted-cross-entropy`, `kl-to-teacher` (`teacher`), or `dpo` (`dpo_beta`) |
 | `data` | The training file's path and sha256 |
@@ -1236,7 +1298,10 @@ clamped GLU and the router and expert biases. It accounts for attention
 sinks and YaRN. Both published files remain outside the fidelity bar.
 
 Every covered shape is pinned by a finite-difference gate in `make test` on a
-fixture that carries it.
+fixture that carries it, including all four multimodal Vision LoRA towers and
+projectors (`inkling2v`, `qwen3vl_merger`, `pixtral`, `muse-glimmer-1.5` in
+`tests/test_vision_lora_grad.c`, `tests/test_vision_lora_metal.m` and
+`tests/test_vision_lora.py`).
 
 ## 16. Determinism, and where it stops
 
@@ -1289,7 +1354,7 @@ covered by them.
 ## 18. Reference
 
 **Flags.** `--info adapter`; `runner train FILE`, `--steps`, `--lr`,
-`--ctx`, `--out`, `--save-every`, `--lora-rank`, `--eot`,
+`--ctx`, `--out`, `--save-every`, `--lora-rank`, `--vision-lora`, `--eot`,
 `--logprobs`, `--teacher DIR`, `--lr-schedule`, `--lr-warmup`,
 `--lr-floor`, `--batch`, `--weight-decay`, `--resume CKPT`,
 `--eval`, `--eval-every`, `--kill-at`, `--kill-metric`,
@@ -1322,6 +1387,7 @@ width, which the tests hold), `RUNNER_SCORE_CHUNKED=1` (batched scoring).
 `tests/test_lora.py`, `tests/test_moe_lora.py`, `tests/test_lora_grad.c`,
 `tests/test_dpo_grad.c`, `tests/test_kd_grad.c`, `tests/test_train_teacher.py`,
 `tests/test_train_recipe.py`,
+`tests/test_vision_lora.py`, `tests/test_vision_lora_grad.c`,
 `tests/test_merge.py`,
 `tests/test_adapter_routing.py`, `tests/test_adapter_signature.py`,
 `tests/test_lineage.py`.

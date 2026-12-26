@@ -72,6 +72,10 @@ if CONTROL_TAGS:
     tags = ["<tool_call>", "</tool_call>", "<think>", "</think>", "<|im_start|>", "<|im_end|>"]
     VOCAB += tags
     TTYPE += [3] * len(tags)  # GGUF_TOKEN_TYPE_CONTROL
+if os.environ.get("QWEN4EXP_TEST_VISION_TAGS") == "1":
+    vtags = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
+    VOCAB += vtags
+    TTYPE += [3] * len(vtags)
 
 
 seed = int(os.environ.get("QWEN4EXP_TEST_SEED", "0x4e"), 0)

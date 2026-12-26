@@ -4540,7 +4540,9 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
         // The context is only worth naming if it is what this prompt starts
         // with; a caller whose system prompt changed must hear it, not be
         // served cold under a name that promised a warm prefix.
-        const char *why = !q->cache_prompt || !q->share_prefix
+        const char *why = mm_turn != NULL
+                ? "context_id cannot be combined with multimodal image inputs"
+            : !q->cache_prompt || !q->share_prefix
                 ? "context_id needs the prefix cache (cache_prompt and "
                   "prefix_cache must not be false)"
             : q->echo || q->plp >= 0
@@ -5751,6 +5753,8 @@ static void turn_receipt(turn_result *t) {
     turn_shape *shape = t->shape;
     // a turn the device cut short is not the model's answer: no receipt, as
     // on the CLI (its output could never be replayed to these bytes)
+    if (g->raw_on && e->m && e->m->mm_turn && !prep->diag.receipt_error)
+        prep->diag.receipt_error = "multimodal vision turns are not recorded (receipts replay text tokens only)";
     if (g->raw_on && !g->dead && !e->fwd_failed && !t->receipt_file[0] && !prep->diag.receipt_error) {
         prep->diag.receipt_error = serve_receipt(
             s, e, g, prompt, api, chat, t->gen_rng, q->max_tokens, prep->n_prompt,
