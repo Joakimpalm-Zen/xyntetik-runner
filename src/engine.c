@@ -1,6 +1,7 @@
 // Generation engine shared by the CLI and the server: prompt feeding,
 // stop-token handling, optional JSON-constrained sampling.
 #include "engine.h"
+#include "inkling2_model.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 #include "fpclass.h"   // cl_capture: a probed row that is not finite
 #include "compat.h"
@@ -429,6 +430,29 @@ uint64_t engine_prompt_route(const engine *e) {
     return h ? h : 1;
 }
 
+int engine_affinity_score(const engine *e, const int32_t *toks, int n, uint64_t want_route) {
+    if (!e || !e->m || !e->hist || e->pos <= 0 || !toks || n < 2) return 0;
+    if (e->m->mm_turn) return 0;
+    if (want_route && e->rows_route != want_route) return 0;
+    if (model_rope_wants_long(e->m, n) != e->m->rope_long) return 0;
+    int cap = e->scored_from;
+    int lim = e->pos < cap ? e->pos : cap;
+    if (n - 1 < lim) lim = n - 1;
+    int keep = 0;
+    while (keep < lim && e->hist[keep] == toks[keep]) keep++;
+    if (keep <= 0) return 0;
+    if (keep < e->pos && !model_kv_ring_resumes(e->m, keep)) return 0;
+    if (model_has_recurrent(e->m) && keep < e->pos) {
+        if (e->m->ssm_snap_pos >= 0 && e->m->ssm_snap_pos == keep)
+            return keep;
+        int mark = model_recurrent_mark_pos(e->m);
+        if (mark > 0 && mark <= keep && fnv1a_toks(toks, mark) == e->mark_hash)
+            return mark;
+        return 0;
+    }
+    return keep;
+}
+
 // A slot's rows are of the route that wrote them: rows of another route (a
 // device that fell back to the CPU, gpu_disable) serve no later request.
 static uint64_t stamp_rows(engine *e) {
@@ -591,8 +615,23 @@ static uint64_t model_identity(const model_t *m, const tokenizer *tok, bool prio
 // engine's own, ink2_cache).
 // Not while a sparse-attention index lives beside the KV rows (R22.11): a
 // snapshot copies the rows and not the index.
-static bool pfx_tier_serves(const model_t *m) {
+// pfx_pin_serves gates on-disk prefix stores and named contexts (pin/import),
+// while pfx_tier_serves serves the in-memory shared prefix tier across slots
+// (including Qwen4 with live QSA sidecar and inkling2_loop).
+static bool pfx_pin_serves(const model_t *m) {
     return m && !m->ink2 && !m->nemochonk && !model_qsa_state_live(m);
+}
+
+static bool pfx_tier_serves(const model_t *m) {
+    return m && !m->nemochonk && (!m->ink2 || model_inkling2_prefix_serves(m));
+}
+
+bool engine_pfx_tier_serves(const model_t *m) {
+    return pfx_tier_serves(m);
+}
+
+static bool pfx_whole_only(const model_t *m) {
+    return model_has_recurrent(m) || model_qsa_state_live(m);
 }
 
 static int pfx_rows(const model_t *m, int l, int n) {
@@ -605,6 +644,8 @@ static int pfx_ring_first(const model_t *m, int n) {
 }
 
 size_t prefix_cache_entry_bytes(const model_t *m, int n) {
+    if (!m || n <= 0) return 0;
+    if (m->ink2) return model_inkling2_prefix_bytes(m, n);
     size_t t = 0;
     for (int l = 0; l < m->n_layer; l++) {
         // shared-KV layers alias an earlier layer's rows: snapshotting them
@@ -613,6 +654,7 @@ size_t prefix_cache_entry_bytes(const model_t *m, int n) {
         t += (size_t)pfx_rows(m, l, n) * model_kv_row_bytes_sum(m, l);
     }
     t += model_recurrent_blob_bytes(m);  // 0 for a non-recurrent model
+    t += model_qsa_blob_bytes(m, n);     // 0 unless QSA state is live
     return t;
 }
 
@@ -620,7 +662,8 @@ size_t prefix_cache_entry_bytes(const model_t *m, int n) {
 // flat layer is a contiguous [0, n) run; a ring layer's positions are read
 // from their slots (model_kv_row_at), oldest first, so the block is in
 // position order whatever the ring's phase.
-static bool pfx_save(model_t *m, uint8_t *dst, int n) {
+static bool pfx_save_core(model_t *m, uint8_t *dst, int n, bool include_sidecars) {
+    if (m && m->ink2) return include_sidecars ? model_inkling2_prefix_save(m, dst, n) : true;
     if (!model_kv_sync_host(m, n)) return false;
     size_t off = 0;
     for (int l = 0; l < m->n_layer; l++) {
@@ -645,7 +688,14 @@ static bool pfx_save(model_t *m, uint8_t *dst, int n) {
     // the live fold is at position n here (the slot fed exactly n tokens), so it
     // is the fold to restore on an exact hit; no-op for a non-recurrent model.
     model_recurrent_blob_save(m, dst + off);
+    off += model_recurrent_blob_bytes(m);
+    if (include_sidecars && model_qsa_blob_bytes(m, n) > 0 && !model_qsa_blob_save(m, dst + off, n))
+        return false;
     return true;
+}
+
+static bool pfx_save(model_t *m, uint8_t *dst, int n) {
+    return pfx_save_core(m, dst, n, true);
 }
 
 // Install the first `n` positions of a snapshot taken over `stride`. A ring
@@ -722,6 +772,7 @@ typedef struct pfx_entry {
     // whether it holds the whole span, which is what a file can carry
     int       ring_lo;
     bool      ring_whole;
+    bool      disk_ok;
 } pfx_entry;
 
 // What a ring snapshot over n tokens holds: from the instance's watermark
@@ -935,7 +986,7 @@ prefix_reuse engine_prefix_reuse(engine *e, const int32_t *toks, int n) {
     // prefix instead, a longer entry the prompt shares only in part (the previous request's own prompt, published
     // whole) won and was declined, and the shorter whole one was never tried: a pinned context's next use after an
     // unrelated prompt was refused, and the automatic tier prefilled that prompt cold (R4.48.22.4).
-    const bool whole_only = model_has_recurrent(e->m);
+    const bool whole_only = pfx_whole_only(e->m);
     for (pfx_entry *p = PFX.head; p; p = p->next) {
         if (p->key != e->model_key || p->cls != route) continue;
         // R3.60: rows from disk are of a provenance this process cannot vouch
@@ -951,25 +1002,31 @@ prefix_reuse engine_prefix_reuse(engine *e, const int32_t *toks, int n) {
         if (c > best && pfx_ring_serves(e->m, p, c)) { best = c; hit = p; }
     }
     // A shared snapshot stores KV (sliceable, Fact 1) plus — for a recurrent
-    // model — the fold blob captured at hit->n. The fold is NOT sliceable, so a
-    // recurrent model may fork ONLY an exact full-prefix hit (best == hit->n).
-    // A device-resident fold (qwen35/qwen4exp on CUDA) is pulled and pushed
-    // through the host buffers by blob_save/blob_load (R4.26.7), so the fork
-    // holds on the device too. A partial recurrent hit likewise declines above.
+    // or live-QSA model — the fold/QSA blob captured at hit->n. Those blobs are
+    // NOT sliceable, so such models fork ONLY an exact full-prefix hit (best == hit->n).
     bool recur = model_has_recurrent(e->m);
-    bool recur_ok = !recur || (hit && best == hit->n);
+    bool whole = whole_only;
+    bool recur_ok = !whole || (hit && best == hit->n);
+    bool load_ok = false;
     if (recur_ok && hit && best >= PFX_MIN_TOKENS && best > r.keep) {
-        // pfx_load writes host rows behind CUDA's device mirror and tells it
-        // so (model_kv_host_wrote), so the next forward uploads them rather
-        // than decoding against the previous request's device rows.
-        pfx_load(e->m, hit->kv, hit->n, best, hit->ring_lo);
-        if (recur) {
-            // exact hit: the fold blob sits right after the KV data (entry bytes
-            // for hit->n minus the fixed blob), captured at hit->n == best.
-            size_t kvb = prefix_cache_entry_bytes(e->m, hit->n)
-                       - model_recurrent_blob_bytes(e->m);
-            model_recurrent_blob_load(e->m, hit->kv + kvb, toks, best);
+        if (e->m->ink2) {
+            load_ok = model_inkling2_prefix_load(e->m, hit->kv, best);
+        } else {
+            // pfx_load writes host rows behind CUDA's device mirror and tells it
+            // so (model_kv_host_wrote), so the next forward uploads them rather
+            // than decoding against the previous request's device rows.
+            pfx_load(e->m, hit->kv, hit->n, best, hit->ring_lo);
+            load_ok = true;
+            const size_t rec_b = model_recurrent_blob_bytes(e->m);
+            const size_t qsa_b = model_qsa_blob_bytes(e->m, hit->n);
+            const size_t kvb   = prefix_cache_entry_bytes(e->m, hit->n) - rec_b - qsa_b;
+            if (recur && rec_b > 0)
+                load_ok = model_recurrent_blob_load(e->m, hit->kv + kvb, toks, best);
+            if (load_ok && qsa_b > 0)
+                load_ok = model_qsa_blob_load(e->m, hit->kv + kvb + rec_b, best);
         }
+    }
+    if (load_ok) {
         memcpy(e->hist, toks, sizeof(int32_t) * (size_t)best);
         e->pos = best;
         // a shared entry holds no scored row (engine_prefix_publish); an
@@ -1014,7 +1071,7 @@ void engine_prefix_publish(engine *e, const int32_t *toks, int n,
     // A recurrent entry's blob is the fold the slot holds now, after e->pos
     // tokens: an entry of fewer (capped at the mark) would pair its rows with
     // a later fold. So, as for a ring, it is stored only when it ends here.
-    bool recur_here = model_has_recurrent(e->m);
+    bool recur_here = pfx_whole_only(e->m);
     const uint64_t route = engine_prompt_route(e);
     if (!e->hist || n < PFX_MIN_TOKENS || e->pos < n || ((ring || recur_here) && e->pos != n)) return;
     if (e->rows_route != route) return;   // rows of another route (a fallback since they were written)
@@ -1041,7 +1098,7 @@ void engine_prefix_publish(engine *e, const int32_t *toks, int n,
     // entry would pair store_n rows with a later state, and every use of it
     // would decode from a state the prompt never had. So a recurrent model, and
     // a ring, store nothing when truncation would be needed.
-    bool recur = model_has_recurrent(e->m);
+    bool recur = pfx_whole_only(e->m);
     size_t per_tok = prefix_cache_entry_bytes(e->m, 1);
     int store_n = n;
     if (per_tok > 0 && prefix_cache_entry_bytes(e->m, store_n) > PFX.budget / 2)
@@ -1185,6 +1242,7 @@ void engine_prefix_publish(engine *e, const int32_t *toks, int n,
     }
     ne->key = e->model_key; ne->toks = nt; ne->n = store_n;
     ne->cls = route;
+    ne->disk_ok = pfx_pin_serves(e->m);
     ne->kv = kv; ne->bytes = need; ne->used = now;
     ne->next = PFX.head; PFX.head = ne;
     PFX.bytes += need;
@@ -1217,8 +1275,8 @@ static pfx_entry **pfx_find_named(const char *name) {
 
 int prefix_context_pin(engine *e, const char *name, const int32_t *toks, int n) {
     if (!pfx_ctx_name_ok(name)) return PFX_CTX_BADNAME;
-    // what the tier does not serve (pfx_tier_serves, as engine_prefix_reuse and _publish ask it), or no history
-    if (!pfx_tier_serves(e->m) || !e->hist)
+    // what the pin tier does not serve, or no history
+    if (!pfx_pin_serves(e->m) || !e->hist)
         return PFX_CTX_UNSUPPORTED;
     // A recurrent model on a device pins too (R4.48.22). Its fold is moved
     // through the host buffers both ways (model_recurrent_blob_save pulls the
@@ -1264,6 +1322,7 @@ int prefix_context_pin(engine *e, const char *name, const int32_t *toks, int n) 
     if (old) pfx_drop(old);
     ne->key = e->model_key; ne->toks = nt; ne->n = n;
     ne->cls = engine_prompt_route(e);
+    ne->disk_ok = true;
     ne->kv = kv; ne->bytes = need; ne->used = now; ne->created = now;
     ne->pinned = true;
     snprintf(ne->name, sizeof ne->name, "%s", name);
@@ -1381,14 +1440,13 @@ int prefix_cache_save(const char *path) {
     // span (a rewind before it was taken) stays in memory only.
     pthread_mutex_lock(&PFX.mu);
     uint32_t count = 0;
-    // R3.60: nor an imported context: its restriction (forked only by a
-    // request naming it) is not a field of the file, so it stays in memory
-    for (pfx_entry *p = PFX.head; p; p = p->next) count += p->ring_whole && !p->imported;
+    // R3.60: nor an imported context or in-memory-only recurrent/QSA sidecar entry
+    for (pfx_entry *p = PFX.head; p; p = p->next) count += p->disk_ok && p->ring_whole && !p->imported;
 
     uint64_t digest = 0xcbf29ce484222325ull;
     bool ok = wr(f, PFX_MAGIC, PFX_MAGIC_N) && wr(f, &count, sizeof count);
     for (pfx_entry *p = PFX.head; ok && p; p = p->next) {
-        if (!p->ring_whole || p->imported) continue;
+        if (!p->disk_ok || !p->ring_whole || p->imported) continue;
         uint64_t key = p->key ^ PFX_STORE_SALT ^ p->cls, bytes = p->bytes;   // R3.60
         int32_t  n   = p->n;
         ok = wr(f, &key, sizeof key) && wr(f, &n, sizeof n) &&
@@ -1453,7 +1511,8 @@ int prefix_cache_load(const char *path, const engine *e) {
         // context length or another KV dtype is not adapted -- it is dropped.
         // Adapting it would be inventing KV rows, which reads as fluent output
         // and is wrong.
-        if (key != (e->model_key ^ PFX_STORE_SALT ^ engine_prompt_route(e)) ||   // R3.60: an older store's, another class's
+        if (!pfx_pin_serves(e->m) ||
+            key != (e->model_key ^ PFX_STORE_SALT ^ engine_prompt_route(e)) ||   // R3.60: an older store's, another class's
             bytes != prefix_cache_entry_bytes(e->m, n)) {
             free(toks); free(kv); refused++;
             continue;
@@ -1467,6 +1526,7 @@ int prefix_cache_load(const char *path, const engine *e) {
         }
         ne->key = key ^ PFX_STORE_SALT ^ engine_prompt_route(e); ne->toks = toks; ne->n = n;   // the model key again
         ne->cls = engine_prompt_route(e);
+        ne->disk_ok = true;
         ne->kv = kv; ne->bytes = (size_t)bytes; ne->used = now;
         pfx_ring_mark(e->m, ne, n, true);
         ne->next = PFX.head; PFX.head = ne;
@@ -1679,7 +1739,7 @@ int prefix_context_import(const engine *e, const char *name, const char *path,
     if (!pfx_ctx_name_ok(name)) return PFX_CTX_BADNAME;
     // what a pin refuses (R4.48.22: a recurrent model on a device imports too; the fork restores the fold the
     // file holds through the host buffers, as the pin's own does)
-    if (!e || !pfx_tier_serves(e->m))
+    if (!e || !pfx_pin_serves(e->m))
         return PFX_CTX_UNSUPPORTED;
     uint64_t bytes = 0;
     int32_t n = 0;
@@ -3809,8 +3869,19 @@ int engine_gen_end(engine *e, gen_cb cb, void *ud, double *gen_time) {
 
 // ---- session images (R1.3) --------------------------------------------------
 
+size_t engine_state_bytes_at(const model_t *m, int n) {
+    if (!m || n <= 0 || m->ink2) return 0;
+    size_t t = 0;
+    for (int l = 0; l < m->n_layer; l++) {
+        if (model_kv_owner(m, l) != l) continue;
+        t += (size_t)pfx_rows(m, l, n) * model_kv_row_bytes_sum(m, l);
+    }
+    t += model_recurrent_blob_bytes(m);
+    return t;
+}
+
 size_t engine_state_bytes(const engine *e) {
-    return prefix_cache_entry_bytes(e->m, e->pos);
+    return e ? engine_state_bytes_at(e->m, e->pos) : 0;
 }
 
 bool engine_state_save(const engine *e, uint8_t *dst) {
@@ -3824,7 +3895,7 @@ bool engine_state_save(const engine *e, uint8_t *dst) {
     // left short of its prompt under the long set (a stopped prefill) is
     // the one state where the two differ, and it is not imaged.
     if (model_rope_wants_long(e->m, e->pos) != e->m->rope_long) return false;
-    return pfx_save(e->m, dst, e->pos);
+    return pfx_save_core(e->m, dst, e->pos, false);
 }
 
 bool engine_state_load(engine *e, const int32_t *hist, int n, const uint8_t *src) {
@@ -3834,7 +3905,7 @@ bool engine_state_load(engine *e, const int32_t *hist, int n, const uint8_t *src
     model_rope_for_len(e->m, n);   // the set an image of n tokens was made with
     pfx_load(e->m, src, n, n, pfx_ring_first(e->m, n));
     if (model_has_recurrent(e->m)) {
-        size_t kvb = prefix_cache_entry_bytes(e->m, n) - model_recurrent_blob_bytes(e->m);
+        size_t kvb = engine_state_bytes_at(e->m, n) - model_recurrent_blob_bytes(e->m);
         if (!model_recurrent_blob_load(e->m, src + kvb, hist, n)) return false;
     }
     memcpy(e->hist, hist, sizeof(int32_t) * (size_t)n);

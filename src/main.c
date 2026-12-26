@@ -10220,7 +10220,7 @@ static int run_resume(cli_opts *o, cli_run *rt, session_image *simg, const char 
         why = "-m is not the model the image was made with (model sha256)";
     if (!why) why = session_key_mismatch(sm, &rt->e, keywhy, sizeof keywhy);
     if (!why && (simg->n_vocab != rt->m.n_vocab ||
-                 simg->state_n != prefix_cache_entry_bytes(&rt->m, sm->n_tokens)))
+                 simg->state_n != engine_state_bytes_at(&rt->m, sm->n_tokens)))
         why = "the image's state does not fit this model";
     if (!why && !engine_state_load(&rt->e, simg->tokens, sm->n_tokens, simg->state))
         why = ENGINE_STATE_UNRESUMABLE;

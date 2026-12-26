@@ -131,7 +131,8 @@ static size_t preamble_at(int tmpl, const chat_msg *msgs, int n_msgs,
     int k = 0;
     while (k < n_msgs && msgs[k].role && !strcmp(msgs[k].role, "system")) k++;
     *has_system = k > 0 && k < n_msgs;
-    if (!*has_system) return 0;
+    bool has_tools = (tools && tools->type == J_ARR && tools->n > 0) || response_schema != NULL;
+    if (!*has_system && !(k == 0 && n_msgs > 0 && has_tools)) return 0;
     return generation_prompt_at(tmpl, msgs, k, thinking, tools, response_schema,
                                 prompt);
 }
@@ -159,12 +160,12 @@ char *render_prompt_state_rf_alloc(int tmpl, const chat_msg *msgs, int n_msgs,
         // unnecessarily, which costs a render; the reverse mistake costs the
         // user's question.
         if (n < cap && strlen(p) + 1 < cap) {
-            if (st && add_assistant)
+            if (st && add_assistant) {
                 st->gen_at = generation_prompt_at(tmpl, msgs, n_msgs, thinking,
                                                   tools, response_schema, p);
-            if (st && add_assistant && kvsnap_auto_on())
                 st->pre_at = preamble_at(tmpl, msgs, n_msgs, thinking, tools,
                                          response_schema, p, &st->pre_sys);
+            }
             return p;
         }
         free(p);
@@ -917,8 +918,14 @@ bool template_kwarg_refused(slot_t *s, sock_t fd, jv *req, int surface) {
     return true;
 }
 
+static void handle_chat_render_ex(slot_t *s, sock_t fd, jv *req,
+                                  bool add_assistant, bool want_state,
+                                  chat_prompt_fn run);
+
 static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
-                               bool add_assistant, chat_prompt_fn run);
+                               bool add_assistant, chat_prompt_fn run) {
+    handle_chat_render_ex(s, fd, req, add_assistant, true, run);
+}
 
 static void chat_generate(slot_t *s, sock_t fd, const char *prompt, jv *req,
                           const tool_envelope *env, const render_state *rs) {
@@ -929,8 +936,9 @@ static void handle_chat(slot_t *s, sock_t fd, jv *req) {
     handle_chat_render(s, fd, req, true, chat_generate);
 }
 
-static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
-                               bool add_assistant, chat_prompt_fn run) {
+static void handle_chat_render_ex(slot_t *s, sock_t fd, jv *req,
+                                  bool add_assistant, bool want_state,
+                                  chat_prompt_fn run) {
     jv *msgs = jv_get(req, "messages");
     if (!msgs || msgs->type != J_ARR || msgs->n == 0) {
         send_error(fd, 400, "missing messages");
@@ -1325,15 +1333,15 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         thinking |= effort;
     }
     if (vision_ok) thinking |= THINK_VISION_OK;
-    render_state rs;
+    render_state rs = {0};
     prompt = render_prompt_state_rf_alloc(s->tmpl, cm, n_cm, add_assistant,
                                           thinking, native_tools, slot_prompt_schema(s, rf_schema),
-                                          total + 256, &rs);
+                                          total + 256, want_state ? &rs : NULL);
     if (!prompt) {
         send_error(fd, 500, "out of memory building chat prompt");
         goto out;
     }
-    run(s, fd, prompt, req, strict ? &env : NULL, &rs);
+    run(s, fd, prompt, req, strict ? &env : NULL, want_state ? &rs : NULL);
 out:
     free(prompt);
     for (int i = 0; i < n_own; i++) free(owned[i]);
@@ -1849,7 +1857,7 @@ static void handle_session_resume(slot_t *s, sock_t fd, jv *req,
     char keywhy[320];
     if (!why) why = session_key_mismatch(sm, e, keywhy, sizeof keywhy);
     if (!why && (img.n_vocab != s->m->n_vocab ||
-                 img.state_n != prefix_cache_entry_bytes(s->m, sm->n_tokens)))
+                 img.state_n != engine_state_bytes_at(s->m, sm->n_tokens)))
         why = "the image's state does not fit this model";
     if (!why && stop_at && (stop_at <= sm->generated || stop_at >= sm->max_new))
         why = "suspend_after must lie after the image's point and before its "
@@ -3402,7 +3410,149 @@ static int test_request_tail_ms(void) {
     return ms;
 }
 
-static void handle_conn(slot_t *s, sock_t fd) {
+static _Thread_local char *g_affinity_chat_prompt;
+
+static void chat_affinity_capture(slot_t *s, sock_t fd, const char *prompt,
+                                  jv *req, const tool_envelope *env,
+                                  const render_state *rs) {
+    (void)s; (void)fd; (void)req; (void)env; (void)rs;
+    free(g_affinity_chat_prompt);
+    g_affinity_chat_prompt = prompt ? strdup(prompt) : NULL;
+}
+
+static bool chat_msgs_have_image(const jv *msgs) {
+    if (!msgs || msgs->type != J_ARR) return false;
+    for (int i = 0; i < msgs->n; i++) {
+        const jv *c = jv_get(msgs->items[i], "content");
+        if (!c || c->type != J_ARR) continue;
+        for (int j = 0; j < c->n; j++) {
+            const char *t = jv_str(jv_get(c->items[j], "type"), "");
+            if (!strcmp(t, "image_url") || !strcmp(t, "input_image") ||
+                !strcmp(t, "image") || jv_get(c->items[j], "image_url") ||
+                jv_get(c->items[j], "image"))
+                return true;
+        }
+    }
+    return false;
+}
+
+// Non-blocking 1-hop idle-slot prefix affinity: when an incoming single-model
+// completion lands on slot `s`, check if any currently parked (asleep) peer
+// slot holds a strictly longer valid KV / recurrent turn-mark prefix for this
+// request's prompt. If so, transfer the already-read request directly to that
+// idle peer and wake it. Never blocks on busy slots; at most one hop.
+static bool try_affinity_handoff(slot_t *s, sock_t fd, const char *method,
+                                 const char *path, char *body,
+                                 size_t content_length, jv *req, int adapter) {
+    if (!s || !s->m || !s->tok || SV.n_reg > 0 || SV.n_slots <= 1) return false;
+    bool is_chat = !strcmp(path, "/v1/chat/completions");
+    bool is_text = !strcmp(path, "/v1/completions");
+    if (!is_chat && !is_text) return false;
+    bool cache_prompt = true;
+    if (!request_bool(req, "cache_prompt", true, &cache_prompt) || !cache_prompt)
+        return false;
+    if (jv_get(req, "context_id")) return false;
+    if (!validate_single_model_request(SOCK_INVALID, req)) return false;
+
+    bool any_peer = false;
+    pthread_mutex_lock(&SV.q.mu);
+    if (!SV.q.shutdown && SV.slots) {
+        for (int i = 0; i < SV.n_slots; i++) {
+            slot_t *p = &SV.slots[i];
+            if (p != s && p->parked && !p->has_handoff &&
+                p->adapter == adapter && p->e.pos >= 16) {
+                any_peer = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&SV.q.mu);
+    if (!any_peer) return false;
+
+    if (is_chat && chat_msgs_have_image(jv_get(req, "messages")))
+        return false;
+
+    int32_t *ptoks = NULL;
+    int n_ptoks = 0;
+    if (is_text) {
+        jv *p = jv_get(req, "prompt");
+        if (p && p->type == J_ARR) {
+            char why[160];
+            char *txt = prompt_ids_text(s, p, why, sizeof why);
+            if (txt) {
+                n_ptoks = tok_encode_fit(s->tok, txt, true, TOK_PROMPT, 0, &ptoks);
+                free(txt);
+            }
+        } else {
+            const char *txt = jv_str(p, NULL);
+            if (txt)
+                n_ptoks = tok_encode_fit(s->tok, txt, true, TOK_PROMPT, 0, &ptoks);
+        }
+    } else {
+        g_affinity_chat_prompt = NULL;
+        handle_chat_render_ex(s, SOCK_INVALID, req, true, false, chat_affinity_capture);
+        if (g_affinity_chat_prompt) {
+            n_ptoks = tok_encode_fit(s->tok, g_affinity_chat_prompt, true, TOK_PROMPT, 0, &ptoks);
+            free(g_affinity_chat_prompt);
+            g_affinity_chat_prompt = NULL;
+        }
+    }
+    if (!ptoks || n_ptoks < 2 || n_ptoks >= s->m->n_ctx) {
+        free(ptoks);
+        return false;
+    }
+
+    uint64_t want_route = (s->adapter == adapter) ? engine_prompt_route(&s->e) : 0;
+    bool handed = false;
+    pthread_mutex_lock(&SV.q.mu);
+    if (!SV.q.shutdown && SV.slots) {
+        int self_score = (s->adapter == adapter)
+                       ? engine_affinity_score(&s->e, ptoks, n_ptoks, want_route)
+                       : 0;
+        slot_t *best_peer = NULL;
+        int best_score = self_score;
+        for (int i = 0; i < SV.n_slots; i++) {
+            slot_t *p = &SV.slots[i];
+            if (p == s || !p->parked || p->has_handoff || p->adapter != adapter)
+                continue;
+            int sc = engine_affinity_score(&p->e, ptoks, n_ptoks, want_route);
+            if (sc > best_score) {
+                best_score = sc;
+                best_peer = p;
+            }
+        }
+        if (best_peer && best_score >= 16) {
+            slot_handoff h = {0};
+            h.fd = fd;
+            h.body = body;
+            h.content_length = content_length;
+            h.req = req;
+            snprintf(h.method, sizeof h.method, "%s", method);
+            snprintf(h.path, sizeof h.path, "%s", path);
+            memcpy(h.cid_next, s->cid_next, sizeof h.cid_next);
+            h.adapter = adapter;
+            h.queue_wait_s = s->queue_wait_s;
+            h.req_t0 = s->req_t0;
+            best_peer->handoff = h;
+            best_peer->has_handoff = true;
+            best_peer->parked = false;
+            pthread_cond_signal(&best_peer->wake_cv);
+            handed = true;
+        }
+    }
+    pthread_mutex_unlock(&SV.q.mu);
+    free(ptoks);
+    return handed;
+}
+
+static void handle_parsed_post(slot_t *s, sock_t fd, const char *method,
+                               const char *path, char *body,
+                               size_t content_length, jv *req,
+                               int pre_adapter, bool already_routed,
+                               bool *handed_off);
+
+static void handle_conn(slot_t *s, sock_t fd, bool *handed_off) {
+    if (handed_off) *handed_off = false;
     // A stalled or dead client must not pin a slot: the whole request must
     // arrive within this budget (generation itself is unbounded). Writes get
     // their own bound, since a client that stops reading would park the slot
@@ -3598,23 +3748,48 @@ static void handle_conn(slot_t *s, sock_t fd) {
                           sizeof("/v1/runner/sessions/") - 1) &&
                  strstr(path, "/resume")))) {
         req = body ? json_parse(body, content_length) : NULL;
+        bool handed = false;
+        handle_parsed_post(s, fd, method, path, body, content_length, req,
+                           -1, false, &handed);
+        if (handed) {
+            if (handed_off) *handed_off = true;
+            body = NULL;
+            req = NULL;
+        }
+    } else {
+        send_error(fd, 404, "not found");
+    }
+out:
+    jv_free(req);
+    free(body);
+}
+
+static void handle_parsed_post(slot_t *s, sock_t fd, const char *method,
+                               const char *path, char *body,
+                               size_t content_length, jv *req,
+                               int pre_adapter, bool already_routed,
+                               bool *handed_off) {
+    (void)body;
+    (void)content_length;
+    if (handed_off) *handed_off = false;
+    {
         if (!req) {
             send_error(fd, 400, "invalid JSON body");
         } else {
             jv *model = jv_get(req, "model");
             // R8.6: "<model>:<adapter>" names a per-request adapter; the base
             // is then validated like any request's model
-            int adapter = request_adapter(req);
+            int adapter = already_routed ? pre_adapter : request_adapter(req);
             if (model && model->type != J_NULL && model->type != J_STR) {
                 send_error_detail(fd, 400, "model must be a string", "model",
                                   "invalid_type");
-                goto out;
+                return;
             }
             bool has_keep_alive = false;
             int keep_alive = 0;
             if (!request_keep_alive(req, &has_keep_alive, &keep_alive)) {
                 send_error(fd, 400, "keep_alive out of range");
-                goto out;
+                return;
             }
             // Without a registry (one model under --parallel N > 1) there is no
             // idle or unload machinery, so keep_alive cannot be honoured: refused,
@@ -3632,11 +3807,17 @@ static void handle_conn(slot_t *s, sock_t fd) {
                          SV.n_slots);
                 send_error_detail(fd, 400, msg, "keep_alive",
                                   "keep_alive_unsupported");
-                goto out;
+                return;
             }
             resident_expect expect;
             if (!request_expect_resident(fd, req, &expect)) {
-                goto out;
+                return;
+            }
+            if (!already_routed &&
+                try_affinity_handoff(s, fd, method, path, body, content_length,
+                                     req, adapter)) {
+                if (handed_off) *handed_off = true;
+                return;
             }
             atomic_fetch_add(&SV.active_requests, 1);
             atomic_fetch_add(&SV.total_requests, 1);
@@ -3777,12 +3958,7 @@ static void handle_conn(slot_t *s, sock_t fd) {
                 if (unloaded) prefix_cache_clear();
             }
         }
-    } else {
-        send_error(fd, 404, "not found");
     }
-out:
-    jv_free(req);
-    free(body);
 }
 
 // the main thread's FP control state, which the slot threads take (fpenv.h)
@@ -3793,14 +3969,31 @@ static void *slot_worker(void *arg) {
     fpenv_set(slot_fpenv);
     for (;;) {
         double waited = 0;
-        sock_t fd = q_pop(&waited);
-        if (fd == SOCK_INVALID) return NULL;
+        slot_handoff h = {0};
+        h.fd = SOCK_INVALID;
+        bool got_handoff = false;
+        sock_t fd = q_pop_slot(s, &waited, &h, &got_handoff);
+        if (fd == SOCK_INVALID && !got_handoff) return NULL;
+        if (got_handoff) {
+            s->queue_wait_s = h.queue_wait_s;
+            s->req_t0 = h.req_t0;
+            memcpy(s->cid_next, h.cid_next, sizeof s->cid_next);
+            handle_parsed_post(s, h.fd, h.method, h.path, h.body,
+                               h.content_length, h.req, h.adapter, true, NULL);
+            jv_free(h.req);
+            free(h.body);
+            sock_close_drained(h.fd);
+            continue;
+        }
         s->queue_wait_s = waited;
         s->req_t0 = now_s();
-        handle_conn(s, fd);
-        // a refusal before the body was read leaves bytes in the receive
-        // buffer; drain them so the reply leaves as FIN, never RST
-        sock_close_drained(fd);
+        bool handed_off = false;
+        handle_conn(s, fd, &handed_off);
+        if (!handed_off) {
+            // a refusal before the body was read leaves bytes in the receive
+            // buffer; drain them so the reply leaves as FIN, never RST
+            sock_close_drained(fd);
+        }
     }
 }
 
@@ -4295,6 +4488,17 @@ static void serve_release(model_t *base, tokenizer *tok) {
     // the caller's model sits in slot 0 once startup placed it there
     bool base_placed = n > 0 && base && SV.slots[0].m == base;
     for (int i = 0; i < n; i++) {
+        if (SV.slots[i].has_handoff) {
+            jv_free(SV.slots[i].handoff.req);
+            free(SV.slots[i].handoff.body);
+            if (SV.slots[i].handoff.fd != SOCK_INVALID)
+                sock_close_drained(SV.slots[i].handoff.fd);
+            SV.slots[i].has_handoff = false;
+        }
+        if (SV.slots[i].wake_ready) {
+            pthread_cond_destroy(&SV.slots[i].wake_cv);
+            SV.slots[i].wake_ready = false;
+        }
         engine_release(&SV.slots[i].e);
         free(SV.slots[i].hint_buf);
         SV.slots[i].hint_buf = NULL;
@@ -4602,6 +4806,14 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
         return serve_start_end(base, tok, 1);
     }
     SV.q_ready = true;
+    for (int i = 0; i < parallel; i++) {
+        SV.slots[i].handoff.fd = SOCK_INVALID;
+        if (pthread_cond_init(&SV.slots[i].wake_cv, NULL) != 0) {
+            fprintf(stderr, "error: cannot initialize slot wake condition\n");
+            return serve_start_end(base, tok, 1);
+        }
+        SV.slots[i].wake_ready = true;
+    }
 
     if (SV.n_reg > 0) {
         // swap mode: models are loaded on demand

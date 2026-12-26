@@ -480,6 +480,7 @@ void send_error(sock_t fd, int code, const char *message) {
 // whole reason (tests/test_send_error.c). If the builder runs out of memory, a fixed body says so at the same code.
 void send_error_detail(sock_t fd, int code, const char *message,
                               const char *param, const char *error_code) {
+    if (fd == SOCK_INVALID) return;
     sbuf b = {0};
     sb_lit(&b, "{\"error\":{\"message\":\"");
     sb_esc(&b, message, strlen(message));

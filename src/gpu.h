@@ -1071,6 +1071,8 @@ typedef struct gpu_ink2_kv gpu_ink2_kv;
 #define GPU_INK2_RING_ALIGN 256
 gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
                              const unsigned char *pack);
+gpu_ink2_kv *gpu_ink2_kv_new_tiered(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
+                                    const unsigned char *pack, const int *dev_rows);
 bool       gpu_ink2_kvq8_ok(const gpu_ink2 *h);
 // R4.48.8.5: the bytes the handle's grown buffers hold (a placement's reservations), for --info fit's dry run
 // R4.48.45: the reserved buffers one by one, each as asked; the count (at most max)

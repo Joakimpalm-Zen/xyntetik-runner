@@ -275,10 +275,10 @@
 #define KPARAMS_k_ink2_gu_nvfp4_n           12
 #define KPARAMS_k_ink2_kv_conv              12
 #define KPARAMS_k_ink2_kv_norm              7
-#define KPARAMS_k_ink2_kv_prep_d1           21
-#define KPARAMS_k_ink2_kv_store_f32_p       6
-#define KPARAMS_k_ink2_kv_store_q8          6
-#define KPARAMS_k_ink2_kv_store_q8_p        6
+#define KPARAMS_k_ink2_kv_prep_d1           24
+#define KPARAMS_k_ink2_kv_store_f32_p       8
+#define KPARAMS_k_ink2_kv_store_q8          8
+#define KPARAMS_k_ink2_kv_store_q8_p        8
 #define KPARAMS_k_ink2_lora_a               6
 #define KPARAMS_k_ink2_lora_b               7
 #define KPARAMS_k_ink2_msg_bf16_fg_d1       18

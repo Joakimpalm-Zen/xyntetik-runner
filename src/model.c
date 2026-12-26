@@ -14410,6 +14410,69 @@ bool model_state_resumable(const model_t *m) {
 
 bool model_qsa_state_live(const model_t *m) { return m && m->qsa_kraw; }
 
+size_t model_qsa_blob_bytes(const model_t *m, int n) {
+    if (!model_qsa_state_live(m) || !m->qsa_kgrp || n <= 0 || n > m->n_ctx ||
+        m->qsa_ratio <= 0 || m->qwen4_index_dim <= 0 || m->qsa_n_slots <= 0 ||
+        m->qsa_kraw_cap <= 0 || m->qsa_groups <= 0)
+        return 0;
+    const size_t ng  = (size_t)(n / m->qsa_ratio);
+    const size_t rem = (size_t)(n % m->qsa_ratio);
+    if (ng > (size_t)m->qsa_groups) return 0;
+    return (size_t)m->qsa_n_slots * (ng + rem) * (size_t)m->qwen4_index_dim * sizeof(float);
+}
+
+bool model_qsa_blob_save(const model_t *m, uint8_t *dst, int n) {
+    if (!dst || model_qsa_blob_bytes(m, n) == 0) return false;
+    const size_t R   = (size_t)m->qsa_ratio;
+    const size_t D   = (size_t)m->qwen4_index_dim;
+    const size_t G   = (size_t)m->qsa_groups;
+    const size_t cap = (size_t)m->qsa_kraw_cap;
+    const size_t ng  = (size_t)n / R;
+    const size_t rem = (size_t)n % R;
+    const size_t rb  = D * sizeof(float);
+    uint8_t *out = dst;
+    for (int s = 0; s < m->qsa_n_slots; s++) {
+        if (ng > 0) {
+            const float *gsrc = m->qsa_kgrp + (size_t)s * G * D;
+            memcpy(out, gsrc, ng * rb);
+            out += ng * rb;
+        }
+        const float *rbase = m->qsa_kraw + (size_t)s * cap * D;
+        for (size_t r = 0; r < rem; r++) {
+            const size_t slot = (ng * R + r) % cap;
+            memcpy(out, rbase + slot * D, rb);
+            out += rb;
+        }
+    }
+    return true;
+}
+
+bool model_qsa_blob_load(model_t *m, const uint8_t *src, int n) {
+    if (!src || model_qsa_blob_bytes(m, n) == 0) return false;
+    const size_t R   = (size_t)m->qsa_ratio;
+    const size_t D   = (size_t)m->qwen4_index_dim;
+    const size_t G   = (size_t)m->qsa_groups;
+    const size_t cap = (size_t)m->qsa_kraw_cap;
+    const size_t ng  = (size_t)n / R;
+    const size_t rem = (size_t)n % R;
+    const size_t rb  = D * sizeof(float);
+    const uint8_t *in = src;
+    for (int s = 0; s < m->qsa_n_slots; s++) {
+        if (ng > 0) {
+            float *gdst = m->qsa_kgrp + (size_t)s * G * D;
+            memcpy(gdst, in, ng * rb);
+            in += ng * rb;
+        }
+        float *rbase = m->qsa_kraw + (size_t)s * cap * D;
+        for (size_t r = 0; r < rem; r++) {
+            const size_t slot = (ng * R + r) % cap;
+            memcpy(rbase + slot * D, in, rb);
+            in += rb;
+        }
+    }
+    return true;
+}
+
 void model_recurrent_reset(model_t *m) {
     if (m && m->ink2) { m->ssm_mark_pos = -1; return; }
     if (m && m->nemochonk) { model_nemochonk_recurrent_reset(m); return; }

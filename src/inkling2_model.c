@@ -751,8 +751,10 @@ typedef struct ink2_share {
     bool os_known, os_bound; size_t os_budget, os_usage, os_avail;   // R6.141: OS video-memory budget (WDDM / seam)
     uint64_t lad[2][4]; int lad_n;   // R4.48.59: the ladder's stacks on the host (ink2_rt.lad) and their count,
     size_t lad_b, lad_short;         // their raw bytes, and how many bytes short the whole placement was
-    uint64_t host_kv_mask;           // global applications whose K/V rings live in UVA zero-copy pinned host RAM
+    uint64_t host_kv_mask;           // global applications with whole or tail K/V rings in UVA zero-copy pinned host RAM
     size_t host_kv_b; int host_kv_n;
+    int kv_dev_rows[64];             // >= 0: GDDR7 head rows for global application a (< rows[a] when tiered/spilled)
+    int kv_head_min;                 // > 0 when global rings are tiered with kv_head_min.. head rows in VRAM
     bool kv_explicit, kv_auto_q8, kv_auto_step;
     int refs;
     // 'C': the sentence each instance says. Sized for the longest: share_place's do-not-fit sentence, 182 fixed bytes
@@ -785,16 +787,25 @@ static int prompt_pick(const ink2_rt *r, const gpu_ink2 *h, size_t T, size_t bas
 // (share_place) and --info fit count, or none for the bytes asked of the driver, which the slot's own count holds.
 static size_t no_rounding(size_t b) { return b; }
 static uint64_t dev_slot_layout_masked(const ink2_shape *s, int n_ctx, int max_chunk, int kind, bool attn_dev,
-                                       int hist_rows, bool step, uint64_t host_kv_mask, size_t (*round)(size_t)) {
+                                       int hist_rows, bool step, uint64_t host_kv_mask, const int *kv_dev_rows,
+                                       size_t (*round)(size_t)) {
     uint64_t b = step && hist_rows > 0 ? round(sizeof(float) * (size_t)s->n_app * 2 * (size_t)hist_rows * (size_t)s->hidden) : 0;
     if (!attn_dev) return b;
     size_t packed = 0;
     for (int a = 0; a < s->n_app; a++) {
         const size_t C = (size_t)ink2_app_kv_width(s, a);
-        const size_t ring = ink2_kv_row_bytes((int)C, kind) * (size_t)ink2_kv_app_rows(s, a, n_ctx, max_chunk);
+        const int ra = ink2_kv_app_rows(s, a, n_ctx, max_chunk);
+        const size_t rb = ink2_kv_row_bytes((int)C, kind);
+        const size_t ring = rb * (size_t)ra;
         if (ink2_app_global(s, a)) {
-            if (!(a < 64 && ((host_kv_mask >> a) & 1ULL)))
+            if (kv_dev_rows && a < 64 && kv_dev_rows[a] >= 0) {
+                if (kv_dev_rows[a] > 0) {
+                    const int hr = kv_dev_rows[a] < ra ? kv_dev_rows[a] : ra;
+                    b += 2 * round(rb * (size_t)hr);
+                }
+            } else if (!(a < 64 && ((host_kv_mask >> a) & 1ULL))) {
                 b += 2 * round(ring);
+            }
         } else {
             packed = (packed + GPU_INK2_RING_ALIGN - 1) / GPU_INK2_RING_ALIGN * GPU_INK2_RING_ALIGN + ring;
         }
@@ -805,7 +816,7 @@ static uint64_t dev_slot_layout_masked(const ink2_shape *s, int n_ctx, int max_c
 }
 static uint64_t dev_slot_layout(const ink2_shape *s, int n_ctx, int max_chunk, int kind, bool attn_dev, int hist_rows,
                                 bool step, size_t (*round)(size_t)) {
-    return dev_slot_layout_masked(s, n_ctx, max_chunk, kind, attn_dev, hist_rows, step, 0, round);
+    return dev_slot_layout_masked(s, n_ctx, max_chunk, kind, attn_dev, hist_rows, step, 0, NULL, round);
 }
 uint64_t model_inkling2_dev_slot_bytes(const ink2_shape *s, int n_ctx, int max_chunk, int kind, bool attn_dev,
                                        int hist_rows, bool step) {
@@ -1084,36 +1095,134 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         uint64_t kv_mask = 0;
         size_t kv_host_b = 0;
         int kv_host_n = 0;
+        int kv_dev_rows[64];
+        for (int a = 0; a < 64; a++) kv_dev_rows[a] = -1;
+        int kv_head_min = 0;
         size_t lad_spill_red = 0;
-        // On discrete CUDA at >= 64 MiB global K/V, spill global K/V rings to UVA zero-copy pinned host RAM
-        // before evicting O(W) expert weight stacks from GDDR7 VRAM, provided available host RAM permits.
-        if (c.need + small + inst + RES > fr && !INK2_METAL && attn_dev && global_kv_vram >= (64ULL << 20)) {
+        const char *trv = getenv("RUNNER_TEST_INK2_TIER_ROWS");
+        const int tier_force = (!INK2_METAL && attn_dev && !cm && trv && *trv) ? atoi(trv) : 0;
+        // Tiered GDDR7-head + pinned-UVA-tail global K/V rings on discrete CUDA:
+        // keep all weights, sliding rings, and the resident prompt workspace in VRAM first, then
+        // assign every residual GDDR7 MiB to leading global-ring rows [0 .. hr) across all global
+        // layers and spill only the tail [hr .. R) to zero-copy pinned host RAM.
+        if (tier_force > 0) {
             const int kv_kind = r->c.kv == INK2_KV_Q8 ? INK2_KV_Q8 : INK2_KV_F32;
-            const uint64_t avail_ram = plat_ram_available_bytes();
-            const uint64_t base_file = (uint64_t)c.dev_raw + (uint64_t)c.host_b + (uint64_t)c.lad_b;
-            size_t try_inst = inst, try_host_b = 0;
+            size_t try_host_b = 0;
             uint64_t try_mask = 0;
             int try_n = 0;
-            for (int a = sp->n_app - 1; a >= 0 && c.need + small + try_inst + RES > fr; a--) {
-                if (a >= 64 || !ink2_app_global(sp, a)) continue;
-                const size_t Cw = (size_t)ink2_app_kv_width(sp, a);
-                const size_t ring = ink2_kv_row_bytes((int)Cw, kv_kind) *
-                                    (size_t)ink2_kv_app_rows(sp, a, r->c.n_ctx, r->c.max_chunk);
-                const size_t dv = (size_t)n_slots * 2u * dev_alloc_bytes(ring);
-                if (avail_ram && base_file + (uint64_t)(try_host_b + (size_t)n_slots * 2u * ring) + (2ULL << 30) > avail_ram)
-                    break;
-                try_inst = try_inst > dv ? try_inst - dv : 0;
-                try_host_b += (size_t)n_slots * 2u * ring;
-                try_mask |= 1ULL << a;
-                try_n++;
+            for (int a = 0; a < sp->n_app && a < 64; a++) {
+                if (!ink2_app_global(sp, a)) continue;
+                const int ra = ink2_kv_app_rows(sp, a, r->c.n_ctx, r->c.max_chunk);
+                const int hr = tier_force < ra ? tier_force : ra;
+                kv_dev_rows[a] = hr;
+                if (hr < ra) {
+                    const size_t Cw = (size_t)ink2_app_kv_width(sp, a);
+                    const size_t rb = ink2_kv_row_bytes((int)Cw, kv_kind);
+                    try_host_b += (size_t)n_slots * 2u * rb * (size_t)(ra - hr);
+                    try_mask |= 1ULL << a;
+                    try_n++;
+                }
             }
             if (try_n > 0) {
-                lad_spill_red = inst > try_inst ? inst - try_inst : 0;
-                if (c.need + small + try_inst + RES <= fr) {
-                    inst = try_inst;
-                    kv_mask = try_mask;
-                    kv_host_b = try_host_b;
-                    kv_host_n = try_n;
+                inst = (size_t)n_slots * (size_t)dev_slot_layout_masked(
+                    sp, r->c.n_ctx, r->c.max_chunk, kv_kind, attn_dev,
+                    block_dev ? sp->conv_k - 1 : 0, k == 0 ? step_fit : false,
+                    try_mask, kv_dev_rows, dev_alloc_bytes);
+                kv_mask = try_mask;
+                kv_host_b = try_host_b;
+                kv_host_n = try_n;
+                kv_head_min = tier_force;
+            }
+        } else if (!INK2_METAL && attn_dev && global_kv_vram >= (64ULL << 20)) {
+            const int kv_kind = r->c.kv == INK2_KV_Q8 ? INK2_KV_Q8 : INK2_KV_F32;
+            const bool want_prompt = !cm && prompt_req && r->lad_n == 0 && block_dev && exp_dev &&
+                                     gpu_ink2_prompt_ok(h) && step_can_run(r, h, STEP_PROMPT);
+            size_t pb_full = 0;
+            const int pt_full = (c.need + small + inst + RES <= fr && want_prompt)
+                              ? prompt_pick(r, h, T, c.need + small + inst + RES, fr, step_fit, n_slots, &pb_full)
+                              : 0;
+            const int pt_goal = (prompt_t_cap() > 0 && (size_t)prompt_t_cap() < T) ? prompt_t_cap() : (int)T;
+            const bool already_ideal = (c.need + small + inst + RES <= fr) &&
+                                       (!want_prompt || pt_full >= pt_goal);
+            if (!already_ideal) {
+                int zero_rows[64];
+                for (int a = 0; a < 64; a++)
+                    zero_rows[a] = (a < sp->n_app && ink2_app_global(sp, a)) ? 0 : -1;
+                const size_t sliding_inst = (size_t)n_slots * (size_t)dev_slot_layout_masked(
+                    sp, r->c.n_ctx, r->c.max_chunk, kv_kind, attn_dev,
+                    block_dev ? sp->conv_k - 1 : 0, k == 0 ? step_fit : false,
+                    ~0ULL, zero_rows, dev_alloc_bytes);
+                const uint64_t avail_ram = plat_ram_available_bytes();
+                const uint64_t base_file = (uint64_t)c.dev_raw + (uint64_t)c.host_b + (uint64_t)c.lad_b;
+                if (inst > sliding_inst) lad_spill_red = inst - sliding_inst;
+                if (c.need + small + sliding_inst + RES <= fr) {
+                    size_t pb_pre = 0;
+                    if (want_prompt)
+                        (void)prompt_pick(r, h, T, c.need + small + sliding_inst + RES, fr, step_fit, n_slots, &pb_pre);
+                    int max_ra = 0;
+                    for (int a = 0; a < sp->n_app && a < 64; a++) {
+                        if (!ink2_app_global(sp, a)) continue;
+                        const int ra = ink2_kv_app_rows(sp, a, r->c.n_ctx, r->c.max_chunk);
+                        if (ra > max_ra) max_ra = ra;
+                    }
+                    int lo_u = 0, hi_u = max_ra / 256, best_hr = 0;
+                    while (lo_u <= hi_u) {
+                        const int mid_u = lo_u + (hi_u - lo_u) / 2;
+                        const int hr = mid_u * 256;
+                        int cand_rows[64];
+                        for (int a = 0; a < 64; a++) {
+                            if (a < sp->n_app && ink2_app_global(sp, a)) {
+                                const int ra = ink2_kv_app_rows(sp, a, r->c.n_ctx, r->c.max_chunk);
+                                cand_rows[a] = hr < ra ? hr : ra;
+                            } else {
+                                cand_rows[a] = -1;
+                            }
+                        }
+                        const size_t cand_inst = (size_t)n_slots * (size_t)dev_slot_layout_masked(
+                            sp, r->c.n_ctx, r->c.max_chunk, kv_kind, attn_dev,
+                            block_dev ? sp->conv_k - 1 : 0, k == 0 ? step_fit : false,
+                            0, cand_rows, dev_alloc_bytes);
+                        if (c.need + small + cand_inst + pb_pre + RES <= fr) {
+                            best_hr = hr;
+                            lo_u = mid_u + 1;
+                        } else {
+                            hi_u = mid_u - 1;
+                        }
+                    }
+                    int try_rows[64];
+                    size_t try_host_b = 0;
+                    uint64_t try_mask = 0;
+                    int try_n = 0;
+                    for (int a = 0; a < 64; a++) {
+                        if (a < sp->n_app && ink2_app_global(sp, a)) {
+                            const int ra = ink2_kv_app_rows(sp, a, r->c.n_ctx, r->c.max_chunk);
+                            const int hr = best_hr < ra ? best_hr : ra;
+                            try_rows[a] = hr;
+                            if (hr < ra) {
+                                const size_t Cw = (size_t)ink2_app_kv_width(sp, a);
+                                const size_t rb = ink2_kv_row_bytes((int)Cw, kv_kind);
+                                try_host_b += (size_t)n_slots * 2u * rb * (size_t)(ra - hr);
+                                try_mask |= 1ULL << a;
+                                try_n++;
+                            }
+                        } else {
+                            try_rows[a] = -1;
+                        }
+                    }
+                    const size_t try_inst = (size_t)n_slots * (size_t)dev_slot_layout_masked(
+                        sp, r->c.n_ctx, r->c.max_chunk, kv_kind, attn_dev,
+                        block_dev ? sp->conv_k - 1 : 0, k == 0 ? step_fit : false,
+                        try_mask, try_rows, dev_alloc_bytes);
+                    if (try_n > 0 &&
+                        c.need + small + try_inst + pb_pre + RES <= fr &&
+                        (!avail_ram || base_file + (uint64_t)try_host_b + (2ULL << 30) <= avail_ram)) {
+                        inst = try_inst;
+                        kv_mask = try_mask;
+                        kv_host_b = try_host_b;
+                        kv_host_n = try_n;
+                        memcpy(kv_dev_rows, try_rows, sizeof kv_dev_rows);
+                        kv_head_min = best_hr;
+                    }
                 }
             }
         }
@@ -1194,10 +1303,19 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         memcpy(sh->lad, r->lad, sizeof sh->lad);
         sh->lad_n = r->lad_n; sh->lad_b = c.lad_b; sh->lad_short = lad_short;
         sh->host_kv_mask = kv_mask; sh->host_kv_b = kv_host_b; sh->host_kv_n = kv_host_n;
-        if (kv_host_n > 0)
-            fprintf(stderr, "note: inkling2_loop: %d global K/V ring%s (%.2f GiB) mapped in zero-copy pinned host RAM "
-                            "so weights and sliding rings stay in VRAM at -c %d\n",
-                    kv_host_n, kv_host_n > 1 ? "s" : "", kv_host_b / 1073741824.0, n_ctx);
+        memcpy(sh->kv_dev_rows, kv_dev_rows, sizeof sh->kv_dev_rows);
+        sh->kv_head_min = kv_head_min;
+        if (kv_host_n > 0) {
+            if (kv_head_min > 0)
+                fprintf(stderr, "note: inkling2_loop: %d global K/V ring%s tiered (%d head rows/ring in VRAM, %.2f GiB "
+                                "tail mapped in zero-copy pinned host RAM) so weights, prompt workspace and hot keys "
+                                "stay in VRAM at -c %d\n",
+                        kv_host_n, kv_host_n > 1 ? "s" : "", kv_head_min, kv_host_b / 1073741824.0, n_ctx);
+            else
+                fprintf(stderr, "note: inkling2_loop: %d global K/V ring%s (%.2f GiB) mapped in zero-copy pinned host RAM "
+                                "so weights and sliding rings stay in VRAM at -c %d\n",
+                        kv_host_n, kv_host_n > 1 ? "s" : "", kv_host_b / 1073741824.0, n_ctx);
+        }
         if (k == 1)
             fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free%s on %s for %d slot%s at "
                             "a chunk of %zu (-b), %.0f MiB short; %d of its %d expert stacks stay on the host, the ones "
@@ -1482,14 +1600,15 @@ static void ink2_format_share_key(char *key, size_t cap, const char *path, uint6
                *dwv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DECODE_WIDE")),
                *dgv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP")),
                *umv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE")),
-               *rbv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DENSE_RB"));
+               *rbv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DENSE_RB")),
+               *trv = getenv("RUNNER_TEST_INK2_TIER_ROWS");
     snprintf(key, cap,
              "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|kv %d|slots %d|rsv %d|osb %s|pf %s|ne %s|cap %s|na %s|nb %s|"
-             "st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s|um %s|rb %s",
+             "st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s|um %s|rb %s|tr %s",
              path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, cpu_moe ? 1 : 0, dev,
              n_ctx, n_batch, kv_kind, n_slots, reserve_vram_pct, osbv ? osbv : "", pf ? pf : "", ne ? ne : "",
              capv ? capv : "", nav ? nav : "", nbv ? nbv : "", step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap(),
-             phv ? phv : "", ppv ? ppv : "", atv ? atv : "", dcv ? dcv : "", dwv, dgv, umv, rbv);
+             phv ? phv : "", ppv ? ppv : "", atv ? atv : "", dcv ? dcv : "", dwv, dgv, umv, rbv, trv ? trv : "");
 }
 static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     if (r->c.kv == INK2_KV_RT) {   // TEST-ONLY: the round trip is the CPU routes' reference, never a device ring's
@@ -1639,15 +1758,27 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             free(r->c.v[a]); r->c.v[a] = NULL;
         }
         unsigned char *pack = malloc((size_t)r->s.n_app);
-        for (int a = 0; rows && cw && pack && a < r->s.n_app; a++) {
+        int *drows = malloc(sizeof(int) * (size_t)r->s.n_app);
+        for (int a = 0; rows && cw && pack && drows && a < r->s.n_app; a++) {
             rows[a] = r->c.rows[a]; cw[a] = app_c(&r->s, a);
-            pack[a] = !ink2_app_global(&r->s, a) ? 1 : (a < 64 && ((sh->host_kv_mask >> a) & 1ULL)) ? 2 : 0;
+            drows[a] = rows[a];
+            if (!ink2_app_global(&r->s, a)) {
+                pack[a] = 1;
+            } else if (a < 64 && sh->kv_dev_rows[a] >= 0 && sh->kv_dev_rows[a] < rows[a]) {
+                drows[a] = sh->kv_dev_rows[a];
+                pack[a] = sh->kv_dev_rows[a] > 0 ? 3 : 2;
+            } else {
+                pack[a] = (a < 64 && ((sh->host_kv_mask >> a) & 1ULL)) ? 2 : 0;
+                if (pack[a] == 2) drows[a] = 0;
+            }
         }
         if (r->c.kv == INK2_KV_Q8 && !gpu_ink2_kvq8_ok(r->gpu))
             fprintf(stderr, "error: inkling2_loop --kv q8: this build's " INK2_DEV " library has no q8 ring kernels\n");
-        r->kv = rows && cw && pack ? gpu_ink2_kv_new(r->gpu, r->s.n_app, rows, cw, sh->block_dev ? r->s.conv_k - 1 : 0,
-                                                     r->c.kv == INK2_KV_Q8 ? 1 : 0, pack) : NULL;
-        free(rows); free(cw); free(pack);
+        r->kv = rows && cw && pack && drows
+              ? gpu_ink2_kv_new_tiered(r->gpu, r->s.n_app, rows, cw, sh->block_dev ? r->s.conv_k - 1 : 0,
+                                       r->c.kv == INK2_KV_Q8 ? 1 : 0, pack, drows)
+              : NULL;
+        free(rows); free(cw); free(pack); free(drows);
         if (!r->kv) {
             fprintf(stderr, "error: inkling2_loop: this instance's K/V rings could not be put on %s after the fit "
                             "counted them; the load is refused (never a CPU instance beside device ones)\n", dev);
@@ -2442,6 +2573,76 @@ bool model_inkling2_recurrent_mark(model_t *m, int pos, bool restore) {
     if (restore) r->kept_n = 0;
     m->ssm_mark_pos = pos;
     return true;
+}
+
+static size_t ink2_prefix_state(model_t *m, int n, void *buf, bool restore) {
+    ink2_rt *r = rt_of(m);
+    if (!r || !r->cache_ok || n <= 0 || n > m->n_ctx) return 0;
+    ink2_cache *c = &r->c;
+    ink2_journal j = {buf, 0, restore};
+    journal_span(&j, c->n_past, sizeof(int) * (size_t)c->n_app);
+    journal_span(&j, c->k0, sizeof(int) * (size_t)c->n_app);
+    journal_span(&j, &r->seq_block, sizeof r->seq_block);
+    journal_span(&j, &r->post_host_newer, sizeof r->post_host_newer);
+    journal_span(&j, &r->post_dev_newer, sizeof r->post_dev_newer);
+    journal_span(&j, &r->last_was_step, sizeof r->last_was_step);
+    for (int a = 0; a < c->n_app; a++) {
+        journal_span(&j, c->conv[a], sizeof(float) * c->conv_floats[a]);
+        if (c->k[a]) {
+            const int count = (ink2_app_global(&r->s, a) && n < c->rows[a]) ? n : c->rows[a];
+            const size_t bytes = (size_t)count * c->rb[a];
+            journal_span(&j, c->k[a], bytes);
+            journal_span(&j, c->v[a], bytes);
+        }
+    }
+    if (r->kv) {
+        const size_t bytes = gpu_ink2_kv_journal_bytes(r->kv, n);
+        if (!bytes || (buf && !gpu_ink2_kv_journal(r->kv, 0, n, j.buf + j.bytes, restore))) return 0;
+        j.bytes += bytes;
+    }
+    return j.bytes;
+}
+
+bool model_inkling2_prefix_serves(const model_t *m) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    return r && r->cache_ok && !r->gpu_err && !r->verify_broken;
+}
+
+size_t model_inkling2_prefix_bytes(const model_t *m, int n) {
+    if (!model_inkling2_prefix_serves(m) || n <= 0 || n > m->n_ctx) return 0;
+    return ink2_prefix_state((model_t *)m, n, NULL, false);
+}
+
+bool model_inkling2_prefix_save(model_t *m, uint8_t *dst, int n) {
+    ink2_rt *r = rt_of(m);
+    if (!dst || !r || !r->cache_ok || !r->last_ok || r->gpu_err || r->verify_broken ||
+        r->verify_n || n <= 0 || n > m->n_ctx)
+        return false;
+    const ink2_cache *c = &r->c;
+    for (int a = 0; a < c->n_app; a++) {
+        if (c->n_past[a] != n) return false;
+        int first = !c->max_chunk || ink2_app_global(&r->s, a) || n < r->s.window
+                  ? 0 : n - r->s.window + 1;
+        int oldest = c->k[a] ? c->k0[a] : c->n_past[a] - c->rows[a];
+        if (oldest > first) return false;
+    }
+    const size_t bytes = ink2_prefix_state(m, n, NULL, false);
+    return bytes > 0 && ink2_prefix_state(m, n, dst, false) == bytes;
+}
+
+bool model_inkling2_prefix_load(model_t *m, const uint8_t *src, int n) {
+    ink2_rt *r = rt_of(m);
+    if (!src || !r || !r->cache_ok || r->gpu_err || r->verify_broken ||
+        r->verify_n || n <= 0 || n > m->n_ctx)
+        return false;
+    const size_t bytes = ink2_prefix_state(m, n, NULL, false);
+    if (!bytes) return false;
+    m->ssm_mark_pos = -1;
+    r->kept_n = 0;
+    bool ok = ink2_prefix_state(m, n, (void *)src, true) == bytes;
+    r->last_ok = ok;
+    if (!ok && r->kv) r->gpu_err = true;
+    return ok;
 }
 
 bool model_inkling2_verify_enabled(const model_t *m) {
@@ -3419,7 +3620,8 @@ size_t model_inkling2_cuda_slot_fit_bytes(const model_t *m) {
     return dev_slot_layout_masked(&r->s, r->c.n_ctx, r->c.max_chunk,
                                   r->c.kv == INK2_KV_Q8 ? INK2_KV_Q8 : INK2_KV_F32,
                                   r->share->attn_dev, r->share->block_dev ? r->s.conv_k - 1 : 0,
-                                  r->share->step_base >= 0, r->share->host_kv_mask, dev_alloc_bytes);
+                                  r->share->step_base >= 0, r->share->host_kv_mask,
+                                  r->share->kv_dev_rows, dev_alloc_bytes);
 }
 size_t model_inkling2_cuda_block_buf_bytes(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;

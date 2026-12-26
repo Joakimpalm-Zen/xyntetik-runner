@@ -13202,6 +13202,15 @@ static size_t ink2_metal_ring_align(size_t bytes) {
 }
 
 gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
+                             const unsigned char *pack);
+
+gpu_ink2_kv *gpu_ink2_kv_new_tiered(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
+                                    const unsigned char *pack, const int *dev_rows) {
+    (void)dev_rows;
+    return gpu_ink2_kv_new(h, n_app, rows, C, hist_rows, kind, pack);
+}
+
+gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
                              const unsigned char *pack) {
     @autoreleasepool {
     if (!gpu_ink2_attn_ok(h) || n_app <= 0 || !rows || !C || hist_rows < 0 || (kind != 0 && kind != 1))

@@ -16407,7 +16407,7 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
         bool fast_async = !g->mtp_rows && !prof.on && cu.MemcpyDtoHAsync &&
                           g->kvg_dev && g->kvg_pinned &&
                           (partial ? g->h_x_pinned : g->h_logits_pinned) &&
-                          (partial || !m->qsa || !g->qsa_kraw || !m->qsa_kraw || (qsa_g && g->qsa_gather_pinned));
+                          (!m->qsa || !g->qsa_kraw || !m->qsa_kraw || (qsa_g && g->qsa_gather_pinned));
         if (fast_async) {
             bool has_grp = qsa_g && ((pos + 1) / m->qsa_ratio > pos / m->qsa_ratio);
             size_t qb = qsa_g ? (size_t)(has_grp ? 2 : 1) * (size_t)g->qsa_dev_slots *
@@ -18658,8 +18658,10 @@ bool gpu_ink2_experts_ok(const gpu_ink2 *h) { return h && h->f_gather && h->f_sc
 // application (position u in row u % hist_rows: ink2_cache's layout); 0 hist_rows: none (2a's callers)
 struct gpu_ink2_kv { gpu_ink2 *h; int n_app; int *rows, *C; CUdeviceptr *k, *v, *hk, *hv; int hist_rows; size_t bytes;
                      // R4.48.8.5: the rings' kind (0 float32, 1 q8), and the packed applications' one allocation per
-                     // side (packed[a]==1: a's ring is at an offset in kpack / vpack; packed[a]==2: UVA pinned host ring)
+                     // side (packed[a]==1: a's ring is at an offset in kpack / vpack; packed[a]==2: UVA pinned host ring;
+                     // packed[a]==3: tiered GDDR7 head [0..head_rows[a]) + UVA pinned host tail [head_rows[a]..rows[a]))
                      int kind; CUdeviceptr kpack, vpack; unsigned char *packed;
+                     int *head_rows; CUdeviceptr *k_tail, *v_tail;
                      void **hk_host, **hv_host;
                      // D1d.3b: the post convolutions' device copies, [n_app][2][post_rows][post_H] (0 until
                      // gpu_ink2_kv_post_init), plus per-slot decode CUDA graph state
@@ -18740,11 +18742,32 @@ bool gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool restor
         const int first = n == 0 ? 0 : pos % R, lead = count < R - first ? count : R - first;
         const size_t rb = ink2_ring_rb(kv->C[a], kv->kind);
         for (int side = 0; ok && side < 2; side++) {
-            if (kv->packed && kv->packed[a] == 2) {
+            const unsigned char pk = kv->packed ? kv->packed[a] : 0;
+            if (pk == 2) {
                 unsigned char *hp = (unsigned char *)(side ? kv->hv_host[a] : kv->hk_host[a]);
                 ok = hp &&
                      ink2_journal_copy_host(hp + (size_t)first * rb, &host, (size_t)lead * rb, restore) &&
                      ink2_journal_copy_host(hp, &host, (size_t)(count - lead) * rb, restore);
+            } else if (pk == 3) {
+                const int hr = kv->head_rows ? kv->head_rows[a] : R;
+                CUdeviceptr d = side ? kv->v[a] : kv->k[a];
+                unsigned char *hp = (unsigned char *)(side ? kv->hv_host[a] : kv->hk_host[a]);
+                ok = hp != NULL;
+                for (int span = 0; ok && span < 2; span++) {
+                    const int s_start = span == 0 ? first : 0;
+                    const int s_cnt   = span == 0 ? lead  : (count - lead);
+                    const int s_end   = s_start + s_cnt;
+                    if (s_cnt <= 0) continue;
+                    if (s_start < hr) {
+                        const int h_end = s_end < hr ? s_end : hr;
+                        ok = ink2_journal_copy(d + (size_t)s_start * rb, &host, (size_t)(h_end - s_start) * rb, restore);
+                    }
+                    if (ok && s_end > hr) {
+                        const int t_start = s_start > hr ? s_start : hr;
+                        ok = ink2_journal_copy_host(hp + (size_t)(t_start - hr) * rb, &host,
+                                                    (size_t)(s_end - t_start) * rb, restore);
+                    }
+                }
             } else {
                 CUdeviceptr d = side ? kv->v[a] : kv->k[a];
                 ok = ink2_journal_copy(d + (size_t)first * rb, &host, (size_t)lead * rb, restore) &&
@@ -18766,11 +18789,11 @@ bool gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R,
         cu.CtxSetCurrent(h->ctx) != 0)
         return false;
     const size_t xb = sizeof(float) * (size_t)T * (size_t)C, rb = ink2_ring_rb(C, 1) * (size_t)R;
-    CUdeviceptr dx = 0, dr = 0;
+    CUdeviceptr dx = 0, dr = 0, dtail = 0;
     bool ok = cu.MemAlloc(&dx, xb) == 0 && cu.MemAlloc(&dr, rb) == 0 && cu.MemsetD8(dr, 0, rb) == 0 &&
               cu.MemcpyHtoD(dx, x, xb) == 0;
-    int tt = T, cc = C, rr = R, ss = s0;
-    void *p[] = { &dx, &dr, &tt, &cc, &rr, &ss };
+    int hrows = 0, tt = T, cc = C, rr = R, ss = s0;
+    void *p[] = { &dx, &dr, &dtail, &hrows, &tt, &cc, &rr, &ss };
     KPARAMS_CHECK(k_ink2_kv_store_q8, p);
     ok = ok && cu.LaunchKernel(h->f_kvst_q8, (unsigned)((C / 32 + 127) / 128), (unsigned)T, 1, 128, 1, 1, 0, NULL, p, NULL) == 0 &&
          cu.MemcpyDtoH(ring_out, dr, rb) == 0;
@@ -18781,8 +18804,8 @@ bool gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R,
 bool gpu_ink2_kvq8_ok(const gpu_ink2 *h) {
     return h && h->f_attn_q8 && h->f_attn_lg_q8 && h->f_kvst_q8 && (!h->attn_ref || h->f_attn_ref_q8);
 }
-gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
-                             const unsigned char *pack) {
+gpu_ink2_kv *gpu_ink2_kv_new_tiered(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
+                                    const unsigned char *pack, const int *dev_rows) {
     if (!h || n_app <= 0 || !rows || !C || hist_rows < 0 || (kind != 0 && kind != 1) || (kind == 1 && !gpu_ink2_kvq8_ok(h)) ||
         cu.CtxSetCurrent(h->ctx) != 0)
         return NULL;
@@ -18792,11 +18815,14 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
     kv->h = h; kv->n_app = n_app; kv->hist_rows = hist_rows; kv->kind = kind;
     kv->rows = malloc(sizeof(int) * (size_t)n_app); kv->C = malloc(sizeof(int) * (size_t)n_app);
     kv->k = calloc((size_t)n_app, sizeof(CUdeviceptr)); kv->v = calloc((size_t)n_app, sizeof(CUdeviceptr));
+    kv->k_tail = calloc((size_t)n_app, sizeof(CUdeviceptr)); kv->v_tail = calloc((size_t)n_app, sizeof(CUdeviceptr));
+    kv->head_rows = calloc((size_t)n_app, sizeof(int));
     kv->hk = calloc((size_t)n_app, sizeof(CUdeviceptr)); kv->hv = calloc((size_t)n_app, sizeof(CUdeviceptr));
     kv->packed = calloc((size_t)n_app, 1);
     kv->hk_host = calloc((size_t)n_app, sizeof(void *));
     kv->hv_host = calloc((size_t)n_app, sizeof(void *));
-    bool ok = kv->rows && kv->C && kv->k && kv->v && kv->hk && kv->hv && kv->packed && kv->hk_host && kv->hv_host;
+    bool ok = kv->rows && kv->C && kv->k && kv->v && kv->k_tail && kv->v_tail && kv->head_rows &&
+              kv->hk && kv->hv && kv->packed && kv->hk_host && kv->hv_host;
     // the packed applications' offsets, each at a GPU_INK2_RING_ALIGN boundary, and their one allocation per side
     size_t packed_b = 0;
     for (int a = 0; ok && a < n_app; a++) {
@@ -18813,12 +18839,25 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
     size_t off = 0;
     for (int a = 0; ok && a < n_app; a++) {
         kv->rows[a] = rows[a]; kv->C[a] = C[a];
-        const size_t b = ink2_ring_rb(C[a], kind) * (size_t)rows[a];
+        const size_t rb = ink2_ring_rb(C[a], kind);
+        const size_t b = rb * (size_t)rows[a];
         if (pack && pack[a] == 1) {
             off = (off + GPU_INK2_RING_ALIGN - 1) / GPU_INK2_RING_ALIGN * GPU_INK2_RING_ALIGN;
             kv->k[a] = kv->kpack + off; kv->v[a] = kv->vpack + off;
             kv->packed[a] = 1;
             off += b;
+        } else if (pack && pack[a] == 3 && dev_rows && dev_rows[a] > 0 && dev_rows[a] < rows[a]) {
+            const int hr = dev_rows[a];
+            const size_t hb_dev = rb * (size_t)hr;
+            const size_t tb_host = rb * (size_t)(rows[a] - hr);
+            kv->packed[a] = 3;
+            kv->head_rows[a] = hr;
+            ok = ink2_mem_alloc(&kv->k[a], hb_dev) == 0 && ink2_mem_alloc(&kv->v[a], hb_dev) == 0;
+            if (ok) kv->bytes += 2 * hb_dev;
+            ok = ok && cu.MemAllocHost && cu.MemFreeHost && cu.MemHostGetDevicePointer &&
+                 cu.MemAllocHost(&kv->hk_host[a], tb_host) == 0 && cu.MemAllocHost(&kv->hv_host[a], tb_host) == 0 &&
+                 cu.MemHostGetDevicePointer(&kv->k_tail[a], kv->hk_host[a], 0) == 0 &&
+                 cu.MemHostGetDevicePointer(&kv->v_tail[a], kv->hv_host[a], 0) == 0;
         } else if (pack && pack[a] == 2) {
             kv->packed[a] = 2;
             ok = cu.MemAllocHost && cu.MemFreeHost && cu.MemHostGetDevicePointer &&
@@ -18838,16 +18877,21 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
     if (!ok) { gpu_ink2_kv_free(kv); return NULL; }
     return kv;
 }
+gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
+                             const unsigned char *pack) {
+    return gpu_ink2_kv_new_tiered(h, n_app, rows, C, hist_rows, kind, pack, NULL);
+}
 size_t gpu_ink2_kv_bytes(const gpu_ink2_kv *kv) { return kv ? kv->bytes : 0; }
 void gpu_ink2_kv_free(gpu_ink2_kv *kv) {
     if (!kv) return;
     if (kv->h && cu.CtxSetCurrent(kv->h->ctx) == 0)
         for (int a = 0; a < kv->n_app; a++) {
             const unsigned char pk = kv->packed ? kv->packed[a] : 0;
-            if (pk == 2) {
+            if (pk == 2 || pk == 3) {
                 if (kv->hk_host && kv->hk_host[a] && cu.MemFreeHost) cu.MemFreeHost(kv->hk_host[a]);
                 if (kv->hv_host && kv->hv_host[a] && cu.MemFreeHost) cu.MemFreeHost(kv->hv_host[a]);
-            } else if (pk == 0) {
+            }
+            if (pk == 0 || pk == 3) {
                 if (kv->k && kv->k[a]) cu.MemFree(kv->k[a]);
                 if (kv->v && kv->v[a]) cu.MemFree(kv->v[a]);
             }
@@ -18861,7 +18905,9 @@ void gpu_ink2_kv_free(gpu_ink2_kv *kv) {
         if (kv->kpack) cu.MemFree(kv->kpack);
         if (kv->vpack) cu.MemFree(kv->vpack);
     }
-    free(kv->rows); free(kv->C); free(kv->k); free(kv->v); free(kv->hk); free(kv->hv);
+    free(kv->rows); free(kv->C); free(kv->k); free(kv->v);
+    free(kv->k_tail); free(kv->v_tail); free(kv->head_rows);
+    free(kv->hk); free(kv->hv);
     free(kv->packed); free(kv->hk_host); free(kv->hv_host); free(kv);
 }
 bool gpu_ink2_attn_ok(const gpu_ink2 *h) { return h && h->f_attn && h->f_attn_lg; }
@@ -18953,7 +18999,13 @@ size_t gpu_ink2_block_bytes(gpu_ink2 *h) {
     return b;
 }
 // the kernel's argument block (src/kernels.cu k_ink2_attn): the same fields in the same order
-typedef struct { int nh, nkv, hd, C, Q, R, window, global, ext; float scale; } ink2_attn_args_host;
+typedef struct {
+    int nh, nkv, hd, C, Q, R, window, global, ext;
+    float scale;
+    int head_rows, pad_;
+    uint64_t k_tail, v_tail;
+} ink2_attn_args_host;
+_Static_assert(sizeof(ink2_attn_args_host) == 64, "ink2_attn_args_host ABI");
 // the core over application app's ring, its queries, bank, sinks and positions in h->aq, arl, ask, apos (T of them,
 // from p0), into h->aatt (under h->mu, the context current): per group of queries the logits kernel, then the core
 // (each query reads only its own keys and logits, so the grouping changes no bit); the reference kernel instead when
@@ -18971,8 +19023,13 @@ static long g_ink2_attn_pcores;  // R4.48.64.21 (TEST-ONLY): the two-pass prompt
 #define INK2_DW_T_HOST 384   // R4.48.64.22.7: k_ink2_attn_dcore_w_q8's threads (src/kernels.cu INK2_DW_T)
 static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p0, int nh, int nkv, int hd,
                              int window, int global, int ext, float scale) {
-    ink2_attn_args_host a = { nh, nkv, hd, kv->C[app], nh * hd, kv->rows[app], window, global, ext, scale };
+    const int hrows = kv->head_rows ? kv->head_rows[app] : 0;
+    const CUdeviceptr kt = kv->k_tail ? kv->k_tail[app] : 0, vt = kv->v_tail ? kv->v_tail[app] : 0;
+    ink2_attn_args_host a = { nh, nkv, hd, kv->C[app], nh * hd, kv->rows[app], window, global, ext, scale,
+                              hrows, 0, (uint64_t)kt, (uint64_t)vt };
     const bool q8 = kv->kind == 1;   // R4.48.8.5: a q8 ring's twins (the same arguments, the rings as bytes)
+    const bool aligned16 = (kv->k[app] & 15) == 0 && (kv->v[app] & 15) == 0 &&
+                           (hrows <= 0 || ((kt & 15) == 0 && (vt & 15) == 0));
     if (h->attn_ref) {
         void *p[] = { &h->aq, &kv->k[app], &kv->v[app], &h->arl, &h->ask, &h->apos, &h->aatt, &a };
         KPARAMS_CHECK(k_ink2_attn_ref, p);
@@ -18980,13 +19037,8 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
         return cu.LaunchKernel(q8 ? h->f_attn_ref_q8 : h->f_attn_ref, (unsigned)T, (unsigned)nh, 1, 32, 1, 1, 0,
                                h->cur_stream, p, NULL) == 0;
     }
-    // R4.48.64.21: T > 1 at Inkling 2 Mini's shape (head_dim 128, 3 heads a K/V head): the core in two passes and no
-    // stored logits, the whole chunk one launch each (src/kernels.cu). A block of INK2_PQ_HOST queries reads its keys
-    // from its first query's lo to its last query, one span of the ring: at most a window plus 15 keys (a sliding
-    // ring holds a window less one plus the chunk) or the call's keys (a full layer's ring holds the context)
     const CUfunction fpm = q8 ? h->f_attn_pmax_q8 : h->f_attn_pmax, fpc = q8 ? h->f_attn_pcore_q8 : h->f_attn_pcore;
-    if (T > 1 && fpm && fpc && !h->attn_pcore_off && hd == 128 && nh == 3 * nkv && (kv->k[app] & 15) == 0 &&
-        (kv->v[app] & 15) == 0) {
+    if (T > 1 && fpm && fpc && !h->attn_pcore_off && hd == 128 && nh == 3 * nkv && aligned16) {
         int max_span = 0;
         for (int i0 = 0; i0 < T; i0 += INK2_PQ_HOST) {
             const int pf = p0 + i0, pl = p0 + (i0 + INK2_PQ_HOST - 1 < T - 1 ? i0 + INK2_PQ_HOST - 1 : T - 1);
@@ -19047,7 +19099,7 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
     // dimensions, K/V head), today's values in today's order (src/kernels.cu); the keys within one turn of the ring
     const CUfunction fdl = q8 ? h->f_attn_dlg_q8 : h->f_attn_dlg, fdc = q8 ? h->f_attn_dcore_q8 : h->f_attn_dcore;
     if (T == 1 && fdl && fdc && !h->attn_dcore_off && hd % 32 == 0 && hd <= INK2_DL_HD_HOST && nh % nkv == 0 &&
-        nh / nkv <= INK2_DC_G_HOST && nks <= a.R && (kv->k[app] & 15) == 0 && (kv->v[app] & 15) == 0) {
+        nh / nkv <= INK2_DC_G_HOST && nks <= a.R && aligned16) {
         void *pl[] = { &h->aq, &kv->k[app], &h->arl, &h->apos, &h->alg, &nks, &a };
         void *pc[] = { &kv->v[app], &h->ask, &h->apos, &h->alg, &h->aatt, &nks, &a };
         KPARAMS_CHECK(k_ink2_attn_dcore_w_q8, pc);
@@ -19126,8 +19178,23 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
             src = h->hq;
         }
         const CUdeviceptr ring = side ? kv->v[app] : kv->k[app];
-        ok = cu.MemcpyHtoD(ring + row * (size_t)s0, src, row * (size_t)n1) == 0 &&
-             (n1 == T || cu.MemcpyHtoD(ring, src + row * (size_t)n1, row * (size_t)(T - n1)) == 0);
+        const CUdeviceptr rtail = side ? (kv->v_tail ? kv->v_tail[app] : 0) : (kv->k_tail ? kv->k_tail[app] : 0);
+        const int hr = kv->head_rows ? kv->head_rows[app] : 0;
+        for (int span = 0; ok && span < 2; span++) {
+            const int st = span == 0 ? s0 : 0;
+            const int cn = span == 0 ? n1 : (T - n1);
+            const unsigned char *sp_src = src + row * (size_t)(span == 0 ? 0 : n1);
+            if (cn <= 0) continue;
+            if (hr <= 0 || st + cn <= hr) {
+                ok = cu.MemcpyHtoD(ring + row * (size_t)st, sp_src, row * (size_t)cn) == 0;
+            } else if (st >= hr) {
+                ok = cu.MemcpyHtoD(rtail + row * (size_t)(st - hr), sp_src, row * (size_t)cn) == 0;
+            } else {
+                const int hn = hr - st;
+                ok = cu.MemcpyHtoD(ring + row * (size_t)st, sp_src, row * (size_t)hn) == 0 &&
+                     cu.MemcpyHtoD(rtail, sp_src + row * (size_t)hn, row * (size_t)(cn - hn)) == 0;
+            }
+        }
     }
     ok = ok && ink2_core_launch(h, kv, app, T, pos[0], nh, nkv, hd, window, global, ext, scale);
     ok = ok && cu.MemcpyDtoH(att, h->aatt, fb * (size_t)T * Q) == 0;   // the null stream: after the launch
@@ -19277,10 +19344,13 @@ static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink
             ok = ink2_block_mv(h, b, GI2_KD, H, R, 1, dxk, dyn0) &&
                  ink2_block_mv(h, b, GI2_VD, H, R, 1, dxv, dyn1);
         int c = C, k = K, hdd = hd, nk = nkv, rr = Rr, fu = full, q8 = kv->kind == 1 ? 1 : 0;
+        int hrows = kv->head_rows ? kv->head_rows[app] : 0;
+        CUdeviceptr kt = kv->k_tail ? kv->k_tail[app] : 0, vt = kv->v_tail ? kv->v_tail[app] : 0;
         float dv = div;
         void *pp[] = { &lin0, &lin1, &kv->hk[app], &kv->hv[app], &dyn0, &dyn1,
                        &h->t[b->fi[GI2_KC]].rows, &h->t[b->fi[GI2_VC]].rows,
-                       &kv->k[app], &kv->v[app], &c, &k, &hdd, &nk, &rr, &h->apos, &fu, &q8, &dv, &thr, &eps };
+                       &kv->k[app], &kv->v[app], &kt, &vt, &hrows,
+                       &c, &k, &hdd, &nk, &rr, &h->apos, &fu, &q8, &dv, &thr, &eps };
         KPARAMS_CHECK(k_ink2_kv_prep_d1, pp);
         ok = ok && cu.LaunchKernel(h->f_kv_prep_d1, (unsigned)nkv, 2, 1, 256, 1, 1, 0, h->cur_stream, pp, NULL) == 0;
     } else {
@@ -19332,9 +19402,12 @@ static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink
     ok = ok && ink2_block_mv(h, b, GI2_S, H, nh, T, dxq, h->ask);
     if (!use_prep_d1) {
         const int s0 = p0 % Rr, n1 = T < Rr - s0 ? T : Rr - s0;
+        int hrows = kv->head_rows ? kv->head_rows[app] : 0;
+        CUdeviceptr kt = kv->k_tail ? kv->k_tail[app] : 0, vt = kv->v_tail ? kv->v_tail[app] : 0;
         if (kv->kind == 1) {
             int cc = C, tt = T, rr = Rr, ss = s0;
-            void *pk[] = { &h->bk, &kv->k[app], &tt, &cc, &rr, &ss }, *pv[] = { &h->bv, &kv->v[app], &tt, &cc, &rr, &ss };
+            void *pk[] = { &h->bk, &kv->k[app], &kt, &hrows, &tt, &cc, &rr, &ss };
+            void *pv[] = { &h->bv, &kv->v[app], &vt, &hrows, &tt, &cc, &rr, &ss };
             KPARAMS_CHECK(k_ink2_kv_store_q8, pv);
             KPARAMS_CHECK(k_ink2_kv_store_q8, pk);
             const unsigned gx = (unsigned)((C / 32 + 127) / 128);
@@ -19342,19 +19415,33 @@ static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink
                  cu.LaunchKernel(h->f_kvst_q8, gx, (unsigned)T, 1, 128, 1, 1, 0, h->cur_stream, pv, NULL) == 0;
         } else if (h->f_kvst_f32_p) {
             int cc = C, tt = T, rr = Rr;
-            void *pk[] = { &h->bk, &kv->k[app], &tt, &cc, &rr, &h->apos };
-            void *pv[] = { &h->bv, &kv->v[app], &tt, &cc, &rr, &h->apos };
+            void *pk[] = { &h->bk, &kv->k[app], &kt, &hrows, &tt, &cc, &rr, &h->apos };
+            void *pv[] = { &h->bv, &kv->v[app], &vt, &hrows, &tt, &cc, &rr, &h->apos };
             KPARAMS_CHECK(k_ink2_kv_store_f32_p, pk);
             const unsigned gx = (unsigned)((C + 255) / 256);
             ok = ok && cu.LaunchKernel(h->f_kvst_f32_p, gx, (unsigned)T, 1, 256, 1, 1, 0, h->cur_stream, pk, NULL) == 0 &&
                  cu.LaunchKernel(h->f_kvst_f32_p, gx, (unsigned)T, 1, 256, 1, 1, 0, h->cur_stream, pv, NULL) == 0;
         } else {
             const size_t row = fb * (size_t)C;
-            ok = ok && cu.MemcpyDtoD(kv->k[app] + row * (size_t)s0, h->bk, row * (size_t)n1) == 0 &&
-                 cu.MemcpyDtoD(kv->v[app] + row * (size_t)s0, h->bv, row * (size_t)n1) == 0;
-            if (ok && n1 < T)
-                ok = cu.MemcpyDtoD(kv->k[app], h->bk + row * (size_t)n1, row * (size_t)(T - n1)) == 0 &&
-                     cu.MemcpyDtoD(kv->v[app], h->bv + row * (size_t)n1, row * (size_t)(T - n1)) == 0;
+            for (int span = 0; ok && span < 2; span++) {
+                const int st = span == 0 ? s0 : 0;
+                const int cn = span == 0 ? n1 : (T - n1);
+                const size_t soff = row * (size_t)(span == 0 ? 0 : n1);
+                if (cn <= 0) continue;
+                if (hrows <= 0 || st + cn <= hrows) {
+                    ok = cu.MemcpyDtoD(kv->k[app] + row * (size_t)st, h->bk + soff, row * (size_t)cn) == 0 &&
+                         cu.MemcpyDtoD(kv->v[app] + row * (size_t)st, h->bv + soff, row * (size_t)cn) == 0;
+                } else if (st >= hrows) {
+                    ok = cu.MemcpyDtoD(kt + row * (size_t)(st - hrows), h->bk + soff, row * (size_t)cn) == 0 &&
+                         cu.MemcpyDtoD(vt + row * (size_t)(st - hrows), h->bv + soff, row * (size_t)cn) == 0;
+                } else {
+                    const int hn = hrows - st;
+                    ok = cu.MemcpyDtoD(kv->k[app] + row * (size_t)st, h->bk + soff, row * (size_t)hn) == 0 &&
+                         cu.MemcpyDtoD(kv->v[app] + row * (size_t)st, h->bv + soff, row * (size_t)hn) == 0 &&
+                         cu.MemcpyDtoD(kt, h->bk + soff + row * (size_t)hn, row * (size_t)(cn - hn)) == 0 &&
+                         cu.MemcpyDtoD(vt, h->bv + soff + row * (size_t)hn, row * (size_t)(cn - hn)) == 0;
+                }
+            }
         }
     }
     ok = ok && ink2_core_launch(h, kv, app, T, p0, nh, nkv, hd, b->window, full, ext, b->scale);

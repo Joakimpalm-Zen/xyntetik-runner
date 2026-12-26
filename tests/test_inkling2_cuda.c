@@ -4976,6 +4976,74 @@ int main(int argc, char **argv) {
                   fa, fc, fc2);
         }
     }
+    // (tier0ulp) & (ink2pfx): tiered GDDR7-head + pinned-UVA-tail global K/V rings (RUNNER_TEST_INK2_TIER_ROWS=11,
+    // crossed mid-chunk at positions 8..15 and decoded across 16..23) match untiered CUDA 0-ULP on both f32 and q8
+    // global rings, and model_inkling2_prefix_save/load forks an exact mid-sequence prefix across two independent
+    // instances (CPU and tiered CUDA) with 0-ULP continuation identity.
+    if (argc > 7) {
+        char *kept_tr = env_keep("RUNNER_TEST_INK2_TIER_ROWS");
+        int tier_ok = 0, pfx_ok = 0;
+        for (int q8 = 0; q8 < 2; q8++) {
+            kv_q8_on = q8 != 0;
+            plat_setenv("RUNNER_TEST_INK2_TIER_ROWS", "");
+            model_t *m_base = load(argv[7], true, false, 8);
+            const size_t V = m_base ? (size_t)m_base->n_vocab : 0;
+            const size_t fit_base = m_base ? model_inkling2_cuda_slot_fit_bytes(m_base) : 0;
+            float *r_base = m_base ? prompt_then_steps(m_base, 16) : NULL;
+            const bool c_base = m_base && model_inkling2_cuda(m_base);
+            drop(m_base);
+
+            plat_setenv("RUNNER_TEST_INK2_TIER_ROWS", "11");
+            model_t *m_tier = load(argv[7], true, false, 8);
+            const size_t fit_tier = m_tier ? model_inkling2_cuda_slot_fit_bytes(m_tier) : 0;
+            float *r_tier = m_tier ? prompt_then_steps(m_tier, 16) : NULL;
+            const bool c_tier = m_tier && model_inkling2_cuda(m_tier);
+            drop(m_tier);
+
+            if (c_base && c_tier && r_base && r_tier && V > 0 && fit_tier > 0 && fit_tier <= fit_base &&
+                !memcmp(r_base, r_tier, sizeof(float) * N_TOK * V))
+                tier_ok++;
+            free(r_base);
+            free(r_tier);
+
+            // Prefix save at 14 tokens (past the 11-row tier boundary!) on slot A, restore onto fresh slot B,
+            // and verify continuation tokens 14..23 match uninterrupted slot A byte-for-byte on both CUDA and CPU.
+            for (int dev_arm = 0; dev_arm < 2; dev_arm++) {
+                plat_setenv("RUNNER_TEST_INK2_TIER_ROWS", dev_arm ? "11" : "");
+                model_t *ma = load(argv[7], dev_arm != 0, false, 8);
+                model_t *mb = load(argv[7], dev_arm != 0, false, 8);
+                bool arm_ok = ma && mb && (!dev_arm || (model_inkling2_cuda(ma) && model_inkling2_cuda(mb)));
+                int32_t ids[24];
+                for (int t = 0; t < 24; t++) ids[t] = 1 + (t * 7) % 31;
+                size_t pb = arm_ok ? model_inkling2_prefix_bytes(ma, 14) : 0;
+                uint8_t *snap = pb ? malloc(pb) : NULL;
+                arm_ok = arm_ok && pb > 0 && snap != NULL &&
+                         model_inkling2_forward(ma, ids, 14, 0, true, false) != NULL &&
+                         model_inkling2_prefix_save(ma, snap, 14) &&
+                         model_inkling2_prefix_load(mb, snap, 14);
+                float *la = arm_ok ? model_inkling2_forward(ma, ids + 14, 6, 14, true, false) : NULL;
+                float *lb = arm_ok ? model_inkling2_forward(mb, ids + 14, 6, 14, true, false) : NULL;
+                arm_ok = arm_ok && la && lb && !memcmp(la, lb, sizeof(float) * (size_t)ma->n_vocab);
+                for (int s = 20; arm_ok && s < 24; s++) {
+                    la = model_inkling2_forward(ma, ids + s, 1, s, true, false);
+                    lb = model_inkling2_forward(mb, ids + s, 1, s, true, false);
+                    arm_ok = la && lb && !memcmp(la, lb, sizeof(float) * (size_t)ma->n_vocab);
+                }
+                if (arm_ok) pfx_ok++;
+                free(snap);
+                drop(ma);
+                drop(mb);
+            }
+        }
+        kv_q8_on = false;
+        env_put_back("RUNNER_TEST_INK2_TIER_ROWS", kept_tr);
+        CHECK(tier_ok == 2,
+              "(tier0ulp) tiered GDDR7-head (11 rows) + UVA-tail global rings match untiered CUDA 0-ULP across "
+              "prefill chunk boundary crossing and decode on f32 and q8 (%d/2)", tier_ok);
+        CHECK(pfx_ok == 4,
+              "(ink2pfx) model_inkling2_prefix_save/load across independent slots matches uninterrupted continuation "
+              "0-ULP on CPU and tiered CUDA for f32 and q8 (%d/4)", pfx_ok);
+    }
     if (skips && fails) printf("FAIL %d (%d skipped)\n", fails, skips);
     else if (skips) printf("PASS (%d skipped, not passes)\n", skips);
     else printf(fails ? "FAIL %d\n" : "PASS\n", fails);

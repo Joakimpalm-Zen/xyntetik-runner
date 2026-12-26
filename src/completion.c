@@ -4297,6 +4297,7 @@ typedef struct {
     // their tools), 0 when the request has none worth a snapshot; the
     // snapshot's name; and whether this request forked from it.
     int preamble;
+    int pfx_preamble;
     char pre_name[KVSNAP_AUTO_NAME];
     bool pre_loaded;
     bool omit_reasoning;
@@ -4461,6 +4462,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
     // be the prompt's first tokens. Attention-only models: a recurrent fold
     // belongs to one position and cannot be cut out of a longer sequence.
     int preamble = 0;
+    int pfx_preamble = 0;
     // R6.81: a request that opens with a system message, under the option,
     // and can get no snapshot says why, once: the option's line at start
     // promised one.
@@ -4468,7 +4470,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
         if (model_has_recurrent(m)) kvsnap_auto_declined(KVSNAP_NO_RECURRENT, NULL);
         else if (!pre_at) kvsnap_auto_declined(KVSNAP_NO_BOUNDARY, template_name(s->tmpl));
     }
-    if (chat && pre_at && n_prompt > 1 && q->cache_prompt && q->share_prefix &&
+    if (chat && pre_sys && pre_at && n_prompt > 1 && q->cache_prompt && q->share_prefix &&
         kvsnap_auto_on() && !model_has_recurrent(m)) {
         char *head = malloc(pre_at + 1);
         int32_t *ht = NULL;
@@ -4482,6 +4484,21 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
                 // rightly not kept, and said (R6.81)
                 else kvsnap_auto_declined(KVSNAP_NO_TOKEN_BOUNDARY, template_name(s->tmpl));
             }
+        }
+        free(ht);
+        free(head);
+    }
+    if (chat && pre_at && n_prompt > 1 && q->cache_prompt && q->share_prefix &&
+        (model_has_recurrent(m) || model_qsa_state_live(m)) && engine_pfx_tier_serves(m)) {
+        char *head = malloc(pre_at + 1);
+        int32_t *ht = NULL;
+        if (head) {
+            memcpy(head, prompt, pre_at);
+            head[pre_at] = 0;
+            int hn = tok_encode_fit(s->tok, head, true, TOK_PROMPT, 0, &ht);
+            if (hn >= 16 && hn < n_prompt - 1 && toks && ht &&
+                !memcmp(ht, toks, sizeof(*toks) * (size_t)hn))
+                pfx_preamble = hn;
         }
         free(ht);
         free(head);
@@ -4524,6 +4541,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
             mm_turn = mm_t;
             anchor = -1;
             preamble = 0;
+            pfx_preamble = 0;
         }
     }
     if (n_prompt == 0 || n_prompt >= m->n_ctx) {
@@ -4720,6 +4738,7 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
     p->ctx_tokens = ctx_tokens;
     p->anchor = anchor;
     p->preamble = preamble;
+    p->pfx_preamble = pfx_preamble;
     p->pre_name[0] = 0;
     p->pre_loaded = false;
     if (preamble) kvsnap_auto_name(e, toks, preamble, p->pre_name);
@@ -5463,9 +5482,29 @@ static float *turn_prefill(turn_result *t) {
             memcpy(g->ptoks, prep->toks, sizeof(int32_t) * (size_t)prep->n_prompt);
             logits = engine_score_prompt(e, prep->toks, prep->n_prompt, top_n, &g->ps);
         }
-    } else if (q->cache_prompt && prep->n_prompt > 1 && model_has_recurrent(e->m)) {
-        // the shape a pinned context's prefill takes too (engine_feed_prompt, R4.48.22.2)
-        logits = engine_feed_prompt(e, prep->toks, t->keep, prep->n_prompt, prep->anchor);
+    } else if (q->cache_prompt && prep->n_prompt > 1 &&
+               (model_has_recurrent(e->m) || model_qsa_state_live(e->m))) {
+        int feed_from = t->keep;
+        if (!has_mm_turn && q->share_prefix &&
+            prep->pfx_preamble - feed_from >= 2 &&
+            prep->n_prompt - prep->pfx_preamble >= 2 &&
+            (prep->anchor < 0 || prep->anchor == prep->pfx_preamble ||
+             prep->anchor >= prep->pfx_preamble + 2)) {
+            if (engine_feed(e, prep->toks + feed_from, prep->pfx_preamble - feed_from) != NULL &&
+                e->pos == prep->pfx_preamble) {
+                engine_prefix_publish(e, prep->toks, prep->pfx_preamble,
+                                      prep->pfx_preamble - feed_from, now_s() - prefill_t0);
+                feed_from = prep->pfx_preamble;
+            } else {
+                feed_from = -1;
+            }
+        }
+        if (feed_from >= 0) {
+            if (model_has_recurrent(e->m))
+                logits = engine_feed_prompt(e, prep->toks, feed_from, prep->n_prompt, prep->anchor);
+            else
+                logits = engine_feed(e, prep->toks + feed_from, prep->n_prompt - feed_from);
+        }
     } else {
         logits = engine_feed(e, prep->toks + t->keep, prep->n_prompt - t->keep);
     }
