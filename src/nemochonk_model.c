@@ -4179,6 +4179,9 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
 #endif
         if (!rt->on_cuda && rt->gpu) {
 #ifndef RUNNER_GPU_METAL
+            if (!m->route_fallback[0])
+                snprintf(m->route_fallback, sizeof m->route_fallback,
+                         "NemoChonk %s device setup failed", NC_DEV_ROUTE);
             fprintf(stderr, "nemochonk: the %s device path did not start (reason above); the whole model runs on the "
                             "CPU\n", NC_DEV_ROUTE);
 #endif
@@ -4206,6 +4209,8 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
             rt->max_extra_hot = rt->cur_extra_hot = 0;
             rt->elastic_pool_bytes = 0;
             rt->opt_pool_bytes = 0;
+            rt->warm_slice_bytes = rt->warm_rung_bytes = 0;
+            rt->warm_slot_mul = 0;
             for (int b = 0; b < sh->n_trunk; b++) {
                 rt->blks[b].d_w1_extra = rt->blks[b].d_w2_extra = 0;
                 rt->blks[b].n_extra_hot = 0;
@@ -4218,6 +4223,8 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
             gpu_nc_close(rt->gpu);
             rt->gpu = NULL;
             rt->fast_cuda = false;
+            rt->dev_err = false;
+            rt->dev_bytes = 0;
             rt->d_warm_cache = rt->d_kv_slab_buf = 0;
             rt->d_scratch_arena = rt->d_mqa_arena = rt->d_gdp_arena = 0;
             rt->d_hot_arena = rt->d_weights_arena = 0;
