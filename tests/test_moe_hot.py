@@ -151,3 +151,76 @@ def test_a_two_expert_bank_is_stable_and_within_tolerance(fixtures, tmp_path, na
     assert route == (N_LAYER, N_LAYER, 2 * N_LAYER), route
     assert body_bytes(a) == body_bytes(b)
     assert abs(rec["ppl"] - host["ppl"]) <= 1e-3 * host["ppl"], (rec["ppl"], host["ppl"])
+
+
+@pytest.mark.parametrize("name", ["m.moe4.gguf", "m-q8.gguf"])
+def test_kv_lend_all_experts_matches_device_placement_bytes(fixtures, name):
+    _cuda()
+    model = fixtures / name
+    p_lent = _run(["-m", str(model), "--gpu", "auto", "-c", "4096", "--score", "-p", TEXT,
+                   "--cpu-moe", "99"],
+                  env={"RUNNER_MOE_KV_LEND": "1", "RUNNER_SCORE_CHUNKED": "1",
+                       "RUNNER_SPEC_BATCH": "64", "RUNNER_DEBUG_ROUTE": "1"})
+    err = p_lent.stderr.decode(errors="replace")
+    assert p_lent.returncode == 0, err
+    assert "RUNNER_MOE_KV_LEND 8/8 expert slots in 2 host layers lent from unused KV tail" in err
+    m_route = re.search(r"route: backend=cuda .*?experts_on_host=(\d+)/(\d+) moe_hot=(\d+)", err)
+    assert m_route and tuple(int(x) for x in m_route.groups()) == (N_LAYER, N_LAYER, 0), err
+    p_dev = _run(["-m", str(model), "--gpu", "auto", "-c", "4096", "--score", "-p", TEXT,
+                  "--cpu-moe", "0"],
+                 env={"RUNNER_SCORE_CHUNKED": "1", "RUNNER_SPEC_BATCH": "64",
+                      "RUNNER_DEBUG_ROUTE": "1"})
+    assert p_dev.returncode == 0, p_dev.stderr.decode(errors="replace")
+    assert body_bytes(p_lent.stdout) == body_bytes(p_dev.stdout)
+
+
+@pytest.mark.parametrize("name", ["m.shexp.gguf", "m.shexpg.gguf"])
+def test_kv_lend_shared_expert_matches_dense_oracle_within_tolerance(fixtures, name):
+    _cuda()
+    model = fixtures / name
+    env_lend = {"RUNNER_MOE_KV_LEND": "1", "RUNNER_SCORE_CHUNKED": "1", "RUNNER_SPEC_BATCH": "64"}
+    p1 = _run(["-m", str(model), "--gpu", "auto", "-c", "2048", "--score", "-p", TEXT,
+               "--cpu-moe", "99"], env=env_lend)
+    p2 = _run(["-m", str(model), "--gpu", "auto", "-c", "2048", "--score", "-p", TEXT,
+               "--cpu-moe", "99"], env=env_lend)
+    err1 = p1.stderr.decode(errors="replace")
+    assert p1.returncode == 0 and p2.returncode == 0, err1
+    assert "RUNNER_MOE_KV_LEND 4/4 expert slots in 2 host layers lent from unused KV tail" in err1
+    assert body_bytes(p1.stdout) == body_bytes(p2.stdout)
+    p_dense = _run(["-m", str(fixtures / "m.dense.gguf"), "--gpu", "auto", "-c", "2048",
+                    "--score", "-p", TEXT],
+                   env={"RUNNER_SCORE_CHUNKED": "1", "RUNNER_SPEC_BATCH": "64"})
+    assert p_dense.returncode == 0
+    rec = json.loads(p1.stdout)
+    dense = json.loads(p_dense.stdout)
+    assert abs(rec["ppl"] - dense["ppl"]) <= 1e-4 * dense["ppl"], (rec["ppl"], dense["ppl"])
+
+
+@pytest.mark.parametrize("name", ["m.moe4.gguf", "m-q8.gguf"])
+def test_kv_lend_watermark_eviction_is_stable_and_within_tolerance(fixtures, name):
+    _cuda()
+    model = fixtures / name
+    env_lend = {
+        "RUNNER_MOE_KV_LEND": "1",
+        "RUNNER_TEST_MOE_KV_LEND_MIN_ROWS": "64",
+        "RUNNER_SCORE_CHUNKED": "1",
+        "RUNNER_SPEC_BATCH": "16",
+    }
+    p1 = _run(["-m", str(model), "--gpu", "auto", "-c", "1024", "--score", "-p", TEXT,
+               "--cpu-moe", "99"], env=env_lend)
+    p2 = _run(["-m", str(model), "--gpu", "auto", "-c", "1024", "--score", "-p", TEXT,
+               "--cpu-moe", "99"], env=env_lend)
+    err1 = p1.stderr.decode(errors="replace")
+    assert p1.returncode == 0 and p2.returncode == 0, err1
+    m_ceil = re.search(r"RUNNER_MOE_KV_LEND (\d+)/(\d+) expert slots .*? ceiling (\d+)/1024 tok", err1)
+    assert m_ceil, err1
+    placed, _, ceil_tok = (int(x) for x in m_ceil.groups())
+    assert placed >= 4 and ceil_tok < 700, (placed, ceil_tok, err1)
+    assert body_bytes(p1.stdout) == body_bytes(p2.stdout)
+    p_host = _run(["-m", str(model), "--gpu", "auto", "-c", "1024", "--score", "-p", TEXT,
+                   "--cpu-moe", "99"],
+                  env={"RUNNER_SCORE_CHUNKED": "1", "RUNNER_SPEC_BATCH": "16"})
+    assert p_host.returncode == 0
+    rec = json.loads(p1.stdout)
+    host = json.loads(p_host.stdout)
+    assert abs(rec["ppl"] - host["ppl"]) <= 1e-3 * host["ppl"], (rec["ppl"], host["ppl"])

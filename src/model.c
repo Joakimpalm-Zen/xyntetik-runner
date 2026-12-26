@@ -11526,16 +11526,46 @@ void model_route_json(const model_t *m, char *out, int cap) {
     if (m->gpu && gpu_kv_rows(m, &kv_mapped, &kv_step))
         snprintf(kvr, sizeof kvr, ",\"kv_rows\":{\"mapped\":%d,\"of\":%d,\"step\":%d}",
                  kv_mapped, m->n_ctx, kv_step);
+    else if (m->nemochonk && model_nemochonk_kv_chunk_tokens(m) > 0) {
+        int ctok = model_nemochonk_kv_chunk_tokens(m);
+        long long mrows = (long long)model_nemochonk_kv_mapped_chunks(m) * (long long)ctok;
+        if (mrows > m->n_ctx) mrows = m->n_ctx;
+        snprintf(kvr, sizeof kvr, ",\"kv_rows\":{\"mapped\":%d,\"of\":%d,\"step\":%d}",
+                 (int)mrows, m->n_ctx, ctok);
+    }
+    char ncp[512] = "";
+    if (m->nemochonk && model_nemochonk_cuda(m) &&
+        (model_nemochonk_elastic_pool_bytes(m) > 0 || model_nemochonk_kv_chunk_tokens(m) > 0)) {
+        snprintf(ncp, sizeof ncp,
+                 ",\"nemochonk_pool\":{\"pool_bytes\":%llu,\"opt_pool_bytes\":%llu,"
+                 "\"extra_hot_per_layer\":%d,\"max_extra_hot_per_layer\":%d,"
+                 "\"kv_chunk_tokens\":%d,\"kv_vram_chunks\":%d,\"kv_mapped_chunks\":%d,\"kv_total_chunks\":%d,"
+                 "\"kv_evictions\":%ld,\"kv_refills\":%ld,\"warm_promotions\":%ld,"
+                 "\"warm_hits\":%llu,\"warm_misses\":%llu}",
+                 (unsigned long long)model_nemochonk_elastic_pool_bytes(m),
+                 (unsigned long long)model_nemochonk_opt_pool_bytes(m),
+                 model_nemochonk_extra_hot_count(m),
+                 model_nemochonk_max_extra_hot_count(m),
+                 model_nemochonk_kv_chunk_tokens(m),
+                 model_nemochonk_kv_vram_chunks(m),
+                 model_nemochonk_kv_mapped_chunks(m),
+                 model_nemochonk_kv_total_chunks(m),
+                 model_nemochonk_kv_evictions(m),
+                 model_nemochonk_kv_refills(m),
+                 model_nemochonk_warm_promotions(m),
+                 (unsigned long long)model_nemochonk_warm_hits(m),
+                 (unsigned long long)model_nemochonk_warm_misses(m));
+    }
     snprintf(out, cap,
              "{\"backend\":\"%s\",\"device\":\"%s\",\"gpu_layers\":%d,\"layers\":%d,"
              "\"experts_on_host\":%d,\"moe_layers\":%d,\"moe_hot\":%d,\"paths\":%s,"
              "\"kv\":\"%s\",\"weights\":\"%s\",\"cpu_act\":\"%s\",\"backend_detail\":\"%s\","
              "\"kernels\":%s,\"fallback\":\"%s\",\"build\":\"%s\",\"codegen\":\"%s\","
-             "\"compiler\":\"%s\",\"tuning\":\"%s\"%s%s}",
+             "\"compiler\":\"%s\",\"tuning\":\"%s\"%s%s%s}",
              r.backend, dev, r.gpu_layers, r.n_layer, r.moe_host, r.moe_layers, r.moe_hot,
              paths,
              r.kv, wts, r.cpu_act, r.detail, kern, why, r.build,
-             r.codegen[0] == '+' ? r.codegen + 1 : r.codegen, cc, tun, kvr, gaps);
+             r.codegen[0] == '+' ? r.codegen + 1 : r.codegen, cc, tun, kvr, ncp, gaps);
 }
 
 void model_debug_time_report(void) {
@@ -22938,15 +22968,16 @@ bool model_moe_ffn_cpu(model_t *m, int layer, int n) {
 // mixer, so the FFN input (n rows, stride xdim) sits in m->xb; run the routed
 // and shared experts on the host and leave the FFN OUTPUT in m->xb for the
 // device's hc_combine. No norm, no residual add here.
-bool model_moe_hot_terms(model_t *m, int layer, int n, const float *x, int xs,
-                         const int *sel, const float *selw, float *terms) {
-    if (!m || !m->moe_hot_slot || layer < 0 || layer >= m->n_layer ||
+bool model_moe_hot_terms_ex(model_t *m, int layer, int n, const float *x, int xs,
+                            const int *slot, const int *sel, const float *selw,
+                            float *terms) {
+    if (!m || !slot || layer < 0 || layer >= m->n_layer ||
         n < 1 || n > m->n_batch || !m->layers[layer].is_moe)
         return false;
-    if (!mv_begin(m)) return false;
     const layer_t *ly = &m->layers[layer];
+    if (ly->n_expert > MOE_HOT_MAX_EXPERT) return false;
+    if (!mv_begin(m)) return false;
     int n_embd = m->n_embd, used = m->n_expert_used, ne = ly->n_expert;
-    const int *slot = m->moe_hot_slot + (size_t)layer * m->n_expert;
     // the grouped expert reads the routing and the rows where the host
     // path keeps them
     memcpy(m->moe_sel, sel, sizeof(int) * (size_t)n * used);
@@ -22979,6 +23010,38 @@ bool model_moe_hot_terms(model_t *m, int layer, int n, const float *x, int xs,
         float w = selw[i];
         for (int j = 0; j < n_embd; j++) o[j] = w * d[j];
     }
+    return true;
+}
+
+bool model_moe_hot_terms(model_t *m, int layer, int n, const float *x, int xs,
+                         const int *sel, const float *selw, float *terms) {
+    if (!m || !m->moe_hot_slot || layer < 0 || layer >= m->n_layer)
+        return false;
+    return model_moe_hot_terms_ex(m, layer, n, x, xs,
+                                  m->moe_hot_slot + (size_t)layer * m->n_expert,
+                                  sel, selw, terms);
+}
+
+bool model_moe_shexp_terms(model_t *m, int layer, int n, const float *x, int xs,
+                           float *out) {
+    if (!m || !out || layer < 0 || layer >= m->n_layer ||
+        n < 1 || n > m->n_batch || !m->layers[layer].is_moe)
+        return false;
+    const layer_t *ly = &m->layers[layer];
+    int n_embd = m->n_embd;
+    if (!ly->w_up_shexp) {
+        memset(out, 0, sizeof(float) * (size_t)n * (size_t)n_embd);
+        return true;
+    }
+    if (!m->shexp_in || !m->shexp_g || !m->shexp_o || !mv_begin(m))
+        return false;
+    for (int b = 0; b < n; b++)
+        memcpy(m->shexp_in + (size_t)b * n_embd, x + (size_t)b * xs,
+               sizeof(float) * (size_t)n_embd);
+    memset(m->xb, 0, sizeof(float) * (size_t)n * (size_t)n_embd);
+    shexp_add(m, ly, m->shexp_in, n, n_embd);
+    if (!mv_end(m)) return false;
+    memcpy(out, m->xb, sizeof(float) * (size_t)n * (size_t)n_embd);
     return true;
 }
 

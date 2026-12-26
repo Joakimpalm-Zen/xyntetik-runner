@@ -1874,6 +1874,170 @@ static void test_kv_to_moe_elastic_lending(void) {
         plat_setenv("RUNNER_TEST_GPU_OS_BUDGET", "");
     }
 
+    // 7. Wave 2: Dynamic per-block warm-expert Clock/frequency promotion (RUNNER_NC_WARM_PROMOTE=1 vs 0)
+    // + 2-stream CPU/GPU MoE overlap -> 0-ULP bit-identity across T=1 solo and T=65 batched prefill (TC on & off):
+    {
+        char eb[64];
+        snprintf(eb, sizeof eb, "%llu", (unsigned long long)(1 * rung_bytes + 5 * chunk_bytes));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb);
+
+        for (int tc_mode = 0; tc_mode < 2; tc_mode++) {
+            gpu_tc_force(tc_mode == 0 ? 0 : -1);
+            plat_setenv("RUNNER_NC_WARM_PROMOTE", "1");
+            model_t mp_on = { 0 };
+            model_params p_on = { .n_ctx = N_CTX, .n_batch = 68, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+            assert(model_load(&mp_on, out_path, &p_on));
+            assert(model_nemochonk_extra_hot_count(&mp_on) == 1);
+            for (int t = 0; t < N_TOKS; t++) {
+                float *lg = model_forward(&mp_on, toks[t], t);
+                assert(lg != NULL);
+                memcpy(lg_gpu + (size_t)t * V, lg, sizeof(float) * V);
+            }
+            assert(model_nemochonk_warm_promotions(&mp_on) > 0);
+            assert(model_nemochonk_warm_hits(&mp_on) > 0);
+            assert(model_nemochonk_warm_misses(&mp_on) > 0);
+            if (tc_mode == 0) {
+                assert(memcmp(lg_cpu, lg_gpu, sizeof(float) * total_f) == 0);
+            }
+
+            // Reset to pos=0 and run T=65 batched prefill crossing TC threshold T >= 64 with promoted experts active!
+            float *lg_b_on = calloc(65 * (size_t)V, sizeof(float));
+            float *lg_b_off = calloc(65 * (size_t)V, sizeof(float));
+            assert(lg_b_on && lg_b_off);
+            assert(model_forward_batch_keep(&mp_on, toks, 65, 0));
+            for (int t = 0; t < 65; t++)
+                memcpy(lg_b_on + (size_t)t * V, model_spec_row_logits(&mp_on, t), sizeof(float) * V);
+            model_free(&mp_on);
+
+            plat_setenv("RUNNER_NC_WARM_PROMOTE", "0");
+            model_t mp_off = { 0 };
+            assert(model_load(&mp_off, out_path, &p_on));
+            assert(model_nemochonk_warm_promotions(&mp_off) == 0);
+            assert(model_forward_batch_keep(&mp_off, toks, 65, 0));
+            for (int t = 0; t < 65; t++)
+                memcpy(lg_b_off + (size_t)t * V, model_spec_row_logits(&mp_off, t), sizeof(float) * V);
+            model_free(&mp_off);
+
+            assert(memcmp(lg_b_on, lg_b_off, sizeof(float) * 65 * (size_t)V) == 0);
+            if (tc_mode == 0) {
+                assert(memcmp(lg_b_on, lg_cpu, sizeof(float) * 65 * (size_t)V) == 0);
+            }
+            free(lg_b_on);
+            free(lg_b_off);
+        }
+        gpu_tc_force(0);
+        plat_setenv("RUNNER_NC_WARM_PROMOTE", "");
+    }
+
+    // 8. Wave 2: Refcounted wpool 2-slot sibling sharing with SLOT-0-CLOSED-FIRST survivor safety in BOTH
+    // Regime 1 (L.mqa_host == 0, private sibling KV slab + shared wpool) and Regime 2 (shared top-down slab_taken):
+    for (int regime = 1; regime <= 2; regime++) {
+        char eb[64];
+        if (regime == 2) {
+            plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "1");
+            snprintf(eb, sizeof eb, "%llu", (unsigned long long)(2 * rung_bytes + 3 * chunk_bytes));
+        } else {
+            plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "");
+            snprintf(eb, sizeof eb, "%llu", (unsigned long long)(2 * rung_bytes + 5 * chunk_bytes));
+        }
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb);
+
+        model_t s0 = { 0 }, s1 = { 0 };
+        model_params mp0 = { .n_ctx = N_CTX, .n_batch = 24, .n_threads = 4, .gpu_mode = GPU_AUTO,
+                             .no_mtp = true, .n_seq = 2 };
+        model_params mp1 = mp0;
+        mp1.vram_sibling_slot = true;
+        mp1.nc_weights_from = &s0;
+        assert(model_load(&s0, out_path, &mp0));
+        assert(model_load(&s1, out_path, &mp1));
+        assert(model_nemochonk_extra_hot_count(&s0) >= 1);
+        assert(model_nemochonk_extra_hot_count(&s1) == model_nemochonk_extra_hot_count(&s0));
+
+        // Interleave both slots across chunk 0 -> chunk 1 -> chunk 2 (pos 0..35)
+        for (int t = 0; t < 36; t++) {
+            float *a = model_forward(&s0, toks[t], t);
+            float *b = model_forward(&s1, toks[t], t);
+            assert(a && memcmp(a, lg_cpu + (size_t)t * V, sizeof(float) * V) == 0);
+            assert(b && memcmp(b, lg_cpu + (size_t)t * V, sizeof(float) * V) == 0);
+        }
+
+        // CLOSE SLOT 0 FIRST while slot 1 stays live at pos=36, then continue slot 1 through pos=71 AND reset!
+        model_free(&s0);
+        for (int t = 36; t < N_TOKS; t++) {
+            float *b = model_forward(&s1, toks[t], t);
+            assert(b && memcmp(b, lg_cpu + (size_t)t * V, sizeof(float) * V) == 0);
+        }
+        float *b0 = model_forward(&s1, toks[0], 0);
+        assert(b0 && memcmp(b0, lg_cpu, sizeof(float) * V) == 0);
+        model_free(&s1);
+        plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "");
+    }
+
+    // 9. Wave 2: --info fit elastic forecast fields & model_route_json nemochonk_pool + kv_rows telemetry
+    // (with static model_route_hash invariance across promotions, evictions, and refills):
+    {
+        char eb[64];
+        snprintf(eb, sizeof eb, "%llu", (unsigned long long)(2 * rung_bytes + 2 * chunk_bytes));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb);
+
+        gguf_file gf;
+        assert(gguf_open(&gf, out_path));
+        fj wf;
+        fj_begin(&wf, out_path);
+        model_params mpf = { .n_ctx = N_CTX, .n_batch = 36, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+        (void)model_nemochonk_fit_print(&gf, out_path, N_CTX, &mpf, 1, &wf);
+        fj_finish(&wf);
+        jv *jf = json_parse(wf.b.s, wf.b.n);
+        jv *ndet = jv_get(jv_get(jf, "detail"), "nemochonk");
+        assert(ndet != NULL);
+        assert(jv_bool(jv_get(ndet, "mqa_kv_paged"), false) == true);
+        assert((int)jv_num(jv_get(ndet, "mqa_kv_chunk_tokens"), 0) == 16);
+        assert((size_t)jv_num(jv_get(ndet, "mqa_kv_chunk_bytes"), 0) == chunk_bytes);
+        assert((size_t)jv_num(jv_get(ndet, "warm_rung_bytes"), 0) == rung_bytes);
+        assert(jv_get(ndet, "elastic_pool_est_bytes") != NULL);
+        assert(jv_get(ndet, "extra_hot_est_max_per_layer") != NULL);
+        assert(jv_get(ndet, "extra_hot_est_min_per_layer") != NULL);
+        assert(jv_get(ndet, "mqa_kv_gddr_ceiling_tokens") != NULL);
+        jv_free(jf);
+        free(wf.b.s);
+        gguf_close(&gf);
+
+        model_t mt = { 0 };
+        assert(model_load(&mt, out_path, &mpf));
+        uint64_t rhash0 = model_route_hash(&mt);
+        char rj[4096];
+        model_route_json(&mt, rj, sizeof rj);
+        size_t rlen = strlen(rj);
+        assert(rlen > 0 && rlen < sizeof rj);
+        jv *jr0 = json_parse(rj, rlen);
+        assert(jr0 != NULL);
+        jv *kvr0 = jv_get(jr0, "kv_rows");
+        assert(kvr0 && (int)jv_num(jv_get(kvr0, "mapped"), 0) == 16);
+        assert((int)jv_num(jv_get(kvr0, "of"), 0) == N_CTX);
+        assert((int)jv_num(jv_get(kvr0, "step"), 0) == 16);
+        jv *np0 = jv_get(jr0, "nemochonk_pool");
+        assert(np0 != NULL);
+        assert((int)jv_num(jv_get(np0, "kv_chunk_tokens"), 0) == 16);
+        assert((int)jv_num(jv_get(np0, "kv_vram_chunks"), 0) == 1);
+        assert((int)jv_num(jv_get(np0, "extra_hot_per_layer"), -1) >= 2);
+        jv_free(jr0);
+
+        for (int t = 0; t < 40; t++) {
+            float *lg = model_forward(&mt, toks[t], t);
+            assert(lg != NULL);
+        }
+        assert(model_route_hash(&mt) == rhash0);
+        model_route_json(&mt, rj, sizeof rj);
+        rlen = strlen(rj);
+        jv *jr1 = json_parse(rj, rlen);
+        jv *kvr1 = jr1 ? jv_get(jr1, "kv_rows") : NULL;
+        assert(kvr1 && (int)jv_num(jv_get(kvr1, "mapped"), 0) == 48);
+        jv *np1 = jv_get(jr1, "nemochonk_pool");
+        assert(np1 && (int)jv_num(jv_get(np1, "kv_evictions"), 0) >= 1);
+        jv_free(jr1);
+        model_free(&mt);
+    }
+
     gpu_tc_force(-1);
     plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", "");
     plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "");

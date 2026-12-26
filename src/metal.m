@@ -1022,6 +1022,18 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
         release_buf(g->mla);
         g->mla = mla;
     }
+    if (n > 1 && g->p_mpp_pack_xh) {
+        int dense_nin = xdim > (int)nff_scr ? xdim : (int)nff_scr;
+        if (m->hc_count > 1 && m->hc_count * m->n_embd > dense_nin)
+            dense_nin = m->hc_count * m->n_embd;
+        (void)metal_ensure_xh(g, dense_nin, n);
+        if (m->n_expert > 0) {
+            int used = m->n_expert_used > 1 ? m->n_expert_used : 1;
+            int moe_nin = m->n_ff_exp * (m->moe_gemma ? 2 : 1);
+            if (m->n_embd > moe_nin) moe_nin = m->n_embd;
+            (void)metal_ensure_xh(g, moe_nin, n * used);
+        }
+    }
     g->batch_cap = n;
     return true;
 }
@@ -4015,6 +4027,7 @@ static bool metal_ensure_xsc(gpu_t *g, int n_col) {
     if (g->xsc) [g->xsc release];
     g->xsc = nb;
     g->xsc_cap = n_col < 64 ? 64 : n_col;
+    g->xh_src = nil;
     return true;
 }
 
@@ -16253,4 +16266,17 @@ bool gpu_nc_sync(gpu_nc *g) {
     pthread_mutex_unlock(&g->mu);
     return ok;
     }
+}
+bool gpu_nc_has_async_streams(const gpu_nc *g) { (void)g; return false; }
+bool gpu_nc_record_event(gpu_nc *g, int event_id, int stream_id) {
+    (void)event_id; (void)stream_id;
+    return g != NULL;
+}
+bool gpu_nc_stream_wait_event(gpu_nc *g, int stream_id, int event_id) {
+    (void)stream_id; (void)event_id;
+    return g != NULL;
+}
+bool gpu_nc_sync_event(gpu_nc *g, int event_id) {
+    (void)event_id;
+    return gpu_nc_sync(g);
 }

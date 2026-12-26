@@ -1927,6 +1927,11 @@ bool   model_moe_hot_parse(model_t *m, const char *text);
 // the other slots are left as they are.
 bool   model_moe_hot_terms(model_t *m, int layer, int n, const float *x, int xs,
                            const int *sel, const float *selw, float *terms);
+bool   model_moe_hot_terms_ex(model_t *m, int layer, int n, const float *x, int xs,
+                              const int *slot, const int *sel, const float *selw,
+                              float *terms);
+bool   model_moe_shexp_terms(model_t *m, int layer, int n, const float *x, int xs,
+                             float *out);
 // qwen4exp: the PLE block over m->x_hc rows (device boundary)
 bool   model_ple4_block_host(model_t *m, int layer, const int32_t *tokens, int n, int pos,
                             float *trace);
