@@ -3451,7 +3451,6 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
             rt->dev_bytes + (uint64_t)cache_b + (4ULL << 30) <= (uint64_t)ws &&
             rt->dev_bytes + (uint64_t)cache_b + L.host_runtime + (12ULL << 30) <= ram_tot &&
             gpu_nc_alloc(g, &rt->d_warm_cache, cache_b)) {
-            rt->opt_pool_bytes = (uint64_t)cache_b;
             size_t woff = 0;
             bool up_ok = true;
             for (int b = 0; b < sh->n_trunk && up_ok; b++) {
@@ -3484,6 +3483,7 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
                 if (up_ok) blk->n_extra_hot = rem;
             }
             if (up_ok) {
+                rt->opt_pool_bytes = (uint64_t)cache_b;
                 if (map0 && map0_sz > 0 && (sh->n_mtp == 0 || rt->mtp_bound || sh->mtp_exp_bytes == 0))
                     plat_release_pages(map0, map0_sz);
             } else {
@@ -3493,6 +3493,7 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
                 }
                 gpu_nc_free_ptr(g, rt->d_warm_cache);
                 rt->d_warm_cache = 0;
+                rt->opt_pool_bytes = 0;
             }
         }
     }
@@ -4097,10 +4098,10 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
         uint64_t dik_fp8 = rt->d_idx_k_fp8_base   + (uint64_t)(mi * rt->idx_k_fp8_layer_bytes);
         uint64_t dik_sc  = rt->d_idx_k_scale_base + (uint64_t)(mi * rt->idx_k_scale_layer_bytes);
         uint64_t dk_fp8  = 0, dv_fp8 = 0, dkv_sc = 0;
-        uint64_t p_layer_off = (uint64_t)(mi * (size_t)rt->mqa_layer_chunk_b);
 
 #ifdef RUNNER_GPU_CUDA
         if (rt->mqa_paged) {
+            uint64_t p_layer_off = (uint64_t)(mi * (size_t)rt->mqa_layer_chunk_b);
             void *asp[] = { &rt->d_k, &rt->d_v, &rt->d_idx_k_ln,
                             &rt->d_kv_chunks, &p_layer_off,
                             &rt->mqa_k_chunk_layer_b, &rt->mqa_v_chunk_layer_b,
@@ -4181,6 +4182,7 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
         unsigned smem_b = (unsigned)(sizeof(float) * (size_t)(itop + 16));
 #ifdef RUNNER_GPU_CUDA
         if (rt->mqa_paged) {
+            uint64_t p_layer_off = (uint64_t)(mi * (size_t)rt->mqa_layer_chunk_b);
             void *amp[] = { &rt->d_q, &rt->d_kv_chunks, &p_layer_off,
                             &rt->mqa_k_chunk_layer_b, &rt->mqa_v_chunk_layer_b,
                             &rt->d_sel_keys, &rt->d_ff_mid,

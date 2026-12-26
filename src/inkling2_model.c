@@ -1976,11 +1976,13 @@ static uint64_t cache_kv_bytes(const ink2_cache *c) {
 static bool fit_device(const char *path, const char *dev, int n_ctx, int n_batch, int slots, const model_params *mp, int kind,
                        ink2_dev_terms *t, char *why, size_t wn);
 
+#if defined(RUNNER_GPU_CUDA)
 static void ink2_auto_q8_note(char *note, size_t nn, int n_ctx, bool with_step) {
     snprintf(note, nn, "inkling2_loop auto-selected q8 K/V for -c %d so every weight%s fit%s in VRAM "
              "(pass --kv f32 for unquantized f32 K/V)",
              n_ctx, with_step ? " and the resident step" : "", with_step ? "" : "s");
 }
+#endif
 
 // Auto-select q8 K/V at short context (< 32K) on discrete CUDA when --kv is unspecified and f32 K/V
 // spills expert stacks off the GPU while q8 K/V fits every weight in VRAM.

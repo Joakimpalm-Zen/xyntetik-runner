@@ -751,8 +751,19 @@ def test_short_ctx_auto_q8_note_checks_resident_step(runner_bin, tmp_path):
         it.E = old_e
 
     base_env = dict(os.environ, RUNNER_INKLING2_CUDA="1")
-    base_env.pop("RUNNER_INKLING2_ROUTE", None)
-    base_env.pop("RUNNER_INKLING2_CUDA_TEST_FREE", None)
+    for k in ("RUNNER_INKLING2_ROUTE", "RUNNER_INKLING2_CUDA_TEST_FREE",
+              "RUNNER_INKLING2_CUDA_TEST_STEP", "RUNNER_INKLING2_CUDA_TEST_NO_STEP",
+              "RUNNER_TEST_GPU_OS_BUDGET"):
+        base_env.pop(k, None)
+
+    caps_r = subprocess.run(
+        [str(runner_bin), "--caps"],
+        capture_output=True, encoding="utf-8", errors="replace", env=base_env, timeout=30
+    )
+    assert caps_r.returncode == 0, caps_r.stdout + caps_r.stderr
+    gpu_caps = json.loads(caps_r.stdout).get("gpu")
+    if not gpu_caps or gpu_caps.get("backend") != "cuda":
+        pytest.skip("no CUDA device here: the device fit is a CUDA host's")
 
     def fit_json(extra_args, extra_env):
         env = dict(base_env, **extra_env)
@@ -765,28 +776,40 @@ def test_short_ctx_auto_q8_note_checks_resident_step(runner_bin, tmp_path):
         return json.loads(r.stdout)
 
     probe = fit_json(["--kv", "f32"], {})
-    dev = probe.get("detail", {}).get("inkling2", {}).get("device", {})
-    if not dev or dev.get("backend") != "cuda":
-        pytest.skip("no CUDA device here")
+    assert probe["plans"]["device"]["placement"]["backend"] == "cuda", probe["plans"]["device"]
+    assert isinstance(probe["detail"]["inkling2_loop"]["device"], dict), probe["detail"]["inkling2_loop"]
 
     for step_on in (True, False):
         senv = {} if step_on else {"RUNNER_INKLING2_CUDA_TEST_STEP": "0"}
-        df = fit_json(["--kv", "f32"], senv)["detail"]["inkling2"]["device"]
-        dq = fit_json(["--kv", "q8"], senv)["detail"]["inkling2"]["device"]
-        need_f32 = df["weight_bytes"] + df["non_weight_bytes"]
-        need_q8 = dq["weight_bytes"] + dq["non_weight_bytes"]
-        assert need_q8 < need_f32, (need_q8, need_f32)
-        # Set OS budget strictly between q8's whole need and f32's whole need
-        mid_budget = (need_q8 + need_f32) // 2
-        auto_env = dict(base_env, RUNNER_TEST_GPU_OS_BUDGET=f"{mid_budget},0", **senv)
+        df = fit_json(["--kv", "f32"], senv)["detail"]["inkling2_loop"]["device"]
+        dq = fit_json(["--kv", "q8"], senv)["detail"]["inkling2_loop"]["device"]
+        assert df["device_weight_bytes"] + df["non_weight_bytes"] > dq["device_weight_bytes"] + dq["non_weight_bytes"]
+        # Whole-placement threshold against os_budget - os_usage (which bounds free VRAM after buffer_bytes and before
+        # optional prompt_bytes): weights + small + slots + kept.
+        base_f32 = df["device_weight_bytes"] + df["small_bytes"] + df["slot_bytes"] + df["kept_bytes"]
+        base_q8 = dq["device_weight_bytes"] + dq["small_bytes"] + dq["slot_bytes"] + dq["kept_bytes"]
+        assert base_q8 < base_f32, (base_q8, base_f32)
+        usage = df["buffer_bytes"]
+        mid_avail = (base_q8 + base_f32) // 2
+        auto_env = dict(base_env, RUNNER_TEST_GPU_OS_BUDGET=f"{mid_avail + usage},{usage}", **senv)
         r = subprocess.run(
             [str(runner_bin), "-m", str(e32), "--gpu", "auto", "-c", "4096", "-b", "64", "--info", "fit"],
             capture_output=True, encoding="utf-8", errors="replace", env=auto_env, timeout=120
         )
         assert r.returncode == 0, r.stdout + r.stderr
         assert "auto-selected q8 K/V for -c 4096" in r.stdout, r.stdout
+        ld = subprocess.run(
+            [str(runner_bin), "-m", str(e32), "--gpu", "auto", "-c", "4096", "-b", "64",
+             "-t", "2", "-p", "hi", "-n", "1", "--temp", "0"],
+            capture_output=True, encoding="utf-8", errors="replace", env=auto_env, timeout=120
+        )
+        assert ld.returncode == 0, ld.stdout + ld.stderr[-2000:]
+        assert "auto-selected q8 K/V for -c 4096" in ld.stderr, ld.stderr[-2000:]
         if step_on:
             assert "so every weight and the resident step fit in VRAM" in r.stdout, r.stdout
+            assert "so every weight and the resident step fit in VRAM" in ld.stderr, ld.stderr[-2000:]
         else:
             assert "so every weight fits in VRAM" in r.stdout, r.stdout
             assert "and the resident step" not in r.stdout, r.stdout
+            assert "so every weight fits in VRAM" in ld.stderr, ld.stderr[-2000:]
+            assert "and the resident step" not in ld.stderr, ld.stderr[-2000:]
