@@ -47,6 +47,7 @@ if str(OUT).startswith("-"):
 # scripts/make-test-model.py's flag of the same name.
 OVF = "--act-fp16-overflow" in sys.argv[2:]
 QUANT_MOE4 = None
+ONLY_WIDE = False
 _extra_args = sys.argv[2:]
 _ai = 0
 while _ai < len(_extra_args):
@@ -58,6 +59,9 @@ while _ai < len(_extra_args):
             sys.exit(f"make-test-moe: --quant-moe4 unsupported type {QUANT_MOE4!r} (have: q4_1, q5_0)")
         _ai += 2
     elif _extra_args[_ai] == "--act-fp16-overflow":
+        _ai += 1
+    elif _extra_args[_ai] == "--only-wide":
+        ONLY_WIDE = True
         _ai += 1
     else:
         sys.exit(f"make-test-moe: unknown option {_extra_args[_ai]!r}")
@@ -277,7 +281,6 @@ write_gguf(f"{OUT}.moe4.gguf", moe4,
 # MOE_TEST_WIDE_USED=K picks K of them a token instead (R6.68.89: past what
 # the host's per-token selection holds, the load must refuse the file).
 if os.environ.get("MOE_TEST_WIDE"):
-    _saved_seed = _seed
     NW = int(os.environ["MOE_TEST_WIDE"])
     NW_USED = int(os.environ.get("MOE_TEST_WIDE_USED", "2"))
     wide = list(shared)
@@ -299,7 +302,8 @@ if os.environ.get("MOE_TEST_WIDE"):
         ]
     write_gguf(f"{OUT}.wide.gguf", wide,
           base_meta("llama", [ku("llama.expert_count", NW), ku("llama.expert_used_count", NW_USED)]))
-    _seed = _saved_seed
+    if ONLY_WIDE:
+        sys.exit(0)
 
 # afmoe with the router deliberately reduced to the CUDA/Metal device
 # kernel's plain softmax contract.  Shipping Trinity profiles use sigmoid

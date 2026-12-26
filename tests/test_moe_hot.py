@@ -230,7 +230,7 @@ def test_kv_lend_watermark_eviction_is_stable_and_within_tolerance(fixtures, nam
 def test_kv_lend_wide_expert_cap_256_lends_and_257_retains_cuda_host_experts(tmp_path, n_exp, expect_lent):
     _cuda()
     env_mk = dict(os.environ, MOE_TEST_WIDE=str(n_exp))
-    subprocess.run([sys.executable, ROOT / "scripts/make-test-moe.py", str(tmp_path / "w")],
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-moe.py", str(tmp_path / "w"), "--only-wide"],
                    check=True, cwd=ROOT, env=env_mk, stdout=subprocess.PIPE)
     wide = tmp_path / "w.wide.gguf"
     base_args = ["-m", str(wide), "--gpu", "auto", "-c", "1024", "--cpu-moe", "99",
