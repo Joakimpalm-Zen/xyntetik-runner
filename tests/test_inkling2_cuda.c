@@ -2219,28 +2219,38 @@ int main(int argc, char **argv) {
     }
     // (q): LoRA on the CUDA route, against the CPU fast route with the same adapter
     {
-        // an active adapter keeps 2a's path (its terms are host code; G2b 2b), so the base it is held to byte for byte
-        // at scale 0 runs that path too (test-only RUNNER_INKLING2_CUDA_TEST_NO_BLOCK=1): the same path, the same bits
+        // An active non-zero adapter keeps 2a's path (RUNNER_INKLING2_CUDA_TEST_NO_BLOCK=1), while a scale-0
+        // adapter bypasses the adapter callback so it runs the full default device-block path identically to an
+        // unadapted load. Check byte-for-byte scale-0 identity on BOTH routes.
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_BLOCK", "1");
         model_t *gb = load(argv[2], true, false, 64);
+        model_t *g0_nb = load(argv[2], true, false, 64);
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_BLOCK", "");
+        model_t *gd = load(argv[2], true, false, 64);
         model_t *gl = load(argv[2], true, false, 64);
         model_t *g0 = load(argv[2], true, false, 64), *cl = load_route(argv[2], false, false, 64, "");
-        const bool l1 = gl && model_lora_load(gl, argv[5], 1.0f), l0 = g0 && model_lora_load(g0, argv[5], 0.0f);
+        const bool l1 = gl && model_lora_load(gl, argv[5], 1.0f);
+        const bool l0 = g0 && model_lora_load(g0, argv[5], 0.0f);
+        const bool l0_nb = g0_nb && model_lora_load(g0_nb, argv[5], 0.0f);
         const bool lc = cl && model_lora_load(cl, argv[5], 1.0f);
-        const bool on = gb && gl && g0 && model_inkling2_cuda(gb) && model_inkling2_cuda(gl) && model_inkling2_cuda(g0);
+        const bool on = gb && gd && gl && g0 && g0_nb &&
+                        model_inkling2_cuda(gb) && model_inkling2_cuda(gd) &&
+                        model_inkling2_cuda(gl) && model_inkling2_cuda(g0) && model_inkling2_cuda(g0_nb);
         const size_t n = gb ? (size_t)N_TOK * (size_t)gb->n_vocab : 0;
-        float *rb = on ? rows(gb) : NULL, *rl = on && l1 ? rows(gl) : NULL, *r0 = on && l0 ? rows(g0) : NULL;
+        float *rb = on ? rows(gb) : NULL, *rd = on ? rows(gd) : NULL;
+        float *rl = on && l1 ? rows(gl) : NULL, *r0 = on && l0 ? rows(g0) : NULL;
+        float *r0_nb = on && l0_nb ? rows(g0_nb) : NULL;
         float *rc = lc ? rows(cl) : NULL;
         const double dq = rl && rc ? rel_diff(rl, rc, n) : 1, mv = rl && rb ? rel_diff(rl, rb, n) : 0;
         const size_t nf = rl ? n_nonfinite(rl, n) : 0;
         CHECK(on && l1 && lc && rl && rc && nf == 0 && dq <= 1e-4, "(q) the adapter on CUDA (loaded %d, CPU %d): rows within "
               "%.2e of the CPU fast route's with the same adapter, want <= 1e-4; %zu not finite", l1, lc, dq, nf);
         CHECK(rl && rb && mv >= 10 * dq && mv > 0 && mv < 1e30, "(q) the adapter moves the CUDA rows %.2e, want >= 10x %.2e", mv, dq);
-        CHECK(r0 && rb && !memcmp(r0, rb, sizeof(float) * n), "(q) the adapter at scale 0 (loaded %d): the CUDA rows equal the "
-              "base CUDA rows byte for byte", l0);
-        free(rb); free(rl); free(r0); free(rc);
-        drop(gb); drop(gl); drop(g0); drop(cl);
+        CHECK(r0 && rd && r0_nb && rb && !memcmp(r0, rd, sizeof(float) * n) && !memcmp(r0_nb, rb, sizeof(float) * n),
+              "(q) the adapter at scale 0 (loaded %d/%d): the CUDA rows equal the base CUDA rows byte for byte on default and non-block routes",
+              l0, l0_nb);
+        free(rb); free(rd); free(rl); free(r0); free(r0_nb); free(rc);
+        drop(gb); drop(gd); drop(gl); drop(g0); drop(g0_nb); drop(cl);
     }
     // G2b (k): gpu_ink2_experts against float64 on the host, SwiGLU's boundary inputs reached through one-hot x
     {
@@ -4076,6 +4086,21 @@ int main(int argc, char **argv) {
               "%ld values differ from the reference kernel's (want 0); the stored logits held %zu queries a group (want "
               "fewer than 129); %ld two-pass launches (want 0)", nd, cmp, alg / per_q, c1 - c0);
     }
+    // (pc12): 16 MiB apm cap sub-batching across INK2_PQ_HOST tiles when T * nh * ns * 4 > 16 MiB:
+    // 3,073 queries (2,720 + 353, with a partial trailing 1-query tile) over 131,072 keys (ns = 64 splits ->
+    // 18.0 MiB unbatched, split into 2 sub-launches inside <= 16 MiB apm), bit-for-bit vs k_ink2_attn_ref.
+    {
+        for (int q8 = 0; q8 < 2; q8++) {
+            long nd = 0, cmp = 0;
+            const long c0 = gpu_ink2_test_attn_pcores(NULL);
+            const bool ran = deep_case(q8 != 0, 131072, 3073, &nd, &cmp);
+            const long c1 = gpu_ink2_test_attn_pcores(NULL);
+            // 32 fill chunks (127999 / 4096 = 31 full + 1 tail, each 1 launch) + 2 sub-batched global launches = 34
+            CHECK(ran && cmp == 3073L * 24 * 128 && nd == 0 && c1 - c0 == 34,
+                  "(pc12) 16 MiB apm sub-batching on 3,073 queries over 131,072 %s keys: %ld of %ld values differ from "
+                  "reference (want 0), %ld pcore launches (want 34)", q8 ? "q8" : "float32", nd, cmp, c1 - c0);
+        }
+    }
     // R4.48.8.5 (n9): the device store (k_ink2_kv_store_q8, the block path's and the resident step's) writes the host's
     // q8_quant_row bytes, row t at ring row (s0 + t) % R, across the ring's wrap; the rows it does not reach stay zero
     {
@@ -4915,6 +4940,40 @@ int main(int argc, char **argv) {
                   "%ld/%ld/%ld, DECODE_WIDE %ld/%ld/%ld, DENSE_GROUP %ld/%ld/%ld, UPLOAD_MERGE %ld/%ld/%ld",
                   sw_ok, sw_same, cnt[0][0], cnt[0][1], cnt[0][2], cnt[1][0], cnt[1][1], cnt[1][2], cnt[2][0], cnt[2][1],
                   cnt[2][2], cnt[3][0], cnt[3][1], cnt[3][2]);
+        }
+    }
+    // (sibq8): an explicit --kv q8 load (single-slot or same-slot) never forces a concurrent automatic load
+    // onto q8 when f32 fits; only a true automatic sibling sharing the full share key inherits auto-selected q8.
+    {
+        if (argc <= 8) {
+            CHECK(0, "(sibq8) the E=32 4096-context tiny file is given (argv[8], test-inkling2-e32.gguf)");
+        } else {
+            model_t a = { 0 }, b = { 0 }, c = { 0 }, b2 = { 0 }, c2 = { 0 };
+            model_params p = { .n_ctx = 4096, .n_batch = 64, .n_threads = 2, .gpu_mode = GPU_AUTO, .n_seq = 2 };
+            const bool oa = model_load(&a, argv[8], &p);
+            const bool fa = oa && a.kv_f32 && !a.kv_q8;
+            if (oa) model_free(&a);
+
+            p.kv_q8 = true; p.kv_given = true; p.n_seq = 1;
+            const bool ob = model_load(&b, argv[8], &p);
+            p.kv_q8 = false; p.kv_given = false; p.n_seq = 2;
+            const bool oc = model_load(&c, argv[8], &p);
+            const bool fc = ob && b.kv_q8 && oc && c.kv_f32 && !c.kv_q8;
+            if (oc) model_free(&c);
+            if (ob) model_free(&b);
+
+            p.kv_q8 = true; p.kv_given = true; p.n_seq = 2;
+            const bool ob2 = model_load(&b2, argv[8], &p);
+            p.kv_q8 = false; p.kv_given = false; p.n_seq = 2;
+            const bool oc2 = model_load(&c2, argv[8], &p);
+            const bool fc2 = ob2 && b2.kv_q8 && oc2 && c2.kv_f32 && !c2.kv_q8;
+            if (oc2) model_free(&c2);
+            if (ob2) model_free(&b2);
+
+            CHECK(fa && fc && fc2,
+                  "(sibq8) explicit --kv q8 load never contaminates concurrent automatic loads on E=32 -c 4096 "
+                  "(alone f32=%d, alongside n_seq=1 explicit q8 -> f32=%d, alongside n_seq=2 explicit q8 -> f32=%d)",
+                  fa, fc, fc2);
         }
     }
     if (skips && fails) printf("FAIL %d (%d skipped)\n", fails, skips);

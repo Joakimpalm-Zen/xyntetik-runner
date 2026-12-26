@@ -2815,48 +2815,65 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
     size_t fextra = plan_full_extra(m, P, c_inst[m->n_layer]);
     bool full = gpu_plan_full_split(&G, m->n_layer, &used, cost, fextra,
                                     vram_budget, &gave_back);
-    if (!full && P->qsa_plan.live && P->qsa_plan.mode == QSA_KV_PAGED &&
-        !m->cpu_moe && m->gpu_layers_override <= 0 &&
-        cu.MemHostRegister && cu.MemHostGetDevicePointer && cu.MemHostUnregister) {
+    if (!full && P->qsa_plan.live && !m->cpu_moe && m->gpu_layers_override <= 0) {
         qsa_kv_plan saved_qp = P->qsa_plan;
+        bool saved_kv_mapped = P->kv_host_mapped;
         size_t saved_fixed = fixed;
         uint64_t ns_qsa = saved_qp.vram_kgrp_slots;
-        for (uint64_t vs = ns_qsa; vs-- > 0; ) {
-            model_qsa_kv_plan_set_vram_kgrp(&P->qsa_plan, ns_qsa, vs,
-                                            (uint64_t)m->n_ctx, (uint64_t)m->qsa_ratio,
-                                            (uint64_t)m->qwen4_index_dim);
-            model_gpu_inst_shape S0_try;
-            cuda_plan_shape_at(m, P, 0, GPU_WINDOW_MIN, limb_partial, false, &S0_try);
-            uint64_t c0_try = model_gpu_inst_charge(&S0_try, NULL, NULL);
-            size_t fixed_try = saved_fixed - (size_t)P->inst_c0 * P->instances + (size_t)c0_try * P->instances;
-            c_inst[0] = c0_try;
-            for (int l = 0; l < m->n_layer; l++) {
-                size_t wb = layer_weight_bytes(m, l, moe_on_host(m, l), m->cpu_moe);
-                model_gpu_inst_shape Sl;
-                cuda_plan_shape_at(m, P, l + 1, GPU_WINDOW_MIN, limb_partial, false, &Sl);
-                c_inst[l + 1] = model_gpu_inst_charge(&Sl, NULL, NULL);
-                uint64_t idelta = c_inst[l + 1] > c_inst[l] ? c_inst[l + 1] - c_inst[l] : 0;
-                cost[l] = wb + idelta * P->instances;
-            }
-            uint64_t used_try = fixed_try;
-            int G_try = gpu_plan_prefix(cost, m->n_layer, 0, vram_budget, &used_try);
-            size_t fextra_try = plan_full_extra(m, P, c_inst[m->n_layer]);
-            bool gb_try = false;
-            if (gpu_plan_full_split(&G_try, m->n_layer, &used_try, cost, fextra_try, vram_budget, &gb_try)) {
-                P->inst_c0 = c0_try;
-                P->fixed = fixed = fixed_try;
-                w->qsa_plan = P->qsa_plan;
-                G = G_try;
-                used = used_try;
-                fextra = fextra_try;
-                gave_back = false;
-                full = true;
-                break;
+        bool map_ok = cu.MemHostRegister && cu.MemHostGetDevicePointer && cu.MemHostUnregister;
+        bool can_promote = !saved_qp.forced && saved_qp.mode == QSA_KV_RESIDENT;
+        if (can_promote) {
+            model_qsa_kv_plan_promote_paged(&P->qsa_plan, ns_qsa, (uint64_t)m->n_ctx,
+                                            (uint64_t)m->n_head, (uint64_t)m->qsa_ratio,
+                                            (uint64_t)m->qsa_budget, (uint64_t)m->qwen4_index_dim);
+            P->kv_host_mapped = false;
+            w->kv_host_mapped = false;
+        }
+        if (P->qsa_plan.mode == QSA_KV_PAGED) {
+            uint64_t vs_start = can_promote ? ns_qsa : (map_ok ? ns_qsa - 1 : UINT64_MAX);
+            uint64_t vs_min   = map_ok ? 0 : ns_qsa;
+            for (uint64_t vs = vs_start; vs != UINT64_MAX && vs >= vs_min; ) {
+                if (vs < ns_qsa)
+                    model_qsa_kv_plan_set_vram_kgrp(&P->qsa_plan, ns_qsa, vs,
+                                                    (uint64_t)m->n_ctx, (uint64_t)m->qsa_ratio,
+                                                    (uint64_t)m->qwen4_index_dim);
+                model_gpu_inst_shape S0_try;
+                cuda_plan_shape_at(m, P, 0, GPU_WINDOW_MIN, limb_partial, false, &S0_try);
+                uint64_t c0_try = model_gpu_inst_charge(&S0_try, NULL, NULL);
+                size_t fixed_try = saved_fixed - (size_t)P->inst_c0 * P->instances + (size_t)c0_try * P->instances;
+                c_inst[0] = c0_try;
+                for (int l = 0; l < m->n_layer; l++) {
+                    size_t wb = layer_weight_bytes(m, l, moe_on_host(m, l), m->cpu_moe);
+                    model_gpu_inst_shape Sl;
+                    cuda_plan_shape_at(m, P, l + 1, GPU_WINDOW_MIN, limb_partial, false, &Sl);
+                    c_inst[l + 1] = model_gpu_inst_charge(&Sl, NULL, NULL);
+                    uint64_t idelta = c_inst[l + 1] > c_inst[l] ? c_inst[l + 1] - c_inst[l] : 0;
+                    cost[l] = wb + idelta * P->instances;
+                }
+                uint64_t used_try = fixed_try;
+                int G_try = gpu_plan_prefix(cost, m->n_layer, 0, vram_budget, &used_try);
+                size_t fextra_try = plan_full_extra(m, P, c_inst[m->n_layer]);
+                bool gb_try = false;
+                if (gpu_plan_full_split(&G_try, m->n_layer, &used_try, cost, fextra_try, vram_budget, &gb_try)) {
+                    P->inst_c0 = c0_try;
+                    P->fixed = fixed = fixed_try;
+                    w->qsa_plan = P->qsa_plan;
+                    G = G_try;
+                    used = used_try;
+                    fextra = fextra_try;
+                    gave_back = false;
+                    full = true;
+                    break;
+                }
+                if (vs == vs_min) break;
+                vs--;
             }
         }
         if (!full) {
             P->qsa_plan = saved_qp;
             w->qsa_plan = saved_qp;
+            P->kv_host_mapped = saved_kv_mapped;
+            w->kv_host_mapped = saved_kv_mapped;
             c_inst[0] = P->inst_c0;
             for (int l = 0; l < m->n_layer; l++) {
                 size_t wb = layer_weight_bytes(m, l, moe_on_host(m, l), m->cpu_moe);
@@ -4734,19 +4751,25 @@ static bool cuda_fill_instance(model_t *m, gpu_t *g, const model_gpu_inst_shape 
         size_t hk_b = (size_t)model_k_boundary_bytes(m, n_all);
         size_t hv_b = S->v_shared ? 0 : (size_t)model_v_boundary_bytes(m, n_all);
         if (!cu.MemHostRegister || !cu.MemHostGetDevicePointer ||
-            cu.MemHostRegister(m->kcache, hk_b ? hk_b : 1, HOSTREGISTER_DEVICEMAP) != 0 ||
-            cu.MemHostGetDevicePointer(&g->host_kc_dev, m->kcache, 0) != 0) {
+            cu.MemHostRegister(m->kcache, hk_b ? hk_b : 1, HOSTREGISTER_DEVICEMAP) != 0) {
             fprintf(stderr, "gpu: failed to register host K cache for zero-copy mapping\n");
             goto fail;
         }
         g->host_kc_registered = true;
+        if (cu.MemHostGetDevicePointer(&g->host_kc_dev, m->kcache, 0) != 0) {
+            fprintf(stderr, "gpu: failed to map registered host K cache to device pointer\n");
+            goto fail;
+        }
         if (!S->v_shared && m->vcache != m->kcache) {
-            if (cu.MemHostRegister(m->vcache, hv_b ? hv_b : 1, HOSTREGISTER_DEVICEMAP) != 0 ||
-                cu.MemHostGetDevicePointer(&g->host_vc_dev, m->vcache, 0) != 0) {
+            if (cu.MemHostRegister(m->vcache, hv_b ? hv_b : 1, HOSTREGISTER_DEVICEMAP) != 0) {
                 fprintf(stderr, "gpu: failed to register host V cache for zero-copy mapping\n");
                 goto fail;
             }
             g->host_vc_registered = true;
+            if (cu.MemHostGetDevicePointer(&g->host_vc_dev, m->vcache, 0) != 0) {
+                fprintf(stderr, "gpu: failed to map registered host V cache to device pointer\n");
+                goto fail;
+            }
         } else {
             g->host_vc_dev = g->host_kc_dev;
         }
@@ -4761,13 +4784,16 @@ static bool cuda_fill_instance(model_t *m, gpu_t *g, const model_gpu_inst_shape 
         if (kgrp_slots < S->qsa_dev_slots) {
             enum { HOSTREGISTER_DEVICEMAP = 0x02 };
             size_t host_kgrp_b = sizeof(float) * (size_t)m->qsa_n_slots * (size_t)m->qsa_groups * (size_t)m->qwen4_index_dim;
-            if (!cu.MemHostRegister || !cu.MemHostGetDevicePointer ||
-                cu.MemHostRegister(m->qsa_kgrp, host_kgrp_b, HOSTREGISTER_DEVICEMAP) != 0 ||
-                cu.MemHostGetDevicePointer(&g->qsa_kgrp_host_dev, m->qsa_kgrp, 0) != 0) {
+            if (!cu.MemHostRegister || !cu.MemHostGetDevicePointer || !cu.MemHostUnregister ||
+                cu.MemHostRegister(m->qsa_kgrp, host_kgrp_b, HOSTREGISTER_DEVICEMAP) != 0) {
                 fprintf(stderr, "gpu: failed to register host QSA kgrp index for zero-copy mapping\n");
                 goto fail;
             }
             g->qsa_kgrp_host_registered = true;
+            if (cu.MemHostGetDevicePointer(&g->qsa_kgrp_host_dev, m->qsa_kgrp, 0) != 0) {
+                fprintf(stderr, "gpu: failed to map registered host QSA kgrp index to device pointer\n");
+                goto fail;
+            }
         }
         if (S->qsa_paged) {
             const size_t sr = (size_t)S->qsa_stage_rows;
@@ -18295,11 +18321,11 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
             kv->packed[a] = 1;
             off += b;
         } else if (pack && pack[a] == 2) {
-            ok = cu.MemAllocHost && cu.MemHostGetDevicePointer &&
+            kv->packed[a] = 2;
+            ok = cu.MemAllocHost && cu.MemFreeHost && cu.MemHostGetDevicePointer &&
                  cu.MemAllocHost(&kv->hk_host[a], b) == 0 && cu.MemAllocHost(&kv->hv_host[a], b) == 0 &&
                  cu.MemHostGetDevicePointer(&kv->k[a], kv->hk_host[a], 0) == 0 &&
                  cu.MemHostGetDevicePointer(&kv->v[a], kv->hv_host[a], 0) == 0;
-            if (ok) kv->packed[a] = 2;
         } else {
             ok = ink2_mem_alloc(&kv->k[a], b) == 0 && ink2_mem_alloc(&kv->v[a], b) == 0;
             if (ok) kv->bytes += 2 * b;
@@ -18362,6 +18388,13 @@ static bool ink2_apos_put(gpu_ink2 *h, const int *pos, int T) {
 // R4.48.64.21: the key splits of the prompt core's first pass for a block whose keys span `span` (at most nk_max: a
 // query admits at most that many, and a block's 16 queries lie within one chunk of it)
 static int ink2_pc_splits(int span) { return (span + INK2_PS_HOST - 1) / INK2_PS_HOST; }
+static size_t ink2_apm_bytes(int T, int nh, int nk_max) {
+    const size_t ns = (size_t)ink2_pc_splits(nk_max);
+    const size_t tile_q = T < INK2_PQ_HOST ? (size_t)T : (size_t)INK2_PQ_HOST;
+    const size_t one_tile = sizeof(float) * tile_q * (size_t)nh * ns;
+    const size_t all = sizeof(float) * (size_t)T * (size_t)nh * ns;
+    return all <= INK2_LOGITS_CAP ? all : one_tile > INK2_LOGITS_CAP ? one_tile : (INK2_LOGITS_CAP / one_tile) * one_tile;
+}
 bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_max) {
     if (!h || T <= 0 || Q <= 0 || nh <= 0 || ext <= 0 || nk_max <= 0 || cu.CtxSetCurrent(h->ctx) != 0) return false;
     const size_t fb = sizeof(float);
@@ -18370,7 +18403,7 @@ bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_ma
                     ink2_grow(&h->arl, &h->arl_cap, fb * (size_t)T * nh * ext) && ink2_grow(&h->ask, &h->ask_cap, fb * (size_t)T * nh) &&
                     ink2_grow(&h->apos, &h->apos_cap, sizeof(int) * (size_t)T) &&
                     ink2_grow(&h->alg, &h->alg_cap, ink2_logits_bytes(T, nh, nk_max)) &&
-                    ink2_grow(&h->apm, &h->apm_cap, fb * (size_t)T * nh * ink2_pc_splits(nk_max));
+                    ink2_grow(&h->apm, &h->apm_cap, ink2_apm_bytes(T, nh, nk_max));
     pthread_mutex_unlock(&h->mu);
     return ok;
 }
@@ -18455,22 +18488,49 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
     const CUfunction fpm = q8 ? h->f_attn_pmax_q8 : h->f_attn_pmax, fpc = q8 ? h->f_attn_pcore_q8 : h->f_attn_pcore;
     if (T > 1 && fpm && fpc && !h->attn_pcore_off && hd == 128 && nh == 3 * nkv && (kv->k[app] & 15) == 0 &&
         (kv->v[app] & 15) == 0) {
-        int span = 0;
+        int max_span = 0;
         for (int i0 = 0; i0 < T; i0 += INK2_PQ_HOST) {
             const int pf = p0 + i0, pl = p0 + (i0 + INK2_PQ_HOST - 1 < T - 1 ? i0 + INK2_PQ_HOST - 1 : T - 1);
             const int lof = global ? 0 : (pf - window + 1 > 0 ? pf - window + 1 : 0);
-            if (pl - lof + 1 > span) span = pl - lof + 1;
+            if (pl - lof + 1 > max_span) max_span = pl - lof + 1;
         }
-        int ns = ink2_pc_splits(span), tt = T;
-        if (span <= a.R && ink2_grow(&h->apm, &h->apm_cap, sizeof(float) * (size_t)T * (size_t)nh * (size_t)ns)) {
-            void *p1[] = { &h->aq, &kv->k[app], &h->arl, &h->apos, &h->apm, &tt, &ns, &a };
-            void *p2[] = { &h->aq, &kv->k[app], &kv->v[app], &h->arl, &h->ask, &h->apos, &h->apm, &h->aatt, &tt, &ns, &a };
-            const unsigned nqt = (unsigned)((T + INK2_PQ_HOST - 1) / INK2_PQ_HOST);
-            __atomic_add_fetch(&g_ink2_attn_pcores, 1, __ATOMIC_RELAXED);
-            return cu.LaunchKernel(fpm, nqt, (unsigned)nkv, (unsigned)ns, INK2_PT_HOST, 1, 1, INK2_PM_SMEM_HOST,
-                                   h->cur_stream, p1, NULL) == 0 &&
-                   cu.LaunchKernel(fpc, nqt, (unsigned)nkv, 1, INK2_PT_HOST, 1, 1, INK2_PC_SMEM_HOST, h->cur_stream,
-                                   p2, NULL) == 0;
+        int max_ns = ink2_pc_splits(max_span);
+        const size_t per_tile = sizeof(float) * (size_t)(T < INK2_PQ_HOST ? T : INK2_PQ_HOST) * (size_t)nh * (size_t)max_ns;
+        const size_t pm_cap = h->apm_cap >= per_tile ? h->apm_cap : ink2_apm_bytes(T, nh, max_span);
+        int Gp = T;
+        if (T > INK2_PQ_HOST && per_tile > 0 && pm_cap / per_tile < (size_t)((T + INK2_PQ_HOST - 1) / INK2_PQ_HOST)) {
+            int ntiles = (int)(pm_cap / per_tile);
+            if (ntiles < 1) ntiles = 1;
+            Gp = ntiles * INK2_PQ_HOST;
+        }
+        if (max_span <= a.R && ink2_grow(&h->apm, &h->apm_cap,
+                sizeof(float) * (size_t)(Gp < T ? Gp : T) * (size_t)nh * (size_t)max_ns)) {
+            bool pok = true;
+            for (int g0 = 0; pok && g0 < T; g0 += Gp) {
+                int tt = T - g0 < Gp ? T - g0 : Gp;
+                int span = 0;
+                for (int i0 = 0; i0 < tt; i0 += INK2_PQ_HOST) {
+                    const int pf = p0 + g0 + i0;
+                    const int pl = p0 + g0 + (i0 + INK2_PQ_HOST - 1 < tt - 1 ? i0 + INK2_PQ_HOST - 1 : tt - 1);
+                    const int lof = global ? 0 : (pf - window + 1 > 0 ? pf - window + 1 : 0);
+                    if (pl - lof + 1 > span) span = pl - lof + 1;
+                }
+                int ns = ink2_pc_splits(span);
+                CUdeviceptr q_sub   = h->aq   + sizeof(float) * (size_t)g0 * (size_t)a.Q;
+                CUdeviceptr rl_sub  = h->arl  + sizeof(float) * (size_t)g0 * (size_t)nh * (size_t)ext;
+                CUdeviceptr sk_sub  = h->ask  + sizeof(float) * (size_t)g0 * (size_t)nh;
+                CUdeviceptr pos_sub = h->apos + sizeof(int)   * (size_t)g0;
+                CUdeviceptr att_sub = h->aatt + sizeof(float) * (size_t)g0 * (size_t)a.Q;
+                void *p1[] = { &q_sub, &kv->k[app], &rl_sub, &pos_sub, &h->apm, &tt, &ns, &a };
+                void *p2[] = { &q_sub, &kv->k[app], &kv->v[app], &rl_sub, &sk_sub, &pos_sub, &h->apm, &att_sub, &tt, &ns, &a };
+                const unsigned nqt = (unsigned)((tt + INK2_PQ_HOST - 1) / INK2_PQ_HOST);
+                __atomic_add_fetch(&g_ink2_attn_pcores, 1, __ATOMIC_RELAXED);
+                pok = cu.LaunchKernel(fpm, nqt, (unsigned)nkv, (unsigned)ns, INK2_PT_HOST, 1, 1, INK2_PM_SMEM_HOST,
+                                      h->cur_stream, p1, NULL) == 0 &&
+                      cu.LaunchKernel(fpc, nqt, (unsigned)nkv, 1, INK2_PT_HOST, 1, 1, INK2_PC_SMEM_HOST,
+                                      h->cur_stream, p2, NULL) == 0;
+            }
+            return pok;
         }
     }
     const int nks_lim = (T == 1 && h->step_bucket_nks)
@@ -20128,6 +20188,9 @@ gpu_nc *gpu_nc_open(void) {
         [GPU_NC_K_IQ3S_TC_W2]     = "nc_iq3_s_grouped_tc_w2",
         [GPU_NC_K_LORA_T]         = "nc_lora_t",
         [GPU_NC_K_LORA_Y]         = "nc_lora_y",
+        [GPU_NC_K_MQA_STORE_FP8_PAGED]   = "nc_mqa_store_fp8_paged",
+        [GPU_NC_K_MQA_SPARSE_PAGED]      = "nc_mqa_sparse_attn_paged",
+        [GPU_NC_K_MQA_SPARSE_FAST_PAGED] = "nc_mqa_sparse_attn_fast_paged",
     };
     for (int i = 0; i < GPU_NC_K_CUDA_COUNT; i++) {
         if (!k_names[i]) continue;   // optional / Metal-only kernel slots

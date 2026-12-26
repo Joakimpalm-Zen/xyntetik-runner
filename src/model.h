@@ -2162,6 +2162,9 @@ qsa_kv_plan model_qsa_kv_plan(uint64_t n_slots, uint64_t n_ctx, uint64_t n_batch
                               uint64_t slots);
 void model_qsa_kv_plan_set_vram_kgrp(qsa_kv_plan *p, uint64_t n_slots, uint64_t vram_kgrp_slots,
                                      uint64_t n_ctx, uint64_t ratio, uint64_t idx_dim);
+void model_qsa_kv_plan_promote_paged(qsa_kv_plan *p, uint64_t n_slots, uint64_t n_ctx,
+                                     uint64_t n_head, uint64_t ratio, uint64_t budget,
+                                     uint64_t idx_dim);
 bool model_kv_host_mapped_wanted(bool ring, bool qsa_paged, uint64_t slots,
                                  int n_swa_layers, int n_layer, uint64_t global_kv_bytes);
 // Ensure host QSA selection scratch (qsa_score, qsa_keep) is allocated when
