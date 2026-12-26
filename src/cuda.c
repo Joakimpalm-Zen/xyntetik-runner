@@ -14434,6 +14434,12 @@ bool gpu_train_res_bw_end(model_t *m) {
     return t && cu.CtxSetCurrent(t->ctx) == 0 && cu.CtxSynchronize() == 0;
 }
 
+bool gpu_train_res_dx_pull(model_t *m, float *dx, int T) {
+    train_gpu_t *t = m ? m->train_gpu : NULL;
+    if (!t || !dx || T <= 0 || !t->res_dx || cu.CtxSetCurrent(t->ctx) != 0) return false;
+    return cu.MemcpyDtoH(dx, t->res_dx, sizeof(float) * (size_t)T * (size_t)m->n_embd) == 0;
+}
+
 // ---- R4 of the resident step: the optimizer on the device (gpu.h)
 bool gpu_train_res_adam_ok(model_t *m) {
     train_gpu_t *t = m->train_gpu;
@@ -16407,6 +16413,9 @@ struct gpu_ink2 {
     int tc_xh_n_in, tc_xh_xs, tc_xh_cols;
     int tc_i8_n_in, tc_i8_xs, tc_i8_cols;
     bool tc_prompt_active, step_bucket_nks, fast_mode;
+    CUfunction f_lora_a, f_lora_b;
+    CUdeviceptr lora_x, lora_y, lora_t;
+    size_t lora_x_cap, lora_y_cap, lora_t_cap;
     pthread_mutex_t mu;
 };
 
@@ -16588,6 +16597,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
         { offsetof(gpu_ink2, f_sclip), "k_ink2_scaled_clip" }, { offsetof(gpu_ink2, f_kvconv), "k_ink2_kv_conv" },
         { offsetof(gpu_ink2, f_kvnorm), "k_ink2_kv_norm" }, { offsetof(gpu_ink2, f_bank), "k_ink2_bank" },
         { offsetof(gpu_ink2, f_bank_t), "k_ink2_bank_t" }, { offsetof(gpu_ink2, f_gate), "k_ink2_gate" },
+        { offsetof(gpu_ink2, f_lora_a), "k_ink2_lora_a" }, { offsetof(gpu_ink2, f_lora_b), "k_ink2_lora_b" },
     };
     for (size_t k = 0; k < sizeof gl / sizeof *gl; k++) {
         CUfunction *f = (CUfunction *)((char *)h + gl[k].off);
@@ -20001,7 +20011,7 @@ void gpu_ink2_free(gpu_ink2 *h) {
                                    h->aq, h->arl, h->ask, h->apos, h->aatt, h->alg, h->apm, h->bxq, h->bxk, h->bxv, h->blin,
                                    h->bdyn, h->bk, h->bv, h->brs, h->bga, h->bout, h->mx, h->mm, h->mgh, h->md,
                                    h->mfa, h->mga, h->mout, h->rsc, h->rwt, h->rch, h->rpc, h->rmg, h->rsm, h->rbr, h->rcol,
-                                   h->tc_xh, h->tc_xsc };
+                                   h->tc_xh, h->tc_xsc, h->lora_x, h->lora_y, h->lora_t };
         for (size_t k = 0; k < sizeof eb / sizeof *eb; k++)
             if (eb[k]) cu.MemFree(eb[k]);
         if (h->stream && cu.StreamDestroy) cu.StreamDestroy(h->stream);
@@ -20116,6 +20126,8 @@ gpu_nc *gpu_nc_open(void) {
         [GPU_NC_K_IQ3S_W2_FAST]   = "nc_iq3_s_hot_w2_fast",
         [GPU_NC_K_IQ3S_TC_W1]     = "nc_iq3_s_grouped_tc_w1",
         [GPU_NC_K_IQ3S_TC_W2]     = "nc_iq3_s_grouped_tc_w2",
+        [GPU_NC_K_LORA_T]         = "nc_lora_t",
+        [GPU_NC_K_LORA_Y]         = "nc_lora_y",
     };
     for (int i = 0; i < GPU_NC_K_CUDA_COUNT; i++) {
         if (!k_names[i]) continue;   // optional / Metal-only kernel slots
@@ -20300,6 +20312,17 @@ bool gpu_nc_sync(gpu_nc *g) {
     return g && cu.CtxSetCurrent(g->ctx) == 0 && cu.CtxSynchronize() == 0;
 }
 
+bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt,
+                       int r, int n_in, int n_out, int T, float s) {
+    if (!g || !dx || !dy || !dA || !dB || !dt || r < 1 || r > 512 || n_in < 1 || n_out < 1 || T < 1)
+        return false;
+    if (((dx | dy | dA | dB | dt) & 3u) != 0) return false;
+    void *a_t[] = { &dx, &dA, &dt, &n_in, &r, &T };
+    void *a_y[] = { &dt, &dB, &dy, &r, &n_out, &T, &s };
+    return gpu_nc_launch(g, GPU_NC_K_LORA_T, (unsigned)((r + 31) / 32), (unsigned)T, 1, 32, 1, 1, 0, 0, a_t) &&
+           gpu_nc_launch(g, GPU_NC_K_LORA_Y, (unsigned)((n_out + 63) / 64), (unsigned)T, 1, 64, 1, 1, 0, 0, a_y);
+}
+
 // Inkling 2 Mini's --train-gpu is Metal's (no device product here)
 int gpu_train_ink2_place(model_t *m, const float *data, size_t floats, const char *name) {
     (void)m; (void)data; (void)floats; (void)name;
@@ -20318,19 +20341,102 @@ int gpu_train_ink2_mvT(model_t *m, int slot, size_t row0, int n_out, int n_in, i
 }
 void gpu_train_ink2_demote(model_t *m, int slot) { (void)m; (void)slot; }
 
-// Inkling's adapter delta runs on the host here (Metal's gpu_ink2_lora runs it on the device)
-bool gpu_ink2_lora_ok(const gpu_ink2 *h) { (void)h; return false; }
-gpu_ink2_lora_pair *gpu_ink2_lora_pair_new(gpu_ink2 *h, const float *a, size_t na, const float *b, size_t nb) {
-    (void)h; (void)a; (void)na; (void)b; (void)nb;
-    return NULL;
+// Inkling's 0-ULP host-chain twin adapter delta on CUDA (matching kernels_ink2.metal and ink2_lora_apply)
+struct gpu_ink2_lora_pair {
+    CUdevice dev;
+    CUcontext ctx;
+    CUdeviceptr a, b;
+    size_t na, nb, bytes;
+};
+static _Atomic long ink2_cuda_pairs_live;
+
+bool gpu_ink2_lora_ok(const gpu_ink2 *h) {
+    return h && h->f_lora_a && h->f_lora_b;
 }
-void gpu_ink2_lora_pair_free(gpu_ink2_lora_pair *p) { (void)p; }
-size_t gpu_ink2_lora_pair_bytes(const gpu_ink2_lora_pair *p) { (void)p; return 0; }
-long gpu_ink2_lora_pairs_live(void) { return 0; }
+
+long gpu_ink2_lora_pairs_live(void) {
+    return ink2_cuda_pairs_live;
+}
+
+size_t gpu_ink2_lora_pair_bytes(const gpu_ink2_lora_pair *p) {
+    return p ? p->bytes : 0;
+}
+
+gpu_ink2_lora_pair *gpu_ink2_lora_pair_new(gpu_ink2 *h, const float *a, size_t na, const float *b, size_t nb) {
+    if (!gpu_ink2_lora_ok(h) || !a || !b || !na || !nb || na > SIZE_MAX - nb) return NULL;
+    const char *fail = getenv("RUNNER_TEST_INK2_LORA_PAIR_FAIL");
+    gpu_ink2_lora_pair *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    p->dev = h->dev;
+    if (cu.PrimaryCtxRetain(&p->ctx, p->dev) != 0 || cu.CtxSetCurrent(p->ctx) != 0) {
+        free(p);
+        return NULL;
+    }
+    bool ok_a = !(fail && !strcmp(fail, "a")) && cu.MemAlloc(&p->a, na) == 0 && cu.MemcpyHtoD(p->a, a, na) == 0;
+    bool ok_b = ok_a && !(fail && !strcmp(fail, "b")) && cu.MemAlloc(&p->b, nb) == 0 && cu.MemcpyHtoD(p->b, b, nb) == 0;
+    if (!ok_a || !ok_b) {
+        if (p->a) cu.MemFree(p->a);
+        if (p->b) cu.MemFree(p->b);
+        cu.PrimaryCtxRelease(p->dev);
+        free(p);
+        return NULL;
+    }
+    p->na = na;
+    p->nb = nb;
+    p->bytes = na + nb;
+    ink2_cuda_pairs_live++;
+    return p;
+}
+
+void gpu_ink2_lora_pair_free(gpu_ink2_lora_pair *p) {
+    if (!p) return;
+    if (cu.CtxSetCurrent(p->ctx) == 0) {
+        if (p->a) cu.MemFree(p->a);
+        if (p->b) cu.MemFree(p->b);
+    }
+    cu.PrimaryCtxRelease(p->dev);
+    free(p);
+    ink2_cuda_pairs_live--;
+}
+
+static bool ink2_lora_buf_ensure(CUdeviceptr *p, size_t *cap, size_t need) {
+    if (*cap >= need) return true;
+    CUdeviceptr np = 0;
+    if (cu.MemAlloc(&np, need) != 0) return false;
+    if (*p) cu.MemFree(*p);
+    *p = np;
+    *cap = need;
+    return true;
+}
+
 bool gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale, int n_out, int n_in, int T,
                    const float *x, float *y) {
-    (void)h; (void)p; (void)r; (void)scale; (void)n_out; (void)n_in; (void)T; (void)x; (void)y;
-    return false;
+    if (!gpu_ink2_lora_ok(h) || !p || !x || !y || r < 1 || n_in < 1 || n_out < 1 || T < 1) return false;
+    const size_t na = sizeof(float) * (size_t)r * (size_t)n_in;
+    const size_t nb = sizeof(float) * (size_t)n_out * (size_t)r;
+    if (p->na < na || p->nb < nb) return false;
+    const size_t nx = sizeof(float) * (size_t)T * (size_t)n_in;
+    const size_t ny = sizeof(float) * (size_t)T * (size_t)n_out;
+    const size_t nt = sizeof(float) * (size_t)T * (size_t)r;
+    pthread_mutex_lock(&h->mu);
+    bool ok = cu.CtxSetCurrent(h->ctx) == 0 &&
+              ink2_lora_buf_ensure(&h->lora_x, &h->lora_x_cap, nx) &&
+              ink2_lora_buf_ensure(&h->lora_y, &h->lora_y_cap, ny) &&
+              ink2_lora_buf_ensure(&h->lora_t, &h->lora_t_cap, nt);
+    if (ok) {
+        CUdeviceptr pa = p->a, pb = p->b;
+        void *aa[] = { &pa, &h->lora_x, &h->lora_t, &r, &n_in, &T };
+        void *ab[] = { &pb, &h->lora_t, &h->lora_y, &r, &n_out, &T, &scale };
+        KPARAMS_CHECK(k_ink2_lora_a, aa);
+        KPARAMS_CHECK(k_ink2_lora_b, ab);
+        ok = cu.MemcpyHtoD(h->lora_x, x, nx) == 0 &&
+             cu.MemcpyHtoD(h->lora_y, y, ny) == 0 &&
+             cu.LaunchKernel(h->f_lora_a, (unsigned)((r + 63) / 64), (unsigned)T, 1, 64, 1, 1, 0, NULL, aa, NULL) == 0 &&
+             cu.LaunchKernel(h->f_lora_b, (unsigned)((n_out + 63) / 64), (unsigned)T, 1, 64, 1, 1, 0, NULL, ab, NULL) == 0 &&
+             cu.MemcpyDtoH(y, h->lora_y, ny) == 0;
+    }
+    pthread_mutex_unlock(&h->mu);
+    return ok;
 }
 
 // Inkling's expert products under --train-gpu are Metal's (they decline here)
@@ -20374,6 +20480,8 @@ struct gpu_vision_ctx {
     CUcontext      ctx;
     CUmodule       mod;
     CUfunction     f_gemm[3]; // 0=f32, 1=f16, 2=bf16
+    CUfunction     f_bwd_x[3];
+    CUfunction     f_lora_b_add;
     CUfunction     f_norm, f_rope, f_mha, f_act, f_res_ls;
     bool           resident;
     CUdeviceptr    d_w_arena;
@@ -20384,6 +20492,11 @@ struct gpu_vision_ctx {
     size_t         h_deq_cap;
     cuda_vis_entry *ents;
     int            n_ents, cap_ents;
+    const runner_vision_model *cur_vm;
+    CUdeviceptr    d_lora_a, d_lora_b, d_lora_t;
+    size_t         lora_a_cap, lora_b_cap, lora_t_cap;
+    CUdeviceptr    d_trn_in, d_trn_out;
+    size_t         trn_in_cap, trn_out_cap;
 };
 
 static int vis_cuda_find_ent(const gpu_vision_ctx *vc, const gguf_tensor *t) {
@@ -20454,6 +20567,10 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
     if (cu.ModuleGetFunction(&vc->f_gemm[0], vc->mod, "k_vis_gemm_f32") != 0 ||
         cu.ModuleGetFunction(&vc->f_gemm[1], vc->mod, "k_vis_gemm_f16") != 0 ||
         cu.ModuleGetFunction(&vc->f_gemm[2], vc->mod, "k_vis_gemm_bf16") != 0 ||
+        cu.ModuleGetFunction(&vc->f_bwd_x[0], vc->mod, "k_vis_bwd_x_f32") != 0 ||
+        cu.ModuleGetFunction(&vc->f_bwd_x[1], vc->mod, "k_vis_bwd_x_f16") != 0 ||
+        cu.ModuleGetFunction(&vc->f_bwd_x[2], vc->mod, "k_vis_bwd_x_bf16") != 0 ||
+        cu.ModuleGetFunction(&vc->f_lora_b_add, vc->mod, "k_vis_lora_b_add") != 0 ||
         cu.ModuleGetFunction(&vc->f_norm,    vc->mod, "k_vis_norm") != 0 ||
         cu.ModuleGetFunction(&vc->f_rope,    vc->mod, "k_vis_rope_2d") != 0 ||
         cu.ModuleGetFunction(&vc->f_mha,     vc->mod, "k_vis_mha") != 0 ||
@@ -20584,6 +20701,11 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
 void gpu_vision_free(gpu_vision_ctx *vc) {
     if (!vc) return;
     if (cu.CtxSetCurrent(vc->ctx) == 0) {
+        if (vc->d_lora_a) cu.MemFree(vc->d_lora_a);
+        if (vc->d_lora_b) cu.MemFree(vc->d_lora_b);
+        if (vc->d_lora_t) cu.MemFree(vc->d_lora_t);
+        if (vc->d_trn_in) cu.MemFree(vc->d_trn_in);
+        if (vc->d_trn_out) cu.MemFree(vc->d_trn_out);
         if (vc->d_w_stage) cu.MemFree(vc->d_w_stage);
         if (vc->d_w_arena) cu.MemFree(vc->d_w_arena);
         if (vc->d_small_arena) cu.MemFree(vc->d_small_arena);
@@ -20601,8 +20723,18 @@ static CUdeviceptr vis_cuda_1d_ptr(const gpu_vision_ctx *vc, const gguf_tensor *
     return (i >= 0) ? vc->ents[i].d_f32 : 0;
 }
 
-static bool vis_cuda_linear(gpu_vision_ctx *vc, const gguf_tensor *W, const gguf_tensor *B,
-                            CUdeviceptr d_X, int N, int K, int O, CUdeviceptr d_Y) {
+static bool vis_cuda_buf_ensure(CUdeviceptr *p, size_t *cap, size_t need) {
+    if (*cap >= need) return true;
+    CUdeviceptr np = 0;
+    if (cu.MemAlloc(&np, need) != 0) return false;
+    if (*p) cu.MemFree(*p);
+    *p = np;
+    *cap = need;
+    return true;
+}
+
+static bool vis_cuda_stage_w(gpu_vision_ctx *vc, const gguf_tensor *W, int K, int O,
+                             CUdeviceptr *out_dW, int *out_wk) {
     int wi = vis_cuda_find_ent(vc, W);
     if (wi < 0) return false;
     const cuda_vis_entry *we = &vc->ents[wi];
@@ -20633,11 +20765,97 @@ static bool vis_cuda_linear(gpu_vision_ctx *vc, const gguf_tensor *W, const gguf
             wk = 0;
         }
     }
+    *out_dW = d_W;
+    *out_wk = wk;
+    return true;
+}
+
+static bool vis_cuda_linear(gpu_vision_ctx *vc, const gguf_tensor *W, const gguf_tensor *B,
+                            CUdeviceptr d_X, int N, int K, int O, CUdeviceptr d_Y) {
+    CUdeviceptr d_W = 0;
+    int wk = 0;
+    if (!vis_cuda_stage_w(vc, W, K, O, &d_W, &wk)) return false;
     CUdeviceptr d_B = vis_cuda_1d_ptr(vc, B);
     int has_b = d_B != 0 ? 1 : 0;
     void *args[] = { &d_X, &d_W, &d_B, &d_Y, &N, &K, &O, &has_b };
-    return cu.LaunchKernel(vc->f_gemm[wk], (unsigned)((O + 31) / 32), (unsigned)((N + 31) / 32), 1,
-                           16, 16, 1, 0, NULL, args, NULL) == 0;
+    if (cu.LaunchKernel(vc->f_gemm[wk], (unsigned)((O + 31) / 32), (unsigned)((N + 31) / 32), 1,
+                        16, 16, 1, 0, NULL, args, NULL) != 0)
+        return false;
+    if (vc->cur_vm) {
+        const runner_vision_lora_w *lw = runner_vision_lora_find(vc->cur_vm, W);
+        if (lw && lw->r > 0 && lw->scale != 0.0f) {
+            int r = lw->r;
+            size_t na = (size_t)r * (size_t)K * sizeof(float);
+            size_t nb = (size_t)O * (size_t)r * sizeof(float);
+            size_t nt = (size_t)N * (size_t)r * sizeof(float);
+            if (!vis_cuda_buf_ensure(&vc->d_lora_a, &vc->lora_a_cap, na) ||
+                !vis_cuda_buf_ensure(&vc->d_lora_b, &vc->lora_b_cap, nb) ||
+                !vis_cuda_buf_ensure(&vc->d_lora_t, &vc->lora_t_cap, nt) ||
+                cu.MemcpyHtoD(vc->d_lora_a, lw->a, na) != 0 ||
+                cu.MemcpyHtoD(vc->d_lora_b, lw->b, nb) != 0)
+                return false;
+            CUdeviceptr zero_b = 0;
+            int no_b = 0;
+            float sc = lw->scale;
+            void *a_args[] = { &d_X, &vc->d_lora_a, &zero_b, &vc->d_lora_t, &N, &K, &r, &no_b };
+            void *b_args[] = { &vc->d_lora_t, &vc->d_lora_b, &d_Y, &N, &r, &O, &sc };
+            KPARAMS_CHECK(k_vis_gemm_f32, a_args);
+            KPARAMS_CHECK(k_vis_lora_b_add, b_args);
+            if (cu.LaunchKernel(vc->f_gemm[0], (unsigned)((r + 31) / 32), (unsigned)((N + 31) / 32), 1,
+                                16, 16, 1, 0, NULL, a_args, NULL) != 0 ||
+                cu.LaunchKernel(vc->f_lora_b_add, (unsigned)((O + 63) / 64), (unsigned)N, 1,
+                                64, 1, 1, 0, NULL, b_args, NULL) != 0)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool gpu_vision_linear_fwd(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                           const gguf_tensor *W, const gguf_tensor *B,
+                           const float *X, int N, int K, int O, float *Y) {
+    (void)vm;
+    if (!vc || !W || !X || !Y || N <= 0 || K <= 0 || O <= 0) return false;
+    size_t nx = (size_t)N * (size_t)K * sizeof(float);
+    size_t ny = (size_t)N * (size_t)O * sizeof(float);
+    pthread_mutex_lock(&vc->mu);
+    const runner_vision_model *saved_vm = vc->cur_vm;
+    vc->cur_vm = NULL;
+    bool ok = cu.CtxSetCurrent(vc->ctx) == 0 &&
+              vis_cuda_buf_ensure(&vc->d_trn_in, &vc->trn_in_cap, nx) &&
+              vis_cuda_buf_ensure(&vc->d_trn_out, &vc->trn_out_cap, ny) &&
+              cu.MemcpyHtoD(vc->d_trn_in, X, nx) == 0 &&
+              vis_cuda_linear(vc, W, B, vc->d_trn_in, N, K, O, vc->d_trn_out) &&
+              cu.MemcpyDtoH(Y, vc->d_trn_out, ny) == 0;
+    vc->cur_vm = saved_vm;
+    pthread_mutex_unlock(&vc->mu);
+    return ok;
+}
+
+bool gpu_vision_linear_bwd_x(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                             const gguf_tensor *W,
+                             const float *dY, int N, int K, int O, float *dX) {
+    (void)vm;
+    if (!vc || !W || !dY || !dX || N <= 0 || K <= 0 || O <= 0) return false;
+    size_t ny = (size_t)N * (size_t)O * sizeof(float);
+    size_t nx = (size_t)N * (size_t)K * sizeof(float);
+    pthread_mutex_lock(&vc->mu);
+    CUdeviceptr d_W = 0;
+    int wk = 0;
+    bool ok = cu.CtxSetCurrent(vc->ctx) == 0 &&
+              vis_cuda_stage_w(vc, W, K, O, &d_W, &wk) &&
+              vis_cuda_buf_ensure(&vc->d_trn_in, &vc->trn_in_cap, ny) &&
+              vis_cuda_buf_ensure(&vc->d_trn_out, &vc->trn_out_cap, nx) &&
+              cu.MemcpyHtoD(vc->d_trn_in, dY, ny) == 0;
+    if (ok) {
+        void *args[] = { &vc->d_trn_in, &d_W, &vc->d_trn_out, &N, &K, &O };
+        KPARAMS_CHECK(k_vis_bwd_x_f32, args);
+        ok = cu.LaunchKernel(vc->f_bwd_x[wk], (unsigned)((K + 31) / 32), (unsigned)((N + 31) / 32), 1,
+                             16, 16, 1, 0, NULL, args, NULL) == 0 &&
+             cu.MemcpyDtoH(dX, vc->d_trn_out, nx) == 0;
+    }
+    pthread_mutex_unlock(&vc->mu);
+    return ok;
 }
 
 static bool vis_cuda_norm(gpu_vision_ctx *vc, CUdeviceptr d_X, const gguf_tensor *tw,
@@ -20928,6 +21146,7 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
         free(cos_tab); free(sin_tab); free(win_idx); free(cu_win); free(hidden);
         return false;
     }
+    vc->cur_vm = vm;
     size_t cur = 0;
     #define TAKE_SCR(nb) (d_scr + (cur += (nb)) - (nb))
     CUdeviceptr d_hid    = TAKE_SCR(sz_hid);
@@ -21114,6 +21333,7 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
         result = NULL;
         ok = false;
     }
+    vc->cur_vm = NULL;
     cu.MemFree(d_scr);
     pthread_mutex_unlock(&vc->mu);
     if (!ok) return false;

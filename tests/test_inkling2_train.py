@@ -62,9 +62,9 @@ def test_info_adapter_admits_inkling2(runner_bin, tiny_ink2, tmp_path):
     assert info["architecture"] == "inkling2_loop"
     assert info["adapter_serving"]["supported"] is True
     assert info["adapter_serving"]["reason"] is None
-    # Metal's fast route adds the adapter's deltas on the device (tests/test_inkling2_lora_metal.py); elsewhere they
-    # are host code
-    assert info["adapter_serving"]["device_kernels"] == ("metal" if _backend(runner_bin) == "metal" else None)
+    # Metal's and CUDA's fast routes add the adapter's deltas on the device
+    b = _backend(runner_bin)
+    assert info["adapter_serving"]["device_kernels"] == (b if b in ("metal", "cuda") else None)
     assert info["training"]["supported"] is True
     assert info["training"]["reason"] is None
     assert info["training"]["host"] == "cpu"

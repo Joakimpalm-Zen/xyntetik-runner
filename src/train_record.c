@@ -982,6 +982,7 @@ static bool unlearn_audit_check(const train_record_opts *o, jv *rec, const char 
     static const char *const same[] = {
         "objective", "lora_rank", "alpha", "lora_scale", "lr", "steps", "ctx", "seed", "kv_cache",
         "no_bos", "end_of_turn", "eot_id", "adamw", "recipe", "model_overrides", "environment",
+        "mmproj", "vision_lora",
     };
     const char *pbase = jv_str(jv_get(jv_get(parent, "base"), "sha256"), "");
     const char *rbase = jv_str(jv_get(jv_get(rec, "base"), "sha256"), "");
@@ -1274,6 +1275,8 @@ bool train_record_prepare(const train_record_host *host, train_record_opts *o, c
         ok = !replay_fail(rc, "full_weight", "full_weight object", "invalid");
     rp->is_full = fw_v && fw_v->type == J_OBJ;
     jv *base = jv_get(rec, "base");
+    jv *mm_v = jv_get(rec, "mmproj");
+    jv *vl_v = jv_get(rec, "vision_lora");
     jv *data = jv_get(rec, "data");
     jv *out_v = jv_get(rec, rp->is_full ? "variant" : "adapter");
     jv *res_v = jv_get(rec, "resumed_at_step");
@@ -1285,6 +1288,10 @@ bool train_record_prepare(const train_record_host *host, train_record_opts *o, c
     jv *adm = jv_get(rec, "adamw"), *rcp = jv_get(rec, "recipe");
     if (ok && (!base || base->type != J_OBJ))
         ok = !replay_fail(rc, "base", "base object", "invalid");
+    if (ok && mm_v && mm_v->type != J_OBJ)
+        ok = !replay_fail(rc, "mmproj", "mmproj object", "invalid");
+    if (ok && vl_v && (!mm_v || vl_v->type != J_STR))
+        ok = !replay_fail(rc, "vision_lora", mm_v ? "all, projector or off" : "mmproj object alongside vision_lora", "invalid");
     if (ok && (!data || data->type != J_OBJ))
         ok = !replay_fail(rc, "data", "data object", "invalid");
     if (ok && (!out_v || out_v->type != J_OBJ))
@@ -1395,6 +1402,47 @@ bool train_record_prepare(const train_record_host *host, train_record_opts *o, c
         else
             ok = replay_check_sha_opt("base.sha256", rp->base_path, jv_str(jv_get(base, "sha256"), NULL), !explicit_m, rc);
         if (ok) o->model_path = rp->base_path;
+    }
+    if (ok && mm_v) {
+        const char *vls = vl_v ? jv_str(vl_v, NULL) : "all";
+        if (!vls || (strcmp(vls, "all") && strcmp(vls, "projector") && strcmp(vls, "off"))) {
+            ok = !replay_fail(rc, "vision_lora", "all, projector or off", vls);
+        } else if (o->vision_lora_mode && strcmp(o->vision_lora_mode, vls) != 0) {
+            ok = !replay_fail(rc, "vision_lora", vls, o->vision_lora_mode);
+        } else {
+            bool explicit_mm = o->mmproj_path != NULL;
+            const char *mp = explicit_mm ? o->mmproj_path
+                                         : (relocate_local(jv_str(jv_get(mm_v, "path"), ""),
+                                                           rec_path, rp->mmproj_path, sizeof rp->mmproj_path)
+                                            ? rp->mmproj_path : NULL);
+            if (!mp || (mp != rp->mmproj_path && !fmt_checked(rp->mmproj_path, sizeof rp->mmproj_path, "%s", mp)))
+                ok = !replay_fail(rc, "mmproj.path", "safe path fitting limit", jv_str(jv_get(mm_v, "path"), NULL));
+            else
+                ok = replay_check_sha_opt("mmproj.sha256", rp->mmproj_path, jv_str(jv_get(mm_v, "sha256"), NULL), !explicit_mm, rc);
+            if (ok) {
+                snprintf(rp->vision_lora_mode, sizeof rp->vision_lora_mode, "%s", vls);
+                o->mmproj_path = rp->mmproj_path;
+                o->vision_lora_mode = rp->vision_lora_mode;
+            }
+        }
+    } else if (ok && (o->mmproj_path || o->vision_lora_mode)) {
+        fprintf(stderr, "error: text-only training record does not take --mmproj or --vision-lora\n");
+        *rc = 1;
+        ok = false;
+    }
+    if (ok) {
+        jv *im_v = jv_get(rec, "images_sha256");
+        if (im_v) {
+            const char *im_s = jv_str(im_v, NULL);
+            if (!mm_v)
+                ok = !replay_fail(rc, "images_sha256", "mmproj object alongside images_sha256", "missing");
+            else if (!envelope_is_sha256_hex(im_s))
+                ok = !replay_fail(rc, "images_sha256", "64-hex sha256", im_s);
+            else {
+                rp->has_images_sha = true;
+                memcpy(rp->want_images_sha, im_s, 65);
+            }
+        }
     }
     if (ok) {
         bool explicit_d = o->replay_data != NULL;

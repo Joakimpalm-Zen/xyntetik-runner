@@ -277,7 +277,8 @@ static char *replay_assistant(responses_replay *r, int tmpl, char *body, jv *cal
 // skipped by the caller, which is right; an item whose text could not be
 // ASSEMBLED used to take the same exit, so an allocation failure dropped a turn
 // out of the conversation and the request still answered 200.
-static char *responses_item_text(jv *item, int tmpl, const char **role,
+static char *responses_item_text(jv *item, int tmpl, bool vision_ok,
+                                 const char **role,
                                  const char *call_name, responses_replay *rp, bool *oom) {
     const char *type = jv_str(jv_get(item, "type"), NULL);
     sbuf b = {0};
@@ -363,6 +364,11 @@ static char *responses_item_text(jv *item, int tmpl, const char **role,
         for (int i = 0; i < content->n; i++) {
             jv *part = content->items[i];
             const char *pt = jv_str(jv_get(part, "type"), "");
+            if (vision_ok && !strcmp(*role, "user") &&
+                (!strcmp(pt, "input_image") || !strcmp(pt, "image_url") || !strcmp(pt, "image"))) {
+                sb_put(&b, "", 0);
+                continue;
+            }
             // input_text / output_text are the Responses spellings; "text" is
             // accepted too because clients reusing chat parts send it
             if (strcmp(pt, "input_text") && strcmp(pt, "output_text") &&
@@ -631,8 +637,7 @@ static bool responses_validate_content_parts(jv *input, bool vision_ok,
                 return false;
             }
             if (vision_ok && !strcmp(item_type, "message") &&
-                (!strcmp(jv_str(jv_get(item, "role"), ""), "user") ||
-                 !strcmp(jv_str(jv_get(item, "role"), ""), "tool")) &&
+                !strcmp(jv_str(jv_get(item, "role"), ""), "user") &&
                 (!strcmp(type, "input_image") || !strcmp(type, "image_url") || !strcmp(type, "image"))) {
                 continue;
             }
@@ -1150,7 +1155,7 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
             bool item_oom = false;
             replay.index = i;
             replay.no_thought = false;
-            char *text = responses_item_text(input->items[i], s->tmpl, &role,
+            char *text = responses_item_text(input->items[i], s->tmpl, vision_ok, &role,
                                              call_name, replay_enabled ? &replay : NULL, &item_oom);
             if (replay.pending) {
                 free(replay.summary.s);

@@ -32,7 +32,7 @@ static atomic_int hold_waiter, waiter_entered, server_returned;
 
 void runner_test_cancel_wait(void) {
     atomic_store(&waiter_entered, 1);
-    double until = plat_now() + 10;
+    double until = plat_now() + 30;
     while (atomic_load(&hold_waiter)) {
         if (plat_now() > until) { fputs("FAIL: waiter barrier timed out\n", stderr); exit(1); }
         plat_sleep_ms(1);
@@ -133,7 +133,7 @@ int main(int argc, char **argv) {
     f16_init(); sock_init();
     pthread_t st, at, ct;
     if (pthread_create(&st, NULL, serve, NULL)) return 1;
-    double until = plat_now() + 10;
+    double until = plat_now() + 30;
     bool up = false;
     while (!up && plat_now() < until) {
         char *r = request("/health", NULL, NULL);

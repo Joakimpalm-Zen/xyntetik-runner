@@ -1,9 +1,14 @@
 # Inkling 2 Mini on CUDA
 
-The fast text route runs on CUDA with `RUNNER_INKLING2_CUDA=1`, a CUDA build
-and GPU use allowed. It is opt-in: the default and the `reference` weight
-route stay on the CPU. This inference route adds no Metal path, GPU training,
-speculative decoding or shared prefix cache for `inkling2_loop`.
+The fast text route runs on CUDA by default under `--gpu auto` whenever a CUDA
+build and usable GPU are present. Set `RUNNER_INKLING2_CUDA=0` or `--gpu off`
+to keep the fast route on the CPU (`RUNNER_INKLING2_ROUTE=reference` always
+runs on the CPU). At `-c 32768` (`-c 32k`) and above, Runner automatically
+selects `--kv q8` when `--kv` was not explicitly specified on the command line
+so 12–15 GB selective files stay device-resident on 16 GB cards without extra
+flags. This inference route has no speculative decoding or shared prefix cache
+for `inkling2_loop`; companion `--mmproj` (`inkling2v`) vision encoders and
+Vision LoRA adapters run alongside it on CPU and CUDA.
 
 ## Placement and execution
 
@@ -34,7 +39,8 @@ of weights.
 types also keep their products on the host. Check the load's placement note;
 setting the switch does not guarantee a file fits.
 
-`--info fit` with `RUNNER_INKLING2_CUDA=1` places the file as its load would.
+`--info fit` on a CUDA host places the file as its load would (`RUNNER_INKLING2_CUDA=0`
+or `--gpu off` inspects the CPU plan).
 It binds the device, reserves the buffers and reads the free memory, and
 uploads nothing. Every buffer the route uses is reserved at load, at the chunk
 `-b` (the products', experts', router's, attention's, block's and the loop
@@ -86,8 +92,14 @@ the product weight bytes and names the tensors left on the host and their
 types. The router runs
 on the device for multiple positions, on the host for one. The host gathers
 embeddings, orchestrates the loop and block states, and runs input norms,
-post convolutions and residual work. LoRA attention terms are added on the
-host, and an adapter declines the resident step.
+post convolutions and residual work. Fixed `--lora` and per-request
+`--adapter` attention updates (`attn_q`, `attn_k`, `attn_v`, `attn_output`) run
+directly on the CUDA device via `k_ink2_lora_a` and `k_ink2_lora_b` in exact
+host-chain float32 order (0-ULP byte-identical to host evaluation when base
+views match; `--score` reports `lora=dev:N,host:M,pairs:P,bytes:B` in
+`backend_detail`), falling back per projection to the host only if a base view
+stays on the host or device adapter staging cannot be allocated. An active
+adapter uses the per-op device decode path rather than the resident decode step.
 
 CUDA decode runs the resident decode step (+ CUDA Graph capture) by default whenever
 every view runs on the device (`step=on`), charging its small tensors and scratch in `--info fit`.

@@ -1436,9 +1436,10 @@ targets over longer windows, with [separate results for each input and KV format
   64K context: 0.01968 / 94.27% / 99.47% on raw text and 0.00920 / 97.44% /
   99.83% on chat, measured on a pre-release build
   ([record](docs/compat-reports/inkling2-mini-selective-q6_k-expnvfp4-mix-2026-12-01/README.md)).
-  Both are text only. The CUDA route is opt-in with `RUNNER_INKLING2_CUDA=1`;
-  on macOS 15 or later Metal is the default. llama.cpp also loads both files
-  and is faster on them today; each card carries the comparison.
+  Both text GGUFs pair with an `inkling2v` `--mmproj` for multimodal input.
+  CUDA (`RUNNER_INKLING2_CUDA=0` forces CPU) and macOS 15+ Metal are both
+  selected by default under `--gpu auto`. llama.cpp also loads both files;
+  each card carries the recorded comparison.
 - [NemoChonk Nano 95B A7B Preview, Q8_0 with MXFP4 experts](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF)
   (55.11 GB) is **not measured under the fidelity bar**: the publisher's
   float32 comparison is owed. Against an independent CPU float32
@@ -1615,8 +1616,8 @@ merely dense matvec/matmul support.
 | `gemma3` | Regular and QAT layouts, sliding-window attention, sandwich norms. The 27B (62 blocks) scales attention by its config's `query_pre_attn_scalar`, which is n_embd / n_head (168), not its 128-wide heads; every other size uses the head width (`tests/test_attn_scale.c`). |
 | `gemma4` | Heterogeneous attention, thinking channels, E-series, supported dense/MoE layouts, and the family's native tool protocol. Both E-series export shapes load. A layer at or past `block_count - attention.shared_kv_layers` computes no K and no V (it attends over the cache an earlier layer filled), so the current quantized exports - the ggml-org Q4_0, Google's own QAT Q4_0 and the community QAT F16 - omit `attn_k.weight`, `attn_v.weight` and `attn_k_norm.weight` on exactly those layers: 666 tensors on E4B where the BF16 export has 720. Those three are optional on the shared-KV tail and still required on every KV-owning layer, where a missing one is refused by name. |
 | `phi3` | Fused QKV and gate/up tensors, LongRoPE factors, chosen per sequence as the publisher's code chooses them: a sequence of up to the model's original context (4,096 tokens on Phi-3.5) rotates with the short factor set, a longer one with the long set from its first token. A prompt longer than that is fed on the long set; a sequence that grows past it during generation has its positions computed again under the long set, once (one prefill of the original context's length, not interruptible), and a later shorter prompt keeps none of those rows (`prompt_reuse` `rope_set`). On the CPU, the Apple GPU and CUDA (CUDA's weight set holds both sets' tables and each slot reads its own, R4.40.2). A draft model keeps one set too. On CUDA several slots of such a model share one device microbatch, each column rotated with its own set's table (R4.40.3); on the Apple GPU they decode one by one, not in a device microbatch. For Phi-3.5-mini past 4,096 tokens, prefer Q8_0. In [114 sampled predictions](docs/model-support.md#phi-3.5-mini-instruct-q4_k_m) from a 6,200-token input, Q8_0 matched all 84 high-margin choices from Microsoft's float32 reference on CPU and Metal. Q4_K_M matched 79, below the 97% threshold. |
-| `nemochonk` | NemoChonk Nano text GGUF with the Tekken v15 tokenizer. One stream at a time on CPU, supported CUDA hardware or Metal. On a Mac the Apple GPU is selected by default. Use `--gpu off` for CPU only. Optional three-token drafting with `--draft mtp`. `--lora` adapters are served on the CPU route and on Metal's device route, and `--train` trains them with cross-entropy. On Metal, add `--train-gpu` to run Q8_0, BF16 and selected MXFP4 expert weight products on the GPU. See the LoRA guide for the projections. The conversion omits vision. |
-| `inkling2_loop` | Inkling 2 Mini, text path: Metal by default on macOS 15 or later for fast-route weight products and attention. CUDA uses `RUNNER_INKLING2_CUDA=1` on the fast route, with per-op decode by default. Speculative decoding and the shared prefix cache are unavailable. [Placement, adapter limits and evidence](#inkling-2-mini). |
+| `nemochonk` | NemoChonk Nano text GGUF with the Tekken v15 tokenizer, paired optionally with a Pixtral `--mmproj` GGUF for vision and joint Vision LoRA. One stream at a time on CPU, supported CUDA hardware (`sm_120+`) or Metal; GPU acceleration is selected by default (`--gpu off` forces CPU). Optional three-token drafting with `--draft mtp`. Fixed `--lora` and per-request `--adapter` deltas run on the CPU route and directly on the device on both `sm_120+` CUDA and Metal, and `runner train` trains text and joint multimodal adapters with cross-entropy (`--train-gpu` runs Q8_0, BF16 and selected MXFP4 expert weight products on Metal, plus vision base GEMMs on CUDA and Metal). See the LoRA guide for the projections. |
+| `inkling2_loop` | Inkling 2 Mini, text path (plus optional `inkling2v` `--mmproj` vision and Vision LoRA): both CUDA (`RUNNER_INKLING2_CUDA=0` forces CPU) and macOS 15+ Metal run by default under `--gpu auto`, auto-selecting `q8` KV at `-c >= 32768` (`32k`) when `--kv` is omitted, and serving fixed `--lora` and per-request `--adapter` updates on the device. Speculative decoding and the shared prefix cache are unavailable. [Placement, adapter limits and evidence](#inkling-2-mini). |
 | `gpt-oss` | Attention sinks, alpha-sigmoid GLU, expert biases, MXFP4 experts. The YaRN ramp follows OpenAI's reference, whose correction range is not rounded (`"truncate": false` in the model's config; transformers' default and llama.cpp round it; `tests/test_rope_yarn.c`, anchored on tables computed from the reference formula). The cross-engine figures in this row predate the ramp correction. Tokenizer exact (0/721 differential) and chat renders the real Harmony format (analysis channel as `reasoning_content`); cross-engine greedy identity remains inside the model's own measured KV-precision sensitivity envelope rather than certified. CPU and Metal LoRA training adapt attention projections. The gradient passes through the frozen router and biased experts with a clamped GLU. Both published files remain outside the fidelity bar. |
 | `apertus` | xIELU FFN on CPU, CUDA and Metal. Metal supports LoRA weight products with `--train-gpu`. |
 | `afmoe` | Arcee Trinity runs on CPU and Metal. CUDA builds report the unsupported combination of gated attention and sparse MoE and serve it on CPU. The [September 2026 measurements](docs/golden-pass-2026-09-07.md) found about 0.045 mean KLD and 98.53% margin-qualified agreement against Arcee's float32 reference for Trinity Nano BF16 over 2,000 positions. The cause of the gap remains open. On small F32 and Q8_0 models, `tests/test_afmoe.py` checks independent expert choices and compares scores while replaying the same choices on CPU and Metal. LoRA training differentiates through the normalization after combining the routed and shared experts. Use `--train-gpu` for Metal weight products. |
@@ -1846,13 +1847,18 @@ names both configurations, the bar and the limits.
 
 ### Inkling 2 Mini
 
-`general.architecture = inkling2_loop` runs the fast text path on CUDA with
-`RUNNER_INKLING2_CUDA=1`, a CUDA build and GPU use allowed. The default and
-`RUNNER_INKLING2_ROUTE=reference` remain on the CPU. Fit counts every server
-slot and can keep expert stacks on the host (`--cpu-moe`) or select CPU with
-a reason. An eligible plain single-position decode step stays on the device
-between layers; adapters and diagnostic outputs use the non-resident path,
-and on CUDA the LoRA attention terms run on the host.
+`general.architecture = inkling2_loop` runs the fast text path on CUDA by
+default under `--gpu auto` when a CUDA build and usable GPU are present; set
+`RUNNER_INKLING2_CUDA=0` or `--gpu off` to keep it on the CPU
+(`RUNNER_INKLING2_ROUTE=reference` always stays on the CPU). When `-c` is
+`32768` (`32k`) or higher and `--kv` was not given on the command line, Runner
+automatically selects `q8` KV rings so 12–15 GB selective files fit whole on
+16 GB cards. Fit counts every server slot and can keep expert stacks on the
+host (`--cpu-moe`) or select CPU with a reason. An eligible plain
+single-position decode step runs resident on the device (`step=on`); active
+adapters and diagnostic outputs use the per-op device route (`step=off`), and
+on CUDA fixed `--lora` and per-request `--adapter` attention terms run on the
+device via `k_ink2_lora_a` and `k_ink2_lora_b` in exact host-chain order.
 
 The Q8_K_XL and Q4_K_XL files passed their CUDA smoke on 2026-11-25 on
 `linux-x86_64-cuda`, on an sm_120 GPU (a 24 GB MIG slice). The available
@@ -2659,8 +2665,9 @@ flags into unrelated feature sections.
 | `-m PATH` | GGUF path. In serve mode, `name=path,name2=path2` enables multi-model swap mode. |
 | `-p TEXT` | One-shot prompt; escaped sequences such as `\n` are unescaped. |
 | `-f FILE` | Append the file's contents to the prompt as written, its CRLF line ends read as LF (a lone CR stays), so one file gives the same tokens on every platform; escapes are unescaped only in `-p` text. |
-| `--mmproj FILE` | Load a multimodal vision projector GGUF (`clip.projector_type` `inkling2v`, `qwen3vl_merger`, `pixtral`, or `muse-glimmer-1.5`) beside `-m` on CPU, CUDA, or Metal (`RUNNER_VISION_CUDA=0` forces CPU vision execution on CUDA builds; `RUNNER_VISION_CUDA_STREAM=1` streams 2D vision weights through a `<40 MiB` staging buffer instead of keeping them resident in VRAM). Enables `--image` in CLI chat/one-shot mode and multimodal image blocks (`image_url`, `input_image`, `image`) across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`. |
-| `--image FILE` | Attach a PNG, JPEG, or PPM image to the CLI turn (repeatable up to 16 images, inserting one `<image>` placeholder per image if the prompt does not spell explicit `<image>` markers). Requires `--mmproj`. |
+| `--mmproj FILE` | Load a multimodal vision projector GGUF (`clip.projector_type` `inkling2v`, `qwen3vl_merger`, `pixtral`, or `muse-glimmer-1.5`) beside `-m` on CPU, CUDA, or Metal (`RUNNER_VISION_CUDA=0` forces CPU vision execution on CUDA builds; `RUNNER_VISION_CUDA_STREAM=1` streams 2D vision weights through a `<40 MiB` staging buffer instead of keeping them resident in VRAM; `RUNNER_VISION_NO_MPP=1` selects Metal 3 `simdgroup` vision kernels instead of Metal 4 `mpp::tensor_ops` on Apple Silicon). When `--mmproj` is omitted and `--no-mmproj` is not set, `--image` and `--serve` automatically load a **strictly unique** sibling `*mmproj*.gguf` sitting beside `-m` (or inside a `-hf` repository, while `-hf` main-model selection automatically ignores `*mmproj*.gguf` files); multiple candidates or dimension mismatches are never guessed (a dimension-mismatched auto-discovered sibling in `--serve` is declined with a note so text serving still starts). Enables `--image` in CLI chat/one-shot mode and multimodal image blocks (`image_url`, `input_image`, `image`) across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`. |
+| `--no-mmproj` | Disable automatic companion `*mmproj*.gguf` discovery for `--image` and `--serve`. Refused if `--mmproj FILE` is also supplied. |
+| `--image FILE` | Attach a PNG, JPEG, PPM, or BMP image to a one-shot prompt (`-p`/`-f`) or the opening turn of interactive chat (`-i`), repeatable up to 16 images (inserting one family vision marker per image if the prompt does not spell explicit markers). Uses `--mmproj FILE` or an auto-discovered unique sibling `*mmproj*.gguf`. Refused in non-generation modes (`--score`, `--serve`, `--bench-json`, `--train`, etc.). |
 | `--pull REPO[:TAG]` | Download and verify what `-hf` would fetch, print the result and exit; no model is loaded. A mode of its own. [Details](#cli-pull). |
 | `-i` | Stateful interactive chat. |
 | `--serve` | Start the HTTP server. |
@@ -2730,14 +2737,18 @@ written).
 through the quantized GGUF the binary serves. `DATA` is plain text, or
 `.jsonl` lines `{"prompt","completion","weight"}` with the prompt masked from
 the loss (or `prompt_tokens` and `completion_tokens` id arrays, used as
-given); with `--dpo` it holds `{"prompt","chosen","rejected"}` pairs. The
-adapter is written beside a provenance record. [Details](#cli-train).
+given), plus optional `"image"` (string) or `"images"` (array of paths,
+`file://` URIs, or `data:image/...;base64,...` data URIs) when `--mmproj` is
+loaded for multimodal / Vision LoRA training; with `--dpo` it holds
+`{"prompt","chosen","rejected"}` pairs. The adapter is written beside a
+provenance record. [Details](#cli-train).
 
 | Command | Purpose |
 |---|---|
 | `runner train DATA --dpo` | DPO (arXiv 2305.18290) over the adapter from preference pairs; the reference policy is these same weights with the adapter bypassed, so it costs no second copy. CPU forward/backward path. Does not activate the output adapter. |
 | `runner train`: `--dpo-beta F` | DPO reference-deviation coefficient (default `0.1`). |
-| `runner train`: `--steps N`, `--lr F`, `--ctx N`, `--out F`, `--save-every N`, `--lora-rank R` | Optimizer steps (`100`), learning rate (`1e-4`), training context (`128`), the adapter GGUF to write (`adapter-out.gguf`), a checkpoint every N steps (`0`: never), and the fresh adapter's rank when no `--lora` is given (`8`). |
+| `runner train`: `--steps N`, `--lr F`, `--ctx N`, `--out F`, `--save-every N`, `--lora-rank R` | Optimizer steps (`100`), learning rate (`1e-4`), training context (`128`; accepts `k`/`m` suffixes such as `4k`), the adapter GGUF to write (`adapter-out.gguf`), a checkpoint every N steps (`0`: never), and the fresh adapter's rank when no `--lora` is given (`8`). |
+| `runner train`: `--vision-lora all\|projector\|off` | Multimodal Vision LoRA scope when `--mmproj` is loaded (`all` by default: adapts text `blk.*`, vision tower `v.blk.*`, and multimodal projector `mm.*` into one joint adapter GGUF; `projector`: adapts text + `mm.*` while freezing ViT blocks; `off`: freezes all vision weights and adapts text only while still encoding image turns). |
 | `runner train`: `--lora FILE`, `--lora-scale F` | Continue from this adapter instead of a fresh one; multiply its trained alpha/r. |
 | `runner train`: `--eot` | Append the selected template's end-of-turn token to each JSONL completion target. Opt-in; without it the supplied completion is the complete target. |
 | `runner train`: `--logprobs F` | Per step, one JSON line with the logprob of every completion token under the forward that step trains through (before its update). |
@@ -2907,8 +2918,8 @@ the tiles were slower, so the identity route keeps those widths. The gain depend
 | Option | Purpose |
 |---|---|
 | `-n N` | Maximum generated tokens, default `256`; `-1` runs until EOS. |
-| `-c N` / `--context N` | Context length; default is the smaller of model maximum and 4096 (`262144` on `nemochonk`). Under `--reserve` the default is the auto-fit instead: the context the reservation leaves after the weights. `-c 0` says the same thing explicitly. |
-| `-b N` | Prompt batch size, by route and total RAM (inside a container, its memory limit): `64` below 6 GB, `256` below 12 GB, else `512`; the CPU route (`--gpu off`, `-ngl 0`, a session image's run) and an `inkling2_loop` file outside its CUDA route are capped at `256`. Explicit `-b` overrides. [Details](#cli-b). |
+| `-c N` / `--context N` / `--ctx N` | Context length (accepts `<N>k`/`<N>K` for `× 1,024` and `<N>m`/`<N>M` for `× 1,048,576`, e.g. `-c 64k`, `-c 1m`); default is the smaller of model maximum and 4096 (`262144` on `nemochonk`). Under `--reserve` the default is the auto-fit instead: the context the reservation leaves after the weights. `-c 0` says the same thing explicitly. On `inkling2_loop`, `-c >= 32768` (`32k`) automatically selects `--kv q8` when `--kv` was not explicitly passed. |
+| `-b N` | Prompt batch size (accepts `k`/`m` suffixes such as `-b 2k`), by route and total RAM (inside a container, its memory limit): `64` below 6 GB, `256` below 12 GB, else `512`; the CPU route (`--gpu off`, `-ngl 0`, a session image's run) and an `inkling2_loop` file outside its CUDA route are capped at `256`. Explicit `-b` overrides. [Details](#cli-b). |
 | `-t N` | Worker threads; defaults to physical cores and is capped at `32`. Inside a container the default starts from the cgroup's CPU quota (`cpu.max`, rounded up) when that is below the CPUs the process may run on, so a container held to 26 CPUs on a 128-CPU host sizes for 26. The cap is measured, not assumed: decode PEAKS at 32 threads and regresses above it on many-core hardware (a 64-core Zen 5 box in 2026-08, and a 128-core sweep in 2026-08 where both models peaked at 32 while the previous default of 64 cost up to -41% decode and -55% prefill). Only machines with more than 64 logical CPUs are affected; below that the default is unchanged. An explicit `-t` is honoured up to 64. The default leaves the logical CPUs past the physical cores to the rest of the machine, and it is not the fastest setting everywhere (2026-10-20, one model file at a time, CPU only): on an Apple M1, 8 threads (performance and efficiency cores) read prompts 11-18% faster than the default 4 and decoded 2-11% faster; on a 4-core, 8-thread desktop CPU, 8 threads decoded 5-22% faster than 4; on 16 cores of a shared server, 32 threads read prompts 18-23% faster than 16 and decoded between 17% slower and 9% faster. A machine that runs nothing else can set `-t` to its logical CPU count; measure on the workload first. |
 | `-s N` | RNG seed; default is time-based. The seed is mixed through splitmix64 into the state the sampler starts from, as a request's `seed` is, so seeds 1, 2, 3 start unrelated streams from their first token. Every value, `0` included, is a seed. With `--serve`, each request that samples takes the next place in one server-wide order, and an unseeded one draws from the seed and that place, so the same requests in the same order sample the same output at any `--parallel`. A request's own `seed` wins; a greedy or refused request takes no place. |
 | `--think [on\|off\|auto]` | In interactive chat only: request the family's thinking prompt shape (`on`; bare `--think` is `on`), its non-thinking shape (`off`), or what the family's own reference template renders (`auto`, the default). Family support varies. [Details](#cli-think). |
@@ -3078,7 +3089,7 @@ fewer, which fitted, ran three times slower on a MoE file because that layer's e
 then ran on the CPU. If decoding is slower than expected, compare with a smaller share
 of the card (this flag) or fewer GPU layers.
 
-Inkling 2 Mini on CUDA (`RUNNER_INKLING2_CUDA=1`) places its weights through the same
+Inkling 2 Mini on CUDA (default under `--gpu auto`; `RUNNER_INKLING2_CUDA=0` forces CPU) places its weights through the same
 device budget calculation as the generic loader: driver free memory bounded by the OS
 video-memory budget (WDDM on Windows) and `--reserve vram=P`. Everything the fit counts
 (the weights, the small tensors, every slot's K/V, the buffers it reserves and the memory
@@ -3462,7 +3473,12 @@ precision floor for NemoChonk indexer weights.
 Fold `--lora` into the base weights and write a standalone GGUF that runs in any GGUF
 runtime: `W' = W + (alpha/r)·B·A` per adapted projection, each tensor requantized to its
 own type (or `--quant T`), untouched tensors copied byte-verbatim, `OUT.merge.json`
-provenance (base/adapter/merged sha256s) written beside it. Deterministic: same inputs,
+provenance (base/adapter/merged sha256s) written beside it. Both text models (`-m model.gguf`,
+folding `blk.*` tensors) and multimodal vision projectors (`-m mmproj.gguf` with
+`general.architecture = "clip"`, folding `v.blk.*` and `mm.*` tensors) are supported:
+a joint text + vision adapter GGUF automatically filters to the target file's domain so
+the same `adapter.gguf` can be merged into `model.gguf` and `mmproj.gguf` in two passes.
+Deterministic: same inputs,
 byte-identical merged file. Merging into a quantized type rounds the delta through that
 type's grid - the merged artifact's fidelity is a measurement, not a given; `base +
 --lora` remains the exact form.
@@ -3486,9 +3502,14 @@ no longer sit on that grid's steps; its effect on behaviour is not measured.
 #### `--lora FILE`, `--lora-scale F`
 
 Load a LoRA adapter GGUF beside the frozen quantized base (llama.cpp adapter naming:
-`blk.N.<proj>.weight.lora_a/_b` + `adapter.lora.alpha`; F32, F16 or BF16 tensors - F16
+`blk.N.<proj>.weight.lora_a/_b`, plus `v.blk.N.<proj>.weight.lora_a/_b` and
+`mm.<proj>.weight.lora_a/_b` for multimodal Vision LoRA when `--mmproj` is loaded, +
+`adapter.lora.alpha`; F32, F16 or BF16 tensors - F16
 is what llama.cpp's `convert_lora_to_gguf` emits, and a community adapter in that format
-loads and serves, measured).
+loads and serves, measured). When `--mmproj` is active, any vision LoRA tensors in the
+adapter are applied across CPU, CUDA (resident or `<40 MiB` streamed), and Apple Silicon
+Metal 4 / Metal 3; when `--mmproj` is not loaded, an adapter carrying `v.blk.*` or `mm.*`
+vision tensors is refused by name rather than silently ignoring half the adapter.
 
 **Import row order.** An external adapter must match the base GGUF's
 converter order. If the converter permutes the attention q and k output
@@ -3537,8 +3558,9 @@ projections `ssm_in` and `ssm_out`. Use `--gpu off` on CUDA builds for
 these adapters. On LFM2 and LFM2.5 (`lfm2`, `lfm2moe`), CPU and Metal also apply
 adapters to each convolution block's `shortconv.in_proj` and `shortconv.out_proj`,
 under those names. For per-request adapters (`--adapter`), use `--gpu off`
-on standard transformer routes. Inkling 2, NemoChonk and Qwen4 text
-exports also support per-request adapters on their separate Metal routes.
+on standard transformer routes. Inkling 2 (CUDA and Metal), NemoChonk (`sm_120+`
+CUDA and Metal) and Qwen4 text exports (Metal) apply both fixed `--lora` and
+per-request `--adapter` updates directly on the device.
 Runner rejects mismatched shapes or ranks, unknown targets
 and adapters targeting routed experts. A zero adapter is gated byte-identical to the bare base; a real
 adapter is gated against the merged-weights reference. The adapter id joins the engine's
@@ -3560,7 +3582,10 @@ re-keys the slot's prefix identity and drops the KV the slot holds, so no row
 computed under one adapter serves another (the test caught exactly that: a bare
 request after an adapted one reused the slot's rows until this reset). Each
 response's `runner_telemetry.adapter` names the adapter and its sha256, and
-`/v1/runner/provenance` lists the loaded set. CPU hooks only for now (`--gpu off`),
+`/v1/runner/provenance` lists the loaded set. Standard transformer routes use
+CPU hooks (`--gpu off`), while Inkling 2 (CUDA and Metal), NemoChonk (`sm_120+`
+CUDA and Metal) and Qwen4 text exports (Metal) apply per-request `--adapter`
+deltas directly on the device;
 one model served by path (not a swap registry), exclusive with `--lora`;
 `--lora-scale` applies to every adapter. A routed request answers exactly as a
 server started with `--lora` on the same adapter, and the zero adapter exactly as
@@ -3598,10 +3623,37 @@ the weights only; `--resume` loads a checkpoint's optimizer state too), and the 
 first step, with `lora_scale`, `no_bos`, `kv_cache` (`"f16"` or `"f32"`), `build.flavor`, `build.commit`, `build.dirty`, `determinism` (`"cpu-t3-exact"`, `"cpu-same-binary"`, or `"gpu-within-tolerance"`) with `determinism_reasons` naming why it is not exact, and what else decided the bytes: `model_overrides` (`--rope-base`, `--rope-scale`, `--yarn-factor`) and `environment` (every `RUNNER_` variable this binary reads, outside a short inert set, and `XR_SSM_CHUNK` / `XR_SSM_SERIAL`; a `RUNNER_` name it does not read is left out, and a replay refuses a record that names one). A dirty or unstamped build, or one such variable, keeps the word at `"cpu-same-binary"`, so `runner attest lineage` walks back through every earlier run. Deterministic by
 default: same data + same seed produce a byte-identical adapter file, gated in `make
 test`. One example per step, cycled in file order; before the first step `runner train`
-warns when the run is likely to memorize (more than three passes over fewer than 200
+warned when the run is likely to memorize (more than three passes over fewer than 200
 examples, one completion shared by more than half of them, `--lr` above twice the
 default, short completions without an end-of-turn token; see
 [Train the GGUF you actually serve](#train-the-gguf-you-actually-serve)).
+
+**Multimodal and Vision LoRA (`--mmproj` + `--vision-lora`).** Passing `--mmproj FILE`
+to `runner train vlm.jsonl -m MODEL` enables end-to-end multimodal cross-entropy LoRA
+across all four vision families (`inkling2v`, non-deepstack `qwen3vl_merger` with 3D
+M-RoPE, `pixtral` 2D RoPE, and `muse-glimmer-1.5` pairwise 2D RoPE + bicubic position
+embeddings; projectors declaring deepstack visual residual layers are refused at load).
+Each `.jsonl` row may attach `"image": "path.png"` or `"images": [...]` (relative paths
+are resolved strictly against the `.jsonl` file's directory, never shadowed by the
+caller's launch directory; absolute paths, `file://` URIs, and `data:image/...;base64,...`
+strings are also accepted, and if the prompt text omits explicit image markers Runner
+prepends one family vision marker per image automatically). `--vision-lora all` (default)
+trains text `blk.*`, vision tower `v.blk.*` (`attn_qkv`/`q`/`k`/`v`, `attn_out`,
+`ffn_up`/`gate`/`down`), and projector `mm.*` tensors (`mm.patch_merger`, `mm.0`, `mm.1`,
+`mm.2`) into one joint `adapter.gguf`; `--vision-lora projector` freezes `v.blk.*` and
+adapts text + `mm.*`; `--vision-lora off` freezes the entire vision tower and projector
+while still training text LoRA on multimodal contexts (when continuing from `--lora`,
+non-targeted vision sites remain frozen at their loaded weights). Adding `--train-gpu`
+offloads base vision linear forward and backward-input GEMMs (`gpu_vision_linear_fwd`,
+`gpu_vision_linear_bwd_x`) to CUDA or Metal across all four families (on Metal, text
+backbone products also offload across all four families; on CUDA, dense/Muse text
+backbones offload while Inkling 2, Qwen4, and NemoChonk text trunks stay on CPU, recorded
+separately under `products.vision`), while keeping LoRA `dA`/`dB` accumulation and AdamW
+deterministic on the host (persisting per-site trainability and vision AdamW moments in
+`.optim` across `--save-every` / `--resume`). The `.train.json` provenance record records
+`mmproj` (`path`, `sha256`), the effective `vision_lora` scope (`"all"`, `"projector"`, or
+`"off"`), and `images_sha256` binding the decoded pixel content of all dataset images for
+`runner attest replay`.
 
 **Qwen4 LoRA on CPU and Metal.** A checked `qwen4exp` text export can train with
 `runner train DATA -m MODEL --gpu off` using next-token cross-entropy.
@@ -4813,7 +4865,7 @@ a training record.
 | `RUNNER_KV_RING` | unset | Override [`--kv-ring`](#cli-kv-ring): `1` or `on` gives sliding-window layers only the KV rows they can read, `0` or `off` keeps the flat cache, `auto` is the flag's default rule (on when the weights and the flat cache do not fit). On gemma-3-4b at `-c 32768` the ring takes the cache from 4563 MB to 800 MB, within 1% of the theoretical floor. Output is unchanged, gated as bit-identical `--score` logprobs and server continuations against the flat cache across many ring wraps on the CPU, CUDA (`kv_slot()`; an RTX 3070 at a partial split and a full offload, 2121 scored positions each, max \|Δlogprob\| exactly 0) and Metal (`kv_row_off`) paths (`tests/test_kv_ring.py`, mutation-proven). Rewind and the prefix cache resume from what the ring still holds ([the rule](docs/kv-ring.md)). Dense and full-attention-only models ignore it. |
 | `RUNNER_POPULATE` | `cached` (Linux) | Linux only (R18.13). After binding weights, prefault host-used weight ranges into process page tables with `madvise(MADV_POPULATE_READ)` (falling back to a page-stride read loop on Linux < 5.14) to protect mapped weights under multi-gen LRU (`mglru`); under the classic two-list LRU (`classic`), an idle model under tight reclaim loses mapped pages at roughly the same rate as unpopulated loads (measured limit on LFM2.5-8B-A1B Q4_K_M: under MGLRU, `main` dropped to 0.613 resident / 4,987 first-prompt major faults / 4.56 s while `cached` held 1.000 / 0 / 0.77 s; under classic LRU, `cached` read 0.621 / 4,971 with `smaps` Rss 4,917 to 3,054 MB). Default (`cached`, unset, `1`, `on`): runs `mincore(2)` first and populates only contiguous runs already resident in the page cache (zero new disk I/O, no `MADV_SEQUENTIAL` toggle). Per Linux kernel commit `134fca9063ad` (`can_do_mincore`), when the caller neither owns the file nor has write permission (e.g., a root-owned read-only model), `mincore` is untrusted, so `cached` skips the pass, stays lazy, states why on the load line, and never falls back to `full`. Set `RUNNER_POPULATE=full` to opt into a blocking full populate (`MADV_SEQUENTIAL` + `MADV_POPULATE_READ` + `MADV_NORMAL`; note that `full` measured slightly worse under classic LRU on one run: 5,829 vs ~4,900 major faults), or `RUNNER_POPULATE=0` / `off` to disable. Prints a load line naming the kernel's LRU mode from `/sys/kernel/mm/lru_gen/enabled` (`populate: <mode> [mglru|classic], <mapped> mapped, <lazy> lazy (<sec> s)`). Skips the GGUF header prefix, header-only paths (`--info`), device-uploaded weights (full CUDA, Metal, and Inkling 2 CUDA), oversubscribed or cgroup-tight models (gated against the tighter of host `MemAvailable` and cgroup v2 `memory.max`/`memory.high` or v1 `memory.limit_in_bytes` headroom), `--mlock`, `--moe-prefetch`, and repeat `--parallel N` slots (populated once per loaded file). Under `--cpu-moe` (generic CUDA and Inkling 2 CUDA), populates only the host-computed expert stacks (excluding `RUNNER_MOE_HOT` experts on VRAM) and any CPU-side layers. No-op on macOS and Windows. |
 | `RUNNER_TOK_REPAIR` | on | BPE tokenizers (R4.50.13). At load, demotes any `CONTROL`-typed token (excluding `bos`, `eos`, `unk`, and declared `eog_token_ids`) whose string is a merge output in `tokenizer.ggml.merges` to `USER_DEFINED` (fixing conversions such as `LiquidAI/LFM2.5-350M-GGUF` where non-special added words `64011` `"Mathias"` and `64014` `"python"` were typed `CONTROL`, hiding them on decode and masking them in JSON/schema mode while keeping match-first encode parity). Prints a load line naming each repaired id and string and records `profile.route.tok_repair` on receipts. Set `RUNNER_TOK_REPAIR=0`, `off`, or `false` to keep the raw GGUF token types. Under `--verify`, the record's `profile.route.tok_repair` wins over this variable so pre-fix receipts replay without repair and repaired receipts replay with it. |
-| `RUNNER_INKLING2_CUDA` | unset (off) | Inkling 2 Mini only: exactly `1` opts the fast weight route into CUDA when GPU use is allowed. The reference route stays on the CPU. Fit may keep expert stacks on the host (as `--cpu-moe`) or select CPU with a reason; single-position decode uses the per-op device route by default. Eligible files can use the resident device step through the test-only switch. LoRA attention terms remain on the host. A device operation failure refuses the instance's later forwards. [Placement and limits](#inkling-2-mini). |
+| `RUNNER_INKLING2_CUDA` | unset (on) | Inkling 2 Mini only: unset or `1` runs the fast weight route on CUDA under `--gpu auto` when a usable GPU is present (`0` forces CPU; `RUNNER_INKLING2_ROUTE=reference` always stays on the CPU). At `-c >= 32768` (`32k`) without an explicit `--kv`, Runner auto-selects `q8` KV rings. Fit may keep expert stacks on the host (as `--cpu-moe`) or select CPU with a reason; eligible whole-device files decode on the resident device step (`step=on`) by default, while active `--lora` / `--adapter` updates run on the CUDA device via `k_ink2_lora_a` and `k_ink2_lora_b` on the per-op device route (`step=off`). A device operation failure refuses the instance's later forwards. [Placement and limits](#inkling-2-mini). |
 | `RUNNER_INKLING2_METAL` | unset (auto) | On macOS 15 or later, unset selects Metal for the fast Inkling 2 Mini text route under `--gpu auto`. Set to `0` for CPU inference or `1` to request Metal explicitly. Remove this compatibility switch after migration to `--gpu auto` and `--gpu off`. |
 | `RUNNER_INKLING2_CUDA_DENSE_RB` | unset (on) | Inkling 2 Mini on CUDA only: the prompt's dense Q6_K products in one row-blocked launch, every output bit kept. `0` turns it off and says so once at load; unset, empty or `1` leaves it on. [Kernel routes](docs/kernel-routes.md). |
 | `RUNNER_INKLING2_CUDA_DECODE_WIDE` | unset (on) | Inkling 2 Mini on CUDA only: the wide decode attention core over a q8 ring, every output bit kept. `0` turns it off and says so once at load; unset, empty or `1` leaves it on. [Kernel routes](docs/kernel-routes.md). |

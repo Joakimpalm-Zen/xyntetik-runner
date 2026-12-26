@@ -90,8 +90,13 @@ if "--serve" in argv:
         elif os.environ.get("FAKE_RUNNER_INKLING2"):
             inkling_backend = next((name for name in ("CUDA", "METAL")
                                     if os.environ.get(f"RUNNER_INKLING2_{name}") == "1"), None)
-            if not inkling_backend and not os.environ.get("FAKE_RUNNER_CAPS"):
-                if os.environ.get("RUNNER_INKLING2_METAL") is None:
+            if not inkling_backend:
+                if os.environ.get("FAKE_RUNNER_CAPS"):
+                    with open(os.environ["FAKE_RUNNER_CAPS"], encoding="utf-8") as cf:
+                        b = (json.load(cf).get("gpu") or {}).get("backend", "").upper()
+                    if b in ("CUDA", "METAL") and os.environ.get(f"RUNNER_INKLING2_{b}") in (None, ""):
+                        inkling_backend = b
+                elif os.environ.get("RUNNER_INKLING2_METAL") in (None, ""):
                     inkling_backend = "METAL"
             if inkling_backend:
                 name = inkling_backend.title() if inkling_backend == "METAL" else inkling_backend

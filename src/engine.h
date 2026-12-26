@@ -140,6 +140,7 @@ typedef struct {
     uint8_t constraint_phase;
     bool    constraint_tag_possible;
     bool    constraint_payload_dead;   // a probe token matched the tag only
+    bool    constraint_saw_think;      // probe completed think_open
     int     constraint_tag_match, constraint_close_match;
     int     think_start_id;     // control-token reasoning open, e.g. Inkling <|content_thinking|>
     int     think_end_id;       // single control-token reasoning close (<|eom|>, <|end_message|>)

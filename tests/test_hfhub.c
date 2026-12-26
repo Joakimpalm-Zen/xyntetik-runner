@@ -36,6 +36,9 @@ int main(void) {
     // a vision projector beside one model file is not a second candidate
     const char *vis[] = { "mmproj-model-f16.gguf", "gemma-4-E4B-it-Q4_K_M.gguf" };
     assert(pick(vis, 2, NULL, err, sizeof err) == 1);
+    const char *vis_mid[] = { "Qwen4-35B-A3B-mmproj-BF16.gguf", "Qwen4-35B-A3B-Q4_K.gguf" };
+    assert(pick(vis_mid, 2, NULL, err, sizeof err) == 1);
+    assert(pick(vis_mid, 2, "BF16", err, sizeof err) == -1);
 
     // a multipart file is one candidate, answered by its first part
     const char *parts[] = { "big-Q8_0-00002-of-00003.gguf", "big-Q8_0-00001-of-00003.gguf",

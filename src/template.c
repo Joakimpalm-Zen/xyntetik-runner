@@ -2968,6 +2968,8 @@ static size_t q4_content(char *out, size_t cap, size_t off, const jv *c, bool vi
                 off = q4_dt(out, cap, off, jv_str(jv_get((jv *)part, "text"), ""));
             else if (vision_ok && (!strcmp(ty, "image") || !strcmp(ty, "input_image") || !strcmp(ty, "image_url")))
                 off = q4_sp(out, cap, off, "<|vision_start|><|image_pad|><|vision_end|>");
+            else if (vision_ok && !strcmp(ty, "tool_result"))
+                continue;
             else *bad = true;
         }
         return off;
@@ -3105,6 +3107,8 @@ static size_t render_qwen4(const chat_msg *msgs, int n_msgs, bool add_assistant,
     size_t off = 0;
     bool bad = false;
     int effort = thinking & THINK_EFFORT_MASK;
+    if (!effort && (thinking & THINK_MODE_MASK) == THINK_OFF)
+        effort = QWEN4_EFFORT_OFF;
     const char *eword = effort == QWEN4_EFFORT_XHIGH ? "xhigh" : effort == QWEN4_EFFORT_LOW ? "low"
                       : effort == QWEN4_EFFORT_OFF ? "off" : "high";
     char instr[64];

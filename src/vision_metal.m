@@ -1,4 +1,4 @@
-// Apple Metal / Apple M5 Metal 4 (mpp::tensor_ops) Vision Encoder Backend
+// Apple Silicon Metal 4 (mpp::tensor_ops) & Metal 3 Vision Encoder Backend
 // Implements gpu_vision_init, gpu_vision_free, and gpu_vision_encode (vision.h)
 // for all four Tier-1 vision families:
 //   1. RUNNER_VIS_INKLING2V (inkling2v)
@@ -20,6 +20,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef RUNNER_VISION_HAS_LORA
+bool gpu_vision_linear_fwd(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                           const gguf_tensor *W, const gguf_tensor *B,
+                           const float *X, int N, int K, int O, float *Y);
+bool gpu_vision_linear_bwd_x(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                             const gguf_tensor *W,
+                             const float *dY, int N, int K, int O, float *dX);
+#endif
 
 typedef struct {
     uint32_t N;
@@ -118,11 +127,28 @@ typedef struct {
 } vis_mtl_merge_args;
 
 typedef struct {
-    id<MTLBuffer> buf;
-    uint32_t      w_type;
-    uint32_t      n_in;
-    uint32_t      n_out;
+    const gguf_tensor *src;
+    id<MTLBuffer>      buf;
+    uint32_t           w_type;
+    uint32_t           n_in;
+    uint32_t           n_out;
 } vis_mtl_mat;
+
+typedef struct {
+    const gguf_tensor *src;
+    id<MTLBuffer>      buf;
+    uint32_t           n;
+} vis_mtl_vec_entry;
+
+typedef struct {
+    const gguf_tensor *base;
+    vis_mtl_mat        a;
+    vis_mtl_mat        b;
+    int                r;
+    float              scale;
+} vis_mtl_lora_pair;
+
+#define VIS_MAX_VEC_MAP (RUNNER_VISION_MAX_BLOCKS * 16 + 32)
 
 typedef struct {
     id<MTLBuffer> ln1_w, ln1_b;
@@ -143,6 +169,7 @@ struct gpu_vision_ctx {
     bool                        use_mpp;
 
     id<MTLComputePipelineState> p_linear;
+    id<MTLComputePipelineState> p_linear_bwd_x;
     id<MTLComputePipelineState> p_flash_attn;
     id<MTLComputePipelineState> p_norm;
     id<MTLComputePipelineState> p_rope_2d;
@@ -170,6 +197,22 @@ struct gpu_vision_ctx {
     id<MTLBuffer>               b_mm0, b_mm1, b_mm2;
     int                         n_layers;
     vis_mtl_block               blocks[RUNNER_VISION_MAX_BLOCKS];
+    int                         n_vec_map;
+    vis_mtl_vec_entry           vec_map[VIS_MAX_VEC_MAP];
+
+    // Cached active Vision LoRA pairs (synced lazily on vm->lora_epoch)
+    bool                        lora_synced;
+    uint64_t                    synced_lora_epoch;
+    const void                 *synced_lora_ptr;
+    int                         n_lora_pairs;
+    int                         cap_lora_pairs;
+    int                         max_lora_r;
+    vis_mtl_lora_pair          *lora_pairs;
+    id<MTLBuffer>               s_lora_r;
+
+    // Reusable --train-gpu linear forward / backward-X scratch buffers
+    id<MTLBuffer>               s_train_in;
+    id<MTLBuffer>               s_train_out;
 
     // Cached geometry-dependent tables (rebuilt only when patch grid changes)
     int                         cached_gh;
@@ -227,14 +270,20 @@ static size_t vis_tensor_numel(const gguf_tensor *t) {
     return n;
 }
 
-static id<MTLBuffer> vis_upload_vec_f32(id<MTLDevice> dev, const gguf_tensor *t) {
-    if (!t || !t->data) return nil;
+static id<MTLBuffer> vis_upload_vec_f32(gpu_vision_ctx *vc, const gguf_tensor *t) {
+    if (!vc || !t || !t->data) return nil;
     size_t n = vis_tensor_numel(t);
     if (n == 0) return nil;
-    id<MTLBuffer> b = [dev newBufferWithLength:(NSUInteger)(n * sizeof(float))
-                                       options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b = [vc->dev newBufferWithLength:(NSUInteger)(n * sizeof(float))
+                                           options:MTLResourceStorageModeShared];
     if (!b) return nil;
     dequant_row((int)t->type, t->data, (float *)b.contents, (int)n);
+    if (vc->n_vec_map < VIS_MAX_VEC_MAP) {
+        vc->vec_map[vc->n_vec_map].src = t;
+        vc->vec_map[vc->n_vec_map].buf = b;
+        vc->vec_map[vc->n_vec_map].n   = (uint32_t)n;
+        vc->n_vec_map++;
+    }
     return b;
 }
 
@@ -266,6 +315,7 @@ static bool vis_upload_mat(id<MTLDevice> dev, const gguf_tensor *t, vis_mtl_mat 
     uint32_t n_in  = (uint32_t)(total / (size_t)n_out);
 
     if (vis_native_mat_supported((int)t->type, n_in)) {
+        out_m->src    = t;
         out_m->buf = [dev newBufferWithBytes:t->data
                                       length:(NSUInteger)t->nbytes
                                      options:MTLResourceStorageModeShared];
@@ -286,6 +336,7 @@ static bool vis_upload_mat(id<MTLDevice> dev, const gguf_tensor *t, vis_mtl_mat 
     for (uint32_t r = 0; r < n_out; r++) {
         dequant_row((int)t->type, src + (size_t)r * row_bytes, dst + (size_t)r * n_in, (int)n_in);
     }
+    out_m->src    = t;
     out_m->buf    = b;
     out_m->w_type = (uint32_t)T_F32;
     out_m->n_in   = n_in;
@@ -342,7 +393,9 @@ static id<MTLComputePipelineState> vis_make_pso(id<MTLDevice> dev, id<MTLLibrary
 
 static id<MTLLibrary> vis_compile_library(id<MTLDevice> dev, bool *out_use_mpp) {
     NSString *src = [NSString stringWithUTF8String:k_metal_vision_src];
-    if (metal_device_supports_mpp(dev)) {
+    const char *no_mpp = getenv("RUNNER_VISION_NO_MPP");
+    bool allow_mpp = !(no_mpp && *no_mpp && strcmp(no_mpp, "0") != 0);
+    if (allow_mpp && metal_device_supports_mpp(dev)) {
         if (@available(macOS 15.0, *)) {
             MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
             opts.languageVersion = (MTLLanguageVersion)(4 << 16);
@@ -365,14 +418,167 @@ static id<MTLLibrary> vis_compile_library(id<MTLDevice> dev, bool *out_use_mpp) 
     return lib3;
 }
 
-static void vis_enc_linear(gpu_vision_ctx *vc, id<MTLComputeCommandEncoder> enc,
-                           const vis_mtl_mat *W, id<MTLBuffer> X, uint32_t x_off_f32, uint32_t x_stride,
-                           id<MTLBuffer> B, id<MTLBuffer> RS,
-                           id<MTLBuffer> Y, uint32_t y_off_f32, uint32_t y_stride,
-                           uint32_t N, uint32_t accum) {
+static void vis_clear_lora(gpu_vision_ctx *vc, bool free_array) {
+    if (!vc) return;
+    for (int i = 0; i < vc->cap_lora_pairs; i++) {
+        vis_release_buf(&vc->lora_pairs[i].a.buf);
+        vis_release_buf(&vc->lora_pairs[i].b.buf);
+        vc->lora_pairs[i].base  = NULL;
+        vc->lora_pairs[i].r     = 0;
+        vc->lora_pairs[i].scale = 0.0f;
+    }
+    vc->n_lora_pairs = 0;
+    vc->max_lora_r   = 0;
+    if (free_array) {
+        free(vc->lora_pairs);
+        vc->lora_pairs     = NULL;
+        vc->cap_lora_pairs = 0;
+        vis_release_buf(&vc->s_lora_r);
+    }
+}
+
+#ifdef RUNNER_VISION_HAS_LORA
+static bool vis_f32_any_nonzero(const float *p, size_t n) {
+    const uint32_t *u = (const uint32_t *)p;
+    for (size_t i = 0; i < n; i++) {
+        if ((u[i] & 0x7FFFFFFFu) != 0u) return true;
+    }
+    return false;
+}
+
+static bool vis_sync_lora(gpu_vision_ctx *vc, const runner_vision_model *vm, size_t max_N) {
+    if (!vc || !vm) return false;
+    const runner_vision_lora *vl = vm->lora;
+    if (!vl || vl->n_active <= 0 || vl->n_sites <= 0) {
+        if (vc->n_lora_pairs > 0 || vc->cap_lora_pairs > 0) {
+            vis_clear_lora(vc, true);
+        }
+        vc->lora_synced       = false;
+        vc->synced_lora_epoch = vm->lora_epoch;
+        vc->synced_lora_ptr   = NULL;
+        return true;
+    }
+
+    if (!vc->lora_synced || vc->synced_lora_epoch != vm->lora_epoch ||
+        vc->synced_lora_ptr != (const void *)vl) {
+        if (vl->n_sites > vc->cap_lora_pairs) {
+            vis_mtl_lora_pair *np = (vis_mtl_lora_pair *)realloc(
+                vc->lora_pairs, (size_t)vl->n_sites * sizeof(vis_mtl_lora_pair));
+            if (!np) return false;
+            memset(np + vc->cap_lora_pairs, 0,
+                   (size_t)(vl->n_sites - vc->cap_lora_pairs) * sizeof(vis_mtl_lora_pair));
+            vc->lora_pairs     = np;
+            vc->cap_lora_pairs = vl->n_sites;
+        }
+
+        int n_live = 0;
+        int max_r  = 0;
+        for (int i = 0; i < vl->n_sites; i++) {
+            const runner_vision_lora_w *sw = &vl->sites[i];
+            if (!sw->base || sw->r <= 0 || sw->n_in <= 0 || sw->n_out <= 0 ||
+                !sw->a || !sw->b || sw->scale == 0.0f) {
+                continue;
+            }
+            size_t na = (size_t)sw->r * (size_t)sw->n_in;
+            size_t nb = (size_t)sw->n_out * (size_t)sw->r;
+            if (!vis_f32_any_nonzero(sw->b, nb) || !vis_f32_any_nonzero(sw->a, na)) {
+                continue;
+            }
+
+            vis_mtl_lora_pair *dp = &vc->lora_pairs[n_live];
+            if (!vis_ensure_buf(vc->dev, &dp->a.buf, na * sizeof(float)) ||
+                !vis_ensure_buf(vc->dev, &dp->b.buf, nb * sizeof(float))) {
+                return false;
+            }
+            memcpy(dp->a.buf.contents, sw->a, na * sizeof(float));
+            memcpy(dp->b.buf.contents, sw->b, nb * sizeof(float));
+            dp->base     = sw->base;
+            dp->r        = sw->r;
+            dp->scale    = sw->scale;
+            dp->a.src    = NULL;
+            dp->a.w_type = (uint32_t)T_F32;
+            dp->a.n_in   = (uint32_t)sw->n_in;
+            dp->a.n_out  = (uint32_t)sw->r;
+            dp->b.src    = NULL;
+            dp->b.w_type = (uint32_t)T_F32;
+            dp->b.n_in   = (uint32_t)sw->r;
+            dp->b.n_out  = (uint32_t)sw->n_out;
+            if (sw->r > max_r) max_r = sw->r;
+            n_live++;
+        }
+
+        for (int i = n_live; i < vc->cap_lora_pairs; i++) {
+            vis_release_buf(&vc->lora_pairs[i].a.buf);
+            vis_release_buf(&vc->lora_pairs[i].b.buf);
+            vc->lora_pairs[i].base  = NULL;
+            vc->lora_pairs[i].r     = 0;
+            vc->lora_pairs[i].scale = 0.0f;
+        }
+
+        vc->n_lora_pairs      = n_live;
+        vc->max_lora_r        = max_r;
+        vc->lora_synced       = true;
+        vc->synced_lora_epoch = vm->lora_epoch;
+        vc->synced_lora_ptr   = (const void *)vl;
+    }
+
+    if (vc->n_lora_pairs > 0 && vc->max_lora_r > 0) {
+        if (!vis_ensure_buf(vc->dev, &vc->s_lora_r,
+                            max_N * (size_t)vc->max_lora_r * sizeof(float))) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
+static const vis_mtl_lora_pair *vis_find_lora_pair(const gpu_vision_ctx *vc, const gguf_tensor *base) {
+    if (!vc || !base || vc->n_lora_pairs <= 0) return NULL;
+    for (int i = 0; i < vc->n_lora_pairs; i++) {
+        if (vc->lora_pairs[i].base == base) return &vc->lora_pairs[i];
+    }
+    return NULL;
+}
+
+static const vis_mtl_mat *vis_find_mat(const gpu_vision_ctx *vc, const gguf_tensor *W) {
+    if (!vc || !W) return NULL;
+    if (vc->w_patch.src == W && vc->w_patch.buf)         return &vc->w_patch;
+    if (vc->w_mm_merger.src == W && vc->w_mm_merger.buf) return &vc->w_mm_merger;
+    if (vc->w_mm0.src == W && vc->w_mm0.buf)             return &vc->w_mm0;
+    if (vc->w_mm1.src == W && vc->w_mm1.buf)             return &vc->w_mm1;
+    if (vc->w_mm2.src == W && vc->w_mm2.buf)             return &vc->w_mm2;
+    for (int l = 0; l < vc->n_layers; l++) {
+        const vis_mtl_block *b = &vc->blocks[l];
+        if (b->attn_qkv_w.src == W && b->attn_qkv_w.buf) return &b->attn_qkv_w;
+        if (b->attn_q_w.src   == W && b->attn_q_w.buf)   return &b->attn_q_w;
+        if (b->attn_k_w.src   == W && b->attn_k_w.buf)   return &b->attn_k_w;
+        if (b->attn_v_w.src   == W && b->attn_v_w.buf)   return &b->attn_v_w;
+        if (b->attn_out_w.src == W && b->attn_out_w.buf) return &b->attn_out_w;
+        if (b->ffn_gate_w.src == W && b->ffn_gate_w.buf) return &b->ffn_gate_w;
+        if (b->ffn_up_w.src   == W && b->ffn_up_w.buf)   return &b->ffn_up_w;
+        if (b->ffn_down_w.src == W && b->ffn_down_w.buf) return &b->ffn_down_w;
+    }
+    return NULL;
+}
+
+static id<MTLBuffer> vis_find_bias(const gpu_vision_ctx *vc, const gguf_tensor *B, uint32_t want_n) {
+    if (!vc || !B) return nil;
+    for (int i = 0; i < vc->n_vec_map; i++) {
+        if (vc->vec_map[i].src == B) {
+            return (vc->vec_map[i].n == want_n) ? vc->vec_map[i].buf : nil;
+        }
+    }
+    return nil;
+}
+
+static void vis_enc_linear_raw(gpu_vision_ctx *vc, id<MTLComputeCommandEncoder> enc,
+                               const vis_mtl_mat *W, id<MTLBuffer> X, uint32_t x_off_f32, uint32_t x_stride,
+                               id<MTLBuffer> B, id<MTLBuffer> RS,
+                               id<MTLBuffer> Y, uint32_t y_off_f32, uint32_t y_stride,
+                               uint32_t N, uint32_t accum, float w_scale) {
     vis_mtl_linear_args a = {
         N, W->n_in, W->n_out, x_stride, y_stride, W->w_type,
-        B ? 1u : 0u, RS ? 1u : 0u, accum, 1.0f
+        B ? 1u : 0u, RS ? 1u : 0u, accum, w_scale
     };
     [enc setComputePipelineState:vc->p_linear];
     [enc setBuffer:W->buf offset:0 atIndex:0];
@@ -383,6 +589,23 @@ static void vis_enc_linear(gpu_vision_ctx *vc, id<MTLComputeCommandEncoder> enc,
     [enc setBytes:&a length:sizeof(a) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake((W->n_out + 31u) / 32u, (N + 31u) / 32u, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void vis_enc_linear(gpu_vision_ctx *vc, id<MTLComputeCommandEncoder> enc,
+                           const vis_mtl_mat *W, id<MTLBuffer> X, uint32_t x_off_f32, uint32_t x_stride,
+                           id<MTLBuffer> B, id<MTLBuffer> RS,
+                           id<MTLBuffer> Y, uint32_t y_off_f32, uint32_t y_stride,
+                           uint32_t N, uint32_t accum) {
+    vis_enc_linear_raw(vc, enc, W, X, x_off_f32, x_stride, B, RS, Y, y_off_f32, y_stride, N, accum, 1.0f);
+    const vis_mtl_lora_pair *lp = vis_find_lora_pair(vc, W->src);
+    if (lp && lp->r > 0 && lp->scale != 0.0f &&
+        lp->a.n_in == W->n_in && lp->b.n_out == W->n_out && vc->s_lora_r) {
+        uint32_t r = (uint32_t)lp->r;
+        vis_enc_linear_raw(vc, enc, &lp->a, X, x_off_f32, x_stride,
+                           nil, nil, vc->s_lora_r, 0u, r, N, 0u, 1.0f);
+        vis_enc_linear_raw(vc, enc, &lp->b, vc->s_lora_r, 0u, r,
+                           nil, RS, Y, y_off_f32, y_stride, N, 1u, lp->scale);
+    }
 }
 
 static void vis_enc_norm(gpu_vision_ctx *vc, id<MTLComputeCommandEncoder> enc,
@@ -589,6 +812,7 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
         memset(vc->dummy.contents, 0, 256);
 
         vc->p_linear        = vis_make_pso(dev, vc->lib, "k_vis_linear_f32");
+        vc->p_linear_bwd_x  = vis_make_pso(dev, vc->lib, "k_vis_linear_bwd_x_f32");
         vc->p_flash_attn    = vis_make_pso(dev, vc->lib, "k_vis_flash_attn");
         vc->p_norm          = vis_make_pso(dev, vc->lib, "k_vis_norm_f32");
         vc->p_rope_2d       = vis_make_pso(dev, vc->lib, "k_vis_rope_2d");
@@ -598,8 +822,8 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
         vc->p_add_pos_2d    = vis_make_pso(dev, vc->lib, "k_vis_add_pos_emb_2d");
         vc->p_spatial_merge = vis_make_pso(dev, vc->lib, "k_vis_spatial_merge");
         vc->p_copy_f32      = vis_make_pso(dev, vc->lib, "k_vis_copy_f32");
-        if (!vc->p_linear || !vc->p_flash_attn || !vc->p_norm || !vc->p_rope_2d ||
-            !vc->p_act_unary || !vc->p_act_gated || !vc->p_im2col ||
+        if (!vc->p_linear || !vc->p_linear_bwd_x || !vc->p_flash_attn || !vc->p_norm ||
+            !vc->p_rope_2d || !vc->p_act_unary || !vc->p_act_gated || !vc->p_im2col ||
             !vc->p_add_pos_2d || !vc->p_spatial_merge || !vc->p_copy_f32) {
             gpu_vision_free(vc);
             return NULL;
@@ -611,13 +835,16 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
                 gpu_vision_free(vc);
                 return NULL;
             }
-            vc->b_cls = vis_upload_vec_f32(dev, vm->class_embd);
+            vc->b_cls = vis_upload_vec_f32(vc, vm->class_embd);
             if (!vc->b_cls) {
                 gpu_vision_free(vc);
                 return NULL;
             }
             if (vm->class_pos_embd) {
-                id<MTLBuffer> cp = vis_upload_vec_f32(dev, vm->class_pos_embd);
+                id<MTLBuffer> cp = vis_upload_vec_f32(vc, vm->class_pos_embd);
+                if (vc->n_vec_map > 0 && vc->vec_map[vc->n_vec_map - 1].buf == cp) {
+                    vc->n_vec_map--;
+                }
                 if (!cp) {
                     gpu_vision_free(vc);
                     return NULL;
@@ -633,7 +860,7 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
             gpu_vision_free(vc);
             return NULL;
         }
-        vc->b_patch = vis_upload_vec_f32(dev, vm->patch_embd_b);
+        vc->b_patch = vis_upload_vec_f32(vc, vm->patch_embd_b);
 
         if (vm->pos_embd_w) {
             size_t n_pos_tot = vis_tensor_numel(vm->pos_embd_w);
@@ -647,7 +874,7 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
                 gpu_vision_free(vc);
                 return NULL;
             }
-            vc->b_pos_emb  = vis_upload_vec_f32(dev, vm->pos_embd_w);
+            vc->b_pos_emb  = vis_upload_vec_f32(vc, vm->pos_embd_w);
             vc->pos_base_h = side;
             vc->pos_base_w = side;
             if (!vc->b_pos_emb) {
@@ -656,11 +883,11 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
             }
         }
 
-        vc->b_pre_ln_w     = vis_upload_vec_f32(dev, vm->pre_ln_w);
-        vc->b_pre_ln_b     = vis_upload_vec_f32(dev, vm->pre_ln_b);
-        vc->b_post_ln_w    = vis_upload_vec_f32(dev, vm->post_ln_w);
-        vc->b_post_ln_b    = vis_upload_vec_f32(dev, vm->post_ln_b);
-        vc->b_mm_in_norm_w = vis_upload_vec_f32(dev, vm->mm_input_norm_w);
+        vc->b_pre_ln_w     = vis_upload_vec_f32(vc, vm->pre_ln_w);
+        vc->b_pre_ln_b     = vis_upload_vec_f32(vc, vm->pre_ln_b);
+        vc->b_post_ln_w    = vis_upload_vec_f32(vc, vm->post_ln_w);
+        vc->b_post_ln_b    = vis_upload_vec_f32(vc, vm->post_ln_b);
+        vc->b_mm_in_norm_w = vis_upload_vec_f32(vc, vm->mm_input_norm_w);
 
         if (!vis_upload_mat(dev, vm->mm_patch_merger_w, &vc->w_mm_merger) ||
             !vis_upload_mat(dev, vm->mm0_w, &vc->w_mm0) ||
@@ -669,19 +896,19 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
             gpu_vision_free(vc);
             return NULL;
         }
-        vc->b_mm0 = vis_upload_vec_f32(dev, vm->mm0_b);
-        vc->b_mm1 = vis_upload_vec_f32(dev, vm->mm1_b);
-        vc->b_mm2 = vis_upload_vec_f32(dev, vm->mm2_b);
+        vc->b_mm0 = vis_upload_vec_f32(vc, vm->mm0_b);
+        vc->b_mm1 = vis_upload_vec_f32(vc, vm->mm1_b);
+        vc->b_mm2 = vis_upload_vec_f32(vc, vm->mm2_b);
 
         for (int l = 0; l < vm->n_layers; l++) {
             const runner_vision_block *sb = &vm->blocks[l];
             vis_mtl_block *db = &vc->blocks[l];
-            db->ln1_w = vis_upload_vec_f32(dev, sb->ln1_w);
-            db->ln1_b = vis_upload_vec_f32(dev, sb->ln1_b);
-            db->ln2_w = vis_upload_vec_f32(dev, sb->ln2_w);
-            db->ln2_b = vis_upload_vec_f32(dev, sb->ln2_b);
-            db->ls1_w = vis_upload_vec_f32(dev, sb->ls1_w);
-            db->ls2_w = vis_upload_vec_f32(dev, sb->ls2_w);
+            db->ln1_w = vis_upload_vec_f32(vc, sb->ln1_w);
+            db->ln1_b = vis_upload_vec_f32(vc, sb->ln1_b);
+            db->ln2_w = vis_upload_vec_f32(vc, sb->ln2_w);
+            db->ln2_b = vis_upload_vec_f32(vc, sb->ln2_b);
+            db->ls1_w = vis_upload_vec_f32(vc, sb->ls1_w);
+            db->ls2_w = vis_upload_vec_f32(vc, sb->ls2_w);
 
             if (!vis_upload_mat(dev, sb->attn_qkv_w, &db->attn_qkv_w) ||
                 !vis_upload_mat(dev, sb->attn_q_w,   &db->attn_q_w)   ||
@@ -694,14 +921,14 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
                 gpu_vision_free(vc);
                 return NULL;
             }
-            db->attn_qkv_b = vis_upload_vec_f32(dev, sb->attn_qkv_b);
-            db->attn_q_b   = vis_upload_vec_f32(dev, sb->attn_q_b);
-            db->attn_k_b   = vis_upload_vec_f32(dev, sb->attn_k_b);
-            db->attn_v_b   = vis_upload_vec_f32(dev, sb->attn_v_b);
-            db->attn_out_b = vis_upload_vec_f32(dev, sb->attn_out_b);
-            db->ffn_gate_b = vis_upload_vec_f32(dev, sb->ffn_gate_b);
-            db->ffn_up_b   = vis_upload_vec_f32(dev, sb->ffn_up_b);
-            db->ffn_down_b = vis_upload_vec_f32(dev, sb->ffn_down_b);
+            db->attn_qkv_b = vis_upload_vec_f32(vc, sb->attn_qkv_b);
+            db->attn_q_b   = vis_upload_vec_f32(vc, sb->attn_q_b);
+            db->attn_k_b   = vis_upload_vec_f32(vc, sb->attn_k_b);
+            db->attn_v_b   = vis_upload_vec_f32(vc, sb->attn_v_b);
+            db->attn_out_b = vis_upload_vec_f32(vc, sb->attn_out_b);
+            db->ffn_gate_b = vis_upload_vec_f32(vc, sb->ffn_gate_b);
+            db->ffn_up_b   = vis_upload_vec_f32(vc, sb->ffn_up_b);
+            db->ffn_down_b = vis_upload_vec_f32(vc, sb->ffn_down_b);
         }
 
         return vc;
@@ -760,6 +987,10 @@ void gpu_vision_free(gpu_vision_ctx *vc) {
         vis_release_buf(&vc->b_rope_map);
         vis_release_buf(&vc->b_seg_id);
 
+        vis_clear_lora(vc, true);
+        vis_release_buf(&vc->s_train_in);
+        vis_release_buf(&vc->s_train_out);
+
         vis_release_buf(&vc->s_chw);
         vis_release_buf(&vc->s_patches);
         vis_release_buf(&vc->s_h);
@@ -778,6 +1009,7 @@ void gpu_vision_free(gpu_vision_ctx *vc) {
         vis_release_buf(&vc->dummy);
 
         vis_release_pso(&vc->p_linear);
+        vis_release_pso(&vc->p_linear_bwd_x);
         vis_release_pso(&vc->p_flash_attn);
         vis_release_pso(&vc->p_norm);
         vis_release_pso(&vc->p_rope_2d);
@@ -825,6 +1057,11 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
 
         if (vc->w_patch.n_in != patch_dim || vc->w_patch.n_out != D) return false;
         if (!vis_prepare_tables(vc, vm, gh, gw)) return false;
+
+#ifdef RUNNER_VISION_HAS_LORA
+        const size_t max_lora_N = (nt > n_merged) ? (size_t)nt : (size_t)n_merged;
+        if (!vis_sync_lora(vc, vm, max_lora_N)) return false;
+#endif
 
         const size_t chw_bytes = 3u * (size_t)img_h * (size_t)img_w * sizeof(float);
         uint32_t mm0_dim = vc->w_mm0.buf ? vc->w_mm0.n_out :
@@ -1039,7 +1276,15 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
 
         // 5. Family-exact post-norm, 2x2 spatial merger, and multimodal projector
         if (vm->kind == RUNNER_VIS_INKLING2V) {
-            vis_enc_linear(vc, enc, &vc->w_mm1, vc->s_h, h_pat_off, merge_dim,
+            id<MTLBuffer> pat_src = vc->s_h;
+            uint32_t pat_off = h_pat_off;
+            if (vc->b_post_ln_w) {
+                vis_enc_norm(vc, enc, vc->s_h, h_pat_off, vc->b_post_ln_w, vc->b_post_ln_b,
+                             vc->s_u, 0u, (uint32_t)np, D, is_rms, eps);
+                pat_src = vc->s_u;
+                pat_off = 0u;
+            }
+            vis_enc_linear(vc, enc, &vc->w_mm1, pat_src, pat_off, merge_dim,
                            vc->b_mm1, nil, vc->s_mm1, 0u, mm1_dim, (uint32_t)n_merged, 0u);
             vis_enc_act_unary(vc, enc, vc->s_mm1, (uint32_t)n_merged * mm1_dim, 0u);
             vis_enc_linear(vc, enc, &vc->w_mm2, vc->s_mm1, 0u, mm1_dim,
@@ -1111,6 +1356,91 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
         out->merged_h = mh;
         out->merged_w = mw;
         memcpy(out->data, vc->s_out.contents, out_bytes);
+        return true;
+    }
+}
+
+bool gpu_vision_linear_fwd(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                           const gguf_tensor *W, const gguf_tensor *B,
+                           const float *X, int N, int K, int O, float *Y) {
+    @autoreleasepool {
+        (void)vm;
+        if (!vc || !W || !X || !Y || N <= 0 || K <= 0 || O <= 0) return false;
+        const vis_mtl_mat *mw = vis_find_mat(vc, W);
+        if (!mw || mw->n_in != (uint32_t)K || mw->n_out != (uint32_t)O) return false;
+
+        id<MTLBuffer> mb = nil;
+        if (B) {
+            mb = vis_find_bias(vc, B, (uint32_t)O);
+            if (!mb) return false;
+        }
+
+        const size_t in_bytes  = (size_t)N * (size_t)K * sizeof(float);
+        const size_t out_bytes = (size_t)N * (size_t)O * sizeof(float);
+        if (!vis_ensure_buf(vc->dev, &vc->s_train_in,  in_bytes) ||
+            !vis_ensure_buf(vc->dev, &vc->s_train_out, out_bytes)) {
+            return false;
+        }
+        memcpy(vc->s_train_in.contents, X, in_bytes);
+
+        id<MTLCommandBuffer> cb = [vc->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!cb || !enc) return false;
+
+        vis_enc_linear_raw(vc, enc, mw, vc->s_train_in, 0u, (uint32_t)K,
+                           mb, nil, vc->s_train_out, 0u, (uint32_t)O,
+                           (uint32_t)N, 0u, 1.0f);
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return false;
+
+        memcpy(Y, vc->s_train_out.contents, out_bytes);
+        return true;
+    }
+}
+
+bool gpu_vision_linear_bwd_x(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                             const gguf_tensor *W,
+                             const float *dY, int N, int K, int O, float *dX) {
+    @autoreleasepool {
+        (void)vm;
+        if (!vc || !W || !dY || !dX || N <= 0 || K <= 0 || O <= 0) return false;
+        const vis_mtl_mat *mw = vis_find_mat(vc, W);
+        if (!mw || mw->n_in != (uint32_t)K || mw->n_out != (uint32_t)O) return false;
+
+        const size_t dy_bytes = (size_t)N * (size_t)O * sizeof(float);
+        const size_t dx_bytes = (size_t)N * (size_t)K * sizeof(float);
+        if (!vis_ensure_buf(vc->dev, &vc->s_train_in,  dy_bytes) ||
+            !vis_ensure_buf(vc->dev, &vc->s_train_out, dx_bytes)) {
+            return false;
+        }
+        memcpy(vc->s_train_in.contents, dY, dy_bytes);
+
+        id<MTLCommandBuffer> cb = [vc->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!cb || !enc) return false;
+
+        vis_mtl_linear_args a = {
+            (uint32_t)N, (uint32_t)K, (uint32_t)O,
+            (uint32_t)K, (uint32_t)O, mw->w_type,
+            0u, 0u, 0u, 1.0f
+        };
+        [enc setComputePipelineState:vc->p_linear_bwd_x];
+        [enc setBuffer:mw->buf offset:0 atIndex:0];
+        [enc setBuffer:vc->s_train_in offset:0 atIndex:1];
+        [enc setBuffer:vc->s_train_out offset:0 atIndex:2];
+        [enc setBytes:&a length:sizeof(a) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)K + 31u) / 32u, ((uint32_t)N + 31u) / 32u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return false;
+
+        memcpy(dX, vc->s_train_out.contents, dx_bytes);
         return true;
     }
 }

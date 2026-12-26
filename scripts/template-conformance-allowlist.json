@@ -230,7 +230,7 @@
       "why": "BOS is not spelled into runner's templates at all: the tokenizer prepends it at encode time (LFM2's tokenizer.json post-processor and the file's add_bos_token both say it; LFM2's template opens with `{{- bos_token -}}`), so a template that also emitted it would double it.",
       "cite": {
         "file": "src/template.c",
-        "lines": 3719,
+        "lines": 3723,
         "anchor": "BOS is the tokenizer's, as on every family."
       },
       "corroborating_cite": {
@@ -533,7 +533,7 @@
       "why": "As muse/bos: the template writes bos_token first, and Runner's tokenizer prepends it at encode time from tokenizer.ggml.add_bos_token (true in all three Muse-Glimmer-1.5 GGUFs), so a template that also spelled it would double it.",
       "cite": {
         "file": "src/template.c",
-        "lines": "4252-4255",
+        "lines": "4256-4259",
         "anchor": "tokenizer's (muse15/bos)"
       },
       "corroborating_cite": {
@@ -551,7 +551,7 @@
       "why": "Muse-Glimmer-1.5's template defaults current_date to strftime_now, a live wall-clock date: Runner writes the 'Current date:' line only for a caller's chat_template_kwargs.current_date, the live-date-in-a-prompt policy of llama3, apertus, harmony and muse. Only today's (or yesterday's) line is dropped from the oracle, so the m15-current-date and m15-cutoff-date cases still compare a caller's pinned date byte for byte and token for token.",
       "cite": {
         "file": "src/template.c",
-        "lines": "4249-4251",
+        "lines": "4253-4255",
         "anchor": "The current-date line is written only for a caller's `current_date`"
       },
       "patch": {
@@ -625,7 +625,7 @@
       "why": "BOS is not spelled into runner's templates at all: the tokenizer prepends it at encode time (tokenizer.c sets add_bos for the k2-horizon pre, as IFM's tokenizer.json does; K2-Horizon's template opens with `{{- bos_token }}`), so a template that also emitted it would double it.",
       "cite": {
         "file": "src/template.c",
-        "lines": "6122-6123",
+        "lines": "6126-6127",
         "anchor": "The template opens with `{{- bos_token }}`; that token comes from the"
       },
       "corroborating_cite": {
@@ -643,7 +643,7 @@
       "why": "BOS is not spelled into runner's templates at all: the tokenizer prepends it at encode time. LFM2.5-8B-A1B's GGUF carries no add_bos_token key, and a file of pre lfm2 without one gets BOS (tokenizer.c's bos_default), so the chat prompt opens with the one <|startoftext|> the template's `{{- bos_token -}}` writes. (Its tokenizer.json, unlike the 1.2B's, adds no BOS on encode: the template is where the model's BOS comes from, and runner's chat prompt carries it the same.)",
       "cite": {
         "file": "src/template.c",
-        "lines": 3719,
+        "lines": 3723,
         "anchor": "BOS is the tokenizer's, as on every family."
       },
       "corroborating_cite": {
@@ -661,7 +661,7 @@
       "why": "BOS is not spelled into runner's templates at all: the tokenizer prepends it at encode time. LFM2.5-24B-A2B's GGUF carries no add_bos_token key, and a file of pre lfm2 without one gets BOS (tokenizer.c's bos_default), so the chat prompt opens with the one <|startoftext|> the template's `{{- bos_token -}}` writes. (Its tokenizer.json, unlike the 1.2B's, adds no BOS on encode: the template is where the model's BOS comes from, and runner's chat prompt carries it the same.)",
       "cite": {
         "file": "src/template.c",
-        "lines": 3719,
+        "lines": 3723,
         "anchor": "BOS is the tokenizer's, as on every family."
       },
       "corroborating_cite": {

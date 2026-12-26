@@ -193,14 +193,22 @@ def test_the_successful_inkling_bind_banner_can_record_the_opted_in_row(world):
     assert mt.load(world["roster"])["rows"][0]["backends"]["cuda"]["result"] == "pass"
 
 
+@pytest.mark.parametrize("opt_in", [None, "1"])
+def test_inkling_cuda_records_the_bind_by_default_and_with_explicit_opt_in(world, opt_in):
+    env = inkling_cuda(world, opt_in, "inkling2_loop")
+    assert smoke(world, "--backend", "cuda", "--pin", env=env).returncode == 0
+    r = smoke(world, "--backend", "cuda", "--record", env=env)
+    assert r.returncode == 0, r.stdout
+    assert result(world)["banner"].startswith("inkling2_loop: the weights on CUDA (")
+
+
 @pytest.mark.parametrize("opt_in,architecture,fallback,ambient", [
-    (None, "inkling2_loop", False, None),  # the default CPU path
-    (None, "inkling2_loop", False, "1"),   # an undeclared ambient opt-in
     ("0", "inkling2_loop", False, "1"),   # the row must override the caller
     ("1", "llama", False, None),          # another architecture's line is not evidence
     ("1", "inkling2_loop", True, None),   # an opted-in request that fell back
+    (None, "inkling2_loop", True, None),  # a default request that fell back
 ])
-def test_inkling_cuda_is_never_recorded_from_a_default_or_fallback(
+def test_inkling_cuda_is_never_recorded_from_an_opt_out_or_fallback(
         world, opt_in, architecture, fallback, ambient):
     env = inkling_cuda(world, opt_in, architecture)
     env.update(RUNNER_INKLING2_CUDA=ambient, FAKE_RUNNER_FALLBACK="1" if fallback else None)

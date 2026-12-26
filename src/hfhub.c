@@ -44,10 +44,20 @@ static bool ends_with_ci(const char *s, const char *suffix) {
     return true;
 }
 
-static bool starts_with_ci(const char *s, const char *prefix) {
-    for (; *prefix; s++, prefix++)
-        if (!*s || tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) return false;
-    return true;
+static bool contains_ci(const char *s, const char *sub) {
+    size_t m = strlen(sub);
+    if (!m) return true;
+    for (; *s; s++) {
+        size_t i = 0;
+        while (i < m && s[i] && tolower((unsigned char)s[i]) == tolower((unsigned char)sub[i])) i++;
+        if (i == m) return true;
+    }
+    return false;
+}
+
+static bool is_mmproj_gguf(const char *name) {
+    const char *base = base_name(name);
+    return ends_with_ci(base, ".gguf") && contains_ci(base, "mmproj");
 }
 
 // `<prefix>-NNNNN-of-MMMMM.gguf`: *part (1-based) and *count when it matches
@@ -80,7 +90,7 @@ bool hf_is_first_part(const char *name, unsigned *count, size_t *prefix_len) {
 static bool is_candidate(const char *name) {
     const char *base = base_name(name);
     if (!ends_with_ci(base, ".gguf")) return false;
-    if (starts_with_ci(base, "mmproj")) return false;
+    if (is_mmproj_gguf(base)) return false;
     unsigned part = 0, cnt = 0; size_t plen = 0;
     if (part_suffix(base, &part, &cnt, &plen)) return part == 1;
     return true;
@@ -628,6 +638,89 @@ char *hf_fetch(const char *spec, char *err, size_t errcap) {
     return fetch_impl(spec, "-hf", false, NULL, err, errcap);
 }
 
+char *hf_fetch_mmproj(const char *spec, int *out_matches, char *err, size_t errcap) {
+    if (out_matches) *out_matches = 0;
+    if (err && errcap) err[0] = 0;
+    if (!spec || !*spec) return NULL;
+    const char *slash = strchr(spec, '/');
+    if (!slash || slash == spec || !slash[1] || strchr(slash + 1, '/')) return NULL;
+    const char *colon = strrchr(slash, ':');
+    char repo[512];
+    size_t rn = colon ? (size_t)(colon - spec) : strlen(spec);
+    if (rn >= sizeof repo) return NULL;
+    memcpy(repo, spec, rn);
+    repo[rn] = 0;
+    size_t on = (size_t)(slash - spec);
+    if (!safe_repo_segment(repo, on) || !safe_repo_segment(repo + on + 1, rn - on - 1))
+        return NULL;
+
+    char root[1024], repodir[1600], flat[512];
+    if (!cache_root(root, sizeof root)) return NULL;
+    size_t fl = 0;
+    for (size_t i = 0; i < rn; i++) {
+        size_t need = repo[i] == '/' ? 2 : 1;
+        if (fl + need >= sizeof flat) return NULL;
+        if (repo[i] == '/') { flat[fl++] = '-'; flat[fl++] = '-'; }
+        else flat[fl++] = repo[i];
+    }
+    flat[fl] = 0;
+    snprintf(repodir, sizeof repodir, "%s%c%s", root, HF_SEP, flat);
+
+    char api_path[1700];
+    snprintf(api_path, sizeof api_path, "%s%c.files.json", repodir, HF_SEP);
+    size_t jn = 0;
+    char *js = plat_read_file(api_path, 0, &jn);
+    if (!js) return NULL;
+    jv *doc = json_parse(js, jn);
+    free(js);
+    jv *sib = doc ? jv_get(doc, "siblings") : NULL;
+    if (!sib || sib->type != J_ARR) { jv_free(doc); return NULL; }
+
+    jv *match_entry = NULL;
+    const char *match_rf = NULL;
+    int matches = 0;
+    for (int i = 0; i < sib->n; i++) {
+        const char *rf = jv_str(jv_get(sib->items[i], "rfilename"), NULL);
+        if (!rf || !safe_rfilename(rf) || !is_mmproj_gguf(rf)) continue;
+        unsigned part = 0, cnt = 0; size_t plen = 0;
+        if (part_suffix(base_name(rf), &part, &cnt, &plen) && part != 1) continue;
+        matches++;
+        match_entry = sib->items[i];
+        match_rf = rf;
+    }
+    if (out_matches) *out_matches = matches;
+    if (matches != 1 || !match_entry || !match_rf) {
+        jv_free(doc);
+        return NULL;
+    }
+
+    jv *lfs = jv_get(match_entry, "lfs");
+    const char *sha = lfs ? jv_str(jv_get(lfs, "sha256"), NULL) : NULL;
+    jv *szv = jv_get(match_entry, "size");
+    long long size = -1;
+    if (szv) {
+        double sz = szv->type == J_NUM ? szv->num : -1;
+        if (!(sz >= 0 && sz <= 9007199254740992.0) || sz != floor(sz)) {
+            snprintf(err, errcap, "%s lists an impossible size for %s", repo, match_rf);
+            jv_free(doc);
+            return NULL;
+        }
+        size = (long long)sz;
+    }
+    bool quiet = !plat_is_terminal(2);
+    if (!ensure_file(repo, match_rf, repodir, size, sha, quiet, NULL, err, errcap)) {
+        jv_free(doc);
+        return NULL;
+    }
+    char rel[1024], target[2048];
+    local_name(match_rf, rel, sizeof rel);
+    char *result = NULL;
+    if (snprintf(target, sizeof target, "%s%c%s", repodir, HF_SEP, rel) < (int)sizeof target)
+        result = strdup(target);
+    jv_free(doc);
+    return result;
+}
+
 bool hf_fetch_files(const char *spec, const char *flag, hf_files *out, char *err, size_t errcap) {
     memset(out, 0, sizeof *out);
     char *first = fetch_impl(spec, flag, true, out, err, errcap);
@@ -683,7 +776,7 @@ static bool cache_add(hf_cache *c, const char *dir, const char *repo,
     m->repo = repo ? strdup(repo) : NULL;
     m->files = calloc(1, sizeof *m->files);
     m->parts = 1; m->complete = true;
-    m->auxiliary = starts_with_ci(base_name(name), "mmproj");
+    m->auxiliary = is_mmproj_gguf(name);
     if (!m->path || !m->cache_dir || (repo && !m->repo) || !m->files) return false;
     m->n = 1;
     hf_cached_file *f = m->files;

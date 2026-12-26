@@ -8,6 +8,7 @@
 #include "act.h"
 #include "compat.h"
 #include "fp16.h"
+#include "fpclass.h"
 #include "json.h"
 #include "pmath.h"
 #include "quants.h"
@@ -982,6 +983,11 @@ bool runner_vision_decode_image_file(const char *path_or_data_uri,
     if (!strncmp(path_or_data_uri, "data:", 5))
         return runner_vision_decode_image_bytes((const uint8_t *)path_or_data_uri,
                                                 strlen(path_or_data_uri), out, err, err_cap);
+    if (!strncmp(path_or_data_uri, "http://", 7) || !strncmp(path_or_data_uri, "https://", 8)) {
+        vis_set_err(err, err_cap, "remote http(s) image URLs are not fetched; use a local file path or data:image/...;base64,... URI");
+        return false;
+    }
+    if (!strncmp(path_or_data_uri, "file://", 7)) path_or_data_uri += 7;
     FILE *f = plat_fopen(path_or_data_uri, "rb");
     if (!f) {
         vis_set_err(err, err_cap, "cannot open image '%s': %s", path_or_data_uri, strerror(errno));
@@ -1052,6 +1058,7 @@ runner_vision_model *runner_vision_load(const char *mmproj_path, int n_threads,
         vis_set_err(err, err_cap, "out of memory allocating vision model");
         return NULL;
     }
+    if (pthread_mutex_init(&vm->gpu_mu, NULL) == 0) vm->gpu_mu_init = true;
     if (!gguf_open(&vm->gf, mmproj_path)) {
         vis_set_err(err, err_cap, "cannot open mmproj GGUF '%s'", mmproj_path);
         free(vm);
@@ -1076,6 +1083,30 @@ runner_vision_model *runner_vision_load(const char *mmproj_path, int n_threads,
         vis_set_err(err, err_cap, "unsupported mmproj projector_type '%s'", ptype);
         runner_vision_free(vm);
         return NULL;
+    }
+
+    // Refuse deepstack visual-residual projectors explicitly rather than silently dropping intermediate injections.
+    {
+        bool has_ds = false;
+        gguf_kv *dskv = gguf_get(&vm->gf, "clip.vision.is_deepstack_layers");
+        if (dskv && dskv->type == GGUF_T_ARR && dskv->arr_raw && dskv->arr_n > 0) {
+            size_t esz = (dskv->arr_type == GGUF_T_BOOL || dskv->arr_type == GGUF_T_I8 || dskv->arr_type == GGUF_T_U8) ? 1
+                       : (dskv->arr_type == GGUF_T_I32 || dskv->arr_type == GGUF_T_U32) ? 4 : 0;
+            const uint8_t *raw = (const uint8_t *)dskv->arr_raw;
+            for (uint64_t k = 0; k < dskv->arr_n * esz; k++) {
+                if (raw[k] != 0) { has_ds = true; break; }
+            }
+        }
+        for (uint64_t ti = 0; !has_ds && ti < vm->gf.n_tensors; ti++) {
+            if (strstr(vm->gf.tensors[ti].name, "deepstack") != NULL) has_ds = true;
+        }
+        if (has_ds) {
+            vis_set_err(err, err_cap,
+                        "mmproj '%s' declares deepstack visual residual layers, which Runner does not implement",
+                        mmproj_path);
+            runner_vision_free(vm);
+            return NULL;
+        }
     }
 
     vm->n_layers      = (int)gguf_get_u32(&vm->gf, "clip.vision.block_count", 0);
@@ -1165,9 +1196,38 @@ runner_vision_model *runner_vision_load(const char *mmproj_path, int n_threads,
     return vm;
 }
 
+bool runner_vision_bind_gpu(runner_vision_model *vm) {
+    if (!vm) return false;
+    if (!vm->gpu) vm->gpu = gpu_vision_init(vm);
+    return vm->gpu != NULL;
+}
+
+bool runner_vision_arch_compatible(const char *model_arch, const runner_vision_model *vm) {
+    if (!model_arch || !*model_arch || !vm) return false;
+    switch (vm->kind) {
+    case RUNNER_VIS_INKLING2V:
+        return strcmp(model_arch, "inkling2_loop") == 0;
+    case RUNNER_VIS_QWEN3VL:
+        return strcmp(model_arch, "qwen4exp") == 0;
+    case RUNNER_VIS_PIXTRAL:
+        return strcmp(model_arch, "nemochonk") == 0 || strcmp(model_arch, "mistral3") == 0;
+    case RUNNER_VIS_MUSE15:
+        return strcmp(model_arch, "muse-glimmer") == 0;
+    default:
+        return false;
+    }
+}
+
 void runner_vision_free(runner_vision_model *vm) {
     if (!vm) return;
+    runner_vision_lora_clear(vm);
+    free(vm->lora);
+    vm->lora = NULL;
     if (vm->gpu) gpu_vision_free(vm->gpu);
+    if (vm->gpu_mu_init) {
+        pthread_mutex_destroy(&vm->gpu_mu);
+        vm->gpu_mu_init = false;
+    }
     gguf_close(&vm->gf);
     free(vm);
 }
@@ -1449,8 +1509,32 @@ static void vis_gemm_worker(void *ctx, int r0, int r1) {
     }
 }
 
-static bool vis_linear_cpu(tpool *tp, const gguf_tensor *W, const gguf_tensor *B,
-                           const float *X, int N, int K, int O, float *Y) {
+static void vis_lora_apply_cpu(const runner_vision_lora_w *lw,
+                               const float *X, int N, int K, int O, float *Y) {
+    if (!lw || lw->r <= 0 || lw->scale == 0.0f || !lw->a || !lw->b) return;
+    const int r = lw->r;
+    const float s = lw->scale;
+    float t[RUNNER_VISION_LORA_R_MAX];
+    for (int n = 0; n < N; n++) {
+        const float *xn = X + (size_t)n * (size_t)K;
+        float *yn = Y + (size_t)n * (size_t)O;
+        for (int k = 0; k < r; k++) {
+            const float *ak = lw->a + (size_t)k * (size_t)K;
+            float acc = 0.0f;
+            for (int i = 0; i < K; i++) acc = fmaf(ak[i], xn[i], acc);
+            t[k] = acc;
+        }
+        for (int j = 0; j < O; j++) {
+            const float *bj = lw->b + (size_t)j * (size_t)r;
+            float acc = 0.0f;
+            for (int k = 0; k < r; k++) acc = fmaf(bj[k], t[k], acc);
+            yn[j] = fmaf(s, acc, yn[j]);
+        }
+    }
+}
+
+static bool vis_linear_cpu_raw(tpool *tp, const gguf_tensor *W, const gguf_tensor *B,
+                               const float *X, int N, int K, int O, float *Y) {
     float *bf = NULL;
     if (B) {
         bf = malloc((size_t)O * sizeof(float));
@@ -1461,6 +1545,18 @@ static bool vis_linear_cpu(tpool *tp, const gguf_tensor *W, const gguf_tensor *B
     if (tp) tpool_run(tp, vis_gemm_worker, &job, O);
     else    vis_gemm_worker(&job, 0, O);
     free(bf);
+    return true;
+}
+
+static _Thread_local const runner_vision_model *g_tls_vis_vm;
+
+static bool vis_linear_cpu(tpool *tp, const gguf_tensor *W, const gguf_tensor *B,
+                           const float *X, int N, int K, int O, float *Y) {
+    if (!vis_linear_cpu_raw(tp, W, B, X, N, K, O, Y)) return false;
+    if (g_tls_vis_vm) {
+        const runner_vision_lora_w *lw = runner_vision_lora_find(g_tls_vis_vm, W);
+        if (lw) vis_lora_apply_cpu(lw, X, N, K, O, Y);
+    }
     return true;
 }
 
@@ -1678,9 +1774,11 @@ static void vis_attn_worker(void *ctx, int i0, int i1) {
     free(scores);
 }
 
-bool runner_vision_encode_chw(runner_vision_model *vm, const float *chw,
-                              int img_h, int img_w, bool force_cpu,
-                              runner_vision_embed *out, char *err, size_t err_cap) {
+static bool vis_encode_chw_core(runner_vision_model *vm, const float *chw,
+                                int img_h, int img_w, bool force_cpu,
+                                bool *ran_gpu_out,
+                                runner_vision_embed *out, char *err, size_t err_cap) {
+    if (ran_gpu_out) *ran_gpu_out = false;
     if (!vm || !chw || !out) return false;
     memset(out, 0, sizeof *out);
     const int P = vm->patch_size, M = vm->spatial_merge;
@@ -1690,8 +1788,13 @@ bool runner_vision_encode_chw(runner_vision_model *vm, const float *chw,
     }
 
     if (!force_cpu && vm->gpu) {
-        if (gpu_vision_encode(vm->gpu, vm, chw, img_h, img_w, out))
+        if (vm->gpu_mu_init) pthread_mutex_lock(&vm->gpu_mu);
+        bool gok = gpu_vision_encode(vm->gpu, vm, chw, img_h, img_w, out);
+        if (vm->gpu_mu_init) pthread_mutex_unlock(&vm->gpu_mu);
+        if (gok) {
+            if (ran_gpu_out) *ran_gpu_out = true;
             return true;
+        }
     }
 
     const int hp = img_h / P, wp = img_w / P;
@@ -1702,14 +1805,18 @@ bool runner_vision_encode_chw(runner_vision_model *vm, const float *chw,
     const int D = vm->n_embd, FF = vm->n_ff, nh = vm->n_heads, hd = vm->head_dim;
 
     tpool *tp = vm->n_threads > 1 ? tpool_create(vm->n_threads) : NULL;
+    const runner_vision_model *prev_tls_vm = g_tls_vis_vm;
+    g_tls_vis_vm = vm;
 
     // 1. Patch ordering & 2D patch conv + learned position embeddings
     int *prows = malloc((size_t)n_patches * sizeof(int));
     int *pcols = malloc((size_t)n_patches * sizeof(int));
     float *hidden = calloc((size_t)n_seq * (size_t)D, sizeof(float));
-    if (!prows || !pcols || !hidden) {
+    if ( !prows || !pcols || !hidden ) {
+        g_tls_vis_vm = prev_tls_vm;
         free(prows); free(pcols); free(hidden);
         if (tp) tpool_destroy(tp);
+        g_tls_vis_vm = prev_tls_vm;
         vis_set_err(err, err_cap, "out of memory allocating vision sequence");
         return false;
     }
@@ -1743,6 +1850,7 @@ bool runner_vision_encode_chw(runner_vision_model *vm, const float *chw,
         free(w_conv); free(w_conv1); free(b_conv); free(patches_flat);
         free(prows); free(pcols); free(hidden);
         if (tp) tpool_destroy(tp);
+        g_tls_vis_vm = prev_tls_vm;
         vis_set_err(err, err_cap, "out of memory in patch conv");
         return false;
     }
@@ -1862,6 +1970,7 @@ bool runner_vision_encode_chw(runner_vision_model *vm, const float *chw,
             free(win_idx); free(cu_win); free(perm_h); free(perm_r); free(perm_c);
             free(prows); free(pcols); free(hidden);
             if (tp) tpool_destroy(tp);
+            g_tls_vis_vm = prev_tls_vm;
             vis_set_err(err, err_cap, "out of memory in Muse window permute");
             return false;
         }
@@ -1910,6 +2019,7 @@ bool runner_vision_encode_chw(runner_vision_model *vm, const float *chw,
         free(proj_o); free(ff_up); free(ff_gate); free(win_idx); free(cu_win);
         free(prows); free(pcols); free(hidden);
         if (tp) tpool_destroy(tp);
+        g_tls_vis_vm = prev_tls_vm;
         vis_set_err(err, err_cap, "out of memory allocating ViT scratch");
         return false;
     }
@@ -2054,6 +2164,7 @@ bool runner_vision_encode_chw(runner_vision_model *vm, const float *chw,
     if (!merged || !result) {
         free(merged); free(result); free(hidden);
         if (tp) tpool_destroy(tp);
+        g_tls_vis_vm = prev_tls_vm;
         vis_set_err(err, err_cap, "out of memory in spatial merger");
         return false;
     }
@@ -2122,6 +2233,7 @@ bool runner_vision_encode_chw(runner_vision_model *vm, const float *chw,
 
     free(merged);
     if (tp) tpool_destroy(tp);
+    g_tls_vis_vm = prev_tls_vm;
 
     out->data     = result;
     out->n_tokens = n_merged;
@@ -2130,6 +2242,28 @@ bool runner_vision_encode_chw(runner_vision_model *vm, const float *chw,
     out->patch_w  = wp;
     out->merged_h = hm;
     out->merged_w = wm;
+    return true;
+}
+
+bool runner_vision_encode_chw(runner_vision_model *vm, const float *chw,
+                              int img_h, int img_w, bool force_cpu,
+                              runner_vision_embed *out, char *err, size_t err_cap) {
+    return vis_encode_chw_core(vm, chw, img_h, img_w, force_cpu, NULL, out, err, err_cap);
+}
+
+bool runner_vision_lora_forward_frozen(runner_vision_model *vm, const float *chw,
+                                       int img_h, int img_w,
+                                       bool allow_gpu, bool count_products,
+                                       runner_vision_embed *out,
+                                       char *err, size_t err_cap) {
+    bool ran_gpu = false;
+    if (!vis_encode_chw_core(vm, chw, img_h, img_w, !allow_gpu, &ran_gpu, out, err, err_cap))
+        return false;
+    if (count_products && vm && vm->lora) {
+        long n_lin = vm->lora->n_sites > 0 ? vm->lora->n_sites : 1;
+        if (ran_gpu) vm->lora->train_dev_fwd  += n_lin;
+        else         vm->lora->train_host_fwd += n_lin;
+    }
     return true;
 }
 
@@ -2152,7 +2286,10 @@ static _Atomic uint64_t g_mm_turn_epoch = 1;
 
 void runner_mm_turn_free(runner_mm_turn *mm) {
     if (!mm) return;
-    for (int i = 0; i < mm->n_spans; i++) free(mm->spans[i].embeds);
+    for (int i = 0; i < mm->n_spans; i++) {
+        free(mm->spans[i].embeds);
+        free(mm->spans[i].d_embeds);
+    }
     free(mm->spans);
     free(mm->mrope_pos);
     free(mm);
@@ -2170,8 +2307,24 @@ static int32_t vis_find_special_id(tokenizer *tok, const char *sp, int32_t fallb
                 memcmp(tok->tokens[id].s, sp, slen) == 0)
                 return (int32_t)id;
         }
+        for (int id = 0; id < tok->n_vocab; id++) {
+            if (tok->tokens[id].n == (uint64_t)slen &&
+                tok->tokens[id].s &&
+                memcmp(tok->tokens[id].s, sp, slen) == 0)
+                return (int32_t)id;
+        }
+        if (tok->n_vocab > 0 && fallback >= tok->n_vocab) return -1;
     }
     return fallback;
+}
+
+int32_t runner_vision_marker_id(const runner_vision_model *vm, tokenizer *tok) {
+    if (!vm) return -1;
+    if (vm->kind == RUNNER_VIS_INKLING2V) return vis_find_special_id(tok, "<|unused_200054|>", 200054);
+    if (vm->kind == RUNNER_VIS_QWEN3VL)   return vis_find_special_id(tok, "<|image_pad|>", 248056);
+    if (vm->kind == RUNNER_VIS_PIXTRAL)   return vis_find_special_id(tok, "[IMG]", 10);
+    if (vm->kind == RUNNER_VIS_MUSE15)    return vis_find_special_id(tok, "<|patch|>", 200092);
+    return -1;
 }
 
 bool runner_vision_expand_tokens(const runner_vision_model *vm, tokenizer *tok,
@@ -2253,7 +2406,8 @@ bool runner_vision_expand_tokens(const runner_vision_model *vm, tokenizer *tok,
             vis_set_err(err, err_cap, "out of memory copying vision embeddings");
             return false;
         }
-        memcpy(ecopy, e->data, eb);
+        if (e->data) memcpy(ecopy, e->data, eb);
+        else memset(ecopy, 0, eb);
         runner_mm_span *sp = &mm->spans[img_i++];
         sp->n_tokens   = e->n_tokens;
         sp->merged_h   = e->merged_h;
@@ -2268,13 +2422,19 @@ bool runner_vision_expand_tokens(const runner_vision_model *vm, tokenizer *tok,
                 for (int c = 0; c < e->merged_w; c++) toks[w++] = marker_id;
                 toks[w++] = (r + 1 < e->merged_h) ? brk_id : end_id;
             }
+        } else if (vm->kind == RUNNER_VIS_PIXTRAL && (brk_id < 0 || end_id < 0)) {
+            free(toks);
+            runner_mm_turn_free(mm);
+            vis_set_err(err, err_cap, "tokenizer lacks Pixtral [IMG_BREAK] / [IMG_END] tokens");
+            return false;
         } else if (vm->kind == RUNNER_VIS_MUSE15) {
-            bool has_wrap = (i > 0 && in_toks[i - 1] == start_id &&
-                             i + 1 < n_in && in_toks[i + 1] == end_id);
-            if (!has_wrap) toks[w++] = start_id;
+            bool can_wrap = (start_id >= 0 && end_id >= 0);
+            bool has_wrap = can_wrap && (i > 0 && in_toks[i - 1] == start_id &&
+                                         i + 1 < n_in && in_toks[i + 1] == end_id);
+            if (can_wrap && !has_wrap) toks[w++] = start_id;
             sp->pos_start = w;
             for (int k = 0; k < e->n_tokens; k++) toks[w++] = marker_id;
-            if (!has_wrap) toks[w++] = end_id;
+            if (can_wrap && !has_wrap) toks[w++] = end_id;
         } else {
             sp->pos_start = w;
             for (int k = 0; k < e->n_tokens; k++) toks[w++] = marker_id;
@@ -2390,6 +2550,27 @@ static bool vis_decode_json_image_part(const jv *part, runner_vision_image *img,
     return runner_vision_decode_image_file(uri, img, err, err_cap);
 }
 
+bool runner_vision_json_has_images(const struct jv *arr) {
+    if (!arr || arr->type != J_ARR) return false;
+    for (int i = 0; i < arr->n; i++) {
+        const jv *msg = arr->items[i];
+        if (!msg || msg->type != J_OBJ) continue;
+        const char *mt = vis_jv_str(vis_jv_get(msg, "type"), "");
+        if (!strcmp(mt, "image_url") || !strcmp(mt, "input_image") || !strcmp(mt, "image"))
+            return true;
+        const jv *content = vis_jv_get(msg, "content");
+        if (!content || content->type != J_ARR) continue;
+        for (int k = 0; k < content->n; k++) {
+            const jv *part = content->items[k];
+            if (!part || part->type != J_OBJ) continue;
+            const char *t = vis_jv_str(vis_jv_get(part, "type"), "");
+            if (!strcmp(t, "image_url") || !strcmp(t, "input_image") || !strcmp(t, "image"))
+                return true;
+        }
+    }
+    return false;
+}
+
 bool runner_vision_extract_json_images(runner_vision_model *vm, const struct jv *arr,
                                        const char *surface,
                                        runner_vision_embed **out_embs, int *out_n,
@@ -2452,4 +2633,1644 @@ fail:
     for (int j = 0; j < n; j++) runner_vision_embed_free(&embs[j]);
     free(embs);
     return false;
+}
+
+// ============================================================================
+// 6. Vision LoRA (ViT Blocks + Multimodal Projector): Serving, Taped Forward & Backward
+// ============================================================================
+
+bool runner_vision_lora_is_tensor_name(const char *tname) {
+    if (!tname) return false;
+    return strncmp(tname, "v.blk.", 6) == 0 || strncmp(tname, "mm.", 3) == 0;
+}
+
+static void vis_lora_site_free_bufs(runner_vision_lora_w *s) {
+    free(s->a);  s->a  = NULL;
+    free(s->b);  s->b  = NULL;
+    free(s->ga); s->ga = NULL;
+    free(s->gb); s->gb = NULL;
+    free(s->ma); s->ma = NULL;
+    free(s->va); s->va = NULL;
+    free(s->mb); s->mb = NULL;
+    free(s->vb); s->vb = NULL;
+    s->r = 0;
+    s->trainable = false;
+    s->scale = 0.0f;
+}
+
+static void vis_lora_add_site(runner_vision_lora *vl, const gguf_tensor *t, bool is_proj) {
+    if (!t || t->n_dims != 2 || vl->n_sites >= RUNNER_VISION_MAX_LORA_SITES) return;
+    runner_vision_lora_w *s = &vl->sites[vl->n_sites++];
+    memset(s, 0, sizeof *s);
+    s->base = t;
+    snprintf(s->name, sizeof s->name, "%.*s", (int)sizeof s->name - 1, t->name);
+    s->is_proj = is_proj;
+    s->n_in = (int)t->ne[0];
+    s->n_out = (int)t->ne[1];
+}
+
+bool runner_vision_lora_ensure(runner_vision_model *vm, float alpha, float user_scale) {
+    if (!vm) return false;
+    if (!vm->lora) {
+        runner_vision_lora *vl = calloc(1, sizeof *vl);
+        if (!vl) return false;
+        for (int b = 0; b < vm->n_layers; b++) {
+            const runner_vision_block *blk = &vm->blocks[b];
+            vis_lora_add_site(vl, blk->attn_qkv_w, false);
+            vis_lora_add_site(vl, blk->attn_q_w,   false);
+            vis_lora_add_site(vl, blk->attn_k_w,   false);
+            vis_lora_add_site(vl, blk->attn_v_w,   false);
+            vis_lora_add_site(vl, blk->attn_out_w, false);
+            vis_lora_add_site(vl, blk->ffn_gate_w, false);
+            vis_lora_add_site(vl, blk->ffn_up_w,   false);
+            vis_lora_add_site(vl, blk->ffn_down_w, false);
+        }
+        vis_lora_add_site(vl, vm->mm_patch_merger_w, true);
+        vis_lora_add_site(vl, vm->mm0_w,             true);
+        vis_lora_add_site(vl, vm->mm1_w,             true);
+        vis_lora_add_site(vl, vm->mm2_w,             true);
+        vm->lora = vl;
+    }
+    vm->lora->alpha = alpha;
+    vm->lora->user_scale = user_scale;
+    return true;
+}
+
+void runner_vision_lora_clear(runner_vision_model *vm) {
+    if (!vm || !vm->lora) return;
+    runner_vision_lora *vl = vm->lora;
+    for (int i = 0; i < vl->n_sites; i++) vis_lora_site_free_bufs(&vl->sites[i]);
+    vl->n_active = 0;
+    vm->lora_epoch++;
+}
+
+void runner_vision_lora_set_user_scale(runner_vision_model *vm, float user_scale) {
+    if (!vm || !vm->lora) return;
+    runner_vision_lora *vl = vm->lora;
+    vl->user_scale = user_scale;
+    for (int i = 0; i < vl->n_sites; i++) {
+        runner_vision_lora_w *s = &vl->sites[i];
+        if (s->r > 0) s->scale = (vl->alpha / (float)s->r) * user_scale;
+    }
+    vm->lora_epoch++;
+}
+
+bool runner_vision_lora_parse_tensor(runner_vision_model *vm, const gguf_tensor *t,
+                                     uint64_t *id_inout, char *err, size_t err_cap) {
+    if (!vm || !vm->lora || !t) {
+        vis_set_err(err, err_cap, "vision LoRA table not initialized");
+        return false;
+    }
+    const char *suf_a = ".lora_a", *suf_b = ".lora_b";
+    size_t tn = strlen(t->name);
+    char side = 0;
+    if (tn > 7 && strcmp(t->name + tn - 7, suf_a) == 0) side = 'a';
+    else if (tn > 7 && strcmp(t->name + tn - 7, suf_b) == 0) side = 'b';
+    else {
+        vis_set_err(err, err_cap, "adapter tensor '%s' does not end in .lora_a or .lora_b", t->name);
+        return false;
+    }
+    char bname[128];
+    size_t blen = tn - 7;
+    if (blen >= sizeof bname) {
+        vis_set_err(err, err_cap, "adapter tensor name '%s' is too long", t->name);
+        return false;
+    }
+    memcpy(bname, t->name, blen);
+    bname[blen] = 0;
+
+    runner_vision_lora_w *site = NULL;
+    for (int i = 0; i < vm->lora->n_sites; i++) {
+        if (strcmp(vm->lora->sites[i].name, bname) == 0) {
+            site = &vm->lora->sites[i];
+            break;
+        }
+    }
+    if (!site) {
+        vis_set_err(err, err_cap, "adapter tensor '%s' targets '%s', which is not a hooked vision projection in %s",
+                    t->name, bname, vm->proj_type);
+        return false;
+    }
+    if (t->type != T_F32 && t->type != T_F16 && t->type != T_BF16) {
+        vis_set_err(err, err_cap, "adapter tensor '%s' must be F32, F16 or BF16", t->name);
+        return false;
+    }
+    uint64_t n_in = (uint64_t)site->n_in, n_out = (uint64_t)site->n_out;
+    uint64_t r = (side == 'a') ? t->ne[1] : t->ne[0];
+    uint64_t want0 = (side == 'a') ? n_in : r;
+    uint64_t want1 = (side == 'a') ? r : n_out;
+    if (t->n_dims != 2 || r < 1 || r > RUNNER_VISION_LORA_R_MAX ||
+        t->ne[0] != want0 || t->ne[1] != want1) {
+        vis_set_err(err, err_cap, "adapter tensor '%s' is %u-D [%llu,%llu]; base '%s' is [%llu,%llu]",
+                    t->name, t->n_dims, (unsigned long long)t->ne[0], (unsigned long long)t->ne[1],
+                    bname, (unsigned long long)n_in, (unsigned long long)n_out);
+        return false;
+    }
+    if (site->r && site->r != (int)r) {
+        vis_set_err(err, err_cap, "adapter '%s' rank %llu disagrees with its pair (rank %d)",
+                    t->name, (unsigned long long)r, site->r);
+        return false;
+    }
+    if (side == 'a' ? site->a != NULL : site->b != NULL) {
+        vis_set_err(err, err_cap, "adapter declares lora_%c for '%s' twice", side, bname);
+        return false;
+    }
+    size_t row_sz = ggml_row_size((int)t->type, (int64_t)t->ne[0]);
+    if (row_sz == 0 || t->ne[1] > t->nbytes / row_sz) {
+        vis_set_err(err, err_cap, "adapter tensor '%s' has truncated byte payload", t->name);
+        return false;
+    }
+    size_t n_el = (size_t)t->ne[0] * (size_t)t->ne[1];
+    float *dat = malloc(n_el * sizeof(float));
+    if (!dat) {
+        vis_set_err(err, err_cap, "out of memory loading '%s'", t->name);
+        return false;
+    }
+    for (uint64_t row = 0; row < t->ne[1]; row++) {
+        dequant_row((int)t->type, (const uint8_t *)t->data + row * row_sz,
+                    dat + row * t->ne[0], (int)t->ne[0]);
+    }
+    for (size_t i = 0; i < n_el; i++) {
+        if (!fp_isfinite(dat[i])) {
+            free(dat);
+            vis_set_err(err, err_cap, "adapter tensor '%s' contains non-finite value", t->name);
+            return false;
+        }
+    }
+    site->r = (int)r;
+    if (side == 'a') site->a = dat;
+    else             site->b = dat;
+    if (id_inout) {
+        uint64_t id = *id_inout;
+        for (size_t i = 0; i < n_el; i++) {
+            uint32_t bits;
+            memcpy(&bits, &dat[i], 4);
+            id = (id ^ bits) * 0x100000001B3ull;
+        }
+        *id_inout = id;
+    }
+    return true;
+}
+
+bool runner_vision_lora_finalize_load(runner_vision_model *vm, char *err, size_t err_cap) {
+    if (!vm || !vm->lora) return true;
+    runner_vision_lora *vl = vm->lora;
+    int active = 0;
+    for (int i = 0; i < vl->n_sites; i++) {
+        runner_vision_lora_w *s = &vl->sites[i];
+        if (!s->r) continue;
+        if (!s->a || !s->b) {
+            vis_set_err(err, err_cap, "adapter has only half of lora_a/lora_b pair for '%s'", s->name);
+            return false;
+        }
+        s->scale = (vl->alpha / (float)s->r) * vl->user_scale;
+        active++;
+    }
+    vl->n_active = active;
+    vm->lora_epoch++;
+    return true;
+}
+
+bool runner_vision_lora_train_configure(runner_vision_model *vm, runner_vision_lora_mode mode,
+                                        bool is_resume, int rank, float alpha, float user_scale,
+                                        uint64_t seed, int *out_n_adapted, uint64_t *out_n_params,
+                                        char *err, size_t err_cap) {
+    if (out_n_adapted) *out_n_adapted = 0;
+    if (out_n_params)  *out_n_params = 0;
+    if (!vm) return true;
+    if (rank < 1 || rank > RUNNER_VISION_LORA_R_MAX) {
+        vis_set_err(err, err_cap, "vision LoRA rank %d out of range [1, %d]", rank, RUNNER_VISION_LORA_R_MAX);
+        return false;
+    }
+    if (!runner_vision_lora_ensure(vm, alpha, user_scale)) {
+        vis_set_err(err, err_cap, "out of memory allocating vision LoRA table");
+        return false;
+    }
+    runner_vision_lora *vl = vm->lora;
+    if (vl->n_active == 0) {
+        vl->alpha = alpha;
+        vl->user_scale = user_scale;
+    }
+    if (is_resume) {
+        // On --resume, active weights came from the checkpoint GGUF and per-site
+        // `trainable` flags will be restored accurately by runner_vision_lora_optim_read.
+        int n_ad = 0;
+        uint64_t n_par = 0;
+        for (int i = 0; i < vl->n_sites; i++) {
+            runner_vision_lora_w *s = &vl->sites[i];
+            s->trainable = (s->r > 0);
+            if (s->trainable) {
+                n_ad++;
+                n_par += (uint64_t)s->r * (uint64_t)(s->n_in + s->n_out);
+            }
+        }
+        if (out_n_adapted) *out_n_adapted = n_ad;
+        if (out_n_params)  *out_n_params = n_par;
+        return true;
+    }
+
+    uint64_t base_st = (seed ? seed : 0x5EEDBA5Eull) ^ 0x71510A5EED55AA11ull;
+    int n_ad = 0, active = 0;
+    uint64_t n_par = 0;
+    for (int i = 0; i < vl->n_sites; i++) {
+        runner_vision_lora_w *s = &vl->sites[i];
+        bool want = (mode == RUNNER_VIS_LORA_ALL) ||
+                    (mode == RUNNER_VIS_LORA_PROJECTOR && s->is_proj);
+        if (want) {
+            if (s->r == 0) {
+                size_t na = (size_t)rank * (size_t)s->n_in;
+                size_t nb = (size_t)s->n_out * (size_t)rank;
+                s->a = malloc(na * sizeof(float));
+                s->b = calloc(nb, sizeof(float));
+                if (!s->a || !s->b) {
+                    vis_set_err(err, err_cap, "out of memory initializing vision LoRA site '%s'", s->name);
+                    return false;
+                }
+                s->r = rank;
+                s->scale = (vl->alpha / (float)rank) * vl->user_scale;
+                float sc = 1.0f / sqrtf((float)s->n_in);
+                uint64_t st = base_st ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ull);
+                for (size_t c = 0; c < na; c++) {
+                    st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+                    s->a[c] = ((float)(int32_t)(uint32_t)(st >> 32) / 2147483648.0f) * sc;
+                }
+            }
+            s->trainable = true;
+            n_ad++;
+            n_par += (uint64_t)s->r * (uint64_t)(s->n_in + s->n_out);
+        } else {
+            // Preserve any loaded --lora delta in the forward pass, but freeze it!
+            s->trainable = false;
+            free(s->ga); s->ga = NULL;
+            free(s->gb); s->gb = NULL;
+        }
+        if (s->r > 0) active++;
+    }
+    vl->n_active = active;
+    vm->lora_epoch++;
+    if (out_n_adapted) *out_n_adapted = n_ad;
+    if (out_n_params)  *out_n_params = n_par;
+    return true;
+}
+
+bool runner_vision_lora_train_init(runner_vision_model *vm, runner_vision_lora_mode mode,
+                                   int rank, float alpha, float user_scale, uint64_t seed,
+                                   int *out_n_adapted, uint64_t *out_n_params) {
+    if (vm) runner_vision_lora_clear(vm);
+    return runner_vision_lora_train_configure(vm, mode, false, rank, alpha, user_scale, seed,
+                                              out_n_adapted, out_n_params, NULL, 0);
+}
+
+int runner_vision_lora_n_trainable(const runner_vision_model *vm) {
+    if (!vm || !vm->lora || vm->lora->n_active <= 0) return 0;
+    int n = 0;
+    for (int i = 0; i < vm->lora->n_sites; i++)
+        if (vm->lora->sites[i].r > 0 && vm->lora->sites[i].trainable) n++;
+    return n;
+}
+
+const char *runner_vision_lora_effective_scope(const runner_vision_model *vm) {
+    if (!vm || !vm->lora || vm->lora->n_active <= 0) return "off";
+    bool any_tower = false, any_proj = false;
+    for (int i = 0; i < vm->lora->n_sites; i++) {
+        const runner_vision_lora_w *s = &vm->lora->sites[i];
+        if (s->r > 0 && s->trainable) {
+            if (s->is_proj) any_proj = true;
+            else            any_tower = true;
+        }
+    }
+    if (any_tower) return "all";
+    if (any_proj)  return "projector";
+    return "off";
+}
+
+bool runner_vision_lora_grad_alloc(runner_vision_model *vm) {
+    if (!vm || !vm->lora || vm->lora->n_active <= 0) return true;
+    runner_vision_lora *vl = vm->lora;
+    for (int i = 0; i < vl->n_sites; i++) {
+        runner_vision_lora_w *s = &vl->sites[i];
+        if (!s->r || !s->trainable) {
+            free(s->ga); s->ga = NULL;
+            free(s->gb); s->gb = NULL;
+            continue;
+        }
+        size_t na = (size_t)s->r * (size_t)s->n_in;
+        size_t nb = (size_t)s->n_out * (size_t)s->r;
+        if (!s->ga) s->ga = calloc(na, sizeof(float));
+        if (!s->gb) s->gb = calloc(nb, sizeof(float));
+        if (!s->ga || !s->gb) return false;
+    }
+    return true;
+}
+
+void runner_vision_lora_grad_zero(runner_vision_model *vm) {
+    if (!vm || !vm->lora) return;
+    runner_vision_lora *vl = vm->lora;
+    for (int i = 0; i < vl->n_sites; i++) {
+        runner_vision_lora_w *s = &vl->sites[i];
+        if (!s->r) continue;
+        if (s->ga) memset(s->ga, 0, (size_t)s->r * (size_t)s->n_in * sizeof(float));
+        if (s->gb) memset(s->gb, 0, (size_t)s->n_out * (size_t)s->r * sizeof(float));
+    }
+}
+
+void runner_vision_lora_grad_scale(runner_vision_model *vm, float sc) {
+    if (!vm || !vm->lora) return;
+    runner_vision_lora *vl = vm->lora;
+    for (int i = 0; i < vl->n_sites; i++) {
+        runner_vision_lora_w *s = &vl->sites[i];
+        if (!s->r) continue;
+        size_t na = (size_t)s->r * (size_t)s->n_in;
+        size_t nb = (size_t)s->n_out * (size_t)s->r;
+        if (s->ga) for (size_t k = 0; k < na; k++) s->ga[k] *= sc;
+        if (s->gb) for (size_t k = 0; k < nb; k++) s->gb[k] *= sc;
+    }
+}
+
+bool runner_vision_lora_grads_finite(const runner_vision_model *vm) {
+    if (!vm || !vm->lora) return true;
+    const runner_vision_lora *vl = vm->lora;
+    for (int i = 0; i < vl->n_sites; i++) {
+        const runner_vision_lora_w *s = &vl->sites[i];
+        if (!s->r) continue;
+        size_t na = (size_t)s->r * (size_t)s->n_in;
+        size_t nb = (size_t)s->n_out * (size_t)s->r;
+        if (s->ga) for (size_t k = 0; k < na; k++) if (!fp_isfinite(s->ga[k])) return false;
+        if (s->gb) for (size_t k = 0; k < nb; k++) if (!fp_isfinite(s->gb[k])) return false;
+    }
+    return true;
+}
+
+void runner_vision_lora_grad_norms(const runner_vision_model *vm,
+                                   double *max_l2_inout, double *sum_l2_inout, int *n_layers_inout) {
+    if (!vm || !vm->lora || vm->lora->n_active <= 0) return;
+    const runner_vision_lora *vl = vm->lora;
+    // Group per ViT block (v.blk.0 .. v.blk.{L-1}) plus one group for mm.* projector
+    for (int b = 0; b <= vm->n_layers; b++) {
+        bool want_proj = (b == vm->n_layers);
+        char prefix[32] = "";
+        if (!want_proj) snprintf(prefix, sizeof prefix, "v.blk.%d.", b);
+        double ss = 0.0;
+        bool any = false;
+        for (int i = 0; i < vl->n_sites; i++) {
+            const runner_vision_lora_w *s = &vl->sites[i];
+            if (!s->r || (!s->ga && !s->gb)) continue;
+            if (want_proj ? !s->is_proj : (s->is_proj || strncmp(s->name, prefix, strlen(prefix)) != 0))
+                continue;
+            any = true;
+            size_t na = (size_t)s->r * (size_t)s->n_in;
+            size_t nb = (size_t)s->n_out * (size_t)s->r;
+            if (s->ga) for (size_t k = 0; k < na; k++) ss += (double)s->ga[k] * (double)s->ga[k];
+            if (s->gb) for (size_t k = 0; k < nb; k++) ss += (double)s->gb[k] * (double)s->gb[k];
+        }
+        if (!any) continue;
+        double nrm = sqrt(ss);
+        if (max_l2_inout && nrm > *max_l2_inout) *max_l2_inout = nrm;
+        if (sum_l2_inout) *sum_l2_inout += nrm;
+        if (n_layers_inout) (*n_layers_inout)++;
+    }
+}
+
+static void vis_adam_buf(float *restrict th, const float *restrict g,
+                         float *restrict mo, float *restrict vo,
+                         size_t n, float lr, float b1, float b2, float eps,
+                         float wd, float bc1, float bc2) {
+    for (size_t i = 0; i < n; i++) {
+        float gi = g[i];
+        mo[i] = b1 * mo[i] + (1.0f - b1) * gi;
+        vo[i] = b2 * vo[i] + (1.0f - b2) * gi * gi;
+        float mh = mo[i] / bc1;
+        float vh = vo[i] / bc2;
+        th[i] -= lr * (mh / (sqrtf(vh) + eps) + wd * th[i]);
+    }
+}
+
+void runner_vision_lora_adam_step(runner_vision_model *vm, int step, float lr,
+                                  float beta1, float beta2, float eps, float wd) {
+    if (!vm || !vm->lora || vm->lora->n_active <= 0) return;
+    runner_vision_lora *vl = vm->lora;
+    for (int i = 0; i < vl->n_sites; i++) {
+        runner_vision_lora_w *s = &vl->sites[i];
+        if (!s->r || !s->ga || !s->gb) continue;
+        size_t na = (size_t)s->r * (size_t)s->n_in;
+        size_t nb = (size_t)s->n_out * (size_t)s->r;
+        if (!s->ma) s->ma = calloc(na, sizeof(float));
+        if (!s->va) s->va = calloc(na, sizeof(float));
+        if (!s->mb) s->mb = calloc(nb, sizeof(float));
+        if (!s->vb) s->vb = calloc(nb, sizeof(float));
+        if (!s->ma || !s->va || !s->mb || !s->vb) return;
+    }
+    float bc1 = 1.0f - powf(beta1, (float)step);
+    float bc2 = 1.0f - powf(beta2, (float)step);
+    for (int i = 0; i < vl->n_sites; i++) {
+        runner_vision_lora_w *s = &vl->sites[i];
+        if (!s->r || !s->ga || !s->gb) continue;
+        size_t na = (size_t)s->r * (size_t)s->n_in;
+        size_t nb = (size_t)s->n_out * (size_t)s->r;
+        vis_adam_buf(s->a, s->ga, s->ma, s->va, na, lr, beta1, beta2, eps, wd, bc1, bc2);
+        vis_adam_buf(s->b, s->gb, s->mb, s->vb, nb, lr, beta1, beta2, eps, wd, bc1, bc2);
+    }
+    vm->lora_epoch++;
+}
+
+// Vision .optim per-site header tags (top 16 bits = tag, low 16 bits = site index i):
+// - Trainable active site writes 0x56540000 | i ("VT\0\0" | i).
+// - Frozen active site writes 0x56460000 | i ("VF\0\0" | i).
+// Ambiguous pre-release intermediate-branch tags (0x564953xx / 0x564954xx) are
+// explicitly refused so a resume never silently alters vision_lora scope.
+#define VIS_OPTIM_TAG_TRAIN  0x56540000u
+#define VIS_OPTIM_TAG_FROZEN 0x56460000u
+
+bool runner_vision_lora_optim_write(const runner_vision_model *vm, FILE *f) {
+    if (!vm || !vm->lora || vm->lora->n_active <= 0) return true;
+    const runner_vision_lora *vl = vm->lora;
+    for (int i = 0; i < vl->n_sites; i++) {
+        const runner_vision_lora_w *s = &vl->sites[i];
+        if (!s->r) continue;
+        uint32_t tag = (s->trainable ? VIS_OPTIM_TAG_TRAIN : VIS_OPTIM_TAG_FROZEN) | (uint32_t)i;
+        uint32_t h[4] = { tag, (uint32_t)s->r,
+                          (uint32_t)((size_t)s->r * (size_t)s->n_in),
+                          (uint32_t)((size_t)s->n_out * (size_t)s->r) };
+        if (fwrite(h, sizeof h, 1, f) != 1) return false;
+        const float *bufs[4] = { s->ma, s->va, s->mb, s->vb };
+        for (int k = 0; k < 4; k++) {
+            size_t n = k < 2 ? h[2] : h[3];
+            if (bufs[k]) {
+                if (fwrite(bufs[k], sizeof(float), n, f) != n) return false;
+            } else {
+                float z = 0.0f;
+                for (size_t c = 0; c < n; c++)
+                    if (fwrite(&z, sizeof z, 1, f) != 1) return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool runner_vision_lora_optim_read(runner_vision_model *vm, FILE *f, char *why, size_t cap) {
+    if (!vm || !vm->lora || vm->lora->n_active <= 0) return true;
+    runner_vision_lora *vl = vm->lora;
+    for (int i = 0; i < vl->n_sites; i++) {
+        runner_vision_lora_w *s = &vl->sites[i];
+        if (!s->r) continue;
+        size_t na = (size_t)s->r * (size_t)s->n_in;
+        size_t nb = (size_t)s->n_out * (size_t)s->r;
+        uint32_t h[4];
+        if (fread(h, sizeof h, 1, f) != 1) {
+            snprintf(why, cap, "it ends before vision site %s", s->name);
+            return false;
+        }
+        uint32_t old_vis = 0x56495300u | (uint32_t)i;
+        uint32_t old_vit = 0x56495400u | (uint32_t)i;
+        if (h[0] == old_vis || h[0] == old_vit) {
+            snprintf(why, cap, "it uses an obsolete pre-release vision optimizer tag (%s); start from a fresh checkpoint", s->name);
+            return false;
+        }
+        uint32_t want_train  = VIS_OPTIM_TAG_TRAIN  | (uint32_t)i;
+        uint32_t want_frozen = VIS_OPTIM_TAG_FROZEN | (uint32_t)i;
+        if ((h[0] != want_train && h[0] != want_frozen) || h[1] != (uint32_t)s->r ||
+            h[2] != (uint32_t)na || h[3] != (uint32_t)nb) {
+            snprintf(why, cap, "it was written for another vision adapter (%s)", s->name);
+            return false;
+        }
+        s->trainable = (h[0] == want_train);
+        if (!s->trainable) {
+            free(s->ga); s->ga = NULL;
+            free(s->gb); s->gb = NULL;
+        } else if (!s->ga || !s->gb) {
+            if (!s->ga) s->ga = calloc(na, sizeof(float));
+            if (!s->gb) s->gb = calloc(nb, sizeof(float));
+            if (!s->ga || !s->gb) {
+                snprintf(why, cap, "out of memory for vision gradient buffers");
+                return false;
+            }
+        }
+        if (!s->ma) s->ma = calloc(na, sizeof(float));
+        if (!s->va) s->va = calloc(na, sizeof(float));
+        if (!s->mb) s->mb = calloc(nb, sizeof(float));
+        if (!s->vb) s->vb = calloc(nb, sizeof(float));
+        if (!s->ma || !s->va || !s->mb || !s->vb) {
+            snprintf(why, cap, "out of memory for vision optimizer moments");
+            return false;
+        }
+        if (fread(s->ma, sizeof(float), na, f) != na ||
+            fread(s->va, sizeof(float), na, f) != na ||
+            fread(s->mb, sizeof(float), nb, f) != nb ||
+            fread(s->vb, sizeof(float), nb, f) != nb) {
+            snprintf(why, cap, "it ends inside vision site %s", s->name);
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---- Taped Vision Forward + Analytical Backward Across All 4 Architectures ----
+
+struct runner_vision_tape {
+    int    hp, wp, hm, wm;
+    int    n_patches, n_merged, n_seq;
+    int    D, FF, nh, hd, mdim;
+    int    n_win_segs;
+    int   *win_idx;     // [n_seq] on Muse-1.5, else NULL
+    int   *cu_win;      // [n_win_segs + 1] on Muse-1.5, else NULL
+    float *cos_tab;     // [n_seq * hd]
+    float *sin_tab;     // [n_seq * hd]
+    float **blk_in;     // [n_layers + 1][n_seq * D] block-boundary checkpoints
+    float *pre_post_ln; // [n_patches * D] post-ViT (unpermuted) input to post_ln / mm_input_norm
+    float *merged;      // [n_merged * mdim] input to multimodal projector
+    float *mm0_pre;     // [n_merged * h0] pre-activation output of mm0 / mm_patch_merger
+    float *mm1_pre;     // [n_merged * h1] pre-activation output of mm1
+    float *mm2_raw;     // [n_merged * proj_dim] pre-perception_emb_norm output of mm2 (Muse-1.5)
+};
+
+void runner_vision_tape_free(runner_vision_tape *tp) {
+    if (!tp) return;
+    if (tp->blk_in) {
+        for (int b = 0; b <= RUNNER_VISION_MAX_BLOCKS; b++) free(tp->blk_in[b]);
+        free(tp->blk_in);
+    }
+    free(tp->win_idx);
+    free(tp->cu_win);
+    free(tp->cos_tab);
+    free(tp->sin_tab);
+    free(tp->pre_post_ln);
+    free(tp->merged);
+    free(tp->mm0_pre);
+    free(tp->mm1_pre);
+    free(tp->mm2_raw);
+    free(tp);
+}
+
+static bool vis_train_linear_fwd(runner_vision_model *vm, tpool *tp,
+                                 const gguf_tensor *W, const gguf_tensor *B,
+                                 const float *X, int N, int K, int O, float *Y) {
+    bool did_gpu = false;
+    if (vm->lora && vm->lora->train_gpu && vm->gpu) {
+        if (vm->gpu_mu_init) pthread_mutex_lock(&vm->gpu_mu);
+        did_gpu = gpu_vision_linear_fwd(vm->gpu, vm, W, B, X, N, K, O, Y);
+        if (vm->gpu_mu_init) pthread_mutex_unlock(&vm->gpu_mu);
+        if (did_gpu) vm->lora->train_dev_fwd++;
+    }
+    if (!did_gpu) {
+        if (!vis_linear_cpu_raw(tp, W, B, X, N, K, O, Y)) return false;
+        if (vm->lora) vm->lora->train_host_fwd++;
+    }
+    const runner_vision_lora_w *lw = runner_vision_lora_find(vm, W);
+    if (lw) vis_lora_apply_cpu(lw, X, N, K, O, Y);
+    return true;
+}
+
+typedef struct {
+    const gguf_tensor *W;
+    const float *dY;
+    float *dX;
+    int N, K, O;
+} vis_bwd_x_job;
+
+static void vis_bwd_x_worker(void *ctx, int n0, int n1) {
+    const vis_bwd_x_job *J = (const vis_bwd_x_job *)ctx;
+    const int K = J->K, O = J->O, type = (int)J->W->type;
+    const size_t rb = ggml_row_size(type, K);
+    const uint8_t *wbase = (const uint8_t *)J->W->data;
+    float *wrow = malloc((size_t)K * sizeof(float));
+    if (!wrow) return;
+    for (int n = n0; n < n1; n++) memset(J->dX + (size_t)n * (size_t)K, 0, (size_t)K * sizeof(float));
+    for (int j = 0; j < O; j++) {
+        dequant_row(type, wbase + (size_t)j * rb, wrow, K);
+        for (int n = n0; n < n1; n++) {
+            float dy = J->dY[(size_t)n * (size_t)O + (size_t)j];
+            if (dy == 0.0f) continue;
+            float *dxn = J->dX + (size_t)n * (size_t)K;
+            for (int i = 0; i < K; i++) dxn[i] = fmaf(dy, wrow[i], dxn[i]);
+        }
+    }
+    free(wrow);
+}
+
+static runner_vision_lora_w *vis_lora_find_mut(runner_vision_model *vm, const gguf_tensor *base) {
+    if (!vm || !vm->lora || !base || vm->lora->n_active <= 0) return NULL;
+    runner_vision_lora *vl = vm->lora;
+    for (int i = 0; i < vl->n_sites; i++)
+        if (vl->sites[i].base == base)
+            return (vl->sites[i].r > 0 && vl->sites[i].a && vl->sites[i].b) ? &vl->sites[i] : NULL;
+    return NULL;
+}
+
+// Differentiates Y[N, O] = X[N, K] @ W[O, K]^T + B + scale * (X @ A^T) @ B^T.
+// When `accum_dx` is true, adds into `dX`; otherwise overwrites `dX`.
+static bool vis_train_linear_bwd(runner_vision_model *vm, tpool *tp,
+                                 const gguf_tensor *W, const float *X,
+                                 const float *dY, int N, int K, int O,
+                                 float *dX, bool accum_dx) {
+    float *base_dx = accum_dx ? malloc((size_t)N * (size_t)K * sizeof(float)) : dX;
+    if (!base_dx) return false;
+    bool did_gpu = false;
+    if (vm->lora && vm->lora->train_gpu && vm->gpu) {
+        if (vm->gpu_mu_init) pthread_mutex_lock(&vm->gpu_mu);
+        did_gpu = gpu_vision_linear_bwd_x(vm->gpu, vm, W, dY, N, K, O, base_dx);
+        if (vm->gpu_mu_init) pthread_mutex_unlock(&vm->gpu_mu);
+        if (did_gpu) vm->lora->train_dev_bwd++;
+    }
+    if (!did_gpu) {
+        vis_bwd_x_job job = { W, dY, base_dx, N, K, O };
+        if (tp && N >= 4) tpool_run(tp, vis_bwd_x_worker, &job, N);
+        else              vis_bwd_x_worker(&job, 0, N);
+        if (vm->lora) vm->lora->train_host_bwd++;
+    }
+    if (accum_dx) {
+        for (size_t i = 0; i < (size_t)N * (size_t)K; i++) dX[i] += base_dx[i];
+        free(base_dx);
+    }
+
+    runner_vision_lora_w *lw = vis_lora_find_mut(vm, W);
+    if (lw && lw->r > 0) {
+        const bool accum_grad = (lw->trainable && lw->ga && lw->gb);
+        const int r = lw->r;
+        const float s = lw->scale;
+        float t_mid[RUNNER_VISION_LORA_R_MAX];
+        float dt_mid[RUNNER_VISION_LORA_R_MAX];
+        for (int n = 0; n < N; n++) {
+            const float *xn  = X  + (size_t)n * (size_t)K;
+            const float *dyn = dY + (size_t)n * (size_t)O;
+            float *dxn       = dX + (size_t)n * (size_t)K;
+            for (int k = 0; k < r; k++) {
+                const float *ak = lw->a + (size_t)k * (size_t)K;
+                float acc = 0.0f;
+                for (int i = 0; i < K; i++) acc = fmaf(ak[i], xn[i], acc);
+                t_mid[k] = acc;
+                dt_mid[k] = 0.0f;
+            }
+            for (int j = 0; j < O; j++) {
+                float dyj = dyn[j];
+                if (dyj == 0.0f) continue;
+                float s_dy = s * dyj;
+                const float *bj = lw->b + (size_t)j * (size_t)r;
+                if (accum_grad) {
+                    float *gbj = lw->gb + (size_t)j * (size_t)r;
+                    for (int k = 0; k < r; k++) {
+                        gbj[k]    = fmaf(s_dy, t_mid[k], gbj[k]);
+                        dt_mid[k] = fmaf(s_dy, bj[k], dt_mid[k]);
+                    }
+                } else {
+                    for (int k = 0; k < r; k++) dt_mid[k] = fmaf(s_dy, bj[k], dt_mid[k]);
+                }
+            }
+            for (int k = 0; k < r; k++) {
+                float dtk = dt_mid[k];
+                if (dtk == 0.0f) continue;
+                const float *ak = lw->a + (size_t)k * (size_t)K;
+                if (accum_grad) {
+                    float *gak = lw->ga + (size_t)k * (size_t)K;
+                    for (int i = 0; i < K; i++) {
+                        gak[i] = fmaf(dtk, xn[i], gak[i]);
+                        dxn[i] = fmaf(dtk, ak[i], dxn[i]);
+                    }
+                } else {
+                    for (int i = 0; i < K; i++) dxn[i] = fmaf(dtk, ak[i], dxn[i]);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static inline float vis_gelu_exact_d(float x) {
+    return 0.5f * (1.0f + erff(x * 0.7071067811865475244f)) +
+           x * 0.39894228040143267794f * expf(-0.5f * x * x);
+}
+
+static inline float vis_gelu_tanh_d(float x) {
+    const float c = 0.79788456080286535588f, a = 0.044715f;
+    float u = c * (x + a * x * x * x);
+    float th = tanhf(u);
+    float du = c * (1.0f + 3.0f * a * x * x);
+    return 0.5f * (1.0f + th) + 0.5f * x * (1.0f - th * th) * du;
+}
+
+static void vis_layernorm_rows_bwd(const float *x, const gguf_tensor *tw,
+                                   const float *dy, int N, int D, float eps,
+                                   bool rms, float *dx, bool accum) {
+    float *w = NULL;
+    if (tw) { w = malloc((size_t)D * sizeof(float)); if (w) vis_tensor_to_f32_vec(tw, w, D); }
+    for (int n = 0; n < N; n++) {
+        const float *xn  = x  + (size_t)n * (size_t)D;
+        const float *dyn = dy + (size_t)n * (size_t)D;
+        float *dxn       = dx + (size_t)n * (size_t)D;
+        if (rms) {
+            double ss = 0.0, dot = 0.0;
+            for (int i = 0; i < D; i++) ss += (double)xn[i] * (double)xn[i];
+            float inv = 1.0f / sqrtf((float)(ss / (double)D) + eps);
+            for (int i = 0; i < D; i++) {
+                float gy = dyn[i] * (w ? w[i] : 1.0f);
+                dot += (double)gy * (double)xn[i];
+            }
+            float c = (float)(dot / (double)D) * (inv * inv);
+            for (int i = 0; i < D; i++) {
+                float gy = dyn[i] * (w ? w[i] : 1.0f);
+                float v = inv * (gy - xn[i] * c);
+                if (accum) dxn[i] += v; else dxn[i] = v;
+            }
+        } else {
+            double sum = 0.0;
+            for (int i = 0; i < D; i++) sum += (double)xn[i];
+            float mean = (float)(sum / (double)D);
+            double vsum = 0.0;
+            for (int i = 0; i < D; i++) {
+                double d = (double)xn[i] - (double)mean;
+                vsum += d * d;
+            }
+            float inv = 1.0f / sqrtf((float)(vsum / (double)D) + eps);
+            double m1 = 0.0, m2 = 0.0;
+            for (int i = 0; i < D; i++) {
+                float xhat = (xn[i] - mean) * inv;
+                float gy = dyn[i] * (w ? w[i] : 1.0f);
+                m1 += (double)gy;
+                m2 += (double)gy * (double)xhat;
+            }
+            float fm1 = (float)(m1 / (double)D), fm2 = (float)(m2 / (double)D);
+            for (int i = 0; i < D; i++) {
+                float xhat = (xn[i] - mean) * inv;
+                float gy = dyn[i] * (w ? w[i] : 1.0f);
+                float v = inv * (gy - fm1 - xhat * fm2);
+                if (accum) dxn[i] += v; else dxn[i] = v;
+            }
+        }
+    }
+    free(w);
+}
+
+typedef struct {
+    const float *Q, *K, *V, *dO;
+    float *dQ, *dK, *dV;
+    int qkv_stride, k_off, v_off;
+    const int *cu_seqlens;
+    int n_win, nh, hd, D;
+    float scale;
+} vis_attn_bwd_job;
+
+static void vis_attn_bwd_worker(void *ctx, int i0, int i1) {
+    const vis_attn_bwd_job *J = (const vis_attn_bwd_job *)ctx;
+    const int nh = J->nh, hd = J->hd, D = J->D;
+    float *probs = malloc(16384u * sizeof(float));
+    float *dp    = malloc(16384u * sizeof(float));
+    int cap = (probs && dp) ? 16384 : 0;
+    for (int it = i0; it < i1; it++) {
+        int w = it / nh, h = it % nh;
+        int s0 = J->cu_seqlens[w], s1 = J->cu_seqlens[w + 1];
+        int len = s1 - s0;
+        if (len <= 0) continue;
+        if (len > cap) {
+            float *np = realloc(probs, (size_t)len * sizeof(float));
+            float *nd = realloc(dp,    (size_t)len * sizeof(float));
+            if (!np || !nd) { if (np) probs = np; if (nd) dp = nd; continue; }
+            probs = np; dp = nd; cap = len;
+        }
+        for (int t = s0; t < s1; t++) {
+            memset(J->dQ + (size_t)t * (size_t)J->qkv_stride + (size_t)h * (size_t)hd, 0, (size_t)hd * sizeof(float));
+            memset(J->dK + (size_t)t * (size_t)J->qkv_stride + (size_t)J->k_off + (size_t)h * (size_t)hd, 0, (size_t)hd * sizeof(float));
+            memset(J->dV + (size_t)t * (size_t)J->qkv_stride + (size_t)J->v_off + (size_t)h * (size_t)hd, 0, (size_t)hd * sizeof(float));
+        }
+        for (int qi = s0; qi < s1; qi++) {
+            const float *qh  = J->Q  + (size_t)qi * (size_t)J->qkv_stride + (size_t)h * (size_t)hd;
+            const float *doh = J->dO + (size_t)qi * (size_t)D + (size_t)h * (size_t)hd;
+            float *dqh       = J->dQ + (size_t)qi * (size_t)J->qkv_stride + (size_t)h * (size_t)hd;
+            float mx = -1e30f;
+            for (int j = 0; j < len; j++) {
+                const float *kh = J->K + (size_t)(s0 + j) * (size_t)J->qkv_stride + (size_t)J->k_off + (size_t)h * (size_t)hd;
+                float dot = 0.0f;
+                for (int d = 0; d < hd; d++) dot += qh[d] * kh[d];
+                float sc = dot * J->scale;
+                probs[j] = sc;
+                if (sc > mx) mx = sc;
+            }
+            double sum = 0.0;
+            for (int j = 0; j < len; j++) {
+                float e = expf(probs[j] - mx);
+                probs[j] = e;
+                sum += (double)e;
+            }
+            float inv = (sum > 0.0) ? (float)(1.0 / sum) : 0.0f;
+            double dot_p_dp = 0.0;
+            for (int j = 0; j < len; j++) {
+                float p = probs[j] * inv;
+                probs[j] = p;
+                const float *vh = J->V  + (size_t)(s0 + j) * (size_t)J->qkv_stride + (size_t)J->v_off + (size_t)h * (size_t)hd;
+                float *dvh      = J->dV + (size_t)(s0 + j) * (size_t)J->qkv_stride + (size_t)J->v_off + (size_t)h * (size_t)hd;
+                float dpj = 0.0f;
+                for (int d = 0; d < hd; d++) {
+                    dvh[d] += p * doh[d];
+                    dpj    += doh[d] * vh[d];
+                }
+                dp[j] = dpj;
+                dot_p_dp += (double)p * (double)dpj;
+            }
+            float p_dp_mean = (float)dot_p_dp;
+            for (int j = 0; j < len; j++) {
+                float ds = J->scale * probs[j] * (dp[j] - p_dp_mean);
+                const float *kh = J->K  + (size_t)(s0 + j) * (size_t)J->qkv_stride + (size_t)J->k_off + (size_t)h * (size_t)hd;
+                float *dkh      = J->dK + (size_t)(s0 + j) * (size_t)J->qkv_stride + (size_t)J->k_off + (size_t)h * (size_t)hd;
+                for (int d = 0; d < hd; d++) {
+                    dqh[d] += ds * kh[d];
+                    dkh[d] += ds * qh[d];
+                }
+            }
+        }
+    }
+    free(probs);
+    free(dp);
+}
+
+static void vis_apply_rope_2d(float *Q, float *K, const float *cos_tab, const float *sin_tab,
+                              int n_seq, int nh, int hd, int qkv_stride, int k_off,
+                              bool pairwise, bool inverse) {
+    for (int t = 0; t < n_seq; t++) {
+        const float *ct = cos_tab + (size_t)t * (size_t)hd;
+        const float *st = sin_tab + (size_t)t * (size_t)hd;
+        float *qt = Q + (size_t)t * (size_t)qkv_stride;
+        float *kt = K + (size_t)t * (size_t)qkv_stride + (size_t)k_off;
+        for (int h = 0; h < nh; h++) {
+            float *qh = qt + (size_t)h * (size_t)hd;
+            float *kh = kt + (size_t)h * (size_t)hd;
+            if (pairwise) {
+                for (int k = 0; k < hd; k += 2) {
+                    float q0 = qh[k], q1 = qh[k + 1], k0 = kh[k], k1 = kh[k + 1];
+                    if (!inverse) {
+                        qh[k]     = q0 * ct[k]     - q1 * st[k];
+                        qh[k + 1] = q1 * ct[k + 1] + q0 * st[k + 1];
+                        kh[k]     = k0 * ct[k]     - k1 * st[k];
+                        kh[k + 1] = k1 * ct[k + 1] + k0 * st[k + 1];
+                    } else {
+                        qh[k]     = q0 * ct[k]     + q1 * st[k + 1];
+                        qh[k + 1] = q1 * ct[k + 1] - q0 * st[k];
+                        kh[k]     = k0 * ct[k]     + k1 * st[k + 1];
+                        kh[k + 1] = k1 * ct[k + 1] - k0 * st[k];
+                    }
+                }
+            } else {
+                int half = hd / 2;
+                for (int j = 0; j < half; j++) {
+                    float q0 = qh[j], q1 = qh[j + half], k0 = kh[j], k1 = kh[j + half];
+                    if (!inverse) {
+                        qh[j]        = q0 * ct[j]        - q1 * st[j];
+                        qh[j + half] = q1 * ct[j + half] + q0 * st[j + half];
+                        kh[j]        = k0 * ct[j]        - k1 * st[j];
+                        kh[j + half] = k1 * ct[j + half] + k0 * st[j + half];
+                    } else {
+                        qh[j]        = q0 * ct[j]        + q1 * st[j + half];
+                        qh[j + half] = q1 * ct[j + half] - q0 * st[j];
+                        kh[j]        = k0 * ct[j]        + k1 * st[j + half];
+                        kh[j + half] = k1 * ct[j + half] - k0 * st[j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+bool runner_vision_lora_forward_taped(runner_vision_model *vm, const float *chw,
+                                      int img_h, int img_w,
+                                      runner_vision_embed *out_emb,
+                                      runner_vision_tape **out_tape,
+                                      char *err, size_t err_cap) {
+    if (!vm || !chw || !out_emb || !out_tape) return false;
+    memset(out_emb, 0, sizeof *out_emb);
+    *out_tape = NULL;
+    const int P = vm->patch_size, M = vm->spatial_merge;
+    if (img_h <= 0 || img_w <= 0 || (img_h % (P * M)) != 0 || (img_w % (P * M)) != 0) {
+        vis_set_err(err, err_cap, "image %dx%d not divisible by patch*merge %d", img_w, img_h, P * M);
+        return false;
+    }
+
+    runner_vision_tape *tape = calloc(1, sizeof *tape);
+    if (!tape) return false;
+    tape->hp = img_h / P; tape->wp = img_w / P;
+    tape->hm = tape->hp / M; tape->wm = tape->wp / M;
+    tape->n_patches = tape->hp * tape->wp;
+    tape->n_merged  = tape->hm * tape->wm;
+    tape->n_seq     = tape->n_patches + (vm->has_cls ? 1 : 0);
+    tape->D = vm->n_embd; tape->FF = vm->n_ff;
+    tape->nh = vm->n_heads; tape->hd = vm->head_dim;
+    tape->mdim = tape->D * M * M;
+
+    const int hp = tape->hp, wp = tape->wp, hm = tape->hm, wm = tape->wm;
+    const int n_patches = tape->n_patches, n_merged = tape->n_merged, n_seq = tape->n_seq;
+    const int D = tape->D, FF = tape->FF, nh = tape->nh, hd = tape->hd, mdim = tape->mdim;
+
+    tpool *tp = vm->n_threads > 1 ? tpool_create(vm->n_threads) : NULL;
+    int *prows = malloc((size_t)n_patches * sizeof(int));
+    int *pcols = malloc((size_t)n_patches * sizeof(int));
+    tape->blk_in = calloc(RUNNER_VISION_MAX_BLOCKS + 1, sizeof(float *));
+    if (!prows || !pcols || !tape->blk_in) goto fail_early;
+    for (int b = 0; b <= vm->n_layers; b++) {
+        tape->blk_in[b] = calloc((size_t)n_seq * (size_t)D, sizeof(float));
+        if (!tape->blk_in[b]) goto fail_early;
+    }
+
+    if (vm->kind == RUNNER_VIS_INKLING2V || vm->kind == RUNNER_VIS_QWEN3VL) {
+        int idx = 0;
+        for (int by = 0; by < hm; by++)
+            for (int bx = 0; bx < wm; bx++)
+                for (int dy = 0; dy < M; dy++)
+                    for (int dx = 0; dx < M; dx++) {
+                        prows[idx] = by * M + dy;
+                        pcols[idx] = bx * M + dx;
+                        idx++;
+                    }
+    } else {
+        for (int r = 0; r < hp; r++)
+            for (int c = 0; c < wp; c++) { prows[r * wp + c] = r; pcols[r * wp + c] = c; }
+    }
+
+    {
+        const int pdim = 3 * P * P;
+        float *w_conv  = malloc((size_t)D * (size_t)pdim * sizeof(float));
+        float *w_conv1 = vm->patch_embd_w1 ? malloc((size_t)D * (size_t)pdim * sizeof(float)) : NULL;
+        float *b_conv  = vm->patch_embd_b  ? malloc((size_t)D * sizeof(float)) : NULL;
+        float *pflat   = malloc((size_t)n_patches * (size_t)pdim * sizeof(float));
+        if (!w_conv || (vm->patch_embd_w1 && !w_conv1) || (vm->patch_embd_b && !b_conv) || !pflat) {
+            free(w_conv); free(w_conv1); free(b_conv); free(pflat);
+            goto fail_early;
+        }
+        const size_t crb = ggml_row_size((int)vm->patch_embd_w->type, pdim);
+        for (int d = 0; d < D; d++) {
+            dequant_row((int)vm->patch_embd_w->type, (const uint8_t *)vm->patch_embd_w->data + (size_t)d * crb,
+                        w_conv + (size_t)d * (size_t)pdim, pdim);
+            if (w_conv1) {
+                dequant_row((int)vm->patch_embd_w1->type, (const uint8_t *)vm->patch_embd_w1->data + (size_t)d * crb,
+                            w_conv1 + (size_t)d * (size_t)pdim, pdim);
+                for (int k = 0; k < pdim; k++) w_conv[(size_t)d * (size_t)pdim + (size_t)k] += w_conv1[(size_t)d * (size_t)pdim + (size_t)k];
+            }
+        }
+        free(w_conv1);
+        if (b_conv) vis_tensor_to_f32_vec(vm->patch_embd_b, b_conv, D);
+
+        const size_t img_plane = (size_t)img_h * (size_t)img_w;
+        for (int p = 0; p < n_patches; p++) {
+            int r0 = prows[p] * P, c0 = pcols[p] * P;
+            float *dst = pflat + (size_t)p * (size_t)pdim;
+            for (int ch = 0; ch < 3; ch++) {
+                const float *cp = chw + (size_t)ch * img_plane;
+                for (int py = 0; py < P; py++)
+                    memcpy(dst + ((size_t)ch * (size_t)P + (size_t)py) * (size_t)P,
+                           cp + (size_t)(r0 + py) * (size_t)img_w + (size_t)c0, (size_t)P * sizeof(float));
+            }
+        }
+        float *patch_hidden = tape->blk_in[0] + (vm->has_cls ? (size_t)D : 0u);
+        for (int p = 0; p < n_patches; p++) {
+            const float *xp = pflat + (size_t)p * (size_t)pdim;
+            float *yp = patch_hidden + (size_t)p * (size_t)D;
+            for (int d = 0; d < D; d++) {
+                const float *wd = w_conv + (size_t)d * (size_t)pdim;
+                float s = b_conv ? b_conv[d] : 0.0f;
+                for (int k = 0; k < pdim; k++) s += wd[k] * xp[k];
+                yp[d] = s;
+            }
+        }
+        free(w_conv); free(b_conv); free(pflat);
+
+        if (vm->pos_embd_w) {
+            int n_pos = (int)vm->pos_embd_w->ne[1];
+            int side = (int)round(sqrt((double)n_pos));
+            float *pos_tab = malloc((size_t)n_pos * (size_t)D * sizeof(float));
+            if (!pos_tab) goto fail_early;
+            size_t prb = ggml_row_size((int)vm->pos_embd_w->type, D);
+            for (int i = 0; i < n_pos; i++)
+                dequant_row((int)vm->pos_embd_w->type, (const uint8_t *)vm->pos_embd_w->data + (size_t)i * prb,
+                            pos_tab + (size_t)i * (size_t)D, D);
+            bool align_c = (vm->kind == RUNNER_VIS_QWEN3VL);
+            bool zero_pad = (vm->kind == RUNNER_VIS_MUSE15);
+            bool muse_10_xy = (vm->kind == RUNNER_VIS_MUSE15 && !strcmp(vm->proj_type, "muse-glimmer"));
+            for (int p = 0; p < n_patches; p++) {
+                int ht[2], wt[2];
+                float hw[2], ww[2];
+                if (muse_10_xy) {
+                    vis_bilinear_taps(p / hp, wp, side, align_c, zero_pad, ht, hw);
+                    vis_bilinear_taps(p % hp, hp, side, align_c, zero_pad, wt, ww);
+                } else {
+                    vis_bilinear_taps(prows[p], hp, side, align_c, zero_pad, ht, hw);
+                    vis_bilinear_taps(pcols[p], wp, side, align_c, zero_pad, wt, ww);
+                }
+                float *yp = patch_hidden + (size_t)p * (size_t)D;
+                for (int ih = 0; ih < 2; ih++)
+                    for (int iw = 0; iw < 2; iw++) {
+                        float w4 = hw[ih] * ww[iw];
+                        if (w4 == 0.0f) continue;
+                        const float *pt = pos_tab + (size_t)(ht[ih] * side + wt[iw]) * (size_t)D;
+                        for (int d = 0; d < D; d++) yp[d] += w4 * pt[d];
+                    }
+            }
+            free(pos_tab);
+        }
+    }
+
+    if (vm->has_cls) {
+        vis_tensor_to_f32_vec(vm->class_embd, tape->blk_in[0], D);
+        if (vm->class_pos_embd) {
+            float *cp = malloc((size_t)D * sizeof(float));
+            if (cp) {
+                vis_tensor_to_f32_vec(vm->class_pos_embd, cp, D);
+                for (int d = 0; d < D; d++) tape->blk_in[0][d] += cp[d];
+                free(cp);
+            }
+        }
+    }
+    if (vm->pre_ln_w)
+        vis_layernorm_rows(tape->blk_in[0], vm->pre_ln_w, vm->pre_ln_b, n_seq, D, vm->ln_eps, vm->use_rms_norm, tape->blk_in[0]);
+
+    tape->n_win_segs = 1;
+    int cu_full[2] = { 0, n_seq };
+    if (vm->kind == RUNNER_VIS_MUSE15) {
+        const int wside = vm->pos_embd_w ? (int)round(sqrt((double)vm->pos_embd_w->ne[1])) : 32;
+        int nwh = (hp + wside - 1) / wside, nww = (wp + wside - 1) / wside;
+        tape->win_idx = malloc((size_t)n_seq * sizeof(int));
+        tape->cu_win  = malloc((size_t)(nwh * nww + 1) * sizeof(int));
+        float *perm_h = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+        int *perm_r   = malloc((size_t)n_seq * sizeof(int));
+        int *perm_c   = malloc((size_t)n_seq * sizeof(int));
+        if (!tape->win_idx || !tape->cu_win || !perm_h || !perm_r || !perm_c) {
+            free(perm_h); free(perm_r); free(perm_c);
+            goto fail_early;
+        }
+        int cur = 0, wcnt = 0;
+        tape->cu_win[0] = 0;
+        for (int wy = 0; wy < nwh; wy++)
+            for (int wx = 0; wx < nww; wx++) {
+                int start = cur;
+                for (int dy = 0; dy < wside; dy++) {
+                    int r = wy * wside + dy;
+                    if (r >= hp) continue;
+                    for (int dx = 0; dx < wside; dx++) {
+                        int c = wx * wside + dx;
+                        if (c >= wp) continue;
+                        int orig = r * wp + c;
+                        tape->win_idx[cur] = orig;
+                        perm_r[cur] = prows[orig];
+                        perm_c[cur] = pcols[orig];
+                        memcpy(perm_h + (size_t)cur * (size_t)D,
+                               tape->blk_in[0] + (size_t)orig * (size_t)D, (size_t)D * sizeof(float));
+                        cur++;
+                    }
+                }
+                if (cur > start) tape->cu_win[++wcnt] = cur;
+            }
+        tape->n_win_segs = wcnt;
+        memcpy(tape->blk_in[0], perm_h, (size_t)n_seq * (size_t)D * sizeof(float));
+        memcpy(prows, perm_r, (size_t)n_seq * sizeof(int));
+        memcpy(pcols, perm_c, (size_t)n_seq * sizeof(int));
+        free(perm_h); free(perm_r); free(perm_c);
+    }
+
+    tape->cos_tab = malloc((size_t)n_seq * (size_t)hd * sizeof(float));
+    tape->sin_tab = malloc((size_t)n_seq * (size_t)hd * sizeof(float));
+    if (!tape->cos_tab || !tape->sin_tab) goto fail_early;
+    vis_build_rope_table(vm, hp, wp, prows, pcols, n_seq, tape->cos_tab, tape->sin_tab);
+    free(prows); free(pcols); prows = pcols = NULL;
+
+    {
+        float *normed  = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+        float *qkv_buf = malloc((size_t)n_seq * 3u * (size_t)D * sizeof(float));
+        float *att_out = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+        float *proj_o  = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+        float *ff_up   = malloc((size_t)n_seq * (size_t)FF * sizeof(float));
+        float *ff_gate = (vm->kind == RUNNER_VIS_PIXTRAL) ? malloc((size_t)n_seq * (size_t)FF * sizeof(float)) : NULL;
+        if (!normed || !qkv_buf || !att_out || !proj_o || !ff_up || (vm->kind == RUNNER_VIS_PIXTRAL && !ff_gate)) {
+            free(normed); free(qkv_buf); free(att_out); free(proj_o); free(ff_up); free(ff_gate);
+            goto fail_early;
+        }
+        const float attn_scale = 1.0f / sqrtf((float)hd);
+        const bool pairwise_rope = (vm->kind != RUNNER_VIS_QWEN3VL);
+        bool ok = true;
+        for (int b = 0; ok && b < vm->n_layers; b++) {
+            const runner_vision_block *blk = &vm->blocks[b];
+            const float *hin = tape->blk_in[b];
+            float *hout      = tape->blk_in[b + 1];
+            memcpy(hout, hin, (size_t)n_seq * (size_t)D * sizeof(float));
+
+            vis_layernorm_rows(hout, blk->ln1_w, blk->ln1_b, n_seq, D, vm->ln_eps, vm->use_rms_norm, normed);
+            float *Q, *K, *V;
+            int qkv_stride, k_off, v_off;
+            if (blk->attn_qkv_w) {
+                ok = vis_train_linear_fwd(vm, tp, blk->attn_qkv_w, blk->attn_qkv_b, normed, n_seq, D, 3 * D, qkv_buf);
+                Q = K = V = qkv_buf; qkv_stride = 3 * D; k_off = D; v_off = 2 * D;
+            } else {
+                Q = qkv_buf; K = qkv_buf + (size_t)n_seq * (size_t)D; V = qkv_buf + 2u * (size_t)n_seq * (size_t)D;
+                ok = vis_train_linear_fwd(vm, tp, blk->attn_q_w, blk->attn_q_b, normed, n_seq, D, D, Q) &&
+                     vis_train_linear_fwd(vm, tp, blk->attn_k_w, blk->attn_k_b, normed, n_seq, D, D, K) &&
+                     vis_train_linear_fwd(vm, tp, blk->attn_v_w, blk->attn_v_b, normed, n_seq, D, D, V);
+                qkv_stride = D; k_off = 0; v_off = 0;
+            }
+            if (!ok) break;
+            vis_apply_rope_2d(Q, K, tape->cos_tab, tape->sin_tab, n_seq, nh, hd, qkv_stride, k_off, pairwise_rope, false);
+
+            const int *cus = cu_full;
+            int nw = 1;
+            if (vm->kind == RUNNER_VIS_MUSE15 && tape->cu_win) {
+                bool is_full = (((b + 1) % 4) == 0) || (b == vm->n_layers - 1);
+                if (!is_full) { cus = tape->cu_win; nw = tape->n_win_segs; }
+            }
+            vis_attn_job aj = { Q, K, V, att_out, qkv_stride, k_off, v_off, cus, nw, nh, hd, D, attn_scale };
+            if (tp) tpool_run(tp, vis_attn_worker, &aj, nw * nh);
+            else    vis_attn_worker(&aj, 0, nw * nh);
+
+            ok = vis_train_linear_fwd(vm, tp, blk->attn_out_w, blk->attn_out_b, att_out, n_seq, D, D, proj_o);
+            if (!ok) break;
+            if (blk->ls1_w) {
+                float *ls = malloc((size_t)D * sizeof(float));
+                if (!ls) { ok = false; break; }
+                vis_tensor_to_f32_vec(blk->ls1_w, ls, D);
+                for (int t = 0; t < n_seq; t++)
+                    for (int d = 0; d < D; d++) hout[(size_t)t * (size_t)D + (size_t)d] += proj_o[(size_t)t * (size_t)D + (size_t)d] * ls[d];
+                free(ls);
+            } else {
+                for (size_t i = 0; i < (size_t)n_seq * (size_t)D; i++) hout[i] += proj_o[i];
+            }
+
+            vis_layernorm_rows(hout, blk->ln2_w, blk->ln2_b, n_seq, D, vm->ln_eps, vm->use_rms_norm, normed);
+            if (blk->ffn_gate_w) {
+                ok = vis_train_linear_fwd(vm, tp, blk->ffn_gate_w, blk->ffn_gate_b, normed, n_seq, D, FF, ff_gate) &&
+                     vis_train_linear_fwd(vm, tp, blk->ffn_up_w,   blk->ffn_up_b,   normed, n_seq, D, FF, ff_up);
+                if (!ok) break;
+                for (size_t i = 0; i < (size_t)n_seq * (size_t)FF; i++) ff_up[i] *= silu_f(ff_gate[i]);
+            } else {
+                ok = vis_train_linear_fwd(vm, tp, blk->ffn_up_w, blk->ffn_up_b, normed, n_seq, D, FF, ff_up);
+                if (!ok) break;
+                if (vm->kind == RUNNER_VIS_QWEN3VL)
+                    for (size_t i = 0; i < (size_t)n_seq * (size_t)FF; i++) ff_up[i] = vis_gelu_tanh(ff_up[i]);
+                else
+                    for (size_t i = 0; i < (size_t)n_seq * (size_t)FF; i++) ff_up[i] = vis_gelu_exact(ff_up[i]);
+            }
+            ok = vis_train_linear_fwd(vm, tp, blk->ffn_down_w, blk->ffn_down_b, ff_up, n_seq, FF, D, proj_o);
+            if (!ok) break;
+            if (blk->ls2_w) {
+                float *ls = malloc((size_t)D * sizeof(float));
+                if (!ls) { ok = false; break; }
+                vis_tensor_to_f32_vec(blk->ls2_w, ls, D);
+                for (int t = 0; t < n_seq; t++)
+                    for (int d = 0; d < D; d++) hout[(size_t)t * (size_t)D + (size_t)d] += proj_o[(size_t)t * (size_t)D + (size_t)d] * ls[d];
+                free(ls);
+            } else {
+                for (size_t i = 0; i < (size_t)n_seq * (size_t)D; i++) hout[i] += proj_o[i];
+            }
+        }
+        free(normed); free(qkv_buf); free(att_out); free(proj_o); free(ff_up); free(ff_gate);
+        if (!ok) goto fail_early;
+    }
+
+    tape->pre_post_ln = malloc((size_t)n_patches * (size_t)D * sizeof(float));
+    tape->merged      = malloc((size_t)n_merged  * (size_t)mdim * sizeof(float));
+    float *patches    = malloc((size_t)n_patches * (size_t)D * sizeof(float));
+    float *result     = malloc((size_t)n_merged  * (size_t)vm->proj_dim * sizeof(float));
+    if (!tape->pre_post_ln || !tape->merged || !patches || !result) {
+        free(patches); free(result);
+        goto fail_early;
+    }
+    if (tape->win_idx) {
+        for (int t = 0; t < n_seq; t++)
+            memcpy(patches + (size_t)tape->win_idx[t] * (size_t)D,
+                   tape->blk_in[vm->n_layers] + (size_t)t * (size_t)D, (size_t)D * sizeof(float));
+    } else {
+        memcpy(patches, tape->blk_in[vm->n_layers] + (vm->has_cls ? (size_t)D : 0u),
+               (size_t)n_patches * (size_t)D * sizeof(float));
+    }
+    memcpy(tape->pre_post_ln, patches, (size_t)n_patches * (size_t)D * sizeof(float));
+
+    if (vm->post_ln_w)
+        vis_layernorm_rows(patches, vm->post_ln_w, vm->post_ln_b, n_patches, D, vm->ln_eps, vm->use_rms_norm, patches);
+    if (vm->mm_input_norm_w)
+        vis_layernorm_rows(patches, vm->mm_input_norm_w, NULL, n_patches, D, vm->ln_eps, true, patches);
+
+    if (vm->kind == RUNNER_VIS_INKLING2V || vm->kind == RUNNER_VIS_QWEN3VL) {
+        memcpy(tape->merged, patches, (size_t)n_merged * (size_t)mdim * sizeof(float));
+    } else {
+        for (int by = 0; by < hm; by++)
+            for (int bx = 0; bx < wm; bx++) {
+                float *dst = tape->merged + ((size_t)by * (size_t)wm + (size_t)bx) * (size_t)mdim;
+                for (int dy = 0; dy < M; dy++)
+                    for (int dx = 0; dx < M; dx++) {
+                        const float *src = patches + ((size_t)(by * M + dy) * (size_t)wp + (size_t)(bx * M + dx)) * (size_t)D;
+                        int sub = dy * M + dx;
+                        for (int d = 0; d < D; d++) dst[(size_t)d * (size_t)(M * M) + (size_t)sub] = src[d];
+                    }
+            }
+    }
+    free(patches);
+
+    bool ok_mm = true;
+    if (vm->kind == RUNNER_VIS_INKLING2V) {
+        int h1 = (int)vm->mm1_w->ne[1];
+        tape->mm1_pre = malloc((size_t)n_merged * (size_t)h1 * sizeof(float));
+        float *mid    = malloc((size_t)n_merged * (size_t)h1 * sizeof(float));
+        ok_mm = tape->mm1_pre && mid &&
+                vis_train_linear_fwd(vm, tp, vm->mm1_w, vm->mm1_b, tape->merged, n_merged, mdim, h1, tape->mm1_pre);
+        if (ok_mm) {
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) mid[i] = vis_gelu_exact(tape->mm1_pre[i]);
+            ok_mm = vis_train_linear_fwd(vm, tp, vm->mm2_w, vm->mm2_b, mid, n_merged, h1, vm->proj_dim, result);
+        }
+        free(mid);
+    } else if (vm->kind == RUNNER_VIS_QWEN3VL) {
+        int h0 = (int)vm->mm0_w->ne[1];
+        tape->mm0_pre = malloc((size_t)n_merged * (size_t)h0 * sizeof(float));
+        float *mid    = malloc((size_t)n_merged * (size_t)h0 * sizeof(float));
+        ok_mm = tape->mm0_pre && mid &&
+                vis_train_linear_fwd(vm, tp, vm->mm0_w, vm->mm0_b, tape->merged, n_merged, mdim, h0, tape->mm0_pre);
+        if (ok_mm) {
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) mid[i] = vis_gelu_exact(tape->mm0_pre[i]);
+            ok_mm = vis_train_linear_fwd(vm, tp, vm->mm2_w, vm->mm2_b, mid, n_merged, h0, vm->proj_dim, result);
+        }
+        free(mid);
+    } else if (vm->kind == RUNNER_VIS_PIXTRAL) {
+        int hm0 = (int)vm->mm_patch_merger_w->ne[1], h1 = (int)vm->mm1_w->ne[1];
+        tape->mm0_pre = malloc((size_t)n_merged * (size_t)hm0 * sizeof(float));
+        tape->mm1_pre = malloc((size_t)n_merged * (size_t)h1  * sizeof(float));
+        float *m1_act = malloc((size_t)n_merged * (size_t)h1  * sizeof(float));
+        ok_mm = tape->mm0_pre && tape->mm1_pre && m1_act &&
+                vis_train_linear_fwd(vm, tp, vm->mm_patch_merger_w, NULL, tape->merged, n_merged, mdim, hm0, tape->mm0_pre) &&
+                vis_train_linear_fwd(vm, tp, vm->mm1_w, vm->mm1_b, tape->mm0_pre, n_merged, hm0, h1, tape->mm1_pre);
+        if (ok_mm) {
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) m1_act[i] = vis_gelu_tanh(tape->mm1_pre[i]);
+            ok_mm = vis_train_linear_fwd(vm, tp, vm->mm2_w, vm->mm2_b, m1_act, n_merged, h1, vm->proj_dim, result);
+        }
+        free(m1_act);
+    } else if (vm->kind == RUNNER_VIS_MUSE15) {
+        int h0 = (int)vm->mm0_w->ne[1], h1 = (int)vm->mm1_w->ne[1];
+        tape->mm0_pre = malloc((size_t)n_merged * (size_t)h0 * sizeof(float));
+        tape->mm1_pre = malloc((size_t)n_merged * (size_t)h1 * sizeof(float));
+        tape->mm2_raw = malloc((size_t)n_merged * (size_t)vm->proj_dim * sizeof(float));
+        float *m0_act = malloc((size_t)n_merged * (size_t)h0 * sizeof(float));
+        float *m1_act = malloc((size_t)n_merged * (size_t)h1 * sizeof(float));
+        ok_mm = tape->mm0_pre && tape->mm1_pre && tape->mm2_raw && m0_act && m1_act &&
+                vis_train_linear_fwd(vm, tp, vm->mm0_w, vm->mm0_b, tape->merged, n_merged, mdim, h0, tape->mm0_pre);
+        if (ok_mm) {
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) m0_act[i] = vis_gelu_exact(tape->mm0_pre[i]);
+            ok_mm = vis_train_linear_fwd(vm, tp, vm->mm1_w, vm->mm1_b, m0_act, n_merged, h0, h1, tape->mm1_pre);
+        }
+        if (ok_mm) {
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) m1_act[i] = vis_gelu_exact(tape->mm1_pre[i]);
+            ok_mm = vis_train_linear_fwd(vm, tp, vm->mm2_w, vm->mm2_b, m1_act, n_merged, h1, vm->proj_dim, tape->mm2_raw);
+        }
+        if (ok_mm) {
+            vis_layernorm_rows(tape->mm2_raw, NULL, NULL, n_merged, vm->proj_dim, 1e-5f, true, result);
+        }
+        free(m0_act); free(m1_act);
+    }
+    if (tp) tpool_destroy(tp);
+    if (!ok_mm) {
+        free(result);
+        runner_vision_tape_free(tape);
+        vis_set_err(err, err_cap, "vision taped projector forward failed");
+        return false;
+    }
+
+    out_emb->data     = result;
+    out_emb->n_tokens = n_merged;
+    out_emb->proj_dim = vm->proj_dim;
+    out_emb->patch_h  = hp;
+    out_emb->patch_w  = wp;
+    out_emb->merged_h = hm;
+    out_emb->merged_w = wm;
+    *out_tape = tape;
+    return true;
+
+fail_early:
+    free(prows); free(pcols);
+    if (tp) tpool_destroy(tp);
+    runner_vision_tape_free(tape);
+    vis_set_err(err, err_cap, "vision taped forward allocation failed");
+    return false;
+}
+
+bool runner_vision_lora_backward(runner_vision_model *vm, runner_vision_tape *tape,
+                                 const float *d_emb, char *err, size_t err_cap) {
+    if (!vm || !tape || !d_emb) {
+        runner_vision_tape_free(tape);
+        return false;
+    }
+    if (!vm->lora || vm->lora->n_active <= 0) {
+        runner_vision_tape_free(tape);
+        return true;
+    }
+    const int M = vm->spatial_merge;
+    const int wp = tape->wp, hm = tape->hm, wm = tape->wm;
+    const int n_patches = tape->n_patches, n_merged = tape->n_merged, n_seq = tape->n_seq;
+    const int D = tape->D, FF = tape->FF, nh = tape->nh, hd = tape->hd, mdim = tape->mdim;
+
+    tpool *tp = vm->n_threads > 1 ? tpool_create(vm->n_threads) : NULL;
+    float *d_merged = calloc((size_t)n_merged * (size_t)mdim, sizeof(float));
+    if (!d_merged) {
+        if (tp) tpool_destroy(tp);
+        runner_vision_tape_free(tape);
+        vis_set_err(err, err_cap, "out of memory in vision projector backward");
+        return false;
+    }
+
+    // 1. Multimodal Projector & Merger Backward
+    bool ok = true;
+    if (vm->kind == RUNNER_VIS_INKLING2V) {
+        int h1 = (int)vm->mm1_w->ne[1];
+        float *mid   = calloc((size_t)n_merged * (size_t)h1, sizeof(float));
+        float *d_mid = calloc((size_t)n_merged * (size_t)h1, sizeof(float));
+        if (!mid || !d_mid) ok = false;
+        else {
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) mid[i] = vis_gelu_exact(tape->mm1_pre[i]);
+            ok = vis_train_linear_bwd(vm, tp, vm->mm2_w, mid, d_emb, n_merged, h1, vm->proj_dim, d_mid, false);
+            if (ok) {
+                for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) d_mid[i] *= vis_gelu_exact_d(tape->mm1_pre[i]);
+                ok = vis_train_linear_bwd(vm, tp, vm->mm1_w, tape->merged, d_mid, n_merged, mdim, h1, d_merged, false);
+            }
+        }
+        free(mid); free(d_mid);
+    } else if (vm->kind == RUNNER_VIS_QWEN3VL) {
+        int h0 = (int)vm->mm0_w->ne[1];
+        float *mid   = calloc((size_t)n_merged * (size_t)h0, sizeof(float));
+        float *d_mid = calloc((size_t)n_merged * (size_t)h0, sizeof(float));
+        if (!mid || !d_mid) ok = false;
+        else {
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) mid[i] = vis_gelu_exact(tape->mm0_pre[i]);
+            ok = vis_train_linear_bwd(vm, tp, vm->mm2_w, mid, d_emb, n_merged, h0, vm->proj_dim, d_mid, false);
+            if (ok) {
+                for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) d_mid[i] *= vis_gelu_exact_d(tape->mm0_pre[i]);
+                ok = vis_train_linear_bwd(vm, tp, vm->mm0_w, tape->merged, d_mid, n_merged, mdim, h0, d_merged, false);
+            }
+        }
+        free(mid); free(d_mid);
+    } else if (vm->kind == RUNNER_VIS_PIXTRAL) {
+        int hm0 = (int)vm->mm_patch_merger_w->ne[1], h1 = (int)vm->mm1_w->ne[1];
+        float *m1_act = calloc((size_t)n_merged * (size_t)h1,  sizeof(float));
+        float *d_m1   = calloc((size_t)n_merged * (size_t)h1,  sizeof(float));
+        float *d_m0   = calloc((size_t)n_merged * (size_t)hm0, sizeof(float));
+        if (!m1_act || !d_m1 || !d_m0) ok = false;
+        else {
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) m1_act[i] = vis_gelu_tanh(tape->mm1_pre[i]);
+            ok = vis_train_linear_bwd(vm, tp, vm->mm2_w, m1_act, d_emb, n_merged, h1, vm->proj_dim, d_m1, false);
+            if (ok) {
+                for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) d_m1[i] *= vis_gelu_tanh_d(tape->mm1_pre[i]);
+                ok = vis_train_linear_bwd(vm, tp, vm->mm1_w, tape->mm0_pre, d_m1, n_merged, hm0, h1, d_m0, false) &&
+                     vis_train_linear_bwd(vm, tp, vm->mm_patch_merger_w, tape->merged, d_m0, n_merged, mdim, hm0, d_merged, false);
+            }
+        }
+        free(m1_act); free(d_m1); free(d_m0);
+    } else if (vm->kind == RUNNER_VIS_MUSE15) {
+        int h0 = (int)vm->mm0_w->ne[1], h1 = (int)vm->mm1_w->ne[1];
+        float *d_mm2_raw = calloc((size_t)n_merged * (size_t)vm->proj_dim, sizeof(float));
+        float *m0_act    = calloc((size_t)n_merged * (size_t)h0, sizeof(float));
+        float *m1_act    = calloc((size_t)n_merged * (size_t)h1, sizeof(float));
+        float *d_m1      = calloc((size_t)n_merged * (size_t)h1, sizeof(float));
+        float *d_m0      = calloc((size_t)n_merged * (size_t)h0, sizeof(float));
+        if (!d_mm2_raw || !m0_act || !m1_act || !d_m1 || !d_m0) ok = false;
+        else {
+            // Adjoint of trailing unweighted perception_emb_norm RMSNorm(1e-5)
+            vis_layernorm_rows_bwd(tape->mm2_raw, NULL, d_emb, n_merged, vm->proj_dim, 1e-5f, true, d_mm2_raw, false);
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) m0_act[i] = vis_gelu_exact(tape->mm0_pre[i]);
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) m1_act[i] = vis_gelu_exact(tape->mm1_pre[i]);
+            ok = vis_train_linear_bwd(vm, tp, vm->mm2_w, m1_act, d_mm2_raw, n_merged, h1, vm->proj_dim, d_m1, false);
+            if (ok) {
+                for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) d_m1[i] *= vis_gelu_exact_d(tape->mm1_pre[i]);
+                ok = vis_train_linear_bwd(vm, tp, vm->mm1_w, m0_act, d_m1, n_merged, h0, h1, d_m0, false);
+            }
+            if (ok) {
+                for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) d_m0[i] *= vis_gelu_exact_d(tape->mm0_pre[i]);
+                ok = vis_train_linear_bwd(vm, tp, vm->mm0_w, tape->merged, d_m0, n_merged, mdim, h0, d_merged, false);
+            }
+        }
+        free(d_mm2_raw); free(m0_act); free(m1_act); free(d_m1); free(d_m0);
+    }
+
+    bool has_vit_lora = false;
+    for (int i = 0; i < vm->lora->n_sites; i++)
+        if (!vm->lora->sites[i].is_proj && vm->lora->sites[i].r > 0) { has_vit_lora = true; break; }
+
+    if (!ok || !has_vit_lora) {
+        free(d_merged);
+        if (tp) tpool_destroy(tp);
+        runner_vision_tape_free(tape);
+        if (!ok) vis_set_err(err, err_cap, "vision projector backward failed");
+        return ok;
+    }
+
+    // 2. Spatial 2x2 Unmerge + Post-ViT Norm + Muse Window Permute Adjoint
+    float *d_patches = calloc((size_t)n_patches * (size_t)D, sizeof(float));
+    float *d_hid     = calloc((size_t)n_seq     * (size_t)D, sizeof(float));
+    if (!d_patches || !d_hid) {
+        free(d_patches); free(d_hid); free(d_merged);
+        if (tp) tpool_destroy(tp);
+        runner_vision_tape_free(tape);
+        vis_set_err(err, err_cap, "out of memory in vision unmerge backward");
+        return false;
+    }
+    if (vm->kind == RUNNER_VIS_INKLING2V || vm->kind == RUNNER_VIS_QWEN3VL) {
+        memcpy(d_patches, d_merged, (size_t)n_merged * (size_t)mdim * sizeof(float));
+    } else {
+        for (int by = 0; by < hm; by++)
+            for (int bx = 0; bx < wm; bx++) {
+                const float *src = d_merged + ((size_t)by * (size_t)wm + (size_t)bx) * (size_t)mdim;
+                for (int dy = 0; dy < M; dy++)
+                    for (int dx = 0; dx < M; dx++) {
+                        float *dst = d_patches + ((size_t)(by * M + dy) * (size_t)wp + (size_t)(bx * M + dx)) * (size_t)D;
+                        int sub = dy * M + dx;
+                        for (int d = 0; d < D; d++) dst[d] = src[(size_t)d * (size_t)(M * M) + (size_t)sub];
+                    }
+            }
+    }
+    free(d_merged);
+
+    if (vm->mm_input_norm_w) {
+        float *tmp = malloc((size_t)n_patches * (size_t)D * sizeof(float));
+        if (!tmp) { free(d_patches); free(d_hid); if (tp) tpool_destroy(tp); runner_vision_tape_free(tape); return false; }
+        const float *in_x = tape->pre_post_ln;
+        float *post_ln_out = NULL;
+        if (vm->post_ln_w) {
+            post_ln_out = malloc((size_t)n_patches * (size_t)D * sizeof(float));
+            if (!post_ln_out) { free(tmp); free(d_patches); free(d_hid); if (tp) tpool_destroy(tp); runner_vision_tape_free(tape); return false; }
+            vis_layernorm_rows(tape->pre_post_ln, vm->post_ln_w, vm->post_ln_b, n_patches, D, vm->ln_eps, vm->use_rms_norm, post_ln_out);
+            in_x = post_ln_out;
+        }
+        vis_layernorm_rows_bwd(in_x, vm->mm_input_norm_w, d_patches, n_patches, D, vm->ln_eps, true, tmp, false);
+        memcpy(d_patches, tmp, (size_t)n_patches * (size_t)D * sizeof(float));
+        free(post_ln_out);
+        free(tmp);
+    }
+    if (vm->post_ln_w) {
+        float *tmp = malloc((size_t)n_patches * (size_t)D * sizeof(float));
+        if (!tmp) { free(d_patches); free(d_hid); if (tp) tpool_destroy(tp); runner_vision_tape_free(tape); return false; }
+        vis_layernorm_rows_bwd(tape->pre_post_ln, vm->post_ln_w, d_patches, n_patches, D, vm->ln_eps, vm->use_rms_norm, tmp, false);
+        memcpy(d_patches, tmp, (size_t)n_patches * (size_t)D * sizeof(float));
+        free(tmp);
+    }
+
+    if (tape->win_idx) {
+        for (int t = 0; t < n_seq; t++)
+            memcpy(d_hid + (size_t)t * (size_t)D,
+                   d_patches + (size_t)tape->win_idx[t] * (size_t)D, (size_t)D * sizeof(float));
+    } else {
+        // When has_cls is true, row 0 (CLS) was dropped before spatial merge, so d_hid[0..D-1] stays 0.
+        memcpy(d_hid + (vm->has_cls ? (size_t)D : 0u), d_patches, (size_t)n_patches * (size_t)D * sizeof(float));
+    }
+    free(d_patches);
+
+    // 3. Reverse ViT Blocks Loop (b = n_layers - 1 .. 0) with Exact Block Recompute
+    int cu_full[2] = { 0, n_seq };
+    const float attn_scale = 1.0f / sqrtf((float)hd);
+    const bool pairwise_rope = (vm->kind != RUNNER_VIS_QWEN3VL);
+
+    float *norm1   = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+    float *qkv_buf = malloc((size_t)n_seq * 3u * (size_t)D * sizeof(float));
+    float *dqkv    = malloc((size_t)n_seq * 3u * (size_t)D * sizeof(float));
+    float *att_out = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+    float *d_att   = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+    float *proj_o  = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+    float *h_mid   = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+    float *norm2   = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+    float *d_norm  = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+    float *d_proj  = malloc((size_t)n_seq * (size_t)D * sizeof(float));
+    float *ff_up_pre = malloc((size_t)n_seq * (size_t)FF * sizeof(float));
+    float *ff_act    = malloc((size_t)n_seq * (size_t)FF * sizeof(float));
+    float *d_ff_up   = malloc((size_t)n_seq * (size_t)FF * sizeof(float));
+    float *ff_gt_pre = (vm->kind == RUNNER_VIS_PIXTRAL) ? malloc((size_t)n_seq * (size_t)FF * sizeof(float)) : NULL;
+    float *d_ff_gt   = (vm->kind == RUNNER_VIS_PIXTRAL) ? malloc((size_t)n_seq * (size_t)FF * sizeof(float)) : NULL;
+    if (!norm1 || !qkv_buf || !dqkv || !att_out || !d_att || !proj_o || !h_mid ||
+        !norm2 || !d_norm || !d_proj || !ff_up_pre || !ff_act || !d_ff_up ||
+        (vm->kind == RUNNER_VIS_PIXTRAL && (!ff_gt_pre || !d_ff_gt))) {
+        ok = false;
+    }
+
+    for (int b = vm->n_layers - 1; ok && b >= 0; b--) {
+        const runner_vision_block *blk = &vm->blocks[b];
+        const float *hin = tape->blk_in[b];
+
+        // Recompute block b forward intermediates
+        vis_layernorm_rows(hin, blk->ln1_w, blk->ln1_b, n_seq, D, vm->ln_eps, vm->use_rms_norm, norm1);
+        float *Q, *K, *V, *dQ, *dK, *dV;
+        int qkv_stride, k_off, v_off;
+        if (blk->attn_qkv_w) {
+            ok = vis_train_linear_fwd(vm, tp, blk->attn_qkv_w, blk->attn_qkv_b, norm1, n_seq, D, 3 * D, qkv_buf);
+            Q = K = V = qkv_buf; dQ = dK = dV = dqkv;
+            qkv_stride = 3 * D; k_off = D; v_off = 2 * D;
+        } else {
+            Q  = qkv_buf; K  = qkv_buf + (size_t)n_seq * (size_t)D; V  = qkv_buf + 2u * (size_t)n_seq * (size_t)D;
+            dQ = dqkv;    dK = dqkv    + (size_t)n_seq * (size_t)D; dV = dqkv    + 2u * (size_t)n_seq * (size_t)D;
+            ok = vis_train_linear_fwd(vm, tp, blk->attn_q_w, blk->attn_q_b, norm1, n_seq, D, D, Q) &&
+                 vis_train_linear_fwd(vm, tp, blk->attn_k_w, blk->attn_k_b, norm1, n_seq, D, D, K) &&
+                 vis_train_linear_fwd(vm, tp, blk->attn_v_w, blk->attn_v_b, norm1, n_seq, D, D, V);
+            qkv_stride = D; k_off = 0; v_off = 0;
+        }
+        if (!ok) break;
+        vis_apply_rope_2d(Q, K, tape->cos_tab, tape->sin_tab, n_seq, nh, hd, qkv_stride, k_off, pairwise_rope, false);
+
+        const int *cus = cu_full;
+        int nw = 1;
+        if (vm->kind == RUNNER_VIS_MUSE15 && tape->cu_win) {
+            bool is_full = (((b + 1) % 4) == 0) || (b == vm->n_layers - 1);
+            if (!is_full) { cus = tape->cu_win; nw = tape->n_win_segs; }
+        }
+        vis_attn_job aj = { Q, K, V, att_out, qkv_stride, k_off, v_off, cus, nw, nh, hd, D, attn_scale };
+        if (tp) tpool_run(tp, vis_attn_worker, &aj, nw * nh);
+        else    vis_attn_worker(&aj, 0, nw * nh);
+
+        ok = vis_train_linear_fwd(vm, tp, blk->attn_out_w, blk->attn_out_b, att_out, n_seq, D, D, proj_o);
+        if (!ok) break;
+        memcpy(h_mid, hin, (size_t)n_seq * (size_t)D * sizeof(float));
+        if (blk->ls1_w) {
+            float *ls = malloc((size_t)D * sizeof(float));
+            if (!ls) { ok = false; break; }
+            vis_tensor_to_f32_vec(blk->ls1_w, ls, D);
+            for (int t = 0; t < n_seq; t++)
+                for (int d = 0; d < D; d++) h_mid[(size_t)t * (size_t)D + (size_t)d] += proj_o[(size_t)t * (size_t)D + (size_t)d] * ls[d];
+            free(ls);
+        } else {
+            for (size_t i = 0; i < (size_t)n_seq * (size_t)D; i++) h_mid[i] += proj_o[i];
+        }
+
+        vis_layernorm_rows(h_mid, blk->ln2_w, blk->ln2_b, n_seq, D, vm->ln_eps, vm->use_rms_norm, norm2);
+        if (blk->ffn_gate_w) {
+            ok = vis_train_linear_fwd(vm, tp, blk->ffn_gate_w, blk->ffn_gate_b, norm2, n_seq, D, FF, ff_gt_pre) &&
+                 vis_train_linear_fwd(vm, tp, blk->ffn_up_w,   blk->ffn_up_b,   norm2, n_seq, D, FF, ff_up_pre);
+            if (!ok) break;
+            for (size_t i = 0; i < (size_t)n_seq * (size_t)FF; i++) ff_act[i] = ff_up_pre[i] * silu_f(ff_gt_pre[i]);
+        } else {
+            ok = vis_train_linear_fwd(vm, tp, blk->ffn_up_w, blk->ffn_up_b, norm2, n_seq, D, FF, ff_up_pre);
+            if (!ok) break;
+            if (vm->kind == RUNNER_VIS_QWEN3VL)
+                for (size_t i = 0; i < (size_t)n_seq * (size_t)FF; i++) ff_act[i] = vis_gelu_tanh(ff_up_pre[i]);
+            else
+                for (size_t i = 0; i < (size_t)n_seq * (size_t)FF; i++) ff_act[i] = vis_gelu_exact(ff_up_pre[i]);
+        }
+
+        // ---- FFN Backward ----
+        if (blk->ls2_w) {
+            float *ls = malloc((size_t)D * sizeof(float));
+            if (!ls) { ok = false; break; }
+            vis_tensor_to_f32_vec(blk->ls2_w, ls, D);
+            for (int t = 0; t < n_seq; t++)
+                for (int d = 0; d < D; d++) d_proj[(size_t)t * (size_t)D + (size_t)d] = d_hid[(size_t)t * (size_t)D + (size_t)d] * ls[d];
+            free(ls);
+        } else {
+            memcpy(d_proj, d_hid, (size_t)n_seq * (size_t)D * sizeof(float));
+        }
+
+        ok = vis_train_linear_bwd(vm, tp, blk->ffn_down_w, ff_act, d_proj, n_seq, FF, D, d_ff_up, false);
+        if (!ok) break;
+
+        if (blk->ffn_gate_w) {
+            for (size_t i = 0; i < (size_t)n_seq * (size_t)FF; i++) {
+                float dy = d_ff_up[i], g = ff_gt_pre[i], u = ff_up_pre[i];
+                float sig = (g < -80.0f) ? 0.0f : (1.0f / (1.0f + expf(-g)));
+                float dsilu = (g < -80.0f) ? 0.0f : (sig * (1.0f + g * (1.0f - sig)));
+                d_ff_up[i] = dy * (g * sig);
+                d_ff_gt[i] = dy * u * dsilu;
+            }
+            ok = vis_train_linear_bwd(vm, tp, blk->ffn_up_w,   norm2, d_ff_up, n_seq, D, FF, d_norm, false) &&
+                 vis_train_linear_bwd(vm, tp, blk->ffn_gate_w, norm2, d_ff_gt, n_seq, D, FF, d_norm, true);
+        } else {
+            if (vm->kind == RUNNER_VIS_QWEN3VL)
+                for (size_t i = 0; i < (size_t)n_seq * (size_t)FF; i++) d_ff_up[i] *= vis_gelu_tanh_d(ff_up_pre[i]);
+            else
+                for (size_t i = 0; i < (size_t)n_seq * (size_t)FF; i++) d_ff_up[i] *= vis_gelu_exact_d(ff_up_pre[i]);
+            ok = vis_train_linear_bwd(vm, tp, blk->ffn_up_w, norm2, d_ff_up, n_seq, D, FF, d_norm, false);
+        }
+        if (!ok) break;
+        // Accumulate ln2 adjoint onto d_hid (dL / d(h_mid))
+        vis_layernorm_rows_bwd(h_mid, blk->ln2_w, d_norm, n_seq, D, vm->ln_eps, vm->use_rms_norm, d_hid, true);
+
+        // ---- Attention Backward ----
+        if (blk->ls1_w) {
+            float *ls = malloc((size_t)D * sizeof(float));
+            if (!ls) { ok = false; break; }
+            vis_tensor_to_f32_vec(blk->ls1_w, ls, D);
+            for (int t = 0; t < n_seq; t++)
+                for (int d = 0; d < D; d++) d_proj[(size_t)t * (size_t)D + (size_t)d] = d_hid[(size_t)t * (size_t)D + (size_t)d] * ls[d];
+            free(ls);
+        } else {
+            memcpy(d_proj, d_hid, (size_t)n_seq * (size_t)D * sizeof(float));
+        }
+
+        ok = vis_train_linear_bwd(vm, tp, blk->attn_out_w, att_out, d_proj, n_seq, D, D, d_att, false);
+        if (!ok) break;
+
+        vis_attn_bwd_job abj = { Q, K, V, d_att, dQ, dK, dV, qkv_stride, k_off, v_off, cus, nw, nh, hd, D, attn_scale };
+        if (tp) tpool_run(tp, vis_attn_bwd_worker, &abj, nw * nh);
+        else    vis_attn_bwd_worker(&abj, 0, nw * nh);
+
+        vis_apply_rope_2d(dQ, dK, tape->cos_tab, tape->sin_tab, n_seq, nh, hd, qkv_stride, k_off, pairwise_rope, true);
+
+        if (blk->attn_qkv_w) {
+            ok = vis_train_linear_bwd(vm, tp, blk->attn_qkv_w, norm1, dqkv, n_seq, D, 3 * D, d_norm, false);
+        } else {
+            ok = vis_train_linear_bwd(vm, tp, blk->attn_q_w, norm1, dQ, n_seq, D, D, d_norm, false) &&
+                 vis_train_linear_bwd(vm, tp, blk->attn_k_w, norm1, dK, n_seq, D, D, d_norm, true) &&
+                 vis_train_linear_bwd(vm, tp, blk->attn_v_w, norm1, dV, n_seq, D, D, d_norm, true);
+        }
+        if (!ok) break;
+
+        // Accumulate ln1 adjoint onto d_hid (dL / d(hin))
+        vis_layernorm_rows_bwd(hin, blk->ln1_w, d_norm, n_seq, D, vm->ln_eps, vm->use_rms_norm, d_hid, true);
+    }
+
+    free(norm1); free(qkv_buf); free(dqkv); free(att_out); free(d_att);
+    free(proj_o); free(h_mid); free(norm2); free(d_norm); free(d_proj);
+    free(ff_up_pre); free(ff_act); free(d_ff_up); free(ff_gt_pre); free(d_ff_gt);
+    free(d_hid);
+    if (tp) tpool_destroy(tp);
+    runner_vision_tape_free(tape);
+    if (!ok) vis_set_err(err, err_cap, "vision ViT block backward failed");
+    return ok;
 }

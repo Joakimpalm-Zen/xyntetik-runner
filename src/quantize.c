@@ -2612,6 +2612,38 @@ static void merge_set_free(merge_set_t *ms) {
 // exists in the base with matching geometry, or the whole merge refuses —
 // a silently skipped tensor would emit a merged model that is not
 // base+adapter.
+static bool merge_vision_slot_ok(const char *tname, char *bname, size_t bcap, char *side_out) {
+    int l = -1, consumed = -1;
+    char vslot[48] = "", side = 0;
+    if (sscanf(tname, "v.blk.%d.%40[a-z_].weight.lora_%c%n", &l, vslot, &side, &consumed) == 3 &&
+        consumed >= 0 && tname[consumed] == 0 && (side == 'a' || side == 'b') && l >= 0) {
+        static const char *const vs[] = {
+            "attn_qkv", "attn_q", "attn_k", "attn_v", "attn_out", "ffn_gate", "ffn_up", "ffn_down"
+        };
+        for (size_t k = 0; k < sizeof vs / sizeof *vs; k++) {
+            if (!strcmp(vslot, vs[k])) {
+                snprintf(bname, bcap, "v.blk.%d.%s.weight", l, vslot);
+                *side_out = side;
+                return true;
+            }
+        }
+        return false;
+    }
+    consumed = -1;
+    if (sscanf(tname, "mm.%40[0-9a-z_].weight.lora_%c%n", vslot, &side, &consumed) == 2 &&
+        consumed >= 0 && tname[consumed] == 0 && (side == 'a' || side == 'b')) {
+        static const char *const ms[] = { "patch_merger", "0", "1", "2" };
+        for (size_t k = 0; k < sizeof ms / sizeof *ms; k++) {
+            if (!strcmp(vslot, ms[k])) {
+                snprintf(bname, bcap, "mm.%s.weight", vslot);
+                *side_out = side;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool merge_set_resolve(merge_set_t *ms, const char *adapter_path,
                               float user_scale, gguf_file *base) {
     memset(ms, 0, sizeof(*ms));
@@ -2630,7 +2662,17 @@ static bool merge_set_resolve(merge_set_t *ms, const char *adapter_path,
     }
     const char *aarch = gguf_get_str(&ms->g, "general.architecture", "");
     const char *barch = gguf_get_str(base, "general.architecture", "");
-    if (!model_lora_arch_ok(barch, aarch)) {
+    const bool is_clip_base = (strcmp(barch, "clip") == 0);
+    if (is_clip_base) {
+        const char *aptype = gguf_get_str(&ms->g, "adapter.lora.vision_projector_type", "");
+        const char *bptype = gguf_get_str(base, "clip.vision.projector_type", NULL);
+        if (!bptype || !*bptype) bptype = gguf_get_str(base, "clip.projector_type", "");
+        if (aptype[0] && strcmp(aptype, bptype) != 0) {
+            fprintf(stderr, "error: adapter vision_projector_type '%s' does not match mmproj '%s'\n",
+                    aptype, bptype);
+            return false;
+        }
+    } else if (!model_lora_arch_ok(barch, aarch)) {
         fprintf(stderr, "error: adapter architecture '%s' does not match "
                 "the model's '%s'\n", aarch, barch);
         return false;
@@ -2645,43 +2687,58 @@ static bool merge_set_resolve(merge_set_t *ms, const char *adapter_path,
     ms->map = calloc(base->n_tensors ? base->n_tensors : 1,
                      sizeof(merge_pair_t));
     if (!ms->map) return false;
+    int skipped_cross = 0;
     for (uint64_t ti = 0; ti < ms->g.n_tensors; ti++) {
         const gguf_tensor *t = &ms->g.tensors[ti];
         int l = -1;
         char pname[64];
         char side = 0;
-        // %n after the last field: sscanf stops at `side` and never reports
-        // that anything followed it, so "...weight.lora_a2" parsed as side
-        // 'a' and returned 3. Two adapter tensors then mapped to the same
-        // (projection, side) slot and the second silently overwrote the
-        // first, emitting a merged model that is not base+adapter -- the one
-        // outcome this loader exists to refuse.
-        int consumed = -1;
-        if (sscanf(t->name, "blk.%d.%40[a-z_].weight.lora_%c%n", &l, pname,
-                   &side, &consumed) != 3 || consumed < 0 ||
-            t->name[consumed] != 0 || (side != 'a' && side != 'b') || l < 0) {
-            fprintf(stderr, "error: adapter tensor '%s' does not name a "
-                    "hooked projection\n", t->name);
-            return false;
-        }
-        bool hooked = false;
-        for (size_t k = 0; k < sizeof(merge_slot_name) /
-                               sizeof(*merge_slot_name); k++)
-            if (strcmp(pname, merge_slot_name[k]) == 0) { hooked = true; break; }
-        bool q35 = arch_find(barch)->rec == ARCH_REC_DELTANET;
-        for (size_t k = 0; q35 && !hooked && k < sizeof(merge_slot_name_q35) /
-                                                  sizeof(*merge_slot_name_q35); k++)
-            if (strcmp(pname, merge_slot_name_q35[k]) == 0) hooked = true;
-        const bool nc = !strcmp(barch, "nemochonk");
-        for (size_t k = 0; nc && !hooked && k < sizeof(merge_slot_name_nc) / sizeof(*merge_slot_name_nc); k++)
-            if (strcmp(pname, merge_slot_name_nc[k]) == 0) hooked = true;
         char bname[96];
-        if (nc && hooked) {   // the MTP block (the one carrying nextn.*) is never adapted
-            snprintf(bname, sizeof(bname), "blk.%d.nextn.eh_proj.weight", l);
-            for (uint64_t j = 0; hooked && j < base->n_tensors; j++)
-                if (strcmp(base->tensors[j].name, bname) == 0) hooked = false;
+        bool hooked = false;
+
+        if (is_clip_base) {
+            int tc = -1;
+            if (sscanf(t->name, "blk.%d.%40[a-z_].weight.lora_%c%n", &l, pname, &side, &tc) == 3 &&
+                tc >= 0 && t->name[tc] == 0 && (side == 'a' || side == 'b') && l >= 0) {
+                skipped_cross++;
+                continue;
+            }
+            if (!merge_vision_slot_ok(t->name, bname, sizeof bname, &side)) {
+                fprintf(stderr, "error: adapter tensor '%s' does not name a hooked vision projection\n",
+                        t->name);
+                return false;
+            }
+            hooked = true;
+        } else {
+            if (merge_vision_slot_ok(t->name, bname, sizeof bname, &side)) {
+                skipped_cross++;
+                continue;
+            }
+            int consumed = -1;
+            if (sscanf(t->name, "blk.%d.%40[a-z_].weight.lora_%c%n", &l, pname,
+                       &side, &consumed) != 3 || consumed < 0 ||
+                t->name[consumed] != 0 || (side != 'a' && side != 'b') || l < 0) {
+                fprintf(stderr, "error: adapter tensor '%s' does not name a "
+                        "hooked projection\n", t->name);
+                return false;
+            }
+            for (size_t k = 0; k < sizeof(merge_slot_name) /
+                                   sizeof(*merge_slot_name); k++)
+                if (strcmp(pname, merge_slot_name[k]) == 0) { hooked = true; break; }
+            bool q35 = arch_find(barch)->rec == ARCH_REC_DELTANET;
+            for (size_t k = 0; q35 && !hooked && k < sizeof(merge_slot_name_q35) /
+                                                      sizeof(*merge_slot_name_q35); k++)
+                if (strcmp(pname, merge_slot_name_q35[k]) == 0) hooked = true;
+            const bool nc = !strcmp(barch, "nemochonk");
+            for (size_t k = 0; nc && !hooked && k < sizeof(merge_slot_name_nc) / sizeof(*merge_slot_name_nc); k++)
+                if (strcmp(pname, merge_slot_name_nc[k]) == 0) hooked = true;
+            if (nc && hooked) {   // the MTP block (the one carrying nextn.*) is never adapted
+                snprintf(bname, sizeof(bname), "blk.%d.nextn.eh_proj.weight", l);
+                for (uint64_t j = 0; hooked && j < base->n_tensors; j++)
+                    if (strcmp(base->tensors[j].name, bname) == 0) hooked = false;
+            }
+            snprintf(bname, sizeof(bname), "blk.%d.%s.weight", l, pname);
         }
-        snprintf(bname, sizeof(bname), "blk.%d.%s.weight", l, pname);
         const gguf_tensor *bt = NULL;
         uint64_t bi = 0;
         for (uint64_t j = 0; hooked && j < base->n_tensors; j++)
@@ -2774,8 +2831,18 @@ static bool merge_set_resolve(merge_set_t *ms, const char *adapter_path,
         if (mp->zero) ms->n_zero++;
     }
     if (!ms->n_pairs) {
-        fprintf(stderr, "error: adapter carries no lora_a/lora_b pairs\n");
+        if (skipped_cross > 0)
+            fprintf(stderr, "error: adapter carries no %s LoRA pairs for '%s' (pass -m %s to merge those weights)\n",
+                    is_clip_base ? "vision" : "text", barch, is_clip_base ? "MODEL.gguf" : "MMPROJ.gguf");
+        else
+            fprintf(stderr, "error: adapter carries no lora_a/lora_b pairs\n");
         return false;
+    }
+    if (skipped_cross > 0) {
+        fprintf(stderr, "note: merging %d %s LoRA pair(s); %d %s LoRA tensor(s) in %s merge separately with -m %s\n",
+                ms->n_pairs, is_clip_base ? "vision" : "text",
+                skipped_cross, is_clip_base ? "text" : "vision",
+                adapter_path, is_clip_base ? "MODEL.gguf" : "MMPROJ.gguf");
     }
     return true;
 }
