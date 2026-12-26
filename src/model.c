@@ -8515,7 +8515,6 @@ int model_batch_default(int gpu_mode, uint64_t total_ram) {
 // (Mellum's shape); every other expert FFN, and the knob without --cpu-moe,
 // is refused rather than half honoured, as is a layer of more than
 // MOE_HOT_MAX_EXPERT experts (model_moe_hot_terms' miss list).
-#define MOE_HOT_MAX_EXPERT 256
 bool model_moe_hot_parse(model_t *m, const char *text) {
     const char *why = NULL;
     if (!m->cpu_moe)

@@ -158,6 +158,11 @@ typedef struct {
 // was taken; mtp_bound: --mtp / --draft mtp without --no-mtp on a file with the predictor block; pcie: --pcie-frac > 0
 void nemochonk_layout_compute(const nemochonk_shape *s, int n_ctx, int n_batch, bool on_device, bool mtp_bound,
                               bool pcie, nemochonk_layout *L);
+bool nemochonk_kv_lend_enabled(void);
+bool nemochonk_can_warm_pool(const nemochonk_shape *s, const nemochonk_layout *L,
+                             bool fast_route_ok, bool hot_experts_given,
+                             float pcie_frac, bool has_lora,
+                             uint64_t *slice_b_out, int *max_rem_out);
 
 // `runner fit` / `runner --info fit` deterministic memory plan and validator
 // for `general.architecture == "nemochonk"`.

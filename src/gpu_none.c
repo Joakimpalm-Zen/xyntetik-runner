@@ -737,6 +737,7 @@ gpu_nc *gpu_nc_open(void) { return NULL; }
 void    gpu_nc_close(gpu_nc *g) { (void)g; }
 bool    gpu_nc_activate(gpu_nc *g) { (void)g; return false; }
 bool    gpu_nc_fast_ok(const gpu_nc *g) { (void)g; return false; }
+bool    gpu_nc_fast_route_ok(void) { return false; }
 bool    gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot) {
     (void)dst; (void)src; (void)dense; (void)hot;
     return false;

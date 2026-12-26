@@ -19,11 +19,46 @@
 
 static uint64_t nc_a256(uint64_t x) { return (x + 255u) & ~(uint64_t)255u; }
 
+bool nemochonk_kv_lend_enabled(void) {
+    const char *lend = getenv("RUNNER_NC_KV_LEND");
+    return !(lend && (!strcmp(lend, "0") || !strcmp(lend, "off")));
+}
+
+bool nemochonk_can_warm_pool(const nemochonk_shape *s, const nemochonk_layout *L,
+                             bool fast_route_ok, bool hot_experts_given,
+                             float pcie_frac, bool has_lora,
+                             uint64_t *slice_b_out, int *max_rem_out) {
+    if (slice_b_out) *slice_b_out = 0ULL;
+    if (max_rem_out) *max_rem_out = 0;
+    if (!s || !L || !nemochonk_kv_lend_enabled()) return false;
+    bool warm_homog = s->n_moe_blocks > 0;
+    uint64_t slice_b = 0ULL;
+    int max_rem = s->n_expert;
+    for (int b = 0; b < s->n_trunk; b++) {
+        if (s->block_ffn[b] != 'E') continue;
+        if (s->eff_hot[b] < s->file_hot[b] && s->hot_exp_type[b] != s->warm_exp_type[b])
+            warm_homog = false;
+        uint64_t ww1 = L->w1_warm_slice[b], ww2 = L->w2_warm_slice[b];
+        if (ww1 == 0 || ww1 != ww2 || (ww1 & 15ULL) != 0ULL) warm_homog = false;
+        if (slice_b == 0) slice_b = ww1;
+        else if (slice_b != ww1) warm_homog = false;
+        int rem = s->n_expert - (int)s->eff_hot[b];
+        if (rem < max_rem) max_rem = rem;
+    }
+    if (slice_b_out) *slice_b_out = slice_b;
+    if (max_rem_out) *max_rem_out = max_rem > 0 ? max_rem : 0;
+    const char *tc = getenv("RUNNER_TEST_NC_KV_CHUNK");
+    const bool test_chunk_on = tc && *tc;
+    const bool fast_cuda = (s->n_expert >= 64) && !has_lora && fast_route_ok;
+    return (fast_cuda || test_chunk_on) && !hot_experts_given && pcie_frac <= 0.0f &&
+           !has_lora && (s->n_expert >= 256 || test_chunk_on) &&
+           warm_homog && max_rem > 0 && slice_b > 0;
+}
+
 #ifdef RUNNER_GPU_CUDA
 static int nc_mqa_chunk_shift_cfg(bool *forced_out) {
     if (forced_out) *forced_out = false;
-    const char *lend = getenv("RUNNER_NC_KV_LEND");
-    if (lend && (!strcmp(lend, "0") || !strcmp(lend, "off"))) return 0;
+    if (!nemochonk_kv_lend_enabled()) return 0;
     const char *tc = getenv("RUNNER_TEST_NC_KV_CHUNK");
     if (tc && *tc) {
         long v = strtol(tc, NULL, 10);
@@ -1067,24 +1102,12 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
             long fm = strtol(fe, NULL, 10);
             if (fm >= 0 && fm <= 65536) safety_floor = (uint64_t)fm << 20;
         }
-        bool warm_homog = s.n_moe_blocks > 0;
         uint64_t slice_b = 0;
-        int max_rem = s.n_expert;
-        for (int b = 0; b < s.n_trunk; b++) {
-            if (s.block_ffn[b] != 'E') continue;
-            if (s.eff_hot[b] < s.file_hot[b] && s.hot_exp_type[b] != s.warm_exp_type[b])
-                warm_homog = false;
-            uint64_t ww1 = L_fit.w1_warm_slice[b], ww2 = L_fit.w2_warm_slice[b];
-            if (ww1 == 0 || ww1 != ww2 || (ww1 & 15ULL) != 0ULL) warm_homog = false;
-            if (slice_b == 0) slice_b = ww1;
-            else if (slice_b != ww1) warm_homog = false;
-            int rem = s.n_expert - (int)s.eff_hot[b];
-            if (rem < max_rem) max_rem = rem;
-        }
-        const bool test_chunk_on = getenv("RUNNER_TEST_NC_KV_CHUNK") && *getenv("RUNNER_TEST_NC_KV_CHUNK");
-        bool can_warm = !mp->hot_experts_given && mp->pcie_frac <= 0.0f &&
-                        !mp->lora_path && mp->fit_adapter_count == 0 &&
-                        (s.n_expert >= 256 || test_chunk_on) && warm_homog && max_rem > 0 && slice_b > 0;
+        int max_rem = 0;
+        bool has_lora = (mp->lora_path != NULL) || (mp->fit_adapter_count > 0);
+        bool can_warm = nemochonk_can_warm_pool(&s, &L_fit, gpu_nc_fast_route_ok(),
+                                                mp->hot_experts_given, mp->pcie_frac,
+                                                has_lora, &slice_b, &max_rem);
         uint64_t kv_floor_0 = L_fit.mqa_paged ? L_fit.mqa_vram_kv : 0ULL;
         uint64_t rung_b = (can_warm && s.n_moe_blocks > 0)
                         ? 2ULL * (uint64_t)s.n_moe_blocks * slice_b : 0ULL;
@@ -1210,17 +1233,18 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                     break;
                 }
         }
+        bool cuda_disc = has_gpu && !unified;
         fj_bool(w, "mqa_kv_paged", cuda_elastic && L_fit.mqa_paged);
         fj_i64_or_null(w, "mqa_kv_chunk_tokens", cuda_elastic && L_fit.mqa_paged,
                        L_fit.mqa_paged ? (1LL << L_fit.mqa_chunk_shift) : 0);
         fj_u64_or_null(w, "mqa_kv_chunk_bytes", cuda_elastic && L_fit.mqa_paged, L_fit.mqa_chunk_bytes);
         fj_u64_or_null(w, "warm_rung_bytes", cuda_elastic && report_rung_b > 0, report_rung_b);
         fj_i64_or_null(w, "mqa_kv_total_chunks", cuda_elastic && L_fit.mqa_paged, L_fit.mqa_n_chunks);
-        fj_u64_or_null(w, "mqa_kv_host_overflow_bytes", cuda_elastic, L_fit.mqa_host * (uint64_t)slots);
-        fj_u64_or_null(w, "mqa_kv_gddr_ceiling_tokens", cuda_elastic, gddr_ceil_toks);
-        fj_u64_or_null(w, "elastic_pool_est_bytes", cuda_elastic, elastic_pool_est);
-        fj_i64_or_null(w, "extra_hot_est_max_per_layer", cuda_elastic, extra_hot_max_est);
-        fj_i64_or_null(w, "extra_hot_est_min_per_layer", cuda_elastic, extra_hot_min_est);
+        fj_u64_or_null(w, "mqa_kv_host_overflow_bytes", cuda_disc, L_fit.mqa_host * (uint64_t)slots);
+        fj_u64_or_null(w, "mqa_kv_gddr_ceiling_tokens", cuda_disc, gddr_ceil_toks);
+        fj_u64_or_null(w, "elastic_pool_est_bytes", cuda_disc, elastic_pool_est);
+        fj_i64_or_null(w, "extra_hot_est_max_per_layer", cuda_disc, extra_hot_max_est);
+        fj_i64_or_null(w, "extra_hot_est_min_per_layer", cuda_disc, extra_hot_min_est);
         fj_end(w);
         fj_end(w);
 

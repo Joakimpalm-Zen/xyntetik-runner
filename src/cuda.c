@@ -3888,7 +3888,7 @@ static bool moe_lend_layer_ok(const model_t *m, int G, int l) {
         return false;
     if (!moe_bank_device_ok(m, l)) return false;
     if (ly->n_expert != m->n_expert || ly->n_expert <= 0 ||
-        ly->n_expert > MOE_ROUTE_MAX)
+        ly->n_expert > MOE_HOT_MAX_EXPERT || ly->n_expert > MOE_ROUTE_MAX)
         return false;
     if (ly->ffn_gate_inp_b || ly->ffn_gate_exps_b || ly->ffn_up_exps_b ||
         ly->ffn_down_exps_b || ly->down_exps_scale)
@@ -20734,8 +20734,7 @@ void gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot) {
     (void)g; (void)dense; (void)hot;
 }
 
-bool gpu_nc_fast_ok(const gpu_nc *g) {
-    if (!g) return false;
+bool gpu_nc_fast_route_ok(void) {
     int p = g_route_pin;
     if (p < 0) p = route_env();
     if (p == 0) return false;
@@ -20747,6 +20746,10 @@ bool gpu_nc_fast_ok(const gpu_nc *g) {
         st = atomic_compare_exchange_strong(&g_tc_state, &(int){ TC_ENV_UNSET }, v) ? v : g_tc_state;
     }
     return st != 0;
+}
+
+bool gpu_nc_fast_ok(const gpu_nc *g) {
+    return g != NULL && gpu_nc_fast_route_ok();
 }
 
 bool gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) {

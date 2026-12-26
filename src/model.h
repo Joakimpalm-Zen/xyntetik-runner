@@ -1919,6 +1919,7 @@ bool   model_moe_ffn_cpu_premixed(model_t *m, int layer, int n);
 // RUNNER_MOE_HOT: parse a hot file's text into m->moe_hot_*; false, having
 // said why on stderr, when the file is malformed or the model is out of the
 // placement's scope
+#define MOE_HOT_MAX_EXPERT 256
 bool   model_moe_hot_parse(model_t *m, const char *text);
 // RUNNER_MOE_HOT's host half: over n rows of normed input x (stride xs) and
 // the device's routing sel/selw, the experts layer's hot bank lacks, by the

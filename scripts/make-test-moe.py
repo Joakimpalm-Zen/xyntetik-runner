@@ -277,6 +277,7 @@ write_gguf(f"{OUT}.moe4.gguf", moe4,
 # MOE_TEST_WIDE_USED=K picks K of them a token instead (R6.68.89: past what
 # the host's per-token selection holds, the load must refuse the file).
 if os.environ.get("MOE_TEST_WIDE"):
+    _saved_seed = _seed
     NW = int(os.environ["MOE_TEST_WIDE"])
     NW_USED = int(os.environ.get("MOE_TEST_WIDE_USED", "2"))
     wide = list(shared)
@@ -298,6 +299,7 @@ if os.environ.get("MOE_TEST_WIDE"):
         ]
     write_gguf(f"{OUT}.wide.gguf", wide,
           base_meta("llama", [ku("llama.expert_count", NW), ku("llama.expert_used_count", NW_USED)]))
+    _seed = _saved_seed
 
 # afmoe with the router deliberately reduced to the CUDA/Metal device
 # kernel's plain softmax contract.  Shipping Trinity profiles use sigmoid

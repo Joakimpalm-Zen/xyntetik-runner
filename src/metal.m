@@ -877,6 +877,8 @@ static size_t metal_mla_off(const model_t *m, int n, int region) {
     return off;
 }
 
+static bool metal_ensure_xh(gpu_t *g, int n_in, int n_col);
+
 static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
     if (!g || n <= g->batch_cap) return true;
     // eligibility keeps heterogeneous models off this path, but size off the
@@ -15399,6 +15401,10 @@ bool gpu_nc_activate(gpu_nc *g) {
 
 bool gpu_nc_fast_ok(const gpu_nc *g) {
     return g && g->fast_ok && metal_mm_on();
+}
+
+bool gpu_nc_fast_route_ok(void) {
+    return metal_mm_on();
 }
 
 // A fresh slot needs the same handles in its private table. Storage and
