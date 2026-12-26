@@ -1919,6 +1919,7 @@ bool   model_moe_ffn_cpu_premixed(model_t *m, int layer, int n);
 // RUNNER_MOE_HOT: parse a hot file's text into m->moe_hot_*; false, having
 // said why on stderr, when the file is malformed or the model is out of the
 // placement's scope
+#define MOE_HOT_MAX_EXPERT 256
 bool   model_moe_hot_parse(model_t *m, const char *text);
 // RUNNER_MOE_HOT's host half: over n rows of normed input x (stride xs) and
 // the device's routing sel/selw, the experts layer's hot bank lacks, by the
@@ -1927,6 +1928,11 @@ bool   model_moe_hot_parse(model_t *m, const char *text);
 // the other slots are left as they are.
 bool   model_moe_hot_terms(model_t *m, int layer, int n, const float *x, int xs,
                            const int *sel, const float *selw, float *terms);
+bool   model_moe_hot_terms_ex(model_t *m, int layer, int n, const float *x, int xs,
+                              const int *slot, const int *sel, const float *selw,
+                              float *terms);
+bool   model_moe_shexp_terms(model_t *m, int layer, int n, const float *x, int xs,
+                             float *out);
 // qwen4exp: the PLE block over m->x_hc rows (device boundary)
 bool   model_ple4_block_host(model_t *m, int layer, const int32_t *tokens, int n, int pos,
                             float *trace);

@@ -144,7 +144,8 @@ typedef struct {
     uint64_t mqa_k_layer, mqa_v_layer, mqa_scales_layer, idx_k_layer, idx_scale_layer, mtp_kv, mqa, mqa_host;
     bool     mqa_paged;
     int      mqa_chunk_shift, mqa_n_chunks;
-    uint64_t mqa_k_chunk_layer, mqa_v_chunk_layer, mqa_sc_chunk_layer, mqa_layer_chunk, mqa_chunk_bytes;
+    uint64_t mqa_k_chunk_layer, mqa_v_chunk_layer, mqa_sc_chunk_layer, mqa_layer_chunk;
+    uint64_t mtp_kv_chunk_layer, mqa_chunk_bytes;
     uint64_t mqa_pt_bytes, mqa_idx_mtp_pt, mqa_vram_kv;
     uint64_t scr[NC_SCR_COUNT];                // each scratch buffer's offset (UINT64_MAX: not allocated)
     uint64_t scratch;
@@ -157,6 +158,11 @@ typedef struct {
 // was taken; mtp_bound: --mtp / --draft mtp without --no-mtp on a file with the predictor block; pcie: --pcie-frac > 0
 void nemochonk_layout_compute(const nemochonk_shape *s, int n_ctx, int n_batch, bool on_device, bool mtp_bound,
                               bool pcie, nemochonk_layout *L);
+bool nemochonk_kv_lend_enabled(void);
+bool nemochonk_can_warm_pool(const nemochonk_shape *s, const nemochonk_layout *L,
+                             bool fast_route_ok, bool hot_experts_given,
+                             float pcie_frac, bool has_lora,
+                             uint64_t *slice_b_out, int *max_rem_out);
 
 // `runner fit` / `runner --info fit` deterministic memory plan and validator
 // for `general.architecture == "nemochonk"`.
@@ -209,8 +215,14 @@ int      model_nemochonk_extra_hot_count(const model_t *m);
 int      model_nemochonk_max_extra_hot_count(const model_t *m);
 int      model_nemochonk_kv_vram_chunks(const model_t *m);
 int      model_nemochonk_kv_mapped_chunks(const model_t *m);
+int      model_nemochonk_kv_chunk_tokens(const model_t *m);
+int      model_nemochonk_kv_total_chunks(const model_t *m);
 long     model_nemochonk_kv_evictions(const model_t *m);
 long     model_nemochonk_kv_refills(const model_t *m);
+long     model_nemochonk_warm_promotions(const model_t *m);
+uint64_t model_nemochonk_warm_hits(const model_t *m);
+uint64_t model_nemochonk_warm_misses(const model_t *m);
 uint64_t model_nemochonk_opt_pool_bytes(const model_t *m);
+uint64_t model_nemochonk_elastic_pool_bytes(const model_t *m);
 
 #endif

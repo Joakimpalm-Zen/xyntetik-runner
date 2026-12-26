@@ -1865,6 +1865,7 @@ typedef struct {
     uint64_t d_w1_extra; // opportunistic extra warm experts cached in GDDR7 [eff_hot[b] .. +n_extra_hot)
     uint64_t d_w2_extra;
     int      n_extra_hot;
+    int      moe_idx;
 } nc_block;
 
 typedef struct {
@@ -1873,6 +1874,48 @@ typedef struct {
     int32_t n_cols;
     int32_t pad;
 } nc_hot_tile_host;
+
+#ifdef RUNNER_GPU_CUDA
+typedef struct {
+    int16_t b;
+    int16_t mi;
+    int16_t sl;
+} nc_prom_cand;
+
+typedef struct {
+    atomic_int      refs;
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             active_readers;
+    int             writers_waiting;
+    uint64_t        d_pool;
+    size_t          pool_bytes;
+    size_t          slice_bytes;
+    size_t          rung_bytes;
+    size_t          chunk_bytes;
+    int             n_moe_blocks;
+    int             slot_mul;
+    int             max_extra_hot;
+    int             cur_extra_hot;
+    int             max_pool_slabs;
+    uint8_t        *slab_taken;
+    uint8_t        *h_stage;
+    size_t          stage_slot_bytes;
+    bool            p_stage;
+    bool            dynamic_ok;
+    int16_t         slot_exp[NEMOCHONK_MAX_BLOCKS][NEMOCHONK_MAX_EXPERTS];
+    int16_t         exp_to_slot[NEMOCHONK_MAX_BLOCKS][NEMOCHONK_MAX_EXPERTS];
+    uint8_t         slot_clock[NEMOCHONK_MAX_BLOCKS][NEMOCHONK_MAX_EXPERTS];
+    uint16_t        miss_hits[NEMOCHONK_MAX_BLOCKS][NEMOCHONK_MAX_EXPERTS];
+    uint16_t        clock_hand[NEMOCHONK_MAX_BLOCKS];
+    uint32_t        step_counter;
+    long            evictions;
+    long            refills;
+    long            promotions;
+    atomic_ullong   warm_hits;
+    atomic_ullong   warm_misses;
+} nc_warm_pool;
+#endif
 
 typedef struct {
     nemochonk_shape s;
@@ -2012,18 +2055,28 @@ typedef struct {
     size_t          moe_logits_cap_bytes;
     size_t          moe_slots_cap_bytes;
     uint64_t        d_warm_cache;
+    uint64_t        d_kv_slab_buf;
+#ifdef RUNNER_GPU_CUDA
+    nc_warm_pool   *wpool;
+    bool            owns_opt_pool;
+#endif
     bool            mqa_paged;
     int             mqa_chunk_shift;
     int             mqa_n_chunks;
     uint64_t        mqa_k_chunk_layer_b;
     uint64_t        mqa_v_chunk_layer_b;
     uint64_t        mqa_layer_chunk_b;
+    uint64_t        mtp_kv_chunk_layer_b;
+    uint64_t        mtp_k_chunk_off;
+    uint64_t        mtp_v_chunk_off;
     size_t          mqa_chunk_bytes;
     uint64_t        d_kv_chunks;
     uint64_t       *h_kv_chunks;
     uint8_t        *kv_chunk_in_vram;
+    int            *kv_chunk_pool_slab;
     int             kv_mapped_chunks;
     int             kv_vram_chunks;
+    int             mtp_step_end;
     size_t          elastic_pool_bytes;
     size_t          warm_slice_bytes;
     size_t          warm_rung_bytes;
@@ -2930,29 +2983,239 @@ static inline bool nc_extra_hot_route_ok(const nc_rt *rt) {
 }
 
 #ifdef RUNNER_GPU_CUDA
-static bool nc_upload_warm_rungs(nc_rt *rt, int r0, int r1) {
-    if (!rt || !rt->d_warm_cache || r1 <= r0) return true;
+static bool nc_warm_promote_cfg(void) {
+    const char *e = getenv("RUNNER_NC_WARM_PROMOTE");
+    if (e && *e && (!strcmp(e, "0") || !strcmp(e, "off"))) return false;
+    return true;
+}
+
+static void nc_wpool_rdlock(nc_warm_pool *wp) {
+    if (!wp) return;
+    pthread_mutex_lock(&wp->mu);
+    while (wp->writers_waiting > 0)
+        pthread_cond_wait(&wp->cv, &wp->mu);
+    wp->active_readers++;
+    pthread_mutex_unlock(&wp->mu);
+}
+
+static void nc_wpool_rdunlock(nc_warm_pool *wp) {
+    if (!wp) return;
+    pthread_mutex_lock(&wp->mu);
+    if (--wp->active_readers == 0 && wp->writers_waiting > 0)
+        pthread_cond_broadcast(&wp->cv);
+    pthread_mutex_unlock(&wp->mu);
+}
+
+static void nc_wpool_wrlock(nc_warm_pool *wp) {
+    if (!wp) return;
+    pthread_mutex_lock(&wp->mu);
+    wp->writers_waiting++;
+    while (wp->active_readers > 0)
+        pthread_cond_wait(&wp->cv, &wp->mu);
+}
+
+static void nc_wpool_wrunlock(nc_warm_pool *wp) {
+    if (!wp) return;
+    wp->writers_waiting--;
+    pthread_cond_broadcast(&wp->cv);
+    pthread_mutex_unlock(&wp->mu);
+}
+
+static void nc_wpool_sync_rt_mirror(nc_rt *rt) {
+    if (!rt || !rt->wpool) return;
+    int ex = rt->wpool->cur_extra_hot;
+    rt->cur_extra_hot = ex;
+    rt->max_extra_hot = rt->wpool->max_extra_hot;
+    for (int b = 0; b < rt->s.n_trunk; b++)
+        if (rt->s.block_ffn[b] == 'E') rt->blks[b].n_extra_hot = ex;
+}
+
+static void nc_wpool_invalidate_above(nc_warm_pool *wp, int new_cap) {
+    if (!wp || new_cap >= wp->cur_extra_hot) return;
+    int M = wp->n_moe_blocks;
+    for (int mi = 0; mi < M; mi++) {
+        for (int r = new_cap; r < wp->cur_extra_hot; r++) {
+            int16_t old_sl = wp->slot_exp[mi][r];
+            if (old_sl >= 0 && old_sl < NEMOCHONK_MAX_EXPERTS && wp->exp_to_slot[mi][old_sl] == r)
+                wp->exp_to_slot[mi][old_sl] = -1;
+            wp->slot_exp[mi][r] = -1;
+            wp->slot_clock[mi][r] = 0;
+        }
+        if (new_cap > 0 && wp->clock_hand[mi] >= (uint16_t)new_cap)
+            wp->clock_hand[mi] = 0;
+    }
+    wp->cur_extra_hot = new_cap;
+}
+
+static int nc_wpool_highest_taken_slab(const nc_warm_pool *wp) {
+    if (!wp || !wp->slab_taken) return -1;
+    for (int s = wp->max_pool_slabs - 1; s >= 0; s--)
+        if (wp->slab_taken[s]) return s;
+    return -1;
+}
+
+static bool nc_wpool_upload_one_pair(nc_rt *rt, nc_warm_pool *wp, int b, int mi, int r, int exp_sl,
+                                     int *ping_step, bool use_async) {
+    size_t sb = wp->slice_bytes;
+    size_t M  = (size_t)wp->n_moe_blocks;
+    const uint8_t *src1 = nc_host_expert_ptr(rt, b, false, exp_sl);
+    const uint8_t *src2 = nc_host_expert_ptr(rt, b, true,  exp_sl);
+    if (!src1 || !src2) return false;
+    uint64_t dst1 = wp->d_pool + (uint64_t)((((size_t)r * M + (size_t)mi) * 2u) * sb);
+    if (use_async) {
+        int slot = (*ping_step) & 1;
+        if (*ping_step >= 2 && !gpu_nc_sync_event(rt->gpu, slot))
+            return false;
+        uint8_t *stg = wp->h_stage + (size_t)slot * wp->stage_slot_bytes;
+        memcpy(stg,      src1, sb);
+        memcpy(stg + sb, src2, sb);
+        if (!gpu_nc_htod_async(rt->gpu, dst1, stg, 2u * sb, 1))
+            return false;
+        (*ping_step)++;
+        if (!gpu_nc_record_event(rt->gpu, slot, 1))
+            return false;
+        return true;
+    }
+    return gpu_nc_htod(rt->gpu, dst1, src1, sb) &&
+           gpu_nc_htod(rt->gpu, dst1 + (uint64_t)sb, src2, sb);
+}
+
+// Caller holds nc_wpool_wrlock(wp) (or is single-threaded inside nc_cuda_init).
+static bool nc_wpool_upload_rungs(nc_rt *rt, nc_warm_pool *wp, int r0, int r1) {
+    if (!rt || !wp || !wp->d_pool || r1 <= r0) return true;
     const nemochonk_shape *sh = &rt->s;
-    size_t sb = rt->warm_slice_bytes;
-    size_t M  = (size_t)sh->n_moe_blocks;
-    if (sb == 0 || M == 0) return false;
-    for (int r = r0; r < r1; r++) {
-        size_t mi = 0;
+    size_t sb = wp->slice_bytes;
+    int M = wp->n_moe_blocks;
+    if (sb == 0 || M <= 0) return false;
+    bool use_async = wp->h_stage && wp->p_stage && wp->stage_slot_bytes >= 2u * sb &&
+                     gpu_nc_has_async_streams(rt->gpu);
+    int ping_step = 0;
+    bool ok = true;
+    bool dev_fail = false;
+    int16_t chosen[NEMOCHONK_MAX_BLOCKS];
+    for (int r = r0; r < r1 && ok; r++) {
+        int mi = 0;
         for (int b = 0; b < sh->n_trunk; b++) {
             if (sh->block_ffn[b] != 'E') continue;
             int eh = (int)sh->eff_hot[b];
-            const uint8_t *src1 = nc_host_expert_ptr(rt, b, false, eh + r);
-            const uint8_t *src2 = nc_host_expert_ptr(rt, b, true,  eh + r);
-            uint64_t dst1 = rt->d_warm_cache + (uint64_t)((((size_t)r * M + mi) * 2u) * sb);
-            uint64_t dst2 = dst1 + (uint64_t)sb;
-            if (!src1 || !src2 ||
-                !gpu_nc_htod(rt->gpu, dst1, src1, sb) ||
-                !gpu_nc_htod(rt->gpu, dst2, src2, sb))
-                return false;
+            int E  = sh->n_expert;
+            int best_sl = -1;
+            int best_hits = -1;
+            for (int cand = eh; cand < E; cand++) {
+                if (wp->exp_to_slot[mi][cand] >= 0) continue;
+                int h = (int)wp->miss_hits[mi][cand];
+                if (h > best_hits) {
+                    best_hits = h;
+                    best_sl = cand;
+                }
+            }
+            if (best_sl < 0) {
+                ok = false;
+                break;
+            }
+            if (!nc_wpool_upload_one_pair(rt, wp, b, mi, r, best_sl, &ping_step, use_async)) {
+                ok = false;
+                dev_fail = true;
+                break;
+            }
+            chosen[mi] = (int16_t)best_sl;
             mi++;
         }
+        if (!ok) break;
+        // Tentatively mark chosen experts so r+1 picks distinct uncached experts
+        for (int m_i = 0; m_i < M; m_i++) {
+            int16_t sl = chosen[m_i];
+            wp->slot_exp[m_i][r] = sl;
+            wp->exp_to_slot[m_i][sl] = (int16_t)r;
+            wp->slot_clock[m_i][r] = 1;
+        }
     }
-    return gpu_nc_sync_stream(rt->gpu, 0);
+    bool sync_ok = use_async ? gpu_nc_sync_stream(rt->gpu, 1) : gpu_nc_sync_stream(rt->gpu, 0);
+    if (!sync_ok) dev_fail = true;
+    if (!ok || !sync_ok) {
+        for (int m_i = 0; m_i < M; m_i++) {
+            for (int r = r0; r < r1; r++) {
+                int16_t sl = wp->slot_exp[m_i][r];
+                if (sl >= 0 && sl < NEMOCHONK_MAX_EXPERTS && wp->exp_to_slot[m_i][sl] == r)
+                    wp->exp_to_slot[m_i][sl] = -1;
+                wp->slot_exp[m_i][r] = -1;
+                wp->slot_clock[m_i][r] = 0;
+            }
+        }
+        if (dev_fail) rt->dev_err = true;
+        return false;
+    }
+    wp->cur_extra_hot = r1;
+    return true;
+}
+
+static bool nc_upload_hot_arena_fast(nc_rt *rt, const nemochonk_layout *L, int hot_blk_lim) {
+    gpu_nc *g = rt->gpu;
+    const nemochonk_shape *sh = &rt->s;
+    const size_t half_cap = 4ULL << 20;
+    bool pinned = false;
+    uint8_t *stg = gpu_nc_has_async_streams(g)
+                 ? (uint8_t *)gpu_nc_host_alloc(g, 2u * half_cap, &pinned) : NULL;
+    bool use_async = (stg != NULL && pinned);
+    int ping_step = 0;
+    size_t hoff = 0;
+    bool ok = true;
+
+    for (int b = 0; b < hot_blk_lim && ok; b++) {
+        if (sh->block_ffn[b] != 'E') continue;
+        int eh = (int)sh->eff_hot[b];
+        if (eh <= 0) continue;
+        nc_block *blk = &rt->blks[b];
+        size_t bw1 = (size_t)L->w1_hot_slice[b];
+        size_t bw2 = (size_t)L->w2_hot_slice[b];
+
+        for (int mat = 0; mat < 2 && ok; mat++) {
+            size_t bw = (mat == 0) ? bw1 : bw2;
+            hoff = nc_align256(hoff);
+            uint64_t dbase = rt->d_hot_arena + (uint64_t)hoff;
+            if (mat == 0) blk->d_w1_hot = dbase;
+            else          blk->d_w2_hot = dbase;
+
+            if (use_async && bw > 0 && bw <= half_cap) {
+                int sl = 0;
+                while (sl < eh) {
+                    int slot = ping_step & 1;
+                    if (ping_step >= 2 && !gpu_nc_sync_event(g, slot)) { ok = false; break; }
+                    uint8_t *dst_h = stg + (size_t)slot * half_cap;
+                    uint64_t dst_d = dbase + (uint64_t)((size_t)sl * bw);
+                    size_t batch_b = 0;
+                    while (sl < eh && batch_b + bw <= half_cap) {
+                        const uint8_t *src = nc_host_expert_ptr(rt, b, mat == 1, sl);
+                        if (!src) { ok = false; break; }
+                        memcpy(dst_h + batch_b, src, bw);
+                        batch_b += bw;
+                        sl++;
+                    }
+                    if (!ok) break;
+                    if (!gpu_nc_htod_async(g, dst_d, dst_h, batch_b, 1) ||
+                        !gpu_nc_record_event(g, slot, 1)) {
+                        ok = false;
+                        break;
+                    }
+                    ping_step++;
+                }
+            } else {
+                for (int sl = 0; sl < eh; sl++) {
+                    const uint8_t *src = nc_host_expert_ptr(rt, b, mat == 1, sl);
+                    if (!src || !gpu_nc_htod(g, dbase + (uint64_t)((size_t)sl * bw), src, bw)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            hoff += (size_t)eh * bw;
+        }
+    }
+    if (use_async) {
+        if (!gpu_nc_sync_stream(g, 1)) ok = false;
+    }
+    if (stg) gpu_nc_host_free(g, stg, pinned);
+    return ok;
 }
 
 static size_t nc_vram_floor_bytes(void) {
@@ -2964,11 +3227,20 @@ static size_t nc_vram_floor_bytes(void) {
     return (size_t)640u << 20; // 640 MiB desktop compositor & driver headroom
 }
 
+static inline int nc_mtp_live_end(const nc_rt *rt) {
+    if (!rt || !rt->mtp_bound) return 0;
+    int q_end = rt->mtp_kv_pos + rt->mtp_qn;
+    return rt->mtp_step_end > q_end ? rt->mtp_step_end : q_end;
+}
+
 static bool nc_kv_lend_step(nc_rt *rt, const model_t *m, int protect_end_pos,
                             int reclaim_floor_pos, bool allow_reclaim) {
     if (!rt->mqa_paged) return true;
+    int mtp_end = nc_mtp_live_end(rt);
     int keep_pos = protect_end_pos;
+    if (!allow_reclaim && rt->cur_pos > keep_pos) keep_pos = rt->cur_pos;
     if (allow_reclaim && reclaim_floor_pos > keep_pos) keep_pos = reclaim_floor_pos;
+    if (mtp_end > keep_pos) keep_pos = mtp_end;
     if (m && m->ssm_mark_pos > keep_pos) keep_pos = m->ssm_mark_pos;
     if (rt->gdp_snap_pos > keep_pos) keep_pos = rt->gdp_snap_pos;
     if (rt->gdp_verify_n > 0 && rt->gdp_verify_pos + rt->gdp_verify_n > keep_pos)
@@ -2979,35 +3251,9 @@ static bool nc_kv_lend_step(nc_rt *rt, const model_t *m, int protect_end_pos,
     if (reclaim_chunks < 1) reclaim_chunks = 1;
     if (reclaim_chunks > rt->mqa_n_chunks) reclaim_chunks = rt->mqa_n_chunks;
 
-    if (allow_reclaim && !rt->in_verify && reclaim_chunks < rt->kv_mapped_chunks) {
-        if (!gpu_nc_sync_stream(rt->gpu, 0)) return false;
-        for (int c = rt->kv_mapped_chunks - 1; c >= reclaim_chunks; c--) {
-            if (rt->kv_chunk_in_vram[c]) {
-                rt->kv_vram_chunks--;
-                rt->kv_chunk_in_vram[c] = 0;
-            }
-            rt->h_kv_chunks[c] = 0;
-        }
-        if (!gpu_nc_htod(rt->gpu, rt->d_kv_chunks, rt->h_kv_chunks,
-                         sizeof(uint64_t) * (size_t)rt->mqa_n_chunks))
-            return false;
-        rt->kv_mapped_chunks = reclaim_chunks;
-
-        if (rt->max_extra_hot > rt->cur_extra_hot && rt->warm_rung_bytes > 0) {
-            size_t used_kv_b = (size_t)rt->kv_vram_chunks * rt->mqa_chunk_bytes;
-            int target = rt->elastic_pool_bytes >= used_kv_b
-                       ? (int)((rt->elastic_pool_bytes - used_kv_b) / rt->warm_rung_bytes) : 0;
-            if (target > rt->max_extra_hot) target = rt->max_extra_hot;
-            if (target > rt->cur_extra_hot && nc_upload_warm_rungs(rt, rt->cur_extra_hot, target)) {
-                rt->cur_extra_hot = target;
-                for (int b = 0; b < rt->s.n_trunk; b++)
-                    if (rt->s.block_ffn[b] == 'E') rt->blks[b].n_extra_hot = target;
-                rt->kv_lend_refills++;
-            }
-        }
-    }
-
     int protect_pos = protect_end_pos;
+    if (!allow_reclaim && rt->cur_pos > protect_pos) protect_pos = rt->cur_pos;
+    if (mtp_end > protect_pos) protect_pos = mtp_end;
     if (m && m->ssm_mark_pos > protect_pos) protect_pos = m->ssm_mark_pos;
     if (rt->gdp_snap_pos > protect_pos) protect_pos = rt->gdp_snap_pos;
     if (rt->gdp_verify_n > 0 && rt->gdp_verify_pos + rt->gdp_verify_n > protect_pos)
@@ -3017,34 +3263,253 @@ static bool nc_kv_lend_step(nc_rt *rt, const model_t *m, int protect_end_pos,
     if (need_chunks < 1) need_chunks = 1;
     if (need_chunks > rt->mqa_n_chunks) need_chunks = rt->mqa_n_chunks;
 
+    bool do_reclaim = allow_reclaim && !rt->in_verify && reclaim_chunks < rt->kv_mapped_chunks;
+    bool do_grow    = need_chunks > rt->kv_mapped_chunks;
+    if (!do_reclaim && !do_grow) return true;
+
+    // Private KV slab buffer (Regime 1 sibling slot): never touches shared wpool slabs
+    if (rt->d_kv_slab_buf) {
+        if (do_reclaim) {
+            if (!gpu_nc_sync(rt->gpu)) return false;
+            for (int c = rt->kv_mapped_chunks - 1; c >= reclaim_chunks; c--) {
+                if (rt->kv_chunk_in_vram[c]) {
+                    rt->kv_vram_chunks--;
+                    rt->kv_chunk_in_vram[c] = 0;
+                }
+                rt->h_kv_chunks[c] = 0;
+            }
+            if (!gpu_nc_htod(rt->gpu, rt->d_kv_chunks, rt->h_kv_chunks,
+                             sizeof(uint64_t) * (size_t)rt->mqa_n_chunks))
+                return false;
+            rt->kv_mapped_chunks = reclaim_chunks;
+        }
+        if (need_chunks > rt->kv_mapped_chunks) {
+            for (int c = rt->kv_mapped_chunks; c < need_chunks; c++) {
+                rt->h_kv_chunks[c] = rt->d_kv_slab_buf + (uint64_t)((size_t)c * rt->mqa_chunk_bytes);
+                rt->kv_chunk_in_vram[c] = 1;
+                rt->kv_vram_chunks++;
+            }
+            if (!gpu_nc_htod_async(rt->gpu, rt->d_kv_chunks, rt->h_kv_chunks,
+                                   sizeof(uint64_t) * (size_t)rt->mqa_n_chunks, 0))
+                return false;
+            rt->kv_mapped_chunks = need_chunks;
+        }
+        return true;
+    }
+
+    nc_warm_pool *wp = rt->wpool;
+    nc_wpool_wrlock(wp);
+    bool ok = true;
+
+    if (do_reclaim) {
+        if (!gpu_nc_sync(rt->gpu)) { ok = false; goto done; }
+        for (int c = rt->kv_mapped_chunks - 1; c >= reclaim_chunks; c--) {
+            if (rt->kv_chunk_in_vram[c]) {
+                int s = rt->kv_chunk_pool_slab ? rt->kv_chunk_pool_slab[c] : -1;
+                if (wp && wp->slab_taken && s >= 0 && s < wp->max_pool_slabs)
+                    wp->slab_taken[s] = 0;
+                if (rt->kv_chunk_pool_slab) rt->kv_chunk_pool_slab[c] = -1;
+                rt->kv_vram_chunks--;
+                rt->kv_chunk_in_vram[c] = 0;
+            }
+            rt->h_kv_chunks[c] = 0;
+        }
+        if (!gpu_nc_htod(rt->gpu, rt->d_kv_chunks, rt->h_kv_chunks,
+                         sizeof(uint64_t) * (size_t)rt->mqa_n_chunks)) {
+            ok = false;
+            goto done;
+        }
+        rt->kv_mapped_chunks = reclaim_chunks;
+
+        if (wp && wp->max_extra_hot > wp->cur_extra_hot && wp->rung_bytes > 0) {
+            int hi = nc_wpool_highest_taken_slab(wp);
+            size_t used_kv_b = (hi >= 0) ? (size_t)(hi + 1) * wp->chunk_bytes : 0u;
+            int target = wp->pool_bytes >= used_kv_b
+                       ? (int)((wp->pool_bytes - used_kv_b) / wp->rung_bytes) : 0;
+            if (target > wp->max_extra_hot) target = wp->max_extra_hot;
+            if (target > wp->cur_extra_hot) {
+                if (nc_wpool_upload_rungs(rt, wp, wp->cur_extra_hot, target)) {
+                    wp->refills++;
+                    rt->kv_lend_refills++;
+                } else if (rt->dev_err) {
+                    ok = false;
+                    goto done;
+                }
+            }
+        }
+    }
+
     if (need_chunks > rt->kv_mapped_chunks) {
         for (int c = rt->kv_mapped_chunks; c < need_chunks; c++) {
-            size_t next_kv_b = (size_t)(rt->kv_vram_chunks + 1) * rt->mqa_chunk_bytes;
-            if (next_kv_b <= rt->elastic_pool_bytes) {
-                int cap_extra = rt->warm_rung_bytes > 0
-                              ? (int)((rt->elastic_pool_bytes - next_kv_b) / rt->warm_rung_bytes) : 0;
-                if (cap_extra < rt->cur_extra_hot) {
-                    if (!gpu_nc_sync_stream(rt->gpu, 0)) return false;
-                    rt->cur_extra_hot = cap_extra;
-                    for (int b = 0; b < rt->s.n_trunk; b++)
-                        if (rt->s.block_ffn[b] == 'E') rt->blks[b].n_extra_hot = cap_extra;
+            int free_s = -1;
+            if (wp && wp->slab_taken && wp->chunk_bytes > 0) {
+                for (int s = 0; s < wp->max_pool_slabs; s++) {
+                    if (!wp->slab_taken[s]) { free_s = s; break; }
+                }
+            }
+            if (free_s >= 0) {
+                size_t slab_end_b = (size_t)(free_s + 1) * wp->chunk_bytes;
+                int cap_extra = wp->rung_bytes > 0
+                              ? (int)((wp->pool_bytes - slab_end_b) / wp->rung_bytes) : 0;
+                if (cap_extra < wp->cur_extra_hot) {
+                    if (!gpu_nc_sync(rt->gpu)) { ok = false; goto done; }
+                    nc_wpool_invalidate_above(wp, cap_extra);
+                    wp->evictions++;
                     rt->kv_lend_evictions++;
                 }
-                rt->h_kv_chunks[c] = rt->d_warm_cache + (uint64_t)(rt->elastic_pool_bytes - next_kv_b);
+                wp->slab_taken[free_s] = 1;
+                if (rt->kv_chunk_pool_slab) rt->kv_chunk_pool_slab[c] = free_s;
+                rt->h_kv_chunks[c] = wp->d_pool + (uint64_t)(wp->pool_bytes - slab_end_b);
                 rt->kv_chunk_in_vram[c] = 1;
                 rt->kv_vram_chunks++;
             } else {
-                if (!rt->d_mqa_kv_host) return false;
+                if (!rt->d_mqa_kv_host) { ok = false; goto done; }
+                if (rt->kv_chunk_pool_slab) rt->kv_chunk_pool_slab[c] = -1;
                 rt->h_kv_chunks[c] = rt->d_mqa_kv_host + (uint64_t)((size_t)c * rt->mqa_chunk_bytes);
                 rt->kv_chunk_in_vram[c] = 0;
             }
         }
         if (!gpu_nc_htod_async(rt->gpu, rt->d_kv_chunks, rt->h_kv_chunks,
-                               sizeof(uint64_t) * (size_t)rt->mqa_n_chunks, 0))
-            return false;
+                               sizeof(uint64_t) * (size_t)rt->mqa_n_chunks, 0)) {
+            ok = false;
+            goto done;
+        }
         rt->kv_mapped_chunks = need_chunks;
     }
-    return true;
+
+done:
+    nc_wpool_sync_rt_mirror(rt);
+    nc_wpool_wrunlock(wp);
+    return ok;
+}
+
+static void nc_wpool_release(nc_rt *rt) {
+    if (!rt) return;
+    nc_warm_pool *wp = rt->wpool;
+    if (!wp) return;
+    // Release any top-down KV slabs owned by this slot before dropping our reference
+    if (rt->kv_chunk_pool_slab && wp->slab_taken) {
+        nc_wpool_wrlock(wp);
+        if (rt->gpu) (void)gpu_nc_sync(rt->gpu);
+        bool freed_any = false;
+        for (int c = 0; c < rt->mqa_n_chunks; c++) {
+            int s = rt->kv_chunk_pool_slab[c];
+            if (s >= 0 && s < wp->max_pool_slabs && wp->slab_taken[s]) {
+                wp->slab_taken[s] = 0;
+                freed_any = true;
+            }
+            rt->kv_chunk_pool_slab[c] = -1;
+        }
+        if (freed_any && atomic_load(&wp->refs) > 1 &&
+            wp->max_extra_hot > wp->cur_extra_hot && wp->rung_bytes > 0) {
+            int hi = nc_wpool_highest_taken_slab(wp);
+            size_t used_kv_b = (hi >= 0) ? (size_t)(hi + 1) * wp->chunk_bytes : 0u;
+            int target = wp->pool_bytes >= used_kv_b
+                       ? (int)((wp->pool_bytes - used_kv_b) / wp->rung_bytes) : 0;
+            if (target > wp->max_extra_hot) target = wp->max_extra_hot;
+            if (target > wp->cur_extra_hot && nc_wpool_upload_rungs(rt, wp, wp->cur_extra_hot, target))
+                wp->refills++;
+        }
+        nc_wpool_wrunlock(wp);
+    }
+    rt->wpool = NULL;
+    rt->d_warm_cache = 0;
+    if (atomic_fetch_sub(&wp->refs, 1) == 1) {
+        if (rt->gpu) {
+            (void)gpu_nc_sync(rt->gpu);
+            gpu_nc_host_free(rt->gpu, wp->h_stage, wp->p_stage);
+            gpu_nc_free_ptr(rt->gpu, wp->d_pool);
+        } else {
+            free(wp->h_stage);
+        }
+        free(wp->slab_taken);
+        pthread_cond_destroy(&wp->cv);
+        pthread_mutex_destroy(&wp->mu);
+        free(wp);
+    }
+}
+
+static bool nc_wpool_promote_step(nc_rt *rt, const nc_prom_cand *cands, int n_cands) {
+    nc_warm_pool *wp = rt ? rt->wpool : NULL;
+    if (!wp || n_cands <= 0 || !wp->dynamic_ok || atomic_load(&wp->refs) != 1)
+        return true;
+    nc_wpool_wrlock(wp);
+    bool ret_ok = true;
+    int ex = wp->cur_extra_hot;
+    bool large_moe = (rt->s.n_expert > 256);
+    if (ex > 0 && (!large_moe || ex >= 16) && atomic_load(&wp->refs) == 1 &&
+        wp->h_stage && wp->p_stage && gpu_nc_has_async_streams(rt->gpu)) {
+        int ping_step = 0;
+        int uploaded = 0;
+        int pend_mi[2], pend_v[2], pend_sl[2];
+        int16_t pend_old[2];
+        bool mi_used[NEMOCHONK_MAX_BLOCKS] = { false };
+        bool up_err = false;
+        int max_guard = large_moe ? ex : (8 * ex);
+        for (int i = 0; i < n_cands && uploaded < 2; i++) {
+            int b  = cands[i].b;
+            int mi = cands[i].mi;
+            int sl = cands[i].sl;
+            if (mi < 0 || mi >= wp->n_moe_blocks || mi >= NEMOCHONK_MAX_BLOCKS ||
+                sl < 0 || sl >= NEMOCHONK_MAX_EXPERTS)
+                continue;
+            if (mi_used[mi] || wp->exp_to_slot[mi][sl] >= 0) continue; // at most 1 promotion per block per step
+            // Clock sweep to select unpinned victim slot v in [0 .. ex-1]
+            int v = (int)(wp->clock_hand[mi] % (uint16_t)ex);
+            int guard = 0;
+            while (wp->slot_clock[mi][v] > 0 && guard < max_guard) {
+                wp->slot_clock[mi][v]--;
+                v = (v + 1) % ex;
+                guard++;
+            }
+            wp->clock_hand[mi] = (uint16_t)((v + 1) % ex);
+            if (large_moe && wp->slot_clock[mi][v] > 0)
+                continue; // all cached slots in this block were recently hit
+            mi_used[mi] = true;
+            int16_t old_sl = wp->slot_exp[mi][v];
+            // Unpublish victim before async overwrite so a mid-copy failure never leaves a stale map
+            if (old_sl >= 0 && old_sl < NEMOCHONK_MAX_EXPERTS && wp->exp_to_slot[mi][old_sl] == v)
+                wp->exp_to_slot[mi][old_sl] = -1;
+            wp->slot_exp[mi][v] = -1;
+            wp->slot_clock[mi][v] = 2;
+            if (!nc_wpool_upload_one_pair(rt, wp, b, mi, v, sl, &ping_step, true)) {
+                wp->slot_clock[mi][v] = 0;
+                up_err = true;
+                break;
+            }
+            pend_mi[uploaded]  = mi;
+            pend_v[uploaded]   = v;
+            pend_sl[uploaded]  = sl;
+            pend_old[uploaded] = old_sl;
+            uploaded++;
+        }
+        bool sync_ok = true;
+        if (ping_step > 0 || up_err)
+            sync_ok = gpu_nc_sync_stream(rt->gpu, 1);
+        if (up_err || !sync_ok) {
+            for (int u = 0; u < uploaded; u++)
+                wp->slot_clock[pend_mi[u]][pend_v[u]] = 0;
+            rt->dev_err = true;
+            ret_ok = false;
+        } else if (uploaded > 0) {
+            for (int u = 0; u < uploaded; u++) {
+                int mi = pend_mi[u], v = pend_v[u], sl = pend_sl[u];
+                (void)pend_old[u];
+                wp->slot_exp[mi][v]   = (int16_t)sl;
+                wp->exp_to_slot[mi][sl] = (int16_t)v;
+                wp->miss_hits[mi][sl] = 0;
+            }
+            wp->promotions += uploaded;
+        }
+        wp->step_counter++;
+        if ((wp->step_counter & 255u) == 0u) {
+            for (int mi = 0; mi < wp->n_moe_blocks; mi++)
+                for (int e = 0; e < rt->s.n_expert; e++)
+                    wp->miss_hits[mi][e] >>= 1;
+        }
+    }
+    nc_wpool_wrunlock(wp);
+    return ret_ok;
 }
 #endif
 
@@ -3102,6 +3567,13 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
     // 2. Upload the exps_hot arena (ANY --hot-experts 0..E, + the MTP block's experts when bound)
     rt->w1_slice_bytes = (size_t)L.pcie_w1_slice;
     rt->w2_slice_bytes = (size_t)L.pcie_w2_slice;
+    {
+        int mi_init = 0;
+        for (int b = 0; b < sh->n_blocks; b++) {
+            if (b < sh->n_trunk && sh->block_ffn[b] == 'E') rt->blks[b].moe_idx = mi_init++;
+            else rt->blks[b].moe_idx = -1;
+        }
+    }
     int hot_blk_lim = rt->mtp_bound ? sh->n_blocks : sh->n_trunk;
     size_t hot_total_b = (size_t)L.hot;
     if (hot_total_b > 0) {
@@ -3109,32 +3581,39 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
             fprintf(stderr, "nemochonk: cannot allocate %zu bytes for device experts\n", hot_total_b);
             return false;
         }
-        size_t hoff = 0;
-        for (int b = 0; b < hot_blk_lim; b++) {
-            if (sh->block_ffn[b] != 'E') continue;
-            int eh = (int)sh->eff_hot[b];
-            if (eh <= 0) continue;
-            nc_block *blk = &rt->blks[b];
-            size_t bw1 = (size_t)L.w1_hot_slice[b];
-            size_t bw2 = (size_t)L.w2_hot_slice[b];
+#ifdef RUNNER_GPU_CUDA
+        if (!src_rt) {
+            if (!nc_upload_hot_arena_fast(rt, &L, hot_blk_lim)) return false;
+        } else
+#endif
+        {
+            size_t hoff = 0;
+            for (int b = 0; b < hot_blk_lim; b++) {
+                if (sh->block_ffn[b] != 'E') continue;
+                int eh = (int)sh->eff_hot[b];
+                if (eh <= 0) continue;
+                nc_block *blk = &rt->blks[b];
+                size_t bw1 = (size_t)L.w1_hot_slice[b];
+                size_t bw2 = (size_t)L.w2_hot_slice[b];
 
-            hoff = nc_align256(hoff);
-            blk->d_w1_hot = rt->d_hot_arena + (uint64_t)hoff;
-            for (int sl = 0; !src_rt && sl < eh; sl++) {
-                const uint8_t *src = nc_host_expert_ptr(rt, b, false, sl);
-                if (!gpu_nc_htod(g, blk->d_w1_hot + (uint64_t)((size_t)sl * bw1), src, bw1))
-                    return false;
-            }
-            hoff += (size_t)eh * bw1;
+                hoff = nc_align256(hoff);
+                blk->d_w1_hot = rt->d_hot_arena + (uint64_t)hoff;
+                for (int sl = 0; !src_rt && sl < eh; sl++) {
+                    const uint8_t *src = nc_host_expert_ptr(rt, b, false, sl);
+                    if (!gpu_nc_htod(g, blk->d_w1_hot + (uint64_t)((size_t)sl * bw1), src, bw1))
+                        return false;
+                }
+                hoff += (size_t)eh * bw1;
 
-            hoff = nc_align256(hoff);
-            blk->d_w2_hot = rt->d_hot_arena + (uint64_t)hoff;
-            for (int sl = 0; !src_rt && sl < eh; sl++) {
-                const uint8_t *src = nc_host_expert_ptr(rt, b, true, sl);
-                if (!gpu_nc_htod(g, blk->d_w2_hot + (uint64_t)((size_t)sl * bw2), src, bw2))
-                    return false;
+                hoff = nc_align256(hoff);
+                blk->d_w2_hot = rt->d_hot_arena + (uint64_t)hoff;
+                for (int sl = 0; !src_rt && sl < eh; sl++) {
+                    const uint8_t *src = nc_host_expert_ptr(rt, b, true, sl);
+                    if (!gpu_nc_htod(g, blk->d_w2_hot + (uint64_t)((size_t)sl * bw2), src, bw2))
+                        return false;
+                }
+                hoff += (size_t)eh * bw2;
             }
-            hoff += (size_t)eh * bw2;
         }
     }
 
@@ -3172,10 +3651,15 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
         rt->mqa_k_chunk_layer_b = L.mqa_k_chunk_layer;
         rt->mqa_v_chunk_layer_b = L.mqa_v_chunk_layer;
         rt->mqa_layer_chunk_b   = L.mqa_layer_chunk;
+        rt->mtp_kv_chunk_layer_b= L.mtp_kv_chunk_layer;
+        rt->mtp_k_chunk_off     = (uint64_t)nmqa * L.mqa_layer_chunk;
+        rt->mtp_v_chunk_off     = rt->mtp_k_chunk_off + L.mtp_kv_chunk_layer;
         rt->mqa_chunk_bytes     = (size_t)L.mqa_chunk_bytes;
         rt->h_kv_chunks         = calloc((size_t)L.mqa_n_chunks, sizeof(uint64_t));
         rt->kv_chunk_in_vram    = calloc((size_t)L.mqa_n_chunks, sizeof(uint8_t));
-        if (!rt->h_kv_chunks || !rt->kv_chunk_in_vram) return false;
+        rt->kv_chunk_pool_slab  = malloc((size_t)L.mqa_n_chunks * sizeof(int));
+        if (!rt->h_kv_chunks || !rt->kv_chunk_in_vram || !rt->kv_chunk_pool_slab) return false;
+        for (int ci = 0; ci < L.mqa_n_chunks; ci++) rt->kv_chunk_pool_slab[ci] = -1;
         if (L.mqa_host > 0) {
             size_t mh_b = (size_t)L.mqa_host;
             rt->h_mqa_kv = gpu_nc_host_alloc(g, mh_b, &rt->p_mqa_kv);
@@ -3183,11 +3667,6 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
             rt->mqa_kv_host_bytes = rt->h_mqa_kv ? mh_b : 0;
             if (!rt->h_mqa_kv || !rt->p_mqa_kv || !gpu_nc_host_devptr(g, rt->h_mqa_kv, &rt->d_mqa_kv_host))
                 return false;
-            if (rt->mtp_bound) {
-                uint64_t hmtp = rt->d_mqa_kv_host + (uint64_t)((size_t)L.mqa_n_chunks * rt->mqa_chunk_bytes);
-                rt->d_mtp_k_bf16 = hmtp;
-                rt->d_mtp_v_bf16 = hmtp + (uint64_t)mtp_kv_bf16_b;
-            }
         }
         uint64_t mcur = rt->d_mqa_arena;
         rt->d_idx_k_fp8_base   = mcur; mcur += (uint64_t)(nmqa * rt->idx_k_fp8_layer_bytes);
@@ -3195,10 +3674,6 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
         if (rt->mtp_bound) {
             rt->d_mtp_idx_k_fp8   = mcur; mcur += (uint64_t)rt->idx_k_fp8_layer_bytes;
             rt->d_mtp_idx_k_scale = mcur; mcur += (uint64_t)rt->idx_k_scale_layer_bytes;
-            if (L.mqa_host == 0) {
-                rt->d_mtp_k_bf16 = mcur; mcur += (uint64_t)mtp_kv_bf16_b;
-                rt->d_mtp_v_bf16 = mcur; mcur += (uint64_t)mtp_kv_bf16_b;
-            }
         }
         rt->d_kv_chunks = mcur;
 #else
@@ -3292,45 +3767,112 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
     }
 
 #ifdef RUNNER_GPU_CUDA
-    // Unified GDDR7 elastic pool (`d_warm_cache`):
-    // - Top-down: active 16K-token Sparse-MQA KV chunks (`kv_vram_chunks * mqa_chunk_bytes`).
-    //   In Regime 1 (`L.mqa_host == 0`), `kv_floor_b = L.mqa_vram_kv` guarantees 100% of KV chunks fit in VRAM;
-    //   in Regime 2 (`L.mqa_host > 0`, e.g. 512K/1M context), GDDR7 slabs hold hot KV chunks first and overflow
-    //   chunks past the GDDR7 ceiling fall back seamlessly to `d_mqa_kv_host`.
-    // - Bottom-up: slot-major extra warm experts `[0 .. cur_extra_hot)` across all trunk MoE blocks, borrowing
-    //   unpopulated KV slabs at low/medium `pos` and retiring rungs in O(1) as `pos` crosses 16K boundaries.
-    {
+    // Unified GDDR7 elastic pool (`nc_warm_pool`):
+    // - Top-down: active 16K-token Sparse-MQA (+ MTP BF16 when bound) KV slabs (`slab_taken` bitmap).
+    //   In Regime 1 (`L.mqa_host == 0`), slot 0 holds `kv_floor_b = L.mqa_vram_kv` inside `wpool->d_pool`
+    //   while sibling slots (`src_rt != NULL`) allocate their own private `d_kv_slab_buf` (`L.mqa_vram_kv`)
+    //   and share `wpool`'s extra warm experts with refcounted survivor safety.
+    //   In Regime 2 (`L.mqa_host > 0`, e.g. 512K/1M context), all sharing slots allocate disjoint top-down
+    //   GDDR7 slabs from `wpool->slab_taken`, falling back seamlessly to private `d_mqa_kv_host`.
+    // - Bottom-up: slot-major extra warm experts `[0 .. cur_extra_hot)` across all trunk MoE blocks, with
+    //   pinned double-buffered async upload and per-block dynamic Clock/frequency promotion on single-slot runs.
+    if (src_rt && src_rt->wpool) {
+        nc_warm_pool *wp = src_rt->wpool;
+        bool compat = (rt->n_ctx == src_rt->n_ctx && rt->mtp_bound == src_rt->mtp_bound &&
+                       rt->mqa_paged == src_rt->mqa_paged &&
+                       rt->mqa_chunk_bytes == src_rt->mqa_chunk_bytes);
+        if (!compat && rt->mqa_paged && L.mqa_vram_kv > 0) {
+            if (!gpu_nc_alloc(g, &rt->d_kv_slab_buf, (size_t)L.mqa_vram_kv))
+                return false;
+            rt->h_kv_chunks[0] = rt->d_kv_slab_buf;
+            rt->kv_chunk_in_vram[0] = 1;
+            rt->kv_vram_chunks = 1;
+            rt->kv_mapped_chunks = 1;
+            if (!gpu_nc_htod(g, rt->d_kv_chunks, rt->h_kv_chunks,
+                             sizeof(uint64_t) * (size_t)rt->mqa_n_chunks))
+                return false;
+        } else if (compat) {
+            atomic_fetch_add(&wp->refs, 1);
+            rt->wpool = wp;
+            rt->owns_opt_pool = false;
+            rt->opt_pool_bytes = 0ULL;
+            rt->d_warm_cache = wp->d_pool;
+            rt->elastic_pool_bytes = wp->pool_bytes;
+            rt->warm_slice_bytes = wp->slice_bytes;
+            rt->warm_rung_bytes  = wp->rung_bytes;
+            rt->warm_slot_mul    = wp->slot_mul;
+            if (wp->max_extra_hot > 0 && wp->slice_bytes > 0) {
+                size_t mi = 0;
+                for (int b = 0; b < sh->n_trunk; b++) {
+                    if (sh->block_ffn[b] != 'E') continue;
+                    rt->blks[b].d_w1_extra = wp->d_pool + (uint64_t)((2u * mi) * wp->slice_bytes);
+                    rt->blks[b].d_w2_extra = rt->blks[b].d_w1_extra + (uint64_t)wp->slice_bytes;
+                    mi++;
+                }
+            }
+            if (rt->mqa_paged) {
+                if (L.mqa_vram_kv > 0) {
+                    if (!gpu_nc_alloc(g, &rt->d_kv_slab_buf, (size_t)L.mqa_vram_kv))
+                        return false;
+                    rt->h_kv_chunks[0] = rt->d_kv_slab_buf;
+                    rt->kv_chunk_in_vram[0] = 1;
+                    rt->kv_vram_chunks = 1;
+                    rt->kv_mapped_chunks = 1;
+                    if (!gpu_nc_htod(g, rt->d_kv_chunks, rt->h_kv_chunks,
+                                     sizeof(uint64_t) * (size_t)rt->mqa_n_chunks))
+                        return false;
+                    nc_wpool_wrlock(wp);
+                    nc_wpool_sync_rt_mirror(rt);
+                    nc_wpool_wrunlock(wp);
+                } else {
+                    if (!nc_kv_lend_step(rt, m, 1, 0, false))
+                        return false;
+                }
+            } else {
+                nc_wpool_wrlock(wp);
+                nc_wpool_sync_rt_mirror(rt);
+                nc_wpool_wrunlock(wp);
+            }
+        }
+    } else if (src_rt && rt->mqa_paged) {
+        if (L.mqa_vram_kv > 0) {
+            if (!gpu_nc_alloc(g, &rt->d_kv_slab_buf, (size_t)L.mqa_vram_kv))
+                return false;
+            rt->h_kv_chunks[0] = rt->d_kv_slab_buf;
+            rt->kv_chunk_in_vram[0] = 1;
+            rt->kv_vram_chunks = 1;
+        } else {
+            if (!rt->d_mqa_kv_host) return false;
+            rt->h_kv_chunks[0] = rt->d_mqa_kv_host;
+            rt->kv_chunk_in_vram[0] = 0;
+            rt->kv_vram_chunks = 0;
+        }
+        rt->kv_mapped_chunks = 1;
+        if (!gpu_nc_htod(g, rt->d_kv_chunks, rt->h_kv_chunks,
+                         sizeof(uint64_t) * (size_t)rt->mqa_n_chunks))
+            return false;
+    } else {
         const size_t kv_floor_b = rt->mqa_paged ? (size_t)L.mqa_vram_kv : 0u;
         const size_t safety_floor = nc_vram_floor_bytes();
         const int n_slots = rt->n_slots_plan > 1 ? rt->n_slots_plan : 1;
-        const size_t sib_need = (!src_rt && n_slots > 1)
+        const size_t sib_need = (n_slots > 1)
                               ? (size_t)(n_slots - 1) * (size_t)(L.gdp + L.mqa + L.scratch) : 0u;
-        bool warm_homog = sh->n_moe_blocks > 0;
-        size_t slice_b = 0;
-        int max_rem = sh->n_expert;
-        for (int b = 0; b < sh->n_trunk; b++) {
-            if (sh->block_ffn[b] != 'E') continue;
-            if (sh->eff_hot[b] < sh->file_hot[b] && sh->hot_exp_type[b] != sh->warm_exp_type[b])
-                warm_homog = false;
-            size_t ww1 = (size_t)L.w1_warm_slice[b];
-            size_t ww2 = (size_t)L.w2_warm_slice[b];
-            if (ww1 == 0 || ww1 != ww2 || (ww1 & 15u) != 0u) warm_homog = false;
-            if (slice_b == 0) slice_b = ww1;
-            else if (slice_b != ww1) warm_homog = false;
-            int rem = sh->n_expert - (int)sh->eff_hot[b];
-            if (rem < max_rem) max_rem = rem;
-        }
+        uint64_t slice_b64 = 0ULL;
+        int max_rem = 0;
+        const bool can_warm = nemochonk_can_warm_pool(sh, &L, gpu_nc_fast_ok(g),
+                                                      rt->hot_override_given, rt->pcie_frac,
+                                                      rt->lora_requests, &slice_b64, &max_rem);
+        const size_t slice_b = (size_t)slice_b64;
         const char *test_eb = getenv("RUNNER_TEST_NC_ELASTIC_BYTES");
-        const bool test_chunk_on = getenv("RUNNER_TEST_NC_KV_CHUNK") && *getenv("RUNNER_TEST_NC_KV_CHUNK");
-        const bool can_warm = (rt->fast_cuda || test_chunk_on) && !rt->hot_override_given &&
-                              rt->pcie_frac <= 0.0f && (sh->n_expert >= 256 || test_chunk_on) &&
-                              warm_homog && max_rem > 0 && slice_b > 0;
-        const bool want_opp = !src_rt && (can_warm || (rt->mqa_paged && L.mqa_host > 0));
+        const bool want_opp = can_warm || (rt->mqa_paged && L.mqa_host > 0);
 
         const size_t rung_b = (can_warm && sh->n_moe_blocks > 0)
                             ? 2u * (size_t)sh->n_moe_blocks * slice_b : 0u;
         const size_t max_warm_b = (can_warm && max_rem > 0) ? (size_t)max_rem * rung_b : 0u;
-        const size_t max_kv_b   = rt->mqa_paged ? (size_t)rt->mqa_n_chunks * rt->mqa_chunk_bytes : 0u;
+        const size_t max_kv_b   = rt->mqa_paged
+                                ? (size_t)(L.mqa_host > 0 ? n_slots : 1) *
+                                  (size_t)rt->mqa_n_chunks * rt->mqa_chunk_bytes
+                                : 0u;
         const size_t max_useful_b = max_warm_b + max_kv_b;
         const size_t max_opp_b    = max_useful_b > kv_floor_b ? max_useful_b - kv_floor_b : 0u;
 
@@ -3361,69 +3903,119 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
             }
         }
 
+        uint64_t d_pool = 0;
         size_t pool_b = kv_floor_b + opp_b;
         if (pool_b > 0) {
-            while (opp_b > 0 && !gpu_nc_alloc(g, &rt->d_warm_cache, kv_floor_b + opp_b)) {
+            while (opp_b > 0 && !gpu_nc_alloc(g, &d_pool, kv_floor_b + opp_b)) {
                 opp_b = opp_b >= (64ULL << 20) ? ((opp_b / 2) & ~(size_t)255u) : 0;
             }
             pool_b = kv_floor_b + opp_b;
-            if (!rt->d_warm_cache && pool_b > 0) {
-                if (!gpu_nc_alloc(g, &rt->d_warm_cache, pool_b)) {
+            if (!d_pool && pool_b > 0) {
+                if (!gpu_nc_alloc(g, &d_pool, pool_b)) {
                     if (kv_floor_b > 0) return false;
                     pool_b = 0;
                 }
             }
         }
-        rt->elastic_pool_bytes = rt->d_warm_cache ? pool_b : 0;
-        rt->opt_pool_bytes = (rt->d_warm_cache && pool_b > kv_floor_b)
-                           ? (uint64_t)(pool_b - kv_floor_b) : 0ULL;
 
-        if (rt->mqa_paged) {
-            if (rt->elastic_pool_bytes >= rt->mqa_chunk_bytes && rt->mqa_chunk_bytes > 0) {
-                rt->kv_vram_chunks = 1;
-                rt->h_kv_chunks[0] = rt->d_warm_cache + (uint64_t)(rt->elastic_pool_bytes - rt->mqa_chunk_bytes);
-                rt->kv_chunk_in_vram[0] = 1;
-            } else {
-                if (!rt->d_mqa_kv_host) return false;
-                rt->kv_vram_chunks = 0;
-                rt->h_kv_chunks[0] = rt->d_mqa_kv_host;
-                rt->kv_chunk_in_vram[0] = 0;
+        if (d_pool && pool_b > 0) {
+            nc_warm_pool *wp = calloc(1, sizeof *wp);
+            if (!wp) { gpu_nc_free_ptr(g, d_pool); return false; }
+            atomic_init(&wp->refs, 1);
+            pthread_mutex_init(&wp->mu, NULL);
+            pthread_cond_init(&wp->cv, NULL);
+            wp->d_pool       = d_pool;
+            wp->pool_bytes   = pool_b;
+            wp->chunk_bytes  = rt->mqa_paged ? rt->mqa_chunk_bytes : 0u;
+            wp->n_moe_blocks = sh->n_moe_blocks;
+            wp->dynamic_ok   = (n_slots == 1) && nc_warm_promote_cfg();
+            for (int mi = 0; mi < NEMOCHONK_MAX_BLOCKS; mi++)
+                for (int e = 0; e < NEMOCHONK_MAX_EXPERTS; e++) {
+                    wp->slot_exp[mi][e]    = -1;
+                    wp->exp_to_slot[mi][e] = -1;
+                }
+            if (rt->mqa_paged && rt->mqa_chunk_bytes > 0) {
+                wp->max_pool_slabs = (int)(pool_b / rt->mqa_chunk_bytes);
+                if (wp->max_pool_slabs > 0) {
+                    wp->slab_taken = calloc((size_t)wp->max_pool_slabs, sizeof(uint8_t));
+                    if (!wp->slab_taken) {
+                        gpu_nc_free_ptr(g, d_pool);
+                        pthread_cond_destroy(&wp->cv);
+                        pthread_mutex_destroy(&wp->mu);
+                        free(wp);
+                        return false;
+                    }
+                }
             }
+            rt->wpool              = wp;
+            rt->owns_opt_pool      = true;
+            rt->d_warm_cache       = d_pool;
+            rt->elastic_pool_bytes = pool_b;
+            rt->opt_pool_bytes     = (pool_b > kv_floor_b) ? (uint64_t)(pool_b - kv_floor_b) : 0ULL;
+
+            if (rt->mqa_paged) {
+                if (wp->max_pool_slabs > 0) {
+                    wp->slab_taken[0] = 1;
+                    rt->kv_chunk_pool_slab[0] = 0;
+                    rt->kv_vram_chunks = 1;
+                    rt->h_kv_chunks[0] = d_pool + (uint64_t)(pool_b - rt->mqa_chunk_bytes);
+                    rt->kv_chunk_in_vram[0] = 1;
+                } else {
+                    if (!rt->d_mqa_kv_host) return false;
+                    rt->kv_vram_chunks = 0;
+                    rt->h_kv_chunks[0] = rt->d_mqa_kv_host;
+                    rt->kv_chunk_in_vram[0] = 0;
+                }
+                rt->kv_mapped_chunks = 1;
+                if (!gpu_nc_htod(g, rt->d_kv_chunks, rt->h_kv_chunks,
+                                 sizeof(uint64_t) * (size_t)rt->mqa_n_chunks))
+                    return false;
+            }
+
+            if (can_warm && sh->n_moe_blocks > 0) {
+                int max_possible = rung_b > 0 ? (int)(pool_b / rung_b) : 0;
+                if (max_possible > max_rem) max_possible = max_rem;
+                if (max_possible > NEMOCHONK_MAX_EXPERTS) max_possible = NEMOCHONK_MAX_EXPERTS;
+                size_t used_kv_b = rt->mqa_paged ? (size_t)rt->kv_vram_chunks * rt->mqa_chunk_bytes : 0u;
+                size_t rem_b = pool_b > used_kv_b ? pool_b - used_kv_b : 0u;
+                int init_add = rung_b > 0 ? (int)(rem_b / rung_b) : 0;
+                if (init_add > max_possible) init_add = max_possible;
+
+                if (max_possible > 0) {
+                    wp->slice_bytes      = slice_b;
+                    wp->rung_bytes       = rung_b;
+                    wp->slot_mul         = 2 * sh->n_moe_blocks;
+                    wp->max_extra_hot    = max_possible;
+                    wp->stage_slot_bytes = 2u * slice_b;
+                    wp->h_stage          = (uint8_t *)gpu_nc_host_alloc(g, 2u * wp->stage_slot_bytes, &wp->p_stage);
+                    rt->warm_slice_bytes = slice_b;
+                    rt->warm_rung_bytes  = rung_b;
+                    rt->warm_slot_mul    = wp->slot_mul;
+                    rt->max_extra_hot    = max_possible;
+                    size_t mi = 0;
+                    for (int b = 0; b < sh->n_trunk; b++) {
+                        if (sh->block_ffn[b] != 'E') continue;
+                        rt->blks[b].d_w1_extra = d_pool + (uint64_t)((2u * mi) * slice_b);
+                        rt->blks[b].d_w2_extra = rt->blks[b].d_w1_extra + (uint64_t)slice_b;
+                        mi++;
+                    }
+                    if (init_add > 0) {
+                        if (nc_wpool_upload_rungs(rt, wp, 0, init_add))
+                            nc_wpool_sync_rt_mirror(rt);
+                        else if (rt->dev_err)
+                            return false;
+                    }
+                }
+            }
+        } else if (rt->mqa_paged) {
+            if (!rt->d_mqa_kv_host) return false;
+            rt->kv_vram_chunks = 0;
+            rt->h_kv_chunks[0] = rt->d_mqa_kv_host;
+            rt->kv_chunk_in_vram[0] = 0;
             rt->kv_mapped_chunks = 1;
             if (!gpu_nc_htod(g, rt->d_kv_chunks, rt->h_kv_chunks,
                              sizeof(uint64_t) * (size_t)rt->mqa_n_chunks))
                 return false;
-        }
-
-        if (can_warm && rt->d_warm_cache && sh->n_moe_blocks > 0) {
-            size_t used_kv_b = rt->mqa_paged ? (size_t)rt->kv_vram_chunks * rt->mqa_chunk_bytes : 0u;
-            size_t rem_b = rt->elastic_pool_bytes > used_kv_b ? rt->elastic_pool_bytes - used_kv_b : 0u;
-            int max_slot_cap = (int)(65535u / (2u * (unsigned)sh->n_moe_blocks));
-            if (max_slot_cap > NEMOCHONK_MAX_EXPERTS) max_slot_cap = NEMOCHONK_MAX_EXPERTS;
-            int max_possible = rung_b > 0 ? (int)(rt->elastic_pool_bytes / rung_b) : 0;
-            if (max_possible > max_rem) max_possible = max_rem;
-            if (max_possible > max_slot_cap) max_possible = max_slot_cap;
-            int init_add = rung_b > 0 ? (int)(rem_b / rung_b) : 0;
-            if (init_add > max_possible) init_add = max_possible;
-
-            if (max_possible > 0) {
-                rt->warm_slice_bytes = slice_b;
-                rt->warm_rung_bytes  = rung_b;
-                rt->warm_slot_mul    = 2 * sh->n_moe_blocks;
-                rt->max_extra_hot    = max_possible;
-                size_t mi = 0;
-                for (int b = 0; b < sh->n_trunk; b++) {
-                    if (sh->block_ffn[b] != 'E') continue;
-                    rt->blks[b].d_w1_extra = rt->d_warm_cache + (uint64_t)((2u * mi) * slice_b);
-                    rt->blks[b].d_w2_extra = rt->blks[b].d_w1_extra + (uint64_t)slice_b;
-                    mi++;
-                }
-                if (init_add > 0 && nc_upload_warm_rungs(rt, 0, init_add)) {
-                    rt->cur_extra_hot = init_add;
-                    for (int b = 0; b < sh->n_trunk; b++)
-                        if (sh->block_ffn[b] == 'E') rt->blks[b].n_extra_hot = init_add;
-                }
-            }
         }
     }
 #endif
@@ -3587,8 +4179,16 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
 #endif
         if (!rt->on_cuda && rt->gpu) {
 #ifndef RUNNER_GPU_METAL
+            if (!m->route_fallback[0])
+                snprintf(m->route_fallback, sizeof m->route_fallback,
+                         "NemoChonk %s device setup failed", NC_DEV_ROUTE);
             fprintf(stderr, "nemochonk: the %s device path did not start (reason above); the whole model runs on the "
                             "CPU\n", NC_DEV_ROUTE);
+#endif
+#ifdef RUNNER_GPU_CUDA
+            nc_wpool_release(rt);
+#else
+            gpu_nc_free_ptr(rt->gpu, rt->d_warm_cache);
 #endif
             if (rt->h_mqa_kv) {
                 gpu_nc_host_free(rt->gpu, rt->h_mqa_kv, rt->p_mqa_kv);
@@ -3600,18 +4200,22 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
             }
             free(rt->h_kv_chunks);
             free(rt->kv_chunk_in_vram);
+            free(rt->kv_chunk_pool_slab);
             rt->h_kv_chunks = NULL;
             rt->kv_chunk_in_vram = NULL;
+            rt->kv_chunk_pool_slab = NULL;
             rt->mqa_paged = false;
             rt->kv_mapped_chunks = rt->kv_vram_chunks = 0;
             rt->max_extra_hot = rt->cur_extra_hot = 0;
             rt->elastic_pool_bytes = 0;
             rt->opt_pool_bytes = 0;
+            rt->warm_slice_bytes = rt->warm_rung_bytes = 0;
+            rt->warm_slot_mul = 0;
             for (int b = 0; b < sh->n_trunk; b++) {
                 rt->blks[b].d_w1_extra = rt->blks[b].d_w2_extra = 0;
                 rt->blks[b].n_extra_hot = 0;
             }
-            gpu_nc_free_ptr(rt->gpu, rt->d_warm_cache);
+            gpu_nc_free_ptr(rt->gpu, rt->d_kv_slab_buf);
             gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
             gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
             gpu_nc_free_ptr(rt->gpu, rt->d_gdp_arena);
@@ -3619,7 +4223,9 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
             gpu_nc_close(rt->gpu);
             rt->gpu = NULL;
             rt->fast_cuda = false;
-            rt->d_warm_cache = 0;
+            rt->dev_err = false;
+            rt->dev_bytes = 0;
+            rt->d_warm_cache = rt->d_kv_slab_buf = 0;
             rt->d_scratch_arena = rt->d_mqa_arena = rt->d_gdp_arena = 0;
             rt->d_hot_arena = rt->d_weights_arena = 0;
         }
@@ -4208,10 +4814,15 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
     return nc_gpu_hc_write(rt, rt->d_H, rt->d_delta, &blk->hc_attn_mix, &blk->hc_attn_write, D, T);
 }
 
-static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
-                                  int T, int pos, int chunk_row_off,
-                                  bool want_logits, bool keep_all,
-                                  float *logits_dst) {
+static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tokens,
+                                       int T, int pos, int chunk_row_off,
+                                       bool want_logits, bool keep_all,
+                                       float *logits_dst
+#ifdef RUNNER_GPU_CUDA
+                                       , int snap_extra_hot,
+                                       nc_prom_cand *prom_cands, int *n_prom_out
+#endif
+                                       ) {
     const nemochonk_shape *sh = &rt->s;
     int D = sh->n_embd;
     gpu_nc *g = rt->gpu;
@@ -4287,7 +4898,11 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
         int n_ff_e = sh->n_ff_exp;
         int eh = (int)sh->eff_hot[b];
         bool extra_ok = nc_extra_hot_route_ok(rt);
+#ifdef RUNNER_GPU_CUDA
+        int ex = extra_ok ? snap_extra_hot : 0;
+#else
         int ex = extra_ok ? blk->n_extra_hot : 0;
+#endif
         int total_picks = T * K_u;
         size_t zq_bytes = sizeof(nc_q8_block) * (size_t)T * (size_t)(lat >> 5);
 
@@ -4339,11 +4954,37 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
                                          total_picks, max_tiles, use_tc, lat, n_ff_e, K_u))
                 return false;
         } else {
-        // Pull tiny routing table + canonical Q8 latent buffer to host
-        if (!gpu_nc_sync_stream(g, 0) ||
-            !gpu_nc_dtoh(g, rt->h_slots, rt->d_moe_slots, sizeof(uint16_t) * (size_t)total_picks) ||
-            ((eh + ex < E) && !gpu_nc_dtoh(g, rt->h_zq, rt->d_moe_zq, zq_bytes)))
-            return false;
+        const bool async2 = extra_ok && rt->fast_cuda && !rt->tap_on && gpu_nc_has_async_streams(g);
+        if (async2) {
+            // Overlap router/zq DtoH on stream 1 with mixer + shared expert on stream 0!
+            if (!gpu_nc_record_event(g, 0, 0) ||
+                !gpu_nc_stream_wait_event(g, 1, 0) ||
+                !gpu_nc_dtoh_async(g, rt->h_slots, rt->d_moe_slots, sizeof(uint16_t) * (size_t)total_picks, 1) ||
+                ((eh < E) && !gpu_nc_dtoh_async(g, rt->h_zq, rt->d_moe_zq, zq_bytes, 1)))
+                return false;
+
+            if (!nc_gpu_run_mixer(rt, blk, pos, T))
+                return false;
+            int tot_sh = T * n_ff_e;
+            if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_ffn_read, &blk->ffn_norm, rt->d_x, D, T) ||
+                !nc_gpu_matvec(rt, &blk->ffn_up_shexp, rt->d_x, rt->d_ff_mid, D, n_ff_e, T) ||
+                !NC_DLORA(b, LW_UP, rt->d_x, rt->d_ff_mid, D, n_ff_e, T))
+                return false;
+            void *ash[] = { &rt->d_ff_mid, &rt->d_ff_mid, &tot_sh };
+            int k_crelu = rt->fast_cuda ? GPU_NC_K_CRELU2_FAST : GPU_NC_K_CRELU2;
+            if (!gpu_nc_launch(g, k_crelu, (unsigned)((tot_sh + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ash) ||
+                !nc_gpu_matvec(rt, &blk->ffn_down_shexp, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T) ||
+                !NC_DLORA(b, LW_DOWN, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T))
+                return false;
+
+            if (!gpu_nc_sync_stream(g, 1))
+                return false;
+        } else {
+            if (!gpu_nc_sync_stream(g, 0) ||
+                !gpu_nc_dtoh(g, rt->h_slots, rt->d_moe_slots, sizeof(uint16_t) * (size_t)total_picks) ||
+                ((eh < E) && !gpu_nc_dtoh(g, rt->h_zq, rt->d_moe_zq, zq_bytes)))
+                return false;
+        }
         if (rt->expert_hist && b < NEMOCHONK_MAX_BLOCKS) {
             uint16_t inv_p[NEMOCHONK_MAX_EXPERTS];
             const uint16_t *pm = sh->perm + (size_t)b * (size_t)E;
@@ -4360,15 +5001,59 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
 
         if (extra_ok) {
             int n_hot0 = 0, n_hot1 = 0, n_warm_picks = 0;
+#ifdef RUNNER_GPU_CUDA
+            nc_warm_pool *wp = rt->wpool;
+            int mi = blk->moe_idx;
+            bool single_dyn = wp && wp->dynamic_ok && !rt->expert_hist &&
+                              atomic_load(&wp->refs) == 1 && mi >= 0 && mi < wp->n_moe_blocks;
+#endif
             for (int t = 0; t < T; t++) {
                 for (int k = 0; k < K_u; k++) {
                     int sl = (int)rt->h_slots[t * K_u + k];
                     if (sl < eh) {
-                        rt->h_extra_tasks[n_hot0++] = (nc_hot_task){ (uint16_t)t, (uint16_t)k, (uint16_t)sl, 0 };
-                    } else if (sl < eh + ex) {
-                        rt->h_hot_tasks[n_hot1++] = (nc_hot_task){ (uint16_t)t, (uint16_t)k, (uint16_t)(sl - eh), 0 };
+                        rt->h_extra_tasks[n_hot0++] = (nc_hot_task){ t, k, sl, 0 };
                     } else {
-                        warm_picks[n_warm_picks++] = (nc_warm_pick){ sl, t, k };
+                        int extra_r = -1;
+#ifdef RUNNER_GPU_CUDA
+                        if (wp && ex > 0 && mi >= 0 && mi < wp->n_moe_blocks &&
+                            sl >= 0 && sl < NEMOCHONK_MAX_EXPERTS) {
+                            int16_t mapped = wp->exp_to_slot[mi][sl];
+                            if (mapped >= 0 && (int)mapped < ex) extra_r = (int)mapped;
+                        } else
+#endif
+                        if (sl < eh + ex) {
+                            extra_r = sl - eh;
+                        }
+                        if (extra_r >= 0) {
+                            rt->h_hot_tasks[n_hot1++] = (nc_hot_task){ t, k, extra_r, 0 };
+#ifdef RUNNER_GPU_CUDA
+                            if (wp) {
+                                atomic_fetch_add_explicit(&wp->warm_hits, 1, memory_order_relaxed);
+                                if (single_dyn && wp->slot_clock[mi][extra_r] < 7)
+                                    wp->slot_clock[mi][extra_r]++;
+                            }
+#endif
+                        } else {
+                            warm_picks[n_warm_picks++] = (nc_warm_pick){ sl, t, k };
+#ifdef RUNNER_GPU_CUDA
+                            if (wp) {
+                                atomic_fetch_add_explicit(&wp->warm_misses, 1, memory_order_relaxed);
+                                int prom_min_ex = (sh->n_expert > 256) ? 16 : 1;
+                                uint16_t prom_thresh = (sh->n_expert > 256) ? 12 : 3;
+                                int prom_cap = (T <= 4 && sh->n_expert > 256) ? 1 : 4;
+                                if (single_dyn && ex >= prom_min_ex && sl >= eh && sl < NEMOCHONK_MAX_EXPERTS) {
+                                    if (wp->miss_hits[mi][sl] < 65535) wp->miss_hits[mi][sl]++;
+                                    if (wp->miss_hits[mi][sl] >= prom_thresh && prom_cands && n_prom_out && *n_prom_out < prom_cap) {
+                                        bool dup = false;
+                                        for (int pi = 0; pi < *n_prom_out; pi++)
+                                            if (prom_cands[pi].mi == mi && prom_cands[pi].sl == sl) { dup = true; break; }
+                                        if (!dup)
+                                            prom_cands[(*n_prom_out)++] = (nc_prom_cand){ (int16_t)b, (int16_t)mi, (int16_t)sl };
+                                    }
+                                }
+                            }
+#endif
+                        }
                     }
                 }
             }
@@ -4379,13 +5064,17 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
             }
             int n_tiles0 = nc_sort_and_tile_hot_tasks(rt->h_extra_tasks, rt->h_hot_tasks,
                                                       n_hot0, eh, rt->h_hot_tiles);
+#ifdef RUNNER_GPU_CUDA
+            nc_hot_tile_host *tiles1_dst = wp ? NULL : (rt->h_hot_tiles + n_tiles0);
+#else
+            nc_hot_tile_host *tiles1_dst = rt->h_hot_tiles + n_tiles0;
+#endif
             int n_tiles1 = nc_sort_and_tile_hot_tasks(rt->h_extra_tasks + n_hot0, rt->h_hot_tasks + n_hot0,
-                                                      n_hot1, ex, rt->h_hot_tiles + n_tiles0);
+                                                      n_hot1, ex, tiles1_dst);
             if (n_hot1 > 0 && rt->warm_slot_mul > 1) {
-                const uint16_t smul16 = (uint16_t)rt->warm_slot_mul;
-                const int32_t  smul32 = (int32_t)rt->warm_slot_mul;
+                const int32_t smul32 = (int32_t)rt->warm_slot_mul;
                 for (int i = 0; i < n_hot1; i++)
-                    rt->h_hot_tasks[n_hot0 + i].slot = (uint16_t)(rt->h_hot_tasks[n_hot0 + i].slot * smul16);
+                    rt->h_hot_tasks[n_hot0 + i].slot *= smul32;
                 for (int ti = 0; ti < n_tiles1; ti++)
                     rt->h_hot_tiles[n_tiles0 + ti].slot *= smul32;
             }
@@ -4400,33 +5089,54 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
                             (size_t)n_tiles_tot * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes);
             bool tc0 = geom_tc && (hot_et == T_MXFP4 || ((lat & 255) == 0 && (n_ff_e & 255) == 0)) &&
                        n_tiles0 > 0 && n_hot0 >= 2 * n_tiles0;
+#ifdef RUNNER_GPU_CUDA
+            // Keep the elastic warm pool (wp != NULL) on canonical 0-ULP W1_FAST/W2_FAST so dynamic
+            // promotion, KV watermark eviction, and refill stay bit-identical to CPU VNNI at all T.
+            bool tc1 = !wp && geom_tc && (warm_et == T_MXFP4 || ((lat & 255) == 0 && (n_ff_e & 255) == 0)) &&
+                       n_tiles1 > 0 && n_hot1 >= 2 * n_tiles1;
+#else
             bool tc1 = geom_tc && (warm_et == T_MXFP4 || ((lat & 255) == 0 && (n_ff_e & 255) == 0)) &&
                        n_tiles1 > 0 && n_hot1 >= 2 * n_tiles1;
+#endif
 
-            if (n_hot_tot > 0 &&
-                !gpu_nc_htod_async(g, rt->d_hot_tasks, rt->h_hot_tasks,
-                                   sizeof(nc_hot_task) * (size_t)n_hot_tot, 0))
-                return false;
-            if ((tc0 || tc1) &&
-                !gpu_nc_htod_async(g, rt->d_moe_logits, rt->h_hot_tiles,
-                                   sizeof(nc_hot_tile_host) * (size_t)n_tiles_tot, 0))
-                return false;
+            if (async2) {
+                if (n_hot_tot > 0 &&
+                    !gpu_nc_htod_async(g, rt->d_hot_tasks, rt->h_hot_tasks,
+                                       sizeof(nc_hot_task) * (size_t)n_hot_tot, 1))
+                    return false;
+                if ((tc0 || tc1) &&
+                    !gpu_nc_htod_async(g, rt->d_moe_logits, rt->h_hot_tiles,
+                                       sizeof(nc_hot_tile_host) * (size_t)n_tiles_tot, 1))
+                    return false;
+                if ((n_hot_tot > 0 || tc0 || tc1) &&
+                    (!gpu_nc_record_event(g, 1, 1) || !gpu_nc_stream_wait_event(g, 0, 1)))
+                    return false;
+            } else {
+                if (n_hot_tot > 0 &&
+                    !gpu_nc_htod_async(g, rt->d_hot_tasks, rt->h_hot_tasks,
+                                       sizeof(nc_hot_task) * (size_t)n_hot_tot, 0))
+                    return false;
+                if ((tc0 || tc1) &&
+                    !gpu_nc_htod_async(g, rt->d_moe_logits, rt->h_hot_tiles,
+                                       sizeof(nc_hot_tile_host) * (size_t)n_tiles_tot, 0))
+                    return false;
 
-            // Queue mixer + shared expert + ALL GPU hot W1 & W2 onto stream 0 BEFORE starting CPU warm pool!
-            if (!nc_gpu_run_mixer(rt, blk, pos, T))
-                return false;
+                // Queue mixer + shared expert + ALL GPU hot W1 & W2 onto stream 0 BEFORE starting CPU warm pool!
+                if (!nc_gpu_run_mixer(rt, blk, pos, T))
+                    return false;
 
-            int tot_sh = T * n_ff_e;
-            if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_ffn_read, &blk->ffn_norm, rt->d_x, D, T) ||
-                !nc_gpu_matvec(rt, &blk->ffn_up_shexp, rt->d_x, rt->d_ff_mid, D, n_ff_e, T) ||
-                !NC_DLORA(b, LW_UP, rt->d_x, rt->d_ff_mid, D, n_ff_e, T))
-                return false;
-            void *ash[] = { &rt->d_ff_mid, &rt->d_ff_mid, &tot_sh };
-            int k_crelu = rt->fast_cuda ? GPU_NC_K_CRELU2_FAST : GPU_NC_K_CRELU2;
-            if (!gpu_nc_launch(g, k_crelu, (unsigned)((tot_sh + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ash) ||
-                !nc_gpu_matvec(rt, &blk->ffn_down_shexp, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T) ||
-                !NC_DLORA(b, LW_DOWN, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T))
-                return false;
+                int tot_sh = T * n_ff_e;
+                if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_ffn_read, &blk->ffn_norm, rt->d_x, D, T) ||
+                    !nc_gpu_matvec(rt, &blk->ffn_up_shexp, rt->d_x, rt->d_ff_mid, D, n_ff_e, T) ||
+                    !NC_DLORA(b, LW_UP, rt->d_x, rt->d_ff_mid, D, n_ff_e, T))
+                    return false;
+                void *ash[] = { &rt->d_ff_mid, &rt->d_ff_mid, &tot_sh };
+                int k_crelu = rt->fast_cuda ? GPU_NC_K_CRELU2_FAST : GPU_NC_K_CRELU2;
+                if (!gpu_nc_launch(g, k_crelu, (unsigned)((tot_sh + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ash) ||
+                    !nc_gpu_matvec(rt, &blk->ffn_down_shexp, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T) ||
+                    !NC_DLORA(b, LW_DOWN, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T))
+                    return false;
+            }
 
             if (!nc_launch_hot_bank_cuda(rt, hot_et, blk->d_w1_hot, blk->d_w2_hot,
                                          rt->d_hot_tasks, rt->d_moe_logits,
@@ -4455,14 +5165,29 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
                     }
                     nc_run_warm_groups_ex(m->tp, rt, b, warm_picks, warm_groups,
                                           0, n_groups, rt->h_zq, rt->h_exp_out, true);
-                    void *ascat[] = { &rt->d_hot_h, &rt->d_moe_slots, &rt->d_exp_out, &lat, &n_warm_picks };
-                    if (!gpu_nc_htod_async(g, rt->d_hot_h, rt->h_exp_out, warm_b, 0) ||
-                        !gpu_nc_htod_async(g, rt->d_moe_slots, rt->h_warm_dst,
-                                           sizeof(uint16_t) * (size_t)n_warm_picks, 0) ||
-                        !gpu_nc_launch(g, GPU_NC_K_SCATTER_WARM,
-                                       (unsigned)((lat + 255) / 256), (unsigned)n_warm_picks, 1,
-                                       256, 1, 1, 0, 0, ascat))
-                        return false;
+                    size_t hot_used_b = (size_t)n_hot_tot * (size_t)n_ff_e * sizeof(float);
+                    if (async2 && hot_used_b + warm_b <= rt->hot_h_cap_bytes) {
+                        uint64_t d_warm_stage = rt->d_hot_h + (uint64_t)hot_used_b;
+                        void *ascat[] = { &d_warm_stage, &rt->d_moe_slots, &rt->d_exp_out, &lat, &n_warm_picks };
+                        if (!gpu_nc_htod_async(g, d_warm_stage, rt->h_exp_out, warm_b, 1) ||
+                            !gpu_nc_htod_async(g, rt->d_moe_slots, rt->h_warm_dst,
+                                               sizeof(uint16_t) * (size_t)n_warm_picks, 1) ||
+                            !gpu_nc_record_event(g, 2, 1) ||
+                            !gpu_nc_stream_wait_event(g, 0, 2) ||
+                            !gpu_nc_launch(g, GPU_NC_K_SCATTER_WARM,
+                                           (unsigned)((lat + 255) / 256), (unsigned)n_warm_picks, 1,
+                                           256, 1, 1, 0, 0, ascat))
+                            return false;
+                    } else {
+                        void *ascat[] = { &rt->d_hot_h, &rt->d_moe_slots, &rt->d_exp_out, &lat, &n_warm_picks };
+                        if (!gpu_nc_htod_async(g, rt->d_hot_h, rt->h_exp_out, warm_b, 0) ||
+                            !gpu_nc_htod_async(g, rt->d_moe_slots, rt->h_warm_dst,
+                                               sizeof(uint16_t) * (size_t)n_warm_picks, 0) ||
+                            !gpu_nc_launch(g, GPU_NC_K_SCATTER_WARM,
+                                           (unsigned)((lat + 255) / 256), (unsigned)n_warm_picks, 1,
+                                           256, 1, 1, 0, 0, ascat))
+                            return false;
+                    }
                 } else {
                     if (!gpu_nc_sync_stream(g, 0) ||
                         !gpu_nc_dtoh(g, rt->h_exp_out, rt->d_exp_out,
@@ -4671,6 +5396,32 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
             return false;
     }
     return true;
+}
+
+static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
+                                  int T, int pos, int chunk_row_off,
+                                  bool want_logits, bool keep_all,
+                                  float *logits_dst) {
+#ifdef RUNNER_GPU_CUDA
+    nc_warm_pool *wp = rt->wpool;
+    nc_wpool_rdlock(wp);
+    int snap_ex = wp ? wp->cur_extra_hot : rt->cur_extra_hot;
+    nc_prom_cand prom_cands[4];
+    int n_prom = 0;
+    bool ok = nc_forward_chunk_cuda_body(rt, m, tokens, T, pos, chunk_row_off,
+                                         want_logits, keep_all, logits_dst,
+                                         snap_ex, prom_cands, &n_prom);
+    if (!ok && rt->gpu) (void)gpu_nc_sync(rt->gpu);
+    else if (rt->gpu && gpu_nc_has_async_streams(rt->gpu)) (void)gpu_nc_sync_stream(rt->gpu, 1);
+    nc_wpool_rdunlock(wp);
+    if (ok && n_prom > 0 && !nc_wpool_promote_step(rt, prom_cands, n_prom))
+        ok = false;
+    if (rt->dev_err) ok = false;
+    return ok;
+#else
+    return nc_forward_chunk_cuda_body(rt, m, tokens, T, pos, chunk_row_off,
+                                      want_logits, keep_all, logits_dst);
+#endif
 }
 
 // -----------------------------------------------------------------------------
@@ -5263,9 +6014,9 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
 // -----------------------------------------------------------------------------
 // Milestone 5: Depth-3 MTP Forward & Queue Drain (sm_120 CUDA + CPU Fallback)
 // -----------------------------------------------------------------------------
-static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
-                                const int32_t *h_rows, int T, int mtp_pos,
-                                bool want_logits) {
+static bool nc_mtp_forward_cuda_body(nc_rt *rt, model_t *m, const int32_t *toks,
+                                     const int32_t *h_rows, int T, int mtp_pos,
+                                     bool want_logits) {
     const nemochonk_shape *sh = &rt->s;
     int D = sh->n_embd;
     const int bm = sh->n_trunk;
@@ -5375,13 +6126,26 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
 
     uint64_t dikw = blk->idx_k_norm_w.dptr, dikb = blk->idx_k_norm_b.dptr;
     void *akln[] = { &rt->d_idx_k_raw, &dikw, &dikb, &rt->d_idx_k_ln, &ln_eps, &id, &T };
-    void *ast[]  = { &rt->d_k, &rt->d_v, &rt->d_idx_k_ln,
-                     &rt->d_mtp_k_bf16, &rt->d_mtp_v_bf16,
-                     &rt->d_mtp_idx_k_fp8, &rt->d_mtp_idx_k_scale,
-                     &hd, &id, &mtp_pos, &T };
-    if (!gpu_nc_launch(g, k_ln, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, akln) ||
-        !gpu_nc_launch(g, GPU_NC_K_MTP_STORE_BF16, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, ast))
+    if (!gpu_nc_launch(g, k_ln, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, akln))
         return false;
+#ifdef RUNNER_GPU_CUDA
+    if (rt->mqa_paged) {
+        void *astp[] = { &rt->d_k, &rt->d_v, &rt->d_idx_k_ln,
+                         &rt->d_kv_chunks, &rt->mtp_k_chunk_off, &rt->mtp_v_chunk_off,
+                         &rt->d_mtp_idx_k_fp8, &rt->d_mtp_idx_k_scale,
+                         &hd, &id, &rt->mqa_chunk_shift, &mtp_pos, &T };
+        if (!gpu_nc_launch(g, GPU_NC_K_MTP_STORE_BF16_PAGED, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, astp))
+            return false;
+    } else
+#endif
+    {
+        void *ast[]  = { &rt->d_k, &rt->d_v, &rt->d_idx_k_ln,
+                         &rt->d_mtp_k_bf16, &rt->d_mtp_v_bf16,
+                         &rt->d_mtp_idx_k_fp8, &rt->d_mtp_idx_k_scale,
+                         &hd, &id, &mtp_pos, &T };
+        if (!gpu_nc_launch(g, GPU_NC_K_MTP_STORE_BF16, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, ast))
+            return false;
+    }
 
     int t_sp0 = (mtp_pos + 1 > itop) ? 0 : (itop - mtp_pos);
     if (t_sp0 < T) {
@@ -5416,12 +6180,24 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
     }
 
     unsigned smem_b = (unsigned)(sizeof(float) * (size_t)(itop + 16));
-    void *amqa[] = { &rt->d_q, &rt->d_mtp_k_bf16, &rt->d_mtp_v_bf16, &rt->d_sel_keys,
-                     &rt->d_ff_mid, &nh, &hd, &itop, &mtp_pos, &T };
+#ifdef RUNNER_GPU_CUDA
+    if (rt->mqa_paged) {
+        void *amqap[] = { &rt->d_q, &rt->d_kv_chunks, &rt->mtp_k_chunk_off, &rt->mtp_v_chunk_off,
+                          &rt->d_sel_keys, &rt->d_ff_mid,
+                          &nh, &hd, &itop, &rt->mqa_chunk_shift, &mtp_pos, &T };
+        if (!gpu_nc_launch(g, GPU_NC_K_MTP_ATTN_BF16_PAGED, (unsigned)nh, (unsigned)T, 1, 256, 1, 1, smem_b, 0, amqap))
+            return false;
+    } else
+#endif
+    {
+        void *amqa[] = { &rt->d_q, &rt->d_mtp_k_bf16, &rt->d_mtp_v_bf16, &rt->d_sel_keys,
+                         &rt->d_ff_mid, &nh, &hd, &itop, &mtp_pos, &T };
+        if (!gpu_nc_launch(g, GPU_NC_K_MTP_ATTN_BF16, (unsigned)nh, (unsigned)T, 1, 256, 1, 1, smem_b, 0, amqa))
+            return false;
+    }
     int tot_d = T * D;
     void *aadd1[] = { &rt->d_H, &rt->d_delta, &tot_d };
-    if (!gpu_nc_launch(g, GPU_NC_K_MTP_ATTN_BF16, (unsigned)nh, (unsigned)T, 1, 256, 1, 1, smem_b, 0, amqa) ||
-        !nc_gpu_matvec(rt, &blk->attn_output, rt->d_ff_mid, rt->d_delta, qdim, D, T) ||
+    if (!nc_gpu_matvec(rt, &blk->attn_output, rt->d_ff_mid, rt->d_delta, qdim, D, T) ||
         !gpu_nc_launch(g, GPU_NC_K_ADD, (unsigned)((tot_d + 255) / 256), 1, 1, 256, 1, 1, 0, 0, aadd1))
         return false;
 
@@ -5490,6 +6266,21 @@ static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
            nc_gpu_matvec(rt, &rt->output, rt->d_mtp_chain_h, rt->d_logits, D, draft_v, 1) &&
            gpu_nc_sync_stream(g, 0) &&
            gpu_nc_dtoh(g, rt->mtp_logits, rt->d_logits, sizeof(float) * (size_t)draft_v);
+}
+
+static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
+                                const int32_t *h_rows, int T, int mtp_pos,
+                                bool want_logits) {
+#ifdef RUNNER_GPU_CUDA
+    nc_warm_pool *wp = (rt->mqa_paged) ? rt->wpool : NULL;
+    nc_wpool_rdlock(wp);
+    bool ok = nc_mtp_forward_cuda_body(rt, m, toks, h_rows, T, mtp_pos, want_logits);
+    if (!ok && rt->gpu) (void)gpu_nc_sync(rt->gpu);
+    nc_wpool_rdunlock(wp);
+    return ok;
+#else
+    return nc_mtp_forward_cuda_body(rt, m, toks, h_rows, T, mtp_pos, want_logits);
+#endif
 }
 
 static bool nc_mtp_forward_cpu(nc_rt *rt, model_t *m, const int32_t *toks,
@@ -5781,6 +6572,12 @@ static bool nc_mtp_latch_pending_before_target_overwrite(nc_rt *rt) {
 static bool nc_mtp_drain_queue(nc_rt *rt, model_t *m, bool want_logits) {
     if (!rt->mtp_bound) return false;
     if (rt->mtp_qn == 0) return true;
+#ifdef RUNNER_GPU_CUDA
+    if (rt->on_cuda && !nc_kv_lend_step(rt, m, rt->mtp_kv_pos + rt->mtp_qn, 0, false)) {
+        rt->dev_err = true;
+        return false;
+    }
+#endif
     int done = 0;
     while (done < rt->mtp_qn) {
         int c = (rt->mtp_qn - done) < rt->max_chunk ? (rt->mtp_qn - done) : rt->max_chunk;
@@ -5798,6 +6595,7 @@ static bool nc_mtp_drain_queue(nc_rt *rt, model_t *m, bool want_logits) {
     }
     rt->mtp_kv_pos += rt->mtp_qn;
     rt->mtp_qn = 0;
+    if (rt->mtp_kv_pos > rt->mtp_step_end) rt->mtp_step_end = rt->mtp_kv_pos;
     if (want_logits) rt->mtp_logits_target_pos = rt->mtp_target_fed;
     return true;
 }
@@ -5906,8 +6704,15 @@ void model_nemochonk_free(model_t *m) {
     if (rt->warm_locked && rt->locked_addr) {
         plat_munlock(rt->locked_addr, rt->locked_len);
     }
+#ifdef RUNNER_GPU_CUDA
+    nc_wpool_release(rt);
+#endif
     free(rt->h_kv_chunks);
     free(rt->kv_chunk_in_vram);
+    free(rt->kv_chunk_pool_slab);
+    rt->h_kv_chunks = NULL;
+    rt->kv_chunk_in_vram = NULL;
+    rt->kv_chunk_pool_slab = NULL;
     gpu_nc_host_free(rt->gpu, rt->h_mqa_kv, rt->p_mqa_kv);
     gpu_nc_host_free(rt->gpu, rt->h_slots, rt->p_slots);
     gpu_nc_host_free(rt->gpu, rt->h_weights, rt->p_weights);
@@ -5922,7 +6727,10 @@ void model_nemochonk_free(model_t *m) {
     gpu_nc_host_free(rt->gpu, rt->h_warm_dst, rt->p_warm_dst);
     if (rt->gpu) {
         nc_dev_lora_drop(rt);
+#ifndef RUNNER_GPU_CUDA
         gpu_nc_free_ptr(rt->gpu, rt->d_warm_cache);
+#endif
+        gpu_nc_free_ptr(rt->gpu, rt->d_kv_slab_buf);
         gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
         gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
         gpu_nc_free_ptr(rt->gpu, rt->d_gdp_arena);
@@ -7326,6 +8134,14 @@ uint64_t model_nemochonk_opt_pool_bytes(const model_t *m) {
     return rt && rt->on_cuda ? rt->opt_pool_bytes : 0;
 }
 
+uint64_t model_nemochonk_elastic_pool_bytes(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+#ifdef RUNNER_GPU_CUDA
+    if (rt && rt->on_cuda && rt->wpool) return (uint64_t)rt->wpool->pool_bytes;
+#endif
+    return rt && rt->on_cuda ? (uint64_t)rt->elastic_pool_bytes : 0;
+}
+
 uint64_t model_nemochonk_host_bytes(const model_t *m) {
     const nc_rt *rt = nc_of(m);
     return rt ? rt->host_bytes : 0;
@@ -7333,11 +8149,27 @@ uint64_t model_nemochonk_host_bytes(const model_t *m) {
 
 int model_nemochonk_extra_hot_count(const model_t *m) {
     const nc_rt *rt = nc_of(m);
+#ifdef RUNNER_GPU_CUDA
+    if (rt && rt->on_cuda && rt->wpool) {
+        nc_wpool_rdlock(rt->wpool);
+        int v = rt->wpool->cur_extra_hot;
+        nc_wpool_rdunlock(rt->wpool);
+        return v;
+    }
+#endif
     return rt && rt->on_cuda ? rt->cur_extra_hot : 0;
 }
 
 int model_nemochonk_max_extra_hot_count(const model_t *m) {
     const nc_rt *rt = nc_of(m);
+#ifdef RUNNER_GPU_CUDA
+    if (rt && rt->on_cuda && rt->wpool) {
+        nc_wpool_rdlock(rt->wpool);
+        int v = rt->wpool->max_extra_hot;
+        nc_wpool_rdunlock(rt->wpool);
+        return v;
+    }
+#endif
     return rt && rt->on_cuda ? rt->max_extra_hot : 0;
 }
 
@@ -7351,14 +8183,77 @@ int model_nemochonk_kv_mapped_chunks(const model_t *m) {
     return rt && rt->on_cuda && rt->mqa_paged ? rt->kv_mapped_chunks : 0;
 }
 
+int model_nemochonk_kv_chunk_tokens(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+    return rt && rt->on_cuda && rt->mqa_paged ? (1 << rt->mqa_chunk_shift) : 0;
+}
+
+int model_nemochonk_kv_total_chunks(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+    return rt && rt->on_cuda && rt->mqa_paged ? rt->mqa_n_chunks : 0;
+}
+
 long model_nemochonk_kv_evictions(const model_t *m) {
     const nc_rt *rt = nc_of(m);
+#ifdef RUNNER_GPU_CUDA
+    if (rt && rt->on_cuda && rt->wpool) {
+        nc_wpool_rdlock(rt->wpool);
+        long v = rt->wpool->evictions;
+        nc_wpool_rdunlock(rt->wpool);
+        return v;
+    }
+#endif
     return rt && rt->on_cuda ? rt->kv_lend_evictions : 0;
 }
 
 long model_nemochonk_kv_refills(const model_t *m) {
     const nc_rt *rt = nc_of(m);
+#ifdef RUNNER_GPU_CUDA
+    if (rt && rt->on_cuda && rt->wpool) {
+        nc_wpool_rdlock(rt->wpool);
+        long v = rt->wpool->refills;
+        nc_wpool_rdunlock(rt->wpool);
+        return v;
+    }
+#endif
     return rt && rt->on_cuda ? rt->kv_lend_refills : 0;
+}
+
+long model_nemochonk_warm_promotions(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+#ifdef RUNNER_GPU_CUDA
+    if (rt && rt->on_cuda && rt->wpool) {
+        nc_wpool_rdlock(rt->wpool);
+        long v = rt->wpool->promotions;
+        nc_wpool_rdunlock(rt->wpool);
+        return v;
+    }
+#else
+    (void)rt;
+#endif
+    return 0;
+}
+
+uint64_t model_nemochonk_warm_hits(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+#ifdef RUNNER_GPU_CUDA
+    if (rt && rt->on_cuda && rt->wpool)
+        return (uint64_t)atomic_load_explicit(&rt->wpool->warm_hits, memory_order_relaxed);
+#else
+    (void)rt;
+#endif
+    return 0;
+}
+
+uint64_t model_nemochonk_warm_misses(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+#ifdef RUNNER_GPU_CUDA
+    if (rt && rt->on_cuda && rt->wpool)
+        return (uint64_t)atomic_load_explicit(&rt->wpool->warm_misses, memory_order_relaxed);
+#else
+    (void)rt;
+#endif
+    return 0;
 }
 
 const char *model_nemochonk_route_detail(const model_t *m) {
@@ -7453,6 +8348,12 @@ void model_nemochonk_recurrent_reset(model_t *m) {
     rt->gdp_verify_n  = 0;
     rt->cur_pos       = 0;
 #ifdef RUNNER_GPU_CUDA
+    if (rt->wpool && atomic_load(&rt->wpool->refs) == 1) {
+        nc_wpool_wrlock(rt->wpool);
+        memset(rt->wpool->miss_hits, 0, sizeof rt->wpool->miss_hits);
+        memset(rt->wpool->slot_clock, 0, sizeof rt->wpool->slot_clock);
+        nc_wpool_wrunlock(rt->wpool);
+    }
     if (rt->on_cuda && !nc_kv_lend_step(rt, m, 0, 0, true)) rt->dev_err = true;
 #endif
 }
@@ -7555,6 +8456,7 @@ void model_nemochonk_mtp_reset(model_t *m, int pos) {
     if (pos <= 0) {
         rt->mtp_qn                = 0;
         rt->mtp_kv_pos            = 0;
+        rt->mtp_step_end          = 0;
         rt->mtp_target_fed        = 0;
         rt->mtp_logits_target_pos = -1;
         rt->mtp_pend_kind         = NC_MTP_PEND_NONE;
@@ -7567,11 +8469,16 @@ void model_nemochonk_mtp_reset(model_t *m, int pos) {
     } else {
         rt->mtp_qn                = 0;
         rt->mtp_kv_pos            = pos - 1;
+        rt->mtp_step_end          = pos - 1;
         rt->mtp_target_fed        = pos;
         rt->mtp_logits_target_pos = -1;
         if (rt->mtp_pend_kind == NC_MTP_PEND_NONE)
             rt->mtp_pend_kind = NC_MTP_PEND_SAVED;
     }
+#ifdef RUNNER_GPU_CUDA
+    if (rt->on_cuda && !rt->in_verify && !nc_kv_lend_step(rt, m, rt->cur_pos, rt->cur_pos, true))
+        rt->dev_err = true;
+#endif
 }
 
 void model_nemochonk_mtp_note_row(model_t *m, int b) {
@@ -7633,6 +8540,13 @@ float *model_nemochonk_mtp_step(model_t *m, const float *h, int32_t tok, int pos
     if (tok < 0 || tok >= rt->s.n_vocab) return NULL;
     int mtp_slot = pos - 1; // shifted KV slot (e.g. target pos 65 -> MTP KV slot 64, length 65)
     if (mtp_slot < 0 || mtp_slot >= rt->n_ctx) return NULL;
+    if (mtp_slot + 1 > rt->mtp_step_end) rt->mtp_step_end = mtp_slot + 1;
+#ifdef RUNNER_GPU_CUDA
+    if (rt->on_cuda && !nc_kv_lend_step(rt, m, mtp_slot + 1, 0, false)) {
+        rt->dev_err = true;
+        return NULL;
+    }
+#endif
     int32_t hr = -2; // read chained hidden state d_mtp_chain_h / cpu_mtp_chain_h
     bool ok = rt->on_cuda
         ? nc_mtp_forward_cuda(rt, m, &tok, &hr, 1, mtp_slot, true)

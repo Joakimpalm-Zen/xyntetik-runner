@@ -785,6 +785,54 @@ static void test_synthetic_m5_unit_suite(void) {
 
     printf("ok: Depth-3 MTP (W=4) + --pcie-frac {0,0.25,1.0} + --mtp-vocab 100%% token-identical to W=1 (greedy & stochastic, live_buffers after free: %ld)\n", gpu_live_buffers());
 
+#ifdef RUNNER_GPU_CUDA
+    // Wave 2: Paged 1-layer BF16 MTP Sparse-MQA (nc_mtp_mqa_store_bf16_paged + nc_mtp_mqa_attn_bf16_paged)
+    // across 16-token chunk boundaries (pos 0..37 -> chunks 0, 1, 2), testing queued drain, chained depth-3
+    // mtp_step crossing chunk boundaries ahead of trunk, draft rejections + mtp_reset, and BOTH Regime 1
+    // (all-GDDR7 slabs + warm-expert eviction) and Regime 2 (mixed GDDR7 + zero-copy pinned-host slabs):
+    {
+        gpu_nc *cprobe = gpu_nc_open();
+        if (cprobe) {
+            gpu_nc_close(cprobe);
+            const int np_p = 14, mn_p = 24;
+            const int32_t pr_p[14] = { 1, 14, 27, 39, 51, 64, 77, 89, 102, 115, 23, 8, 44, 67 };
+            for (int mode = 0; mode < 2; mode++) {
+                bool stoch = (mode == 1);
+                int32_t ref_flat[24], got_p1[24], got_p2[24];
+                int dr1 = 0, dr2 = 0;
+
+                // Unpaged W=1 CPU reference across 38 total positions (0..37)
+                plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "");
+                plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", "");
+                plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "");
+                run_engine_mtp_arm(gguf_path, false, false, true, 0, 0.0f, 0, stoch,
+                                   pr_p, np_p, mn_p, ref_flat, NULL);
+
+                // Regime 1: 16-token paged chunks in GDDR7 + warm-expert lending & mid-generation eviction
+                plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "16");
+                plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", "2097152");
+                run_engine_mtp_arm(gguf_path, true, true, false, -1, 0.0f, 0, stoch,
+                                   pr_p, np_p, mn_p, got_p1, &dr1);
+                assert(dr1 >= 18);
+                assert(memcmp(ref_flat, got_p1, sizeof ref_flat) == 0);
+
+                // Regime 2: 16-token paged chunks overflowing from 2 GDDR7 slabs into pinned-host BF16 MTP KV
+                plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "1");
+                plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", "16384");
+                run_engine_mtp_arm(gguf_path, true, true, false, -1, 0.0f, 0, stoch,
+                                   pr_p, np_p, mn_p, got_p2, &dr2);
+                assert(dr2 >= 18);
+                assert(memcmp(ref_flat, got_p2, sizeof ref_flat) == 0);
+            }
+            plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "");
+            plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", "");
+            plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "");
+            printf("ok: Wave 2 paged BF16 Depth-3 MTP across 16-tok chunk boundaries (Regime 1 GDDR7 + Regime 2 mixed GDDR7/host) 100%% token-identical to CPU W=1 (live_buffers: %ld)\n",
+                   gpu_live_buffers());
+        }
+    }
+#endif
+
     char p1[560], p2[560];
     snprintf(p1, sizeof p1, "%s/params.json", dir); unlink(p1);
     snprintf(p1, sizeof p1, "%s/consolidated.safetensors", dir); unlink(p1);

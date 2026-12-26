@@ -637,6 +637,7 @@ typedef struct gpu_weights {
     // are the head-only gammas. mtp is part of the share key.
     bool        mtp;
     int         qsa_paged_req;          // RUNNER_TEST_QSA_PAGED override (share key)
+    bool        kv_lend_req;            // RUNNER_MOE_KV_LEND opt-in (share key)
     qsa_kv_plan qsa_plan;               // unified QSA K/V placement (model_qsa_kv_plan)
     bool        qsa_all_attn;           // every offloaded attention layer is QSA (compacts g->att)
     bool        kv_host_mapped;         // non-ring global KV rows live in registered host kcache/vcache
@@ -681,6 +682,15 @@ typedef struct gpu_weights {
 // scratch, and its own stream/graph. Nothing here is shared, so one sequence
 // failing, resetting, or being unloaded cannot touch another's.
 enum { SPLITK_PARTIALS = 65536 };   // floats: n_out * splits of one split-K GEMV call
+
+typedef struct {
+    int      moe_l;
+    int      exp_id;
+    int      buf_id;
+    int      hsel;
+    int      evict_row;
+    uint64_t gs_a, us_a, ds_a;
+} moe_lend_slot;
 
 typedef struct {
     gpu_weights *sw;                    // shared weights, refcounted
@@ -732,6 +742,19 @@ typedef struct {
     int        *h_hot_sel;
     float      *h_hot_x, *h_hot_terms;
     int         hot_xdim;
+    // RUNNER_MOE_KV_LEND: opt-in dynamic lending of unused flat KV tail slabs
+    // in g->kc / g->vc to host-resident MoE layers (--cpu-moe), with LIFO
+    // watermark eviction before KV growth and refill on rewind/reset.
+    moe_lend_slot *lend_slots;
+    int            lend_cap;
+    int            lend_live;
+    int            lend_kv_ceil;
+    int           *lend_map;
+    int           *lend_layer_n;
+    uint8_t       *lend_layer_buf;
+    float         *h_lend_shexp;
+    long           lend_evictions;
+    long           lend_refills;
     // gemma4 E-series: ple holds [token][layer][n_embd_ple] for the batch,
     // uploaded once per forward; ple_g is the per-layer gate scratch.
     CUdeviceptr ple, ple_g;
@@ -1929,6 +1952,11 @@ static const float *rope_short_local(const model_t *m) {
     return rope_two_sets(m) && rope_local_follows(m) ? m->rope_freq_short : m->rope_inv_freq_local;
 }
 
+static bool moe_kv_lend_cfg(void) {
+    const char *e = getenv("RUNNER_MOE_KV_LEND");
+    return e && (!strcmp(e, "1") || !strcmp(e, "on"));
+}
+
 // Everything the shared buffers derive from, compared, not assumed from the
 // path. The rope tables are not a property of the file alone (YaRN and phi3's
 // LongRoPE key off the requested context; --rope-base/--rope-scale override),
@@ -1944,7 +1972,8 @@ static bool shared_config_matches(const gpu_weights *w, const model_t *m) {
         w->cpu_moe != m->cpu_moe ||
         w->cpu_moe_layers != m->cpu_moe_layers ||
         w->mtp != m->mtp_ready ||
-        w->qsa_paged_req != model_qsa_paged_env())
+        w->qsa_paged_req != model_qsa_paged_env() ||
+        w->kv_lend_req != moe_kv_lend_cfg())
         return false;
     if ((w->rope_inv_freq_local != NULL) != (m->rope_inv_freq_local != NULL))
         return false;
@@ -2493,6 +2522,7 @@ static bool shared_record_identity(gpu_weights *w, model_t *m, uint64_t fsize,
     w->cpu_moe_layers = m->cpu_moe_layers;
     w->mtp = m->mtp_ready;
     w->qsa_paged_req = model_qsa_paged_env();
+    w->kv_lend_req = moe_kv_lend_cfg();
     w->rope_dim = m->rope_dim; w->rope_dim_local = m->rope_dim_local;
     w->kv_q8 = kv_identity(m); w->v_rmsnorm = (int)m->v_rmsnorm;
     w->rope_base = m->rope_base; w->rope_mscale = m->rope_mscale;
@@ -3846,6 +3876,39 @@ static bool moe_hot_upload(gpu_weights *w, model_t *m, int l) {
     return true;
 }
 
+static bool gpu_tensor_type_ok(const gguf_tensor *t);
+
+static bool moe_lend_layer_ok(const model_t *m, int G, int l) {
+    if (!m || !m->cpu_moe || m->moe_hot_n || m->kv_tap || m->lora) return false;
+    if (l < 0 || l >= G || l >= m->n_layer) return false;
+    const layer_t *ly = &m->layers[l];
+    if (!ly->is_moe || !moe_on_host(m, l) || moe_hot_on(m, l)) return false;
+    if (ly->moe_split || ly->moe_gemma || m->hyper_conn || m->ffn_relu2 ||
+        m->ffn_act != ACT_SILU)
+        return false;
+    if (!moe_bank_device_ok(m, l)) return false;
+    if (ly->n_expert != m->n_expert || ly->n_expert <= 0 ||
+        ly->n_expert > MOE_HOT_MAX_EXPERT || ly->n_expert > MOE_ROUTE_MAX)
+        return false;
+    if (ly->ffn_gate_inp_b || ly->ffn_gate_exps_b || ly->ffn_up_exps_b ||
+        ly->ffn_down_exps_b || ly->down_exps_scale)
+        return false;
+    if (!ly->ffn_gate_inp || !gpu_tensor_type_ok(ly->ffn_gate_inp)) return false;
+    const gguf_tensor *tw[3] = { ly->ffn_gate_exps, ly->ffn_up_exps, ly->ffn_down_exps };
+    for (int j = 0; j < 3; j++)
+        if (!tw[j] || tw[j]->scale != 1.0f || tw[j]->has_scale_companion ||
+            !gpu_tensor_type_ok(tw[j]) || !moe_indirect_type_ok(tw[j]->type))
+            return false;
+    return true;
+}
+
+static bool moe_kv_lend_any_layer(const model_t *m, int G) {
+    if (!moe_kv_lend_cfg() || !m) return false;
+    for (int l = 0; l < G && l < m->n_layer; l++)
+        if (moe_lend_layer_ok(m, G, l)) return true;
+    return false;
+}
+
 static bool shared_upload_layer_tables(gpu_weights *w, model_t *m) {
     // one slot past the backbone for the NextN/MTP block when it is bound
     const int n_tab = m->n_layer + (m->mtp_ready ? 1 : 0);
@@ -3860,7 +3923,8 @@ static bool shared_upload_layer_tables(gpu_weights *w, model_t *m) {
                     "allocation failed (%s) — using CPU\n", rows[t].table_label);
             goto fail;
         }
-    if (moe_any_on_device(m)) {
+    bool kv_lend_shared = moe_kv_lend_any_layer(m, w->gpu_layers);
+    if (moe_any_on_device(m) || kv_lend_shared) {
         // all-ones per-expert scale table for archs without a down-
         // projection scale — k_moe_actmul multiplies unconditionally
         w->moe_ones = f32_dbuf_ones(NULL, (size_t)m->n_expert,
@@ -3927,6 +3991,9 @@ static bool shared_upload_layer_tables(gpu_weights *w, model_t *m) {
         w->sinks[l] = f32_dbuf(ly->attn_sinks, m->n_head,
                                 "attention sinks", l);
         if (moe_hot_on(m, l) && !moe_hot_upload(w, m, l)) goto fail;
+        if (kv_lend_shared && l < w->gpu_layers && moe_lend_layer_ok(m, w->gpu_layers, l) &&
+            !binding_add(w, m, ly->ffn_gate_inp))
+            goto fail;
         if (ly->is_moe && !moe_on_host(m, l)) {
             w->gib[l] = f32_dbuf(ly->ffn_gate_inp_b, ly->n_expert,
                                  "MoE router bias", l);
@@ -5389,6 +5456,8 @@ bool gpu_takes(const model_t *m, bool say) {
     return ok;
 }
 
+static void moe_kv_lend_init(gpu_t *g, model_t *m, const model_gpu_inst_shape *S);
+
 bool gpu_init(model_t *m) {
     if (!cuda_admit(m) || !cuda_open_driver()) return false;
 
@@ -5474,6 +5543,7 @@ bool gpu_init(model_t *m) {
                               "memory to system memory" : "");
     }
     m->gpu = g;
+    moe_kv_lend_init(g, m, &S);
     // only now: a load that fails above runs on the CPU, from these pages
     cuda_release_host_weights(m);
     return true;
@@ -6873,6 +6943,8 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
     free(g->h_ple); free(g->h_ple_tmp);
     free(g->h_moe_sel); free(g->h_moe_selw);
     free(g->h_hot_sel); free(g->h_hot_x); free(g->h_hot_terms);
+    free(g->lend_slots); free(g->lend_map); free(g->lend_layer_n);
+    free(g->lend_layer_buf); free(g->h_lend_shexp);
     free(g->h_moe_gidx); free(g->h_moe_gw);
     free(g->tr_pos); free(g->tr_sel); free(g->tr_w); free(g->tr_norm);
     free(g->h_moe_gpos); free(g->h_moe_gsel);
@@ -7342,9 +7414,20 @@ bool gpu_recurrent_rollback(model_t *m) {
     return true;
 }
 
-// R3.68: this backend allocates its KV cache whole, so every row is ready
+static bool moe_kv_lend_step(gpu_t *g, model_t *m, int protect_end, bool allow_refill);
+
+// R3.68: this backend allocates its KV cache whole, so every row is ready;
+// when RUNNER_MOE_KV_LEND=1 has borrowed flat KV tail rows for host-MoE
+// experts, evict any slots below `rows` before the forward touches them.
 bool gpu_kv_reserve(model_t *m, int rows, char *why, size_t cap) {
-    (void)m; (void)rows; (void)why; (void)cap;
+    gpu_t *g = m ? m->gpu : NULL;
+    if (g && g->lend_cap > 0) {
+        if (!g->sw || !g->sw->ctx || cu.CtxSetCurrent(g->sw->ctx) != 0 ||
+            !moe_kv_lend_step(g, m, rows, false)) {
+            if (why && cap) snprintf(why, cap, "CUDA MoE KV-tail eviction failed");
+            return false;
+        }
+    }
     return true;
 }
 bool gpu_kv_rows(const model_t *m, int *mapped, int *step) {
@@ -7572,9 +7655,12 @@ static bool kv_move(gpu_t *g, model_t *m, int l, int lo, int hi, bool up) {
     size_t dvoff = dev_v_byte_off(g, m, l) + (size_t)lo * vrow;
     size_t kb = (size_t)(hi - lo) * krow, vb = (size_t)(hi - lo) * vrow;
     // vb is 0 when V is K's table: the K copy already moved its rows
-    if (up)
+    if (up) {
+        if (g->lend_cap > 0 && hi > g->lend_kv_ceil && !moe_kv_lend_step(g, m, hi, false))
+            return false;
         return cu.MemcpyHtoD(g->kc + dkoff, (uint8_t *)m->kcache + hkoff, kb) == 0 &&
                (vb == 0 || cu.MemcpyHtoD(g->vc + dvoff, (uint8_t *)m->vcache + hvoff, vb) == 0);
+    }
     return cu.MemcpyDtoH((uint8_t *)m->kcache + hkoff, g->kc + dkoff, kb) == 0 &&
            (vb == 0 || cu.MemcpyDtoH((uint8_t *)m->vcache + hvoff, g->vc + dvoff, vb) == 0);
 }
@@ -9130,6 +9216,389 @@ static void hot_prof_init(const model_t *m) {
 // order. Reads the normed rows in g->xb and leaves the FFN output there, as
 // gpu_moe_ffn_fused does. A slot's bytes are its backend's; the layer's sum
 // is neither placement's, and gpu-identity's tolerance is its gate.
+static bool flat_kv_lend_ok(const gpu_t *g, const model_t *m, int l) {
+    if (!g || !m || l < 0 || l >= m->gpu_layers || l >= m->n_layer) return false;
+    if (model_kv_dim(m, l) <= 0 || model_kv_owner(m, l) != l || model_kv_is_ring(m, l))
+        return false;
+    if (dev_kv_paged(g, m, l) || dev_kv_host_mapped(g, m, l)) return false;
+    return true;
+}
+
+static int moe_kv_lend_min_rows(const model_t *m) {
+    const char *e = getenv("RUNNER_TEST_MOE_KV_LEND_MIN_ROWS");
+    if (e && *e) {
+        int v = atoi(e);
+        if (v >= 16 && v < m->n_ctx) return v;
+    }
+    int r = m->n_ctx / 4;
+    if (r > 2048) r = 2048;
+    if (r < 256)  r = 256;
+    return r;
+}
+
+static bool moe_kv_lend_upload_slot(gpu_t *g, const model_t *m, const moe_lend_slot *s) {
+    const layer_t *ly = &m->layers[s->moe_l];
+    uint64_t gs, us, ds;
+    moe_hot_strides(ly, m->n_embd, m->n_ff_exp, &gs, &us, &ds);
+    CUdeviceptr bank = s->buf_id == 1 ? g->vc : g->kc;
+    uint64_t off = (uint64_t)(uint32_t)s->hsel * 256ULL;
+    const uint8_t *gw = ly->ffn_gate_exps->data;
+    const uint8_t *uw = ly->ffn_up_exps->data;
+    const uint8_t *dw = ly->ffn_down_exps->data;
+    size_t e = (size_t)s->exp_id;
+    return cu.MemcpyHtoD(bank + off, gw + e * gs, (size_t)gs) == 0 &&
+           cu.MemcpyHtoD(bank + off + s->gs_a, uw + e * us, (size_t)us) == 0 &&
+           cu.MemcpyHtoD(bank + off + s->gs_a + s->us_a, dw + e * ds, (size_t)ds) == 0;
+}
+
+static int moe_lend_slot_cmp_desc(const void *pa, const void *pb) {
+    const moe_lend_slot *a = (const moe_lend_slot *)pa;
+    const moe_lend_slot *b = (const moe_lend_slot *)pb;
+    if (a->evict_row != b->evict_row) return a->evict_row > b->evict_row ? -1 : 1;
+    if (a->moe_l != b->moe_l) return a->moe_l < b->moe_l ? -1 : 1;
+    return a->exp_id < b->exp_id ? -1 : (a->exp_id > b->exp_id ? 1 : 0);
+}
+
+typedef struct {
+    int    kv_l;
+    int    buf_id;
+    size_t base_off;
+    size_t floor_lo;
+    size_t cursor_hi;
+    size_t row_bytes;
+} kv_donor_slice;
+
+static void moe_kv_lend_init(gpu_t *g, model_t *m, const model_gpu_inst_shape *S) {
+    if (!g || !m || !S || !moe_kv_lend_cfg() || !g->kc || !g->sw || !g->sw->moe_ones)
+        return;
+    if (g->route_trace || g->replay_tab)
+        return;
+    int min_rows = moe_kv_lend_min_rows(m);
+    if (min_rows >= m->n_ctx) return;
+
+    int *elig_layers = malloc(sizeof(int) * (size_t)m->n_layer);
+    uint8_t *lbuf = calloc((size_t)m->n_layer, sizeof(uint8_t));
+    kv_donor_slice *donors = malloc(sizeof(kv_donor_slice) * 2u * (size_t)(m->gpu_layers > 0 ? m->gpu_layers : 1));
+    if (!elig_layers || !lbuf || !donors) {
+        free(elig_layers); free(lbuf); free(donors);
+        return;
+    }
+
+    int n_donors = 0;
+    bool has_v_donors = false;
+    bool v_distinct = (g->vc != 0 && g->vc != g->kc);
+    for (int l = 0; l < m->gpu_layers && l < m->n_layer; l++) {
+        if (!flat_kv_lend_ok(g, m, l)) continue;
+        size_t krow = model_k_row_bytes(m, l);
+        if (krow > 0) {
+            size_t base = dev_k_byte_off(g, m, l);
+            donors[n_donors++] = (kv_donor_slice){
+                .kv_l = l, .buf_id = 0, .base_off = base,
+                .floor_lo = base + (size_t)min_rows * krow,
+                .cursor_hi = base + (size_t)m->n_ctx * krow,
+                .row_bytes = krow,
+            };
+        }
+        size_t vrow = v_distinct ? model_v_row_bytes_own(m, l) : 0;
+        if (vrow > 0) {
+            size_t base = dev_v_byte_off(g, m, l);
+            donors[n_donors++] = (kv_donor_slice){
+                .kv_l = l, .buf_id = 1, .base_off = base,
+                .floor_lo = base + (size_t)min_rows * vrow,
+                .cursor_hi = base + (size_t)m->n_ctx * vrow,
+                .row_bytes = vrow,
+            };
+            has_v_donors = true;
+        }
+    }
+
+    int n_elig = 0;
+    for (int l = 0; l < m->gpu_layers && l < m->n_layer; l++) {
+        if (!moe_lend_layer_ok(m, m->gpu_layers, l)) continue;
+        CUdeviceptr rptr = 0; uint64_t roff = 0;
+        if (!binding_find(g->sw, m, m->layers[l].ffn_gate_inp, &rptr, &roff)) continue;
+        lbuf[l] = (has_v_donors && (n_elig & 1)) ? 1 : 0;
+        elig_layers[n_elig++] = l;
+    }
+
+    if (n_donors == 0 || n_elig == 0) {
+        free(elig_layers); free(lbuf); free(donors);
+        return;
+    }
+
+    int max_slots = n_elig * m->n_expert;
+    moe_lend_slot *slots = malloc(sizeof(moe_lend_slot) * (size_t)max_slots);
+    int *lmap = malloc(sizeof(int) * (size_t)m->n_layer * (size_t)m->n_expert);
+    int *lcnt = calloc((size_t)m->n_layer, sizeof(int));
+    if (!slots || !lmap || !lcnt) {
+        free(slots); free(lmap); free(lcnt);
+        free(elig_layers); free(lbuf); free(donors);
+        return;
+    }
+    for (size_t i = 0; i < (size_t)m->n_layer * (size_t)m->n_expert; i++) lmap[i] = -1;
+
+    int n_placed = 0;
+    for (int e = 0; e < m->n_expert; e++) {
+        bool any_in_rung = false;
+        for (int li = 0; li < n_elig; li++) {
+            int l = elig_layers[li];
+            int bid = (int)lbuf[l];
+            const layer_t *ly = &m->layers[l];
+            uint64_t gs, us, ds;
+            moe_hot_strides(ly, m->n_embd, m->n_ff_exp, &gs, &us, &ds);
+            uint64_t gs_a = (gs + 255ULL) & ~255ULL;
+            uint64_t us_a = (us + 255ULL) & ~255ULL;
+            uint64_t ds_a = (ds + 255ULL) & ~255ULL;
+            size_t rec_b = (size_t)(gs_a + us_a + ds_a);
+
+            int best_d = -1;
+            int best_evict = -1;
+            size_t best_off = 0;
+            for (int d = 0; d < n_donors; d++) {
+                if (donors[d].buf_id != bid) continue;
+                if (donors[d].cursor_hi < rec_b) continue;
+                size_t cand = (donors[d].cursor_hi - rec_b) & ~(size_t)255u;
+                if (cand < donors[d].floor_lo) continue;
+                if ((cand >> 8) > (size_t)INT_MAX) continue;
+                int ev = (int)((cand - donors[d].base_off) / donors[d].row_bytes);
+                if (ev > best_evict) {
+                    best_evict = ev;
+                    best_d = d;
+                    best_off = cand;
+                }
+            }
+            if (best_d < 0) continue;
+            donors[best_d].cursor_hi = best_off;
+            slots[n_placed++] = (moe_lend_slot){
+                .moe_l = l, .exp_id = e, .buf_id = bid,
+                .hsel = (int)(best_off >> 8), .evict_row = best_evict,
+                .gs_a = gs_a, .us_a = us_a, .ds_a = ds_a,
+            };
+            any_in_rung = true;
+        }
+        if (!any_in_rung) break;
+    }
+    free(elig_layers);
+    free(donors);
+
+    if (n_placed == 0) {
+        free(slots); free(lmap); free(lcnt); free(lbuf);
+        return;
+    }
+
+    const size_t wu = (size_t)S->win * (size_t)S->moe_used;
+    if (!g->h_hot_sel)   g->h_hot_sel   = malloc(sizeof(int)   * wu);
+    if (!g->h_hot_x)     g->h_hot_x     = malloc(sizeof(float) * (size_t)S->win * (size_t)S->xdim);
+    if (!g->h_hot_terms) g->h_hot_terms = malloc(sizeof(float) * wu * (size_t)m->n_embd);
+    if (m->n_ff_shexp > 0 && !g->h_lend_shexp)
+        g->h_lend_shexp = malloc(sizeof(float) * (size_t)S->win * (size_t)m->n_embd);
+    if (!g->h_hot_sel || !g->h_hot_x || !g->h_hot_terms ||
+        (m->n_ff_shexp > 0 && !g->h_lend_shexp)) {
+        free(slots); free(lmap); free(lcnt); free(lbuf);
+        return;
+    }
+    g->hot_xdim = (int)S->xdim;
+
+    qsort(slots, (size_t)n_placed, sizeof(moe_lend_slot), moe_lend_slot_cmp_desc);
+    int uploaded = 0;
+    uint64_t total_b = 0;
+    for (int i = 0; i < n_placed; i++) {
+        if (!moe_kv_lend_upload_slot(g, m, &slots[i])) break;
+        lmap[(size_t)slots[i].moe_l * m->n_expert + slots[i].exp_id] = slots[i].hsel;
+        lcnt[slots[i].moe_l]++;
+        total_b += slots[i].gs_a + slots[i].us_a + slots[i].ds_a;
+        uploaded++;
+    }
+    if (uploaded == 0 || cu.CtxSynchronize() != 0) {
+        free(slots); free(lmap); free(lcnt); free(lbuf);
+        return;
+    }
+
+    g->lend_slots     = slots;
+    g->lend_cap       = uploaded;
+    g->lend_live      = uploaded;
+    g->lend_kv_ceil   = slots[uploaded - 1].evict_row;
+    g->lend_map       = lmap;
+    g->lend_layer_n   = lcnt;
+    g->lend_layer_buf = lbuf;
+    int active_layers = 0;
+    for (int l = 0; l < m->n_layer; l++) if (lcnt[l] > 0) active_layers++;
+    fprintf(stderr, "gpu-split: RUNNER_MOE_KV_LEND %d/%d expert slots in %d host layers "
+                    "lent from unused KV tail (%.2f GB, ceiling %d/%d tok)\n",
+            uploaded, active_layers * m->n_expert, active_layers,
+            (double)total_b / 1e9, g->lend_kv_ceil, m->n_ctx);
+}
+
+static bool moe_kv_lend_step(gpu_t *g, model_t *m, int protect_end, bool allow_refill) {
+    if (!g || g->lend_cap <= 0) return true;
+    int need_end = protect_end;
+    if (!allow_refill && g->kv_rows > need_end) need_end = g->kv_rows;
+    if (m && m->ssm_mark_pos > need_end) need_end = m->ssm_mark_pos;
+
+    if (need_end > g->lend_kv_ceil) {
+        if (g->stream && cu.StreamSynchronize(g->stream) != 0) return false;
+        for (int i = 0; i < 2; i++) {
+            if (g->gexec[i] && cu.GraphExecDestroy) { cu.GraphExecDestroy(g->gexec[i]); g->gexec[i] = NULL; }
+            if (g->graph[i] && cu.GraphDestroy)     { cu.GraphDestroy(g->graph[i]);     g->graph[i] = NULL; }
+        }
+        while (g->lend_live > 0 && g->lend_slots[g->lend_live - 1].evict_row < need_end) {
+            const moe_lend_slot *s = &g->lend_slots[g->lend_live - 1];
+            g->lend_map[(size_t)s->moe_l * m->n_expert + s->exp_id] = -1;
+            g->lend_layer_n[s->moe_l]--;
+            g->lend_live--;
+            g->lend_evictions++;
+        }
+        g->lend_kv_ceil = g->lend_live > 0 ? g->lend_slots[g->lend_live - 1].evict_row : m->n_ctx;
+    } else if (allow_refill && m && m->spec_want_all == 0 && !m->spec_exact && g->lend_live < g->lend_cap) {
+        int keep_end = protect_end > m->ssm_mark_pos ? protect_end : m->ssm_mark_pos;
+        if (g->lend_slots[g->lend_live].evict_row >= keep_end) {
+            int target = g->lend_live;
+            while (target < g->lend_cap && g->lend_slots[target].evict_row >= keep_end)
+                target++;
+            int new_ceil = g->lend_slots[target - 1].evict_row;
+            if (keep_end > g->kv_dirty_lo && g->kv_dirty_lo < g->kv_dirty_hi) {
+                if (!gpu_kv_sync_host(m, keep_end)) return false;
+            }
+            int clamp_row = new_ceil < keep_end ? new_ceil : keep_end;
+            kv_dirty_clamp_below(g, m, clamp_row);
+            if (g->kv_rows > new_ceil) g->kv_rows = new_ceil;
+            if (g->stream && cu.StreamSynchronize(g->stream) != 0) return false;
+            for (int k = g->lend_live; k < target; k++) {
+                const moe_lend_slot *s = &g->lend_slots[k];
+                if (!moe_kv_lend_upload_slot(g, m, s)) break;
+                g->lend_map[(size_t)s->moe_l * m->n_expert + s->exp_id] = s->hsel;
+                g->lend_layer_n[s->moe_l]++;
+                g->lend_live = k + 1;
+                g->lend_refills++;
+            }
+            if (cu.CtxSynchronize() != 0) return false;
+            g->lend_kv_ceil = g->lend_live > 0 ? g->lend_slots[g->lend_live - 1].evict_row : m->n_ctx;
+        }
+    }
+    return true;
+}
+
+static bool gpu_moe_ffn_lent(gpu_t *g, model_t *m, const layer_t *ly, int tn, int xdim) {
+    gpu_weights *w = g->sw;
+    int n_embd = m->n_embd, ne = ly->n_expert, used = m->n_expert_used;
+    int nff = m->n_ff_exp;
+    int l = (int)(ly - m->layers);
+    const int *slot = g->lend_map + (size_t)l * m->n_expert;
+    uint64_t gs, us, ds;
+    moe_hot_strides(ly, n_embd, nff, &gs, &us, &ds);
+    uint64_t gs_a = (gs + 255ULL) & ~255ULL;
+    uint64_t us_a = (us + 255ULL) & ~255ULL;
+    CUdeviceptr bank = g->lend_layer_buf[l] == 1 ? g->vc : g->kc;
+    CUdeviceptr d_hsel = g->moe_hot_sel ? g->moe_hot_sel : g->moe_gidx;
+    if (xdim > g->hot_xdim || !d_hsel) return false;
+
+    if (!enc_router(g, m, ly->ffn_gate_inp, g->xb, xdim, g->moe_logits, n_embd, ne,
+                    w->gib[l], tn) ||
+        !enc_moe_route(g, g->moe_logits, g->moe_sel, g->moe_selw, ne, used, tn, ne, l, 0))
+        return false;
+
+    size_t nsl = (size_t)tn * used;
+    if (cu.StreamSynchronize(g->stream) != 0 ||
+        cu.MemcpyDtoH(g->h_moe_sel, g->moe_sel, sizeof(int) * nsl) != 0 ||
+        cu.MemcpyDtoH(g->h_moe_selw, g->moe_selw, sizeof(float) * nsl) != 0)
+        return false;
+
+    int first_live_hsel = -1;
+    long hits = 0, misses = 0;
+    for (size_t i = 0; i < nsl; i++) {
+        int e = g->h_moe_sel[i];
+        int k = (e >= 0 && e < ne) ? slot[e] : -1;
+        if (k >= 0) {
+            if (first_live_hsel < 0) first_live_hsel = k;
+            hits++;
+        } else {
+            misses++;
+        }
+    }
+    if (hits > 0) {
+        for (size_t i = 0; i < nsl; i++) {
+            int e = g->h_moe_sel[i];
+            int k = (e >= 0 && e < ne) ? slot[e] : -1;
+            g->h_hot_sel[i] = k >= 0 ? k : first_live_hsel;
+        }
+        if (cu.MemcpyHtoD(d_hsel, g->h_hot_sel, sizeof(int) * nsl) != 0)
+            return false;
+    }
+
+    bool has_shexp = ly->w_up_shexp != NULL;
+    if ((misses > 0 || has_shexp) &&
+        cu.MemcpyDtoH(g->h_hot_x, g->xb, sizeof(float) * (size_t)tn * xdim) != 0)
+        return false;
+
+    int rows = used > g->win ? used : g->win;
+    int chunk = rows / used;
+    if (chunk < 1) chunk = 1;
+    bool host_done = false;
+    for (int t0c = 0; t0c < tn; t0c += chunk) {
+        int t1c = t0c + chunk < tn ? t0c + chunk : tn;
+        if (hits > 0) {
+            for (int t = t0c; t < t1c; t++) {
+                CUdeviceptr xin  = g->xb + (size_t)t * xdim * sizeof(float);
+                CUdeviceptr hsel = d_hsel + (size_t)t * used * sizeof(int);
+                CUdeviceptr sel  = g->moe_sel  + (size_t)t * used * sizeof(int);
+                CUdeviceptr selw = g->moe_selw + (size_t)t * used * sizeof(float);
+                CUdeviceptr eout = g->moe_eout + (size_t)(t - t0c) * used * n_embd * sizeof(float);
+                if (!enc_moe_mv_at(g, ly->ffn_gate_exps, bank, 0, 256ULL, xin, g->moe_hb, hsel,
+                                   n_embd, nff, used, 0, nff) ||
+                    !enc_moe_mv_at(g, ly->ffn_up_exps, bank, gs_a, 256ULL, xin, g->moe_hb2, hsel,
+                                   n_embd, nff, used, 0, nff) ||
+                    !enc_moe_actmul(g, m, g->moe_hb, g->moe_hb2, nff, nff, nff, selw,
+                                    w->moe_ones, sel, used, 0, 0) ||
+                    !enc_moe_mv_at(g, ly->ffn_down_exps, bank, gs_a + us_a, 256ULL,
+                                   g->moe_hb, eout, hsel, nff, n_embd, used, nff, n_embd))
+                    return false;
+            }
+        }
+        if (!host_done) {
+            if (misses > 0 && !model_moe_hot_terms_ex(m, l, tn, g->h_hot_x, xdim, slot,
+                                                      g->h_moe_sel, g->h_moe_selw, g->h_hot_terms))
+                return false;
+            if (has_shexp && !model_moe_shexp_terms(m, l, tn, g->h_hot_x, xdim, g->h_lend_shexp))
+                return false;
+            host_done = true;
+        }
+        if (hits > 0 && cu.StreamSynchronize(g->stream) != 0) return false;
+        if (hits == 0) {
+            size_t cb = (size_t)(t1c - t0c) * (size_t)used * (size_t)n_embd;
+            if (cu.MemcpyHtoD(g->moe_eout,
+                              g->h_hot_terms + (size_t)t0c * (size_t)used * (size_t)n_embd,
+                              sizeof(float) * cb) != 0)
+                return false;
+        } else if (misses > 0) {
+            for (int t = t0c; t < t1c; t++)
+                for (int sl = 0; sl < used; sl++) {
+                    size_t i = (size_t)t * used + sl;
+                    int e = g->h_moe_sel[i];
+                    if (e >= 0 && e < ne && slot[e] >= 0) continue;
+                    CUdeviceptr row = g->moe_eout +
+                        ((size_t)(t - t0c) * used + sl) * n_embd * sizeof(float);
+                    if (cu.MemcpyHtoD(row, g->h_hot_terms + i * n_embd,
+                                      sizeof(float) * (size_t)n_embd) != 0)
+                        return false;
+                }
+        }
+        for (int t = t0c; t < t1c; t++) {
+            CUdeviceptr xin  = g->xb + (size_t)t * xdim * sizeof(float);
+            CUdeviceptr sel  = g->moe_sel  + (size_t)t * used * sizeof(int);
+            CUdeviceptr selw = g->moe_selw + (size_t)t * used * sizeof(float);
+            CUdeviceptr eout = g->moe_eout + (size_t)(t - t0c) * used * n_embd * sizeof(float);
+            if (!enc_moe_sum(g, xin, eout, n_embd, used, n_embd, 0, sel, selw)) return false;
+        }
+    }
+    if (has_shexp) {
+        if (cu.MemcpyHtoD(g->xb2, g->h_lend_shexp,
+                          sizeof(float) * (size_t)tn * (size_t)n_embd) != 0 ||
+            !enc_add(g, g->xb, g->xb2, n_embd, tn, xdim, n_embd))
+            return false;
+    }
+    return true;
+}
+
 static bool gpu_moe_ffn_hot(gpu_t *g, model_t *m, const layer_t *ly, int tn, int xdim) {
     gpu_weights *w = g->sw;
     int n_embd = m->n_embd, ne = ly->n_expert, used = m->n_expert_used;
@@ -11456,6 +11925,14 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
             if (ok && g->route_trace) moe_trace_flush(g);
             ok = ok && gpu_moe_ffn_hot(g, m, ly, tn, xdim);
             if (ok && g->route_trace) moe_trace_flush(g);
+            prof_mark(g, PH_HOSTMOE);
+            goto ffn_done;
+        }
+        if (g->lend_layer_n && g->lend_layer_n[l] > 0 && !m->lora && g->lora_n == 0 &&
+            !g->route_trace && !g->replay_tab) {
+            ok = ok && enc_branch_in(g, m, g->sw->ffn_norm[l], n_embd, tn, xdim);
+            prof_mark(g, PH_NORM);
+            ok = ok && gpu_moe_ffn_lent(g, m, ly, tn, xdim);
             prof_mark(g, PH_HOSTMOE);
             goto ffn_done;
         }
@@ -16228,6 +16705,11 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
     if (!g) return false;
 
     if (pos == 0) g->ple4_live = false;
+    if (g->lend_cap > 0) {
+        if (!g->sw || !g->sw->ctx || cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
+        bool allow_refill = (pos == 0) || (pos + n < g->kv_rows && m->spec_want_all == 0 && !m->spec_exact);
+        if (!moe_kv_lend_step(g, m, pos + n, allow_refill)) return false;
+    }
     if (!cuda_fwd_prepare(g, m, n, pos) || !ple4_prepare(g, m, n)) return false;
     if (prof.on && !prof.inited) prof_init();
     prof.cur_mode = (n == 1) ? M_SINGLE : M_BATCH;
@@ -20097,6 +20579,8 @@ struct gpu_nc {
     CUfunction fn[GPU_NC_K_CUDA_COUNT];
     CUstream   streams[2];
     bool       has_stream[2];
+    CUevent    ev[4];
+    bool       has_ev[4];
 };
 
 gpu_nc *gpu_nc_open(void) {
@@ -20191,6 +20675,8 @@ gpu_nc *gpu_nc_open(void) {
         [GPU_NC_K_MQA_STORE_FP8_PAGED]   = "nc_mqa_store_fp8_paged",
         [GPU_NC_K_MQA_SPARSE_PAGED]      = "nc_mqa_sparse_attn_paged",
         [GPU_NC_K_MQA_SPARSE_FAST_PAGED] = "nc_mqa_sparse_attn_fast_paged",
+        [GPU_NC_K_MTP_STORE_BF16_PAGED]  = "nc_mtp_mqa_store_bf16_paged",
+        [GPU_NC_K_MTP_ATTN_BF16_PAGED]   = "nc_mtp_mqa_attn_bf16_paged",
     };
     for (int i = 0; i < GPU_NC_K_CUDA_COUNT; i++) {
         if (!k_names[i]) continue;   // optional / Metal-only kernel slots
@@ -20205,9 +20691,14 @@ gpu_nc *gpu_nc_open(void) {
     }
     if (cu.StreamCreate) {
         for (int s = 0; s < 2; s++) {
-            unsigned sflags = (s == 0) ? 0u /* CU_STREAM_DEFAULT */ : 1u /* CU_STREAM_NON_BLOCKING */;
-            if (cu.StreamCreate(&g->streams[s], sflags) == 0)
+            if (cu.StreamCreate(&g->streams[s], 1u /* CU_STREAM_NON_BLOCKING */) == 0)
                 g->has_stream[s] = true;
+        }
+    }
+    if (cu.EventCreate) {
+        for (int e = 0; e < 4; e++) {
+            if (cu.EventCreate(&g->ev[e], 2u /* CU_EVENT_DISABLE_TIMING */) == 0)
+                g->has_ev[e] = true;
         }
     }
     return g;
@@ -20216,6 +20707,10 @@ gpu_nc *gpu_nc_open(void) {
 void gpu_nc_close(gpu_nc *g) {
     if (!g) return;
     if (cu.CtxSetCurrent(g->ctx) == 0) {
+        for (int e = 0; e < 4; e++) {
+            if (g->has_ev[e] && cu.EventDestroy)
+                cu.EventDestroy(g->ev[e]);
+        }
         for (int s = 0; s < 2; s++) {
             if (g->has_stream[s] && cu.StreamDestroy)
                 cu.StreamDestroy(g->streams[s]);
@@ -20239,8 +20734,7 @@ void gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot) {
     (void)g; (void)dense; (void)hot;
 }
 
-bool gpu_nc_fast_ok(const gpu_nc *g) {
-    if (!g) return false;
+bool gpu_nc_fast_route_ok(void) {
     int p = g_route_pin;
     if (p < 0) p = route_env();
     if (p == 0) return false;
@@ -20252,6 +20746,10 @@ bool gpu_nc_fast_ok(const gpu_nc *g) {
         st = atomic_compare_exchange_strong(&g_tc_state, &(int){ TC_ENV_UNSET }, v) ? v : g_tc_state;
     }
     return st != 0;
+}
+
+bool gpu_nc_fast_ok(const gpu_nc *g) {
+    return g != NULL && gpu_nc_fast_route_ok();
 }
 
 bool gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) {
@@ -20330,6 +20828,8 @@ bool gpu_nc_dtoh_async(gpu_nc *g, void *dst, uint64_t src, size_t nbytes, int st
     if (!nbytes) return true;
     if (!g || !dst || !src || cu.CtxSetCurrent(g->ctx) != 0) return false;
     int sid = (stream_id == 1) ? 1 : 0;
+    if (cu.MemcpyDtoHAsync && g->has_stream[sid])
+        return cu.MemcpyDtoHAsync(dst, (CUdeviceptr)src, nbytes, g->streams[sid]) == 0;
     if (g->has_stream[sid] && cu.StreamSynchronize) {
         if (cu.StreamSynchronize(g->streams[sid]) != 0) return false;
     }
@@ -20373,6 +20873,36 @@ bool gpu_nc_sync_stream(gpu_nc *g, int stream_id) {
 
 bool gpu_nc_sync(gpu_nc *g) {
     return g && cu.CtxSetCurrent(g->ctx) == 0 && cu.CtxSynchronize() == 0;
+}
+
+bool gpu_nc_has_async_streams(const gpu_nc *g) {
+    return g && g->has_stream[0] && g->has_stream[1] &&
+           g->has_ev[0] && g->has_ev[1] && g->has_ev[2] && g->has_ev[3] &&
+           cu.MemcpyHtoDAsync && cu.MemcpyDtoHAsync &&
+           cu.EventRecord && cu.EventSynchronize && cu.StreamWaitEvent;
+}
+
+bool gpu_nc_record_event(gpu_nc *g, int event_id, int stream_id) {
+    if (!g || event_id < 0 || event_id >= 4 || !g->has_ev[event_id] || !cu.EventRecord)
+        return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (!g->has_stream[sid] || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    return cu.EventRecord(g->ev[event_id], g->streams[sid]) == 0;
+}
+
+bool gpu_nc_stream_wait_event(gpu_nc *g, int stream_id, int event_id) {
+    if (!g || event_id < 0 || event_id >= 4 || !g->has_ev[event_id] || !cu.StreamWaitEvent)
+        return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (!g->has_stream[sid] || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    return cu.StreamWaitEvent(g->streams[sid], g->ev[event_id], 0) == 0;
+}
+
+bool gpu_nc_sync_event(gpu_nc *g, int event_id) {
+    if (!g || event_id < 0 || event_id >= 4 || !g->has_ev[event_id] || !cu.EventSynchronize)
+        return false;
+    if (cu.CtxSetCurrent(g->ctx) != 0) return false;
+    return cu.EventSynchronize(g->ev[event_id]) == 0;
 }
 
 bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt,

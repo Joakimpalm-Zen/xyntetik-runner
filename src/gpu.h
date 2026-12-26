@@ -1307,6 +1307,8 @@ enum {
     GPU_NC_K_MQA_STORE_FP8_PAGED,
     GPU_NC_K_MQA_SPARSE_PAGED,
     GPU_NC_K_MQA_SPARSE_FAST_PAGED,
+    GPU_NC_K_MTP_STORE_BF16_PAGED,
+    GPU_NC_K_MTP_ATTN_BF16_PAGED,
     GPU_NC_K_CUDA_COUNT
 };
 
@@ -1314,6 +1316,7 @@ gpu_nc *gpu_nc_open(void);
 void    gpu_nc_close(gpu_nc *g);
 bool    gpu_nc_activate(gpu_nc *g);
 bool    gpu_nc_fast_ok(const gpu_nc *g);
+bool    gpu_nc_fast_route_ok(void);
 // Startup and teardown only. The model's arena reference count owns both buffers.
 bool    gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot);
 void    gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot);
@@ -1349,5 +1352,9 @@ bool    gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
                       int stream_id, void **args);
 bool    gpu_nc_sync_stream(gpu_nc *g, int stream_id);
 bool    gpu_nc_sync(gpu_nc *g);
+bool    gpu_nc_has_async_streams(const gpu_nc *g);
+bool    gpu_nc_record_event(gpu_nc *g, int event_id, int stream_id);
+bool    gpu_nc_stream_wait_event(gpu_nc *g, int stream_id, int event_id);
+bool    gpu_nc_sync_event(gpu_nc *g, int event_id);
 
 #endif // RUNNER_GPU_H

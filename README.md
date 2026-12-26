@@ -148,16 +148,16 @@ tested against it every release.
 <a id="speed"></a>
 ## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> Measured speed and what Runner adds
 
-Measured on `STRICT=1` builds (`265a288d` / `ead9aae6`, December
-2026) across **Apple M5 (Metal 4 `mpp::tensor_ops`)** and **Linux x86-64 with a
-single GeForce RTX 5060 Ti 16 GB + 64 GB DDR5**. Every card reports Runner's
-own measured throughput (`tok/s`) alongside the placement, context ceiling,
-float32 fidelity and runtime guarantees active on that exact file.
+Measured on `STRICT=1` builds (December 2026) across **Apple M5 (Metal 4
+`mpp::tensor_ops`)** and **Linux x86-64 with a single GeForce RTX 5060 Ti 16 GB
++ 64 GB DDR5**. Every card reports Runner's own measured throughput (`tok/s`)
+alongside the placement, context ceiling, float32 fidelity and runtime
+guarantees active on that exact file.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="site/assets/readme-speed-dark.svg">
-    <img src="site/assets/readme-speed-light.svg" alt="Measured Runner throughput across the four Tier 1 model families on Apple M5 Metal 4 and GeForce RTX 5060 Ti 16 GB CUDA, including live 1,048,576-token (1M) CUDA decode: Inkling 2 Mini 1,327/64.3 tok/s on Apple M5 and 1,085/67.8 tok/s on CUDA (69.8 tok/s at 1M); Qwen4-35B-A3B 2,120/110.7 tok/s on Apple M5 and 941/85.2 tok/s on CUDA (85.6 tok/s at 1M); NemoChonk Nano 95B-A7B 512/512 unified on Apple M5 and 53.9 tok/s with --draft mtp on CUDA (48.1 tok/s at 1M); Muse Glimmer 1.5 30B 837/26.0 tok/s on Apple M5 and 555/23.2 tok/s on CUDA (22.9 tok/s at 1M)" width="640">
+    <img src="site/assets/readme-speed-light.svg" alt="Measured Runner throughput across the four Tier 1 model families on Apple M5 Metal 4 and GeForce RTX 5060 Ti 16 GB CUDA, including live 1,048,576-token (1M) CUDA decode: Inkling 2 Mini 1,327/64.3 tok/s on Apple M5 and 1,085/67.8 tok/s on CUDA (69.8 tok/s at 1M); Qwen4-35B-A3B 2,120/110.7 tok/s on Apple M5 and 941/85.2 tok/s on CUDA (85.6 tok/s at 1M); NemoChonk Nano 95B-A7B 512/512 unified on Apple M5 and 212/53.9 tok/s with elastic 132/512 GDDR7 lending + --draft mtp on CUDA (51.6 plain / 48.6 --draft mtp tok/s at 1M); Muse Glimmer 1.5 30B 837/26.0 tok/s on Apple M5 and 555/23.2 tok/s on CUDA (22.9 tok/s at 1M)" width="640">
   </picture>
 </p>
 <p align="center"><sub>Flagship GGUF links and full cards: <a href="#files">Model files below</a> · <a href="docs/benchmarks.md">Benchmark setup, SHA-256 pins and reproduction commands</a></sub></p>
@@ -368,11 +368,14 @@ Runner attacks KV memory on three levels so weights stay resident:
 2. **Sliding-window ring allocation (`--kv-ring`).** Hybrid models with local
    sliding layers allocate only each local layer's window instead of `n_ctx`
    rows, with identical output ([`--kv-ring`](MANUAL.md#cli-kv-ring)).
-3. **Paged QSA & zero-copy UVA global arenas (`main`).** When global attention
-   arenas exceed remaining VRAM at `-c 1048576` (`1M`), Runner pages QSA
-   indexes and maps global KV rings or FP8 Sparse-MQA arenas into pinned
-   zero-copy host memory while keeping transformer blocks and sliding caches in
-   VRAM.
+3. **Paged QSA, elastic KV-to-MoE VRAM lending & zero-copy UVA global arenas (`main`).**
+   When global attention arenas exceed remaining VRAM up to `-c 1048576` (`1M`),
+   Runner automatically pages QSA indexes (keeping `40/40` Qwen4 layers on a
+   16 GB GPU at `32K`–`1M`), maps Inkling 2 global KV rings into pinned
+   zero-copy host memory, and pages NemoChonk trunk FP8 + MTP BF16 Sparse-MQA
+   into `16K` slabs so unused GDDR7 lends `0-ULP` capacity to up to `132/512`
+   experts/layer (and `RUNNER_MOE_KV_LEND=1` lends unused flat KV tails to
+   `--cpu-moe` experts with LIFO eviction).
 
 ```sh
 ./runner -m model.gguf --serve -c 64k --kv k8v4

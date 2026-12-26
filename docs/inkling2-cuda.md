@@ -55,7 +55,10 @@ bytes. The `dev logits` line reports the stored attention-logit reservation
 separately from `dev buffers`. It gives the number of queries held at the
 configured context length. The load log gives the same query count and bytes.
 The fit chooses this buffer after fitting the weights and resident prompt
-program. Split placements keep the legacy floor.
+program, capping the single-query stored-logit floor at `16 MiB` (`4,096` rows
+at `1,048,576` tokens) and mapping global full-attention rings into pinned
+zero-copy host memory when device VRAM holds every weight and sliding-window
+ring. Split placements keep the legacy floor.
 The verdict is `FITS`, `FITS WITH --kv q8` or `DOES NOT FIT`.
 `--reserve vram=P` and the OS video-memory budget (WDDM on Windows) cap the fit through
 the same device budget function the generic CUDA loader uses (`gpu_device_budget` /

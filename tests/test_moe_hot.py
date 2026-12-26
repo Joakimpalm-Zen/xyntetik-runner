@@ -151,3 +151,105 @@ def test_a_two_expert_bank_is_stable_and_within_tolerance(fixtures, tmp_path, na
     assert route == (N_LAYER, N_LAYER, 2 * N_LAYER), route
     assert body_bytes(a) == body_bytes(b)
     assert abs(rec["ppl"] - host["ppl"]) <= 1e-3 * host["ppl"], (rec["ppl"], host["ppl"])
+
+
+@pytest.mark.parametrize("name", ["m.moe4.gguf", "m-q8.gguf"])
+def test_kv_lend_all_experts_matches_device_placement_bytes(fixtures, name):
+    _cuda()
+    model = fixtures / name
+    p_lent = _run(["-m", str(model), "--gpu", "auto", "-c", "4096", "--score", "-p", TEXT,
+                   "--cpu-moe", "99"],
+                  env={"RUNNER_MOE_KV_LEND": "1", "RUNNER_SCORE_CHUNKED": "1",
+                       "RUNNER_SPEC_BATCH": "64", "RUNNER_DEBUG_ROUTE": "1"})
+    err = p_lent.stderr.decode(errors="replace")
+    assert p_lent.returncode == 0, err
+    assert "RUNNER_MOE_KV_LEND 8/8 expert slots in 2 host layers lent from unused KV tail" in err
+    m_route = re.search(r"route: backend=cuda .*?experts_on_host=(\d+)/(\d+) moe_hot=(\d+)", err)
+    assert m_route and tuple(int(x) for x in m_route.groups()) == (N_LAYER, N_LAYER, 0), err
+    p_dev = _run(["-m", str(model), "--gpu", "auto", "-c", "4096", "--score", "-p", TEXT,
+                  "--cpu-moe", "0"],
+                 env={"RUNNER_SCORE_CHUNKED": "1", "RUNNER_SPEC_BATCH": "64",
+                      "RUNNER_DEBUG_ROUTE": "1"})
+    assert p_dev.returncode == 0, p_dev.stderr.decode(errors="replace")
+    assert body_bytes(p_lent.stdout) == body_bytes(p_dev.stdout)
+
+
+@pytest.mark.parametrize("name", ["m.shexp.gguf", "m.shexpg.gguf"])
+def test_kv_lend_shared_expert_matches_dense_oracle_within_tolerance(fixtures, name):
+    _cuda()
+    model = fixtures / name
+    env_lend = {"RUNNER_MOE_KV_LEND": "1", "RUNNER_SCORE_CHUNKED": "1", "RUNNER_SPEC_BATCH": "64"}
+    p1 = _run(["-m", str(model), "--gpu", "auto", "-c", "2048", "--score", "-p", TEXT,
+               "--cpu-moe", "99"], env=env_lend)
+    p2 = _run(["-m", str(model), "--gpu", "auto", "-c", "2048", "--score", "-p", TEXT,
+               "--cpu-moe", "99"], env=env_lend)
+    err1 = p1.stderr.decode(errors="replace")
+    assert p1.returncode == 0 and p2.returncode == 0, err1
+    assert "RUNNER_MOE_KV_LEND 4/4 expert slots in 2 host layers lent from unused KV tail" in err1
+    assert body_bytes(p1.stdout) == body_bytes(p2.stdout)
+    p_dense = _run(["-m", str(fixtures / "m.dense.gguf"), "--gpu", "auto", "-c", "2048",
+                    "--score", "-p", TEXT],
+                   env={"RUNNER_SCORE_CHUNKED": "1", "RUNNER_SPEC_BATCH": "64"})
+    assert p_dense.returncode == 0
+    rec = json.loads(p1.stdout)
+    dense = json.loads(p_dense.stdout)
+    assert abs(rec["ppl"] - dense["ppl"]) <= 1e-4 * dense["ppl"], (rec["ppl"], dense["ppl"])
+
+
+@pytest.mark.parametrize("name", ["m.moe4.gguf", "m-q8.gguf"])
+def test_kv_lend_watermark_eviction_is_stable_and_within_tolerance(fixtures, name):
+    _cuda()
+    model = fixtures / name
+    env_lend = {
+        "RUNNER_MOE_KV_LEND": "1",
+        "RUNNER_TEST_MOE_KV_LEND_MIN_ROWS": "64",
+        "RUNNER_SCORE_CHUNKED": "1",
+        "RUNNER_SPEC_BATCH": "16",
+    }
+    p1 = _run(["-m", str(model), "--gpu", "auto", "-c", "1024", "--score", "-p", TEXT,
+               "--cpu-moe", "99"], env=env_lend)
+    p2 = _run(["-m", str(model), "--gpu", "auto", "-c", "1024", "--score", "-p", TEXT,
+               "--cpu-moe", "99"], env=env_lend)
+    err1 = p1.stderr.decode(errors="replace")
+    assert p1.returncode == 0 and p2.returncode == 0, err1
+    m_ceil = re.search(r"RUNNER_MOE_KV_LEND (\d+)/(\d+) expert slots .*? ceiling (\d+)/1024 tok", err1)
+    assert m_ceil, err1
+    placed, _, ceil_tok = (int(x) for x in m_ceil.groups())
+    assert placed >= 4 and ceil_tok < 700, (placed, ceil_tok, err1)
+    assert body_bytes(p1.stdout) == body_bytes(p2.stdout)
+    p_host = _run(["-m", str(model), "--gpu", "auto", "-c", "1024", "--score", "-p", TEXT,
+                   "--cpu-moe", "99"],
+                  env={"RUNNER_SCORE_CHUNKED": "1", "RUNNER_SPEC_BATCH": "16"})
+    assert p_host.returncode == 0
+    rec = json.loads(p1.stdout)
+    host = json.loads(p_host.stdout)
+    assert abs(rec["ppl"] - host["ppl"]) <= 1e-3 * host["ppl"], (rec["ppl"], host["ppl"])
+
+
+@pytest.mark.parametrize("n_exp,expect_lent", [(256, True), (257, False)])
+def test_kv_lend_wide_expert_cap_256_lends_and_257_retains_cuda_host_experts(tmp_path, n_exp, expect_lent):
+    _cuda()
+    env_mk = dict(os.environ, MOE_TEST_WIDE=str(n_exp))
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-moe.py", str(tmp_path / "w"), "--only-wide"],
+                   check=True, cwd=ROOT, env=env_mk, stdout=subprocess.PIPE)
+    wide = tmp_path / "w.wide.gguf"
+    base_args = ["-m", str(wide), "--gpu", "auto", "-c", "1024", "--cpu-moe", "99",
+                 "--score", "-p", "the quick brown fox jumps over the lazy dog"]
+    env_on = {
+        "RUNNER_GPU_FALLBACK": "fail",
+        "RUNNER_SCORE_CHUNKED": "1",
+        "RUNNER_MOE_KV_LEND": "1",
+        "RUNNER_DEBUG_ROUTE": "1",
+    }
+    p_on = _run(base_args, env=env_on)
+    err_on = p_on.stderr.decode(errors="replace")
+    assert p_on.returncode == 0, err_on
+    assert "route: backend=cuda " in err_on and "experts_on_host=2/2" in err_on and 'fallback=""' in err_on, err_on
+    if expect_lent:
+        assert "RUNNER_MOE_KV_LEND " in err_on and "lent from unused KV tail" in err_on, err_on
+    else:
+        assert "RUNNER_MOE_KV_LEND " not in err_on, err_on
+        env_off = dict(env_on, RUNNER_MOE_KV_LEND="0")
+        p_off = _run(base_args, env=env_off)
+        assert p_off.returncode == 0, p_off.stderr.decode(errors="replace")
+        assert body_bytes(p_on.stdout) == body_bytes(p_off.stdout)

@@ -1345,9 +1345,9 @@ static void nc_m3_synth_256_nexp(const char *dir, bool two_moe, int n_exp) {
         snprintf(nm, sizeof nm, "%s.shortcut_moe_pre_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+6, 1.0f);
         snprintf(nm, sizeof nm, "%s.gate.weight", pfx); sb_add_bf16(&b, nm, 2, E, D, sd+7, 0.4f);
 
-        float rbias[64];
-        assert(E <= 64);
-        for (int e = 0; e < E; e++) rbias[e] = (float)(e * 0.15f) - 0.5f;
+        float rbias[256];
+        assert(E <= 256);
+        for (int e = 0; e < E; e++) rbias[e] = (E > 64) ? 0.0f : ((float)(e * 0.15f) - 0.5f);
         snprintf(nm, sizeof nm, "%s.router_biases", pfx);
         sb_add(&b, nm, "F32", 1, E, 1, rbias, sizeof(float) * (size_t)E);
 
@@ -1872,6 +1872,289 @@ static void test_kv_to_moe_elastic_lending(void) {
         assert(model_nemochonk_opt_pool_bytes(&mz) == 0);
         model_free(&mz);
         plat_setenv("RUNNER_TEST_GPU_OS_BUDGET", "");
+    }
+
+    // 7. Wave 2: Dynamic per-block warm-expert Clock/frequency promotion (RUNNER_NC_WARM_PROMOTE=1 vs 0)
+    // + 2-stream CPU/GPU MoE overlap -> 0-ULP bit-identity across T=1 solo and T=65 batched prefill (TC on & off):
+    {
+        char eb[64];
+        snprintf(eb, sizeof eb, "%llu", (unsigned long long)(1 * rung_bytes + 5 * chunk_bytes));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb);
+
+        for (int tc_mode = 0; tc_mode < 2; tc_mode++) {
+            gpu_tc_force(tc_mode == 0 ? 0 : -1);
+            plat_setenv("RUNNER_NC_WARM_PROMOTE", "1");
+            model_t mp_on = { 0 };
+            model_params p_on = { .n_ctx = N_CTX, .n_batch = 68, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+            assert(model_load(&mp_on, out_path, &p_on));
+            assert(model_nemochonk_extra_hot_count(&mp_on) == 1);
+            for (int t = 0; t < N_TOKS; t++) {
+                float *lg = model_forward(&mp_on, toks[t], t);
+                assert(lg != NULL);
+                memcpy(lg_gpu + (size_t)t * V, lg, sizeof(float) * V);
+            }
+            assert(model_nemochonk_warm_promotions(&mp_on) > 0);
+            assert(model_nemochonk_warm_hits(&mp_on) > 0);
+            assert(model_nemochonk_warm_misses(&mp_on) > 0);
+            if (tc_mode == 0) {
+                assert(memcmp(lg_cpu, lg_gpu, sizeof(float) * total_f) == 0);
+            }
+
+            // Reset to pos=0 and run T=65 batched prefill crossing TC threshold T >= 64 with promoted experts active!
+            float *lg_b_on = calloc(65 * (size_t)V, sizeof(float));
+            float *lg_b_off = calloc(65 * (size_t)V, sizeof(float));
+            assert(lg_b_on && lg_b_off);
+            assert(model_forward_batch_keep(&mp_on, toks, 65, 0));
+            for (int t = 0; t < 65; t++)
+                memcpy(lg_b_on + (size_t)t * V, model_spec_row_logits(&mp_on, t), sizeof(float) * V);
+            model_free(&mp_on);
+
+            plat_setenv("RUNNER_NC_WARM_PROMOTE", "0");
+            model_t mp_off = { 0 };
+            assert(model_load(&mp_off, out_path, &p_on));
+            assert(model_nemochonk_warm_promotions(&mp_off) == 0);
+            assert(model_forward_batch_keep(&mp_off, toks, 65, 0));
+            for (int t = 0; t < 65; t++)
+                memcpy(lg_b_off + (size_t)t * V, model_spec_row_logits(&mp_off, t), sizeof(float) * V);
+            model_free(&mp_off);
+
+            assert(memcmp(lg_b_on, lg_b_off, sizeof(float) * 65 * (size_t)V) == 0);
+            if (tc_mode == 0) {
+                assert(memcmp(lg_b_on, lg_cpu, sizeof(float) * 65 * (size_t)V) == 0);
+            }
+            free(lg_b_on);
+            free(lg_b_off);
+        }
+        gpu_tc_force(0);
+        plat_setenv("RUNNER_NC_WARM_PROMOTE", "");
+    }
+
+    // 8. Wave 2: Refcounted wpool 2-slot sibling sharing with SLOT-0-CLOSED-FIRST survivor safety in BOTH
+    // Regime 1 (L.mqa_host == 0, private sibling KV slab + shared wpool) and Regime 2 (shared top-down slab_taken):
+    for (int regime = 1; regime <= 2; regime++) {
+        char eb[64];
+        if (regime == 2) {
+            plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "1");
+            snprintf(eb, sizeof eb, "%llu", (unsigned long long)(2 * rung_bytes + 3 * chunk_bytes));
+        } else {
+            plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "");
+            snprintf(eb, sizeof eb, "%llu", (unsigned long long)(2 * rung_bytes + 5 * chunk_bytes));
+        }
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb);
+
+        model_t s0 = { 0 }, s1 = { 0 };
+        model_params mp0 = { .n_ctx = N_CTX, .n_batch = 24, .n_threads = 4, .gpu_mode = GPU_AUTO,
+                             .no_mtp = true, .n_seq = 2 };
+        model_params mp1 = mp0;
+        mp1.vram_sibling_slot = true;
+        mp1.nc_weights_from = &s0;
+        assert(model_load(&s0, out_path, &mp0));
+        assert(model_load(&s1, out_path, &mp1));
+        assert(model_nemochonk_extra_hot_count(&s0) >= 1);
+        assert(model_nemochonk_extra_hot_count(&s1) == model_nemochonk_extra_hot_count(&s0));
+
+        // Interleave both slots across chunk 0 -> chunk 1 -> chunk 2 (pos 0..35)
+        for (int t = 0; t < 36; t++) {
+            float *a = model_forward(&s0, toks[t], t);
+            float *b = model_forward(&s1, toks[t], t);
+            assert(a && memcmp(a, lg_cpu + (size_t)t * V, sizeof(float) * V) == 0);
+            assert(b && memcmp(b, lg_cpu + (size_t)t * V, sizeof(float) * V) == 0);
+        }
+
+        // CLOSE SLOT 0 FIRST while slot 1 stays live at pos=36, then continue slot 1 through pos=71 AND reset!
+        model_free(&s0);
+        for (int t = 36; t < N_TOKS; t++) {
+            float *b = model_forward(&s1, toks[t], t);
+            assert(b && memcmp(b, lg_cpu + (size_t)t * V, sizeof(float) * V) == 0);
+        }
+        float *b0 = model_forward(&s1, toks[0], 0);
+        assert(b0 && memcmp(b0, lg_cpu, sizeof(float) * V) == 0);
+        model_free(&s1);
+        plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "");
+    }
+
+    // 9. Wave 2: --info fit elastic forecast fields & model_route_json nemochonk_pool + kv_rows telemetry
+    // (with static model_route_hash invariance across promotions, evictions, and refills):
+    {
+        char eb[64];
+        snprintf(eb, sizeof eb, "%llu", (unsigned long long)(2 * rung_bytes + 2 * chunk_bytes));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb);
+
+        gguf_file gf;
+        assert(gguf_open(&gf, out_path));
+        fj wf;
+        fj_begin(&wf, out_path);
+        model_params mpf = { .n_ctx = N_CTX, .n_batch = 36, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+        (void)model_nemochonk_fit_print(&gf, out_path, N_CTX, &mpf, 1, &wf);
+        fj_finish(&wf);
+        jv *jf = json_parse(wf.b.s, wf.b.n);
+        jv *ndet = jv_get(jv_get(jf, "detail"), "nemochonk");
+        assert(ndet != NULL);
+        assert(jv_bool(jv_get(ndet, "mqa_kv_paged"), false) == true);
+        assert((int)jv_num(jv_get(ndet, "mqa_kv_chunk_tokens"), 0) == 16);
+        assert((size_t)jv_num(jv_get(ndet, "mqa_kv_chunk_bytes"), 0) == chunk_bytes);
+        assert((size_t)jv_num(jv_get(ndet, "warm_rung_bytes"), 0) == rung_bytes);
+        assert(jv_get(ndet, "elastic_pool_est_bytes") != NULL);
+        assert(jv_get(ndet, "extra_hot_est_max_per_layer") != NULL);
+        assert(jv_get(ndet, "extra_hot_est_min_per_layer") != NULL);
+        assert(jv_get(ndet, "mqa_kv_gddr_ceiling_tokens") != NULL);
+        jv_free(jf);
+        free(wf.b.s);
+        gguf_close(&gf);
+
+        model_t mt = { 0 };
+        assert(model_load(&mt, out_path, &mpf));
+        uint64_t rhash0 = model_route_hash(&mt);
+        char rj[4096];
+        model_route_json(&mt, rj, sizeof rj);
+        size_t rlen = strlen(rj);
+        assert(rlen > 0 && rlen < sizeof rj);
+        jv *jr0 = json_parse(rj, rlen);
+        assert(jr0 != NULL);
+        jv *kvr0 = jv_get(jr0, "kv_rows");
+        assert(kvr0 && (int)jv_num(jv_get(kvr0, "mapped"), 0) == 16);
+        assert((int)jv_num(jv_get(kvr0, "of"), 0) == N_CTX);
+        assert((int)jv_num(jv_get(kvr0, "step"), 0) == 16);
+        jv *np0 = jv_get(jr0, "nemochonk_pool");
+        assert(np0 != NULL);
+        assert((int)jv_num(jv_get(np0, "kv_chunk_tokens"), 0) == 16);
+        assert((int)jv_num(jv_get(np0, "kv_vram_chunks"), 0) == 1);
+        assert((int)jv_num(jv_get(np0, "extra_hot_per_layer"), -1) >= 2);
+        jv_free(jr0);
+
+        for (int t = 0; t < 40; t++) {
+            float *lg = model_forward(&mt, toks[t], t);
+            assert(lg != NULL);
+        }
+        assert(model_route_hash(&mt) == rhash0);
+        model_route_json(&mt, rj, sizeof rj);
+        rlen = strlen(rj);
+        jv *jr1 = json_parse(rj, rlen);
+        jv *kvr1 = jr1 ? jv_get(jr1, "kv_rows") : NULL;
+        assert(kvr1 && (int)jv_num(jv_get(kvr1, "mapped"), 0) == 48);
+        jv *np1 = jv_get(jr1, "nemochonk_pool");
+        assert(np1 && (int)jv_num(jv_get(np1, "kv_evictions"), 0) >= 1);
+        jv_free(jr1);
+        model_free(&mt);
+    }
+
+    // 10. Wave 2: Fast-CUDA E=256 (16 rungs) TC-enabled T=1 solo + T=65 batched 0-ULP warm-promotion parity
+    // AND public CLI / --info fit == runtime parity across RUNNER_NC_KV_LEND={0,1} x RUNNER_CUDA_TC={0,1}:
+    {
+        char dir256_tmpl[] = "/tmp/test-nemochonk-e256-XXXXXX";
+        char *dir256 = mkdtemp(dir256_tmpl);
+        assert(dir256);
+        nc_m3_synth_256_nexp(dir256, true, 256);
+        char p256[512];
+        snprintf(p256, sizeof p256, "%s/e256-mixed.gguf", dir256);
+        nemochonk_derive_opts d256 = {
+            .src_path = dir256, .out_path = p256,
+            .dense_quant = T_Q4_K, .embd_quant = T_Q6_K,
+            .gate_quant = T_Q8_0, .warm_quant = T_IQ3_XXS,
+            .hot_experts = 3, .n_threads = 4, .no_mtp = false,
+        };
+        assert(nemochonk_derive_ingest(&d256) == 0);
+
+        uint64_t rb256 = 0, cb256 = 0;
+        {
+            gguf_file gf256;
+            assert(gguf_open(&gf256, p256));
+            nemochonk_shape sh256;
+            char why256[512] = "";
+            assert(nemochonk_validate_gguf_header(&gf256, &sh256, -1, false, why256, sizeof why256) == 0);
+            nemochonk_layout L256;
+            nemochonk_layout_compute(&sh256, N_CTX, 68, true, false, false, &L256);
+            cb256 = L256.mqa_chunk_bytes;
+            for (int b = 0; b < sh256.n_trunk; b++)
+                if (sh256.block_ffn[b] == 'E')
+                    rb256 += L256.w1_warm_slice[b] + L256.w2_warm_slice[b];
+            gguf_close(&gf256);
+        }
+
+        // 10a. TC-enabled (fast_cuda=true) 16-rung promotion ON vs promotion OFF at T=1 solo & T=65 batch_keep -> 0-ULP!
+        char eb256[64];
+        snprintf(eb256, sizeof eb256, "%llu", (unsigned long long)(16 * rb256 + 5 * cb256));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb256);
+        gpu_tc_force(-1);
+
+        float *s_on  = calloc(total_f, sizeof(float));
+        float *s_off = calloc(total_f, sizeof(float));
+        float *b_on  = calloc(65 * (size_t)V, sizeof(float));
+        float *b_off = calloc(65 * (size_t)V, sizeof(float));
+        assert(s_on && s_off && b_on && b_off);
+        model_params mp256 = { .n_ctx = N_CTX, .n_batch = 68, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+
+        for (int prom = 0; prom < 2; prom++) {
+            plat_setenv("RUNNER_NC_WARM_PROMOTE", prom ? "1" : "0");
+            model_t m256 = { 0 };
+            assert(model_load(&m256, p256, &mp256));
+            assert(model_nemochonk_extra_hot_count(&m256) == 16);
+            float *sdst = prom ? s_on : s_off;
+            float *bdst = prom ? b_on : b_off;
+            for (int t = 0; t < N_TOKS; t++) {
+                float *lg = model_forward(&m256, toks[t], t);
+                assert(lg != NULL);
+                memcpy(sdst + (size_t)t * V, lg, sizeof(float) * V);
+            }
+            if (prom) assert(model_nemochonk_warm_promotions(&m256) > 0);
+            else      assert(model_nemochonk_warm_promotions(&m256) == 0);
+            assert(model_forward_batch_keep(&m256, toks, 65, 0));
+            for (int t = 0; t < 65; t++)
+                memcpy(bdst + (size_t)t * V, model_spec_row_logits(&m256, t), sizeof(float) * V);
+            model_free(&m256);
+        }
+        assert(memcmp(s_on, s_off, sizeof(float) * total_f) == 0);
+        assert(memcmp(b_on, b_off, sizeof(float) * 65 * (size_t)V) == 0);
+        free(s_on); free(s_off); free(b_on); free(b_off);
+        plat_setenv("RUNNER_NC_WARM_PROMOTE", "");
+
+        // 10b. Public controls WITHOUT test switches: --info fit and runtime agree across (KV, TC) = (0,1), (1,0), (1,1)
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", "");
+        plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "");
+        static const struct { const char *kv; int tc; bool expect_pool; } ctl[3] = {
+            { "0", -1, false },
+            { "1",  0, false },
+            { "1", -1, true  },
+        };
+        for (int ci = 0; ci < 3; ci++) {
+            plat_setenv("RUNNER_NC_KV_LEND", ctl[ci].kv);
+            gpu_tc_force(ctl[ci].tc);
+            gguf_file gf_c;
+            assert(gguf_open(&gf_c, p256));
+            fj wf_c;
+            fj_begin(&wf_c, p256);
+            (void)model_nemochonk_fit_print(&gf_c, p256, N_CTX, &mp256, 1, &wf_c);
+            fj_finish(&wf_c);
+            jv *jf_c = json_parse(wf_c.b.s, wf_c.b.n);
+            jv *nd_c = jv_get(jv_get(jf_c, "detail"), "nemochonk");
+            assert(nd_c != NULL);
+            int fit_ex = (int)jv_num(jv_get(nd_c, "extra_hot_est_max_per_layer"), -1);
+            uint64_t fit_pb = (uint64_t)jv_num(jv_get(nd_c, "elastic_pool_est_bytes"), 999);
+            jv_free(jf_c);
+            free(wf_c.b.s);
+            gguf_close(&gf_c);
+
+            model_t mc_rt = { 0 };
+            assert(model_load(&mc_rt, p256, &mp256));
+            int rt_ex = model_nemochonk_extra_hot_count(&mc_rt);
+            uint64_t rt_pb = model_nemochonk_elastic_pool_bytes(&mc_rt);
+            model_free(&mc_rt);
+
+            if (!ctl[ci].expect_pool) {
+                assert(fit_ex == 0 && fit_pb == 0);
+                assert(rt_ex == 0 && rt_pb == 0);
+            } else {
+                assert(fit_ex == 253 && fit_pb > 0);
+                assert(rt_ex == 253 && rt_pb > 0);
+            }
+        }
+        plat_setenv("RUNNER_NC_KV_LEND", "");
+
+        char rm256[600];
+        snprintf(rm256, sizeof rm256, "%s.derive.json", p256); unlink(rm256);
+        snprintf(rm256, sizeof rm256, "%s.README.md", p256); unlink(rm256);
+        unlink(p256);
+        nc_m3_synth_clean(dir256);
     }
 
     gpu_tc_force(-1);

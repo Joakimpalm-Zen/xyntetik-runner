@@ -737,6 +737,7 @@ gpu_nc *gpu_nc_open(void) { return NULL; }
 void    gpu_nc_close(gpu_nc *g) { (void)g; }
 bool    gpu_nc_activate(gpu_nc *g) { (void)g; return false; }
 bool    gpu_nc_fast_ok(const gpu_nc *g) { (void)g; return false; }
+bool    gpu_nc_fast_route_ok(void) { return false; }
 bool    gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot) {
     (void)dst; (void)src; (void)dense; (void)hot;
     return false;
@@ -792,6 +793,10 @@ bool gpu_vision_linear_bwd_x(gpu_vision_ctx *vc, const runner_vision_model *vm,
 
 bool    gpu_nc_sync_stream(gpu_nc *g, int stream_id) { (void)g; (void)stream_id; return false; }
 bool    gpu_nc_sync(gpu_nc *g) { (void)g; return false; }
+bool    gpu_nc_has_async_streams(const gpu_nc *g) { (void)g; return false; }
+bool    gpu_nc_record_event(gpu_nc *g, int event_id, int stream_id) { (void)g; (void)event_id; (void)stream_id; return false; }
+bool    gpu_nc_stream_wait_event(gpu_nc *g, int stream_id, int event_id) { (void)g; (void)stream_id; (void)event_id; return false; }
+bool    gpu_nc_sync_event(gpu_nc *g, int event_id) { (void)g; (void)event_id; return false; }
 bool    gpu_nc_host_devptr(gpu_nc *g, void *hptr, uint64_t *dptr_out) {
     (void)g; (void)hptr;
     if (dptr_out) *dptr_out = 0;

@@ -5,6 +5,56 @@ new hardware backends, kernel routes and Tier 1 model families landed. Each
 section below records the exact Runner commit, hardware, file SHA-256 digests
 and command line used; older sections stay in place as historical records.
 
+## Results, 2026-12-26: Lossless KV-to-MoE VRAM lending, paged MTP & QSA admittance (GeForce RTX 5060 Ti 16 GB CUDA, up to 1,048,576 context)
+
+Measured on the `STRICT=1` Wave 1 + Wave 2 KV-to-MoE lending stack on **Linux
+x86-64, AMD Ryzen 9 9900X, 64 GB DDR5, NVIDIA GeForce RTX 5060 Ti 16 GB** under
+`RUNNER_GPU_FALLBACK=fail` and zero swap rise:
+
+- **NemoChonk Nano 95B-A7B (`41.70 GB` selective `Q4_K-MXFP4-IQ3_XXS`, `2fb5e8d4...`):**
+  Sparse-MQA KV cache (trunk FP8 + Depth-3 `--draft mtp` BF16) is paged into
+  `66–82 MiB` 16,384-token slabs, lending unused GDDR7 headroom into a
+  refcounted warm-expert pool with double-buffered pinned async `HtoD` upload,
+  2-stream CUDA router/expert/CPU-VNNI overlap, and `0-ULP` Clock/frequency
+  warm-expert promotion (`RUNNER_NC_WARM_PROMOTE`, byte-identical greedy output
+  across `1.29.0`, Wave 1 and Wave 2):
+  - **`-c 32k` solo:** **`132/512`** experts/layer active in VRAM (`3.33 GiB`
+    elastic pool, `+52/53` lent warm experts/layer vs `80/512` in `1.29.0`),
+    **`1.59–1.72 s`** load (down from `10.83 s` per-slice sync upload),
+    **`212.3 tok/s`** prefill, **`51.1 tok/s`** 128-token technical chat decode
+    (`42.5 tok/s` `--bench-json`).
+  - **`-c 32k --draft mtp`:** **`105/512`** trunk + **`512/512`** MTP experts in
+    VRAM (`1.67 GiB` elastic pool), **`202.1 tok/s`** prefill, **`53.7–53.9 tok/s`**
+    decode (`2.61 tok/round`).
+  - **`-c 1m` (`1,048,576`) solo:** **`115/512`** experts/layer in VRAM
+    (`2.31 GiB` elastic pool, `1/64` 16K MQA slabs in GDDR7 + pinned host
+    overflow), **`2.09 s`** load, **`191.6 tok/s`** 4,252-token prefill
+    (`27.08 s` end-to-end wall vs `47.15 s` in `1.29.0`, **`1.74x` faster**),
+    and **`51.6 tok/s`** short `1M` chat decode (`29.9 tok/s` at 4.3K depth).
+  - **`-c 1m --draft mtp`:** **`87/512`** trunk + **`512/512`** MTP experts in
+    VRAM (`0.52 GiB` elastic pool, paged `82 MiB` trunk + MTP 16K slabs),
+    **`2.26 s`** load, **`181.4 tok/s`** 4,252-token prefill (`+13.4%` vs
+    unpaged MTP), and **`48.6 tok/s`** live `1M` chat decode.
+- **Qwen4-35B-A3B (`26.09 GB` `Q4_0-PLE-Q4_K-IQ3-recovered`, `64c703f9...`):**
+  Automatic paged QSA K/V activates whenever full `40/40` layer offload needs
+  it, keeping **`40/40` layers + head on GPU** across default `-c 32k` (`f16`
+  KV, previously `39/40`), default `-c 128k` (`f16` KV, previously `34/40`;
+  `--kv q8`, previously `37/40`), and `-c 1m` (`85.6 tok/s` decode).
+- **Inkling 2 Mini (`14.89 GB` `selective-q4_k-expnvfp4`, `a628d6d6...`):**
+  Zero-flag `-c 4k` auto-selects `q8` K/V when `f32` K/V would spill 2 expert
+  stacks (`48/48` + `step=on` in VRAM vs `46/48` `step=off` in `1.29.0`), and
+  zero-flag `-c 1m` (`1,048,576`) fits **`48/48` in VRAM** in `3.76 s` via the
+  `16 MiB` single-query `apm` logits floor (`69.8 tok/s` decode).
+- **Generic `--cpu-moe` CUDA KV-tail lending (`RUNNER_MOE_KV_LEND=1`):**
+  Packs `--cpu-moe` host-expert weights top-down into unused flat `g->kc` /
+  `g->vc` tail rows at `0 B` extra VRAM charge (`0-ULP` byte-identical to
+  `--cpu-moe 0` when all experts fit, LIFO watermark eviction before KV writes),
+  lifting 12-layer / 32-expert `Q4_K` `--cpu-moe 99 -c 65536` prefill
+  **`2,345.8 -> 3,790.1 tok/s` (`1.62x`)** and decode **`611.2 -> 996.9 tok/s`
+  (`1.63x`)**.
+
+---
+
 ## Results, 2026-12-25: Four flagship Tier 1 families (Apple M5 Metal 4 & GeForce RTX 5060 Ti 16 GB CUDA, up to 1,048,576 context)
 
 Measured on `main` (`STRICT=1` builds `265a288d` for the Metal 4 & 1st-generation

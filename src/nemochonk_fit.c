@@ -19,11 +19,46 @@
 
 static uint64_t nc_a256(uint64_t x) { return (x + 255u) & ~(uint64_t)255u; }
 
+bool nemochonk_kv_lend_enabled(void) {
+    const char *lend = getenv("RUNNER_NC_KV_LEND");
+    return !(lend && (!strcmp(lend, "0") || !strcmp(lend, "off")));
+}
+
+bool nemochonk_can_warm_pool(const nemochonk_shape *s, const nemochonk_layout *L,
+                             bool fast_route_ok, bool hot_experts_given,
+                             float pcie_frac, bool has_lora,
+                             uint64_t *slice_b_out, int *max_rem_out) {
+    if (slice_b_out) *slice_b_out = 0ULL;
+    if (max_rem_out) *max_rem_out = 0;
+    if (!s || !L || !nemochonk_kv_lend_enabled()) return false;
+    bool warm_homog = s->n_moe_blocks > 0;
+    uint64_t slice_b = 0ULL;
+    int max_rem = s->n_expert;
+    for (int b = 0; b < s->n_trunk; b++) {
+        if (s->block_ffn[b] != 'E') continue;
+        if (s->eff_hot[b] < s->file_hot[b] && s->hot_exp_type[b] != s->warm_exp_type[b])
+            warm_homog = false;
+        uint64_t ww1 = L->w1_warm_slice[b], ww2 = L->w2_warm_slice[b];
+        if (ww1 == 0 || ww1 != ww2 || (ww1 & 15ULL) != 0ULL) warm_homog = false;
+        if (slice_b == 0) slice_b = ww1;
+        else if (slice_b != ww1) warm_homog = false;
+        int rem = s->n_expert - (int)s->eff_hot[b];
+        if (rem < max_rem) max_rem = rem;
+    }
+    if (slice_b_out) *slice_b_out = slice_b;
+    if (max_rem_out) *max_rem_out = max_rem > 0 ? max_rem : 0;
+    const char *tc = getenv("RUNNER_TEST_NC_KV_CHUNK");
+    const bool test_chunk_on = tc && *tc;
+    const bool fast_cuda = (s->n_expert >= 64) && !has_lora && fast_route_ok;
+    return (fast_cuda || test_chunk_on) && !hot_experts_given && pcie_frac <= 0.0f &&
+           !has_lora && (s->n_expert >= 256 || test_chunk_on) &&
+           warm_homog && max_rem > 0 && slice_b > 0;
+}
+
 #ifdef RUNNER_GPU_CUDA
 static int nc_mqa_chunk_shift_cfg(bool *forced_out) {
     if (forced_out) *forced_out = false;
-    const char *lend = getenv("RUNNER_NC_KV_LEND");
-    if (lend && (!strcmp(lend, "0") || !strcmp(lend, "off"))) return 0;
+    if (!nemochonk_kv_lend_enabled()) return 0;
     const char *tc = getenv("RUNNER_TEST_NC_KV_CHUNK");
     if (tc && *tc) {
         long v = strtol(tc, NULL, 10);
@@ -622,19 +657,20 @@ void nemochonk_layout_compute(const nemochonk_shape *sh, int n_ctx, int n_batch,
             L->mqa_v_chunk_layer  = nc_a256(CT * (uint64_t)sh->head_dim);
             L->mqa_sc_chunk_layer = nc_a256(4u * CT * 4u);
             L->mqa_layer_chunk    = L->mqa_k_chunk_layer + L->mqa_v_chunk_layer + L->mqa_sc_chunk_layer;
-            L->mqa_chunk_bytes    = (uint64_t)sh->n_mqa_blocks * L->mqa_layer_chunk;
+            L->mtp_kv_chunk_layer = mtp_bound ? nc_a256(2u * CT * (uint64_t)sh->head_dim) : 0u;
+            L->mqa_chunk_bytes    = (uint64_t)sh->n_mqa_blocks * L->mqa_layer_chunk + 2u * L->mtp_kv_chunk_layer;
             L->mqa_pt_bytes       = nc_a256((uint64_t)n_chunks * sizeof(uint64_t));
             uint64_t paged_kv_tot = (uint64_t)n_chunks * L->mqa_chunk_bytes;
             bool host_backing = (mqa_kv >= (1536ULL << 20)) ||
                                 (force_pmqa_h && !strcmp(force_pmqa_h, "1"));
             if (host_backing) {
-                L->mqa_host       = paged_kv_tot + mtp_kv_pair;
+                L->mqa_host       = paged_kv_tot;
                 L->mqa_idx_mtp_pt = mqa_idx_only + L->mqa_pt_bytes;
                 L->mqa_vram_kv    = 0u;
                 L->mqa            = L->mqa_idx_mtp_pt;
             } else {
                 L->mqa_host       = 0u;
-                L->mqa_idx_mtp_pt = mqa_idx_only + mtp_kv_pair + L->mqa_pt_bytes;
+                L->mqa_idx_mtp_pt = mqa_idx_only + L->mqa_pt_bytes;
                 L->mqa_vram_kv    = paged_kv_tot;
                 L->mqa            = L->mqa_idx_mtp_pt + L->mqa_vram_kv;
             }
@@ -1053,6 +1089,77 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     const uint64_t active_hot_bytes = s.dense_shared_bytes +
         (s.trunk_routed_bytes * (uint64_t)s.n_expert_used / (uint64_t)s.n_expert);
 
+    nemochonk_layout L_fit;
+    nemochonk_layout_compute(&s, n_ctx, mp->n_batch, has_gpu, mtp_on, mp->pcie_frac > 0.0f, &L_fit);
+    bool cuda_elastic = false;
+    uint64_t elastic_pool_est = 0;
+    int extra_hot_max_est = 0, extra_hot_min_est = 0;
+    uint64_t gddr_ceil_toks = 0;
+    if (has_gpu && !unified && overall_fits) {
+        uint64_t safety_floor = 640ULL << 20;
+        const char *fe = getenv("RUNNER_NC_VRAM_FLOOR_MIB");
+        if (fe && *fe) {
+            long fm = strtol(fe, NULL, 10);
+            if (fm >= 0 && fm <= 65536) safety_floor = (uint64_t)fm << 20;
+        }
+        uint64_t slice_b = 0;
+        int max_rem = 0;
+        bool has_lora = (mp->lora_path != NULL) || (mp->fit_adapter_count > 0);
+        bool can_warm = nemochonk_can_warm_pool(&s, &L_fit, gpu_nc_fast_route_ok(),
+                                                mp->hot_experts_given, mp->pcie_frac,
+                                                has_lora, &slice_b, &max_rem);
+        uint64_t kv_floor_0 = L_fit.mqa_paged ? L_fit.mqa_vram_kv : 0ULL;
+        uint64_t rung_b = (can_warm && s.n_moe_blocks > 0)
+                        ? 2ULL * (uint64_t)s.n_moe_blocks * slice_b : 0ULL;
+        uint64_t max_warm_b = (can_warm && max_rem > 0) ? (uint64_t)max_rem * rung_b : 0ULL;
+        uint64_t max_kv_b   = L_fit.mqa_paged
+                            ? (uint64_t)(L_fit.mqa_host > 0 ? slots : 1) *
+                              (uint64_t)L_fit.mqa_n_chunks * L_fit.mqa_chunk_bytes : 0ULL;
+        uint64_t max_useful = max_warm_b + max_kv_b;
+        uint64_t max_opp    = max_useful > kv_floor_0 ? max_useful - kv_floor_0 : 0ULL;
+        uint64_t opp_b      = 0ULL;
+        if ((can_warm || (L_fit.mqa_paged && L_fit.mqa_host > 0)) &&
+            max_opp > 0 && vram_free_budget > vram_total + safety_floor) {
+            opp_b = (vram_free_budget - vram_total - safety_floor) & ~255ULL;
+            if (opp_b > max_opp) opp_b = max_opp;
+            if (L_fit.mqa_host == 0)
+                opp_b = rung_b > 0 ? (opp_b / rung_b) * rung_b : 0ULL;
+            else if (!can_warm)
+                opp_b = L_fit.mqa_chunk_bytes > 0
+                      ? (opp_b / L_fit.mqa_chunk_bytes) * L_fit.mqa_chunk_bytes : 0ULL;
+        }
+        elastic_pool_est = kv_floor_0 + opp_b;
+        cuda_elastic = L_fit.mqa_paged || elastic_pool_est > 0;
+        if (can_warm && rung_b > 0 && elastic_pool_est > 0) {
+            uint64_t init_kv = L_fit.mqa_paged
+                             ? (L_fit.mqa_host > 0 ? (uint64_t)slots * L_fit.mqa_chunk_bytes : L_fit.mqa_chunk_bytes)
+                             : 0ULL;
+            if (init_kv > elastic_pool_est) init_kv = elastic_pool_est;
+            extra_hot_max_est = (int)((elastic_pool_est - init_kv) / rung_b);
+            if (extra_hot_max_est > max_rem) extra_hot_max_est = max_rem;
+            uint64_t full_kv = L_fit.mqa_paged
+                             ? (L_fit.mqa_host > 0 ? (uint64_t)slots * (uint64_t)L_fit.mqa_n_chunks * L_fit.mqa_chunk_bytes
+                                                   : kv_floor_0)
+                             : 0ULL;
+            if (full_kv < elastic_pool_est) {
+                extra_hot_min_est = (int)((elastic_pool_est - full_kv) / rung_b);
+                if (extra_hot_min_est > max_rem) extra_hot_min_est = max_rem;
+            }
+        }
+        if (L_fit.mqa_paged && L_fit.mqa_chunk_bytes > 0) {
+            if (L_fit.mqa_host == 0) {
+                gddr_ceil_toks = (uint64_t)n_ctx;
+            } else {
+                uint64_t tot_slabs = elastic_pool_est / L_fit.mqa_chunk_bytes;
+                uint64_t per_slot  = tot_slabs / (uint64_t)slots;
+                gddr_ceil_toks = per_slot * (1ULL << L_fit.mqa_chunk_shift);
+                if (gddr_ceil_toks > (uint64_t)n_ctx) gddr_ceil_toks = (uint64_t)n_ctx;
+            }
+        } else if (has_gpu && L_fit.mqa_host == 0) {
+            gddr_ceil_toks = (uint64_t)n_ctx;
+        }
+    }
+
     if (w) {
         fj_obj(w, "model");
         fj_str(w, "architecture", "nemochonk");
@@ -1115,6 +1222,29 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         fj_str(w, "memory", unified ? "unified" : "discrete");
         fj_u64(w, "host_runtime_bytes", plan.host_runtime);
         fj_u64(w, "device_runtime_bytes", plan.device_runtime);
+        uint64_t fit_warm_rung_b = cuda_elastic && s.n_moe_blocks > 0 && L_fit.w1_warm_slice[0] == 0
+                                 ? 0ULL : 0ULL;
+        (void)fit_warm_rung_b;
+        uint64_t report_rung_b = 0ULL;
+        if (cuda_elastic && s.n_moe_blocks > 0) {
+            for (int b = 0; b < s.n_trunk; b++)
+                if (s.block_ffn[b] == 'E') {
+                    report_rung_b = 2ULL * (uint64_t)s.n_moe_blocks * L_fit.w1_warm_slice[b];
+                    break;
+                }
+        }
+        bool cuda_disc = has_gpu && !unified;
+        fj_bool(w, "mqa_kv_paged", cuda_elastic && L_fit.mqa_paged);
+        fj_i64_or_null(w, "mqa_kv_chunk_tokens", cuda_elastic && L_fit.mqa_paged,
+                       L_fit.mqa_paged ? (1LL << L_fit.mqa_chunk_shift) : 0);
+        fj_u64_or_null(w, "mqa_kv_chunk_bytes", cuda_elastic && L_fit.mqa_paged, L_fit.mqa_chunk_bytes);
+        fj_u64_or_null(w, "warm_rung_bytes", cuda_elastic && report_rung_b > 0, report_rung_b);
+        fj_i64_or_null(w, "mqa_kv_total_chunks", cuda_elastic && L_fit.mqa_paged, L_fit.mqa_n_chunks);
+        fj_u64_or_null(w, "mqa_kv_host_overflow_bytes", cuda_disc, L_fit.mqa_host * (uint64_t)slots);
+        fj_u64_or_null(w, "mqa_kv_gddr_ceiling_tokens", cuda_disc, gddr_ceil_toks);
+        fj_u64_or_null(w, "elastic_pool_est_bytes", cuda_disc, elastic_pool_est);
+        fj_i64_or_null(w, "extra_hot_est_max_per_layer", cuda_disc, extra_hot_max_est);
+        fj_i64_or_null(w, "extra_hot_est_min_per_layer", cuda_disc, extra_hot_min_est);
         fj_end(w);
         fj_end(w);
 
@@ -1239,6 +1369,19 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                unified ? ", the device runtime's buffers" : ", CUDA allowance");
         NC_TXT("    %s  %.2f GiB (%" PRIu64 " bytes)\n", unified ? "DEVICE TOTAL" : "VRAM TOTAL  ",
                (double)vram_total / 1073741824.0, vram_total);
+        if (cuda_elastic) {
+            if (L_fit.mqa_paged)
+                NC_TXT("    elastic     %.2f GiB pool (%d tok Sparse-MQA%s slabs x %d, GDDR7 up to %" PRIu64 " tok/slot; "
+                       "lends +%d..+%d warm experts/layer -> %d..%d/%d on GPU)\n",
+                       (double)elastic_pool_est / 1073741824.0,
+                       1 << L_fit.mqa_chunk_shift, mtp_on ? "+MTP" : "", L_fit.mqa_n_chunks, gddr_ceil_toks,
+                       extra_hot_min_est, extra_hot_max_est,
+                       hot_per_layer + extra_hot_min_est, hot_per_layer + extra_hot_max_est, s.n_expert);
+            else
+                NC_TXT("    elastic     %.2f GiB pool (lends +%d warm experts/layer -> %d/%d on GPU)\n",
+                       (double)elastic_pool_est / 1073741824.0,
+                       extra_hot_max_est, hot_per_layer + extra_hot_max_est, s.n_expert);
+        }
     }
     NC_TXT("  ddr5 tier     %.2f GiB available / %.2f GiB total system RAM\n",
            (double)ram_avail / 1073741824.0, (double)ram_total / 1073741824.0);
