@@ -4942,6 +4942,40 @@ int main(int argc, char **argv) {
                   cnt[2][2], cnt[3][0], cnt[3][1], cnt[3][2]);
         }
     }
+    // (sibq8): an explicit --kv q8 load (single-slot or same-slot) never forces a concurrent automatic load
+    // onto q8 when f32 fits; only a true automatic sibling sharing the full share key inherits auto-selected q8.
+    {
+        if (argc <= 8) {
+            CHECK(0, "(sibq8) the E=32 4096-context tiny file is given (argv[8], test-inkling2-e32.gguf)");
+        } else {
+            model_t a = { 0 }, b = { 0 }, c = { 0 }, b2 = { 0 }, c2 = { 0 };
+            model_params p = { .n_ctx = 4096, .n_batch = 64, .n_threads = 2, .gpu_mode = GPU_AUTO, .n_seq = 2 };
+            const bool oa = model_load(&a, argv[8], &p);
+            const bool fa = oa && a.kv_f32 && !a.kv_q8;
+            if (oa) model_free(&a);
+
+            p.kv_q8 = true; p.kv_given = true; p.n_seq = 1;
+            const bool ob = model_load(&b, argv[8], &p);
+            p.kv_q8 = false; p.kv_given = false; p.n_seq = 2;
+            const bool oc = model_load(&c, argv[8], &p);
+            const bool fc = ob && b.kv_q8 && oc && c.kv_f32 && !c.kv_q8;
+            if (oc) model_free(&c);
+            if (ob) model_free(&b);
+
+            p.kv_q8 = true; p.kv_given = true; p.n_seq = 2;
+            const bool ob2 = model_load(&b2, argv[8], &p);
+            p.kv_q8 = false; p.kv_given = false; p.n_seq = 2;
+            const bool oc2 = model_load(&c2, argv[8], &p);
+            const bool fc2 = ob2 && b2.kv_q8 && oc2 && c2.kv_f32 && !c2.kv_q8;
+            if (oc2) model_free(&c2);
+            if (ob2) model_free(&b2);
+
+            CHECK(fa && fc && fc2,
+                  "(sibq8) explicit --kv q8 load never contaminates concurrent automatic loads on E=32 -c 4096 "
+                  "(alone f32=%d, alongside n_seq=1 explicit q8 -> f32=%d, alongside n_seq=2 explicit q8 -> f32=%d)",
+                  fa, fc, fc2);
+        }
+    }
     if (skips && fails) printf("FAIL %d (%d skipped)\n", fails, skips);
     else if (skips) printf("PASS (%d skipped, not passes)\n", skips);
     else printf(fails ? "FAIL %d\n" : "PASS\n", fails);

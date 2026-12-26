@@ -4870,19 +4870,44 @@ extern "C" __global__ void nc_mqa_sparse_attn_fast_paged(
 
     float inv_z = sm_inv_sum;
     float *odst = attn_out + ((size_t)t * (size_t)n_head + (size_t)h) * (size_t)head_dim;
-    for (int d = tid; d < head_dim; d += 256) {
-        int vg = (d >= gw) ? 3 : 2;
+    if (head_dim <= 128) {
+        __shared__ float sm_vhalf[128];
+        int d = tid & 127;
+        int half = tid >> 7;
         float acc = 0.0f;
-        for (int i = 0; i < n_keys; i++) {
-            int tau = is_sparse ? tkeys[i] : i;
-            int cid = tau >> chunk_shift;
-            size_t crow = (size_t)(tau & cmask);
-            const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
-            const float *ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
-            float vs = ksc[vg];
-            const unsigned char *vt = cbase + (size_t)k_layer_b + crow * (size_t)head_dim;
-            acc += sm_scores[i] * (nc_e4m3fn_to_f32(vt[d]) * vs);
+        if (d < head_dim) {
+            int vg = (d >= gw) ? 3 : 2;
+            for (int i = half; i < n_keys; i += 2) {
+                int tau = is_sparse ? tkeys[i] : i;
+                int cid = tau >> chunk_shift;
+                size_t crow = (size_t)(tau & cmask);
+                const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+                const float *ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+                float vs = ksc[vg];
+                const unsigned char *vt = cbase + (size_t)k_layer_b + crow * (size_t)head_dim;
+                acc += sm_scores[i] * (nc_e4m3fn_to_f32(vt[d]) * vs);
+            }
+            if (half == 1) sm_vhalf[d] = acc;
         }
-        odst[d] = acc * inv_z;
+        __syncthreads();
+        if (half == 0 && d < head_dim) {
+            odst[d] = (acc + sm_vhalf[d]) * inv_z;
+        }
+    } else {
+        for (int d = tid; d < head_dim; d += 256) {
+            int vg = (d >= gw) ? 3 : 2;
+            float acc = 0.0f;
+            for (int i = 0; i < n_keys; i++) {
+                int tau = is_sparse ? tkeys[i] : i;
+                int cid = tau >> chunk_shift;
+                size_t crow = (size_t)(tau & cmask);
+                const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+                const float *ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+                float vs = ksc[vg];
+                const unsigned char *vt = cbase + (size_t)k_layer_b + crow * (size_t)head_dim;
+                acc += sm_scores[i] * (nc_e4m3fn_to_f32(vt[d]) * vs);
+            }
+            odst[d] = acc * inv_z;
+        }
     }
 }

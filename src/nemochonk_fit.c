@@ -987,7 +987,7 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     uint64_t vram_free_budget = vram_cap;
     if (has_gpu && gpu_device_budget(mp->reserve_vram_pct, 0, false, &gbi)) {
         vram_cap = gbi.driver_total > 0 ? gbi.driver_total : gbi.budget;
-        vram_free_budget = gbi.budget > 0 ? gbi.budget : vram_cap;
+        vram_free_budget = gbi.budget;
     }
 #endif
 

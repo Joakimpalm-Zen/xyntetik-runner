@@ -715,13 +715,15 @@ static void test_fit_charges_match_load(const char *path) {
         assert(model_load(&m, path, &mp));
         const long long live1 = gpu_nc_live_bytes();
         const bool dev = model_nemochonk_cuda(&m);
-        const uint64_t load_dev = model_nemochonk_device_bytes(&m), load_host = model_nemochonk_host_bytes(&m);
+        const uint64_t load_dev = model_nemochonk_device_bytes(&m), opt_dev = model_nemochonk_opt_pool_bytes(&m);
+        const uint64_t min_dev = load_dev >= opt_dev ? load_dev - opt_dev : load_dev;
+        const uint64_t load_host = model_nemochonk_host_bytes(&m);
         if (dev != plan_dev || load_host != fit_host ||
-            (dev && load_dev + (unified ? 0ULL : (224ULL << 20)) != fit_dev) ||
+            (dev && min_dev + (unified ? 0ULL : (224ULL << 20)) != fit_dev) ||
             (dev && live0 >= 0 && live1 >= 0 && (uint64_t)(live1 - live0) != load_dev)) {
             fprintf(stderr, "FAIL: fit vs load (%s): plan %s / route %s; host %" PRIu64 " / %" PRIu64 "; device %" PRIu64
-                            " / %" PRIu64 " (allocated %lld)\n", cfg[i].what, plan_dev ? "device" : "host",
-                    dev ? "device" : "host", fit_host, load_host, fit_dev, load_dev, live1 - live0);
+                            " / %" PRIu64 " (opt %" PRIu64 ", allocated %lld)\n", cfg[i].what, plan_dev ? "device" : "host",
+                    dev ? "device" : "host", fit_host, load_host, fit_dev, min_dev, opt_dev, live1 - live0);
             assert(0);
         }
         // A sibling adds a full private runtime and no second weight allocation.
@@ -735,8 +737,8 @@ static void test_fit_charges_match_load(const char *path) {
             assert(m.file_id_ok);
             m.file_id_ok = false;
             assert(model_load(second, path, &mp));
-            assert(model_nemochonk_device_bytes(second) == load_dev);
-            if (live0 >= 0) assert(gpu_nc_live_bytes() - live1 == (long long)load_dev);
+            assert(model_nemochonk_device_bytes(second) - model_nemochonk_opt_pool_bytes(second) == min_dev);
+            if (live0 >= 0) assert(gpu_nc_live_bytes() - live1 == (long long)model_nemochonk_device_bytes(second));
             model_free(second);
             memset(second, 0, sizeof *second);
             m.file_id_ok = true;
@@ -745,8 +747,8 @@ static void test_fit_charges_match_load(const char *path) {
         assert(model_nemochonk_cuda(second) == dev);
         const uint64_t extra = model_nemochonk_device_bytes(second);
         if (dev) {
-            assert(shared > 0 && shared < load_dev);
-            assert(extra == load_dev - shared);
+            assert(shared > 0 && shared < min_dev);
+            assert(extra == min_dev - shared);
             assert(two_dev == fit_dev + extra);
             if (live0 >= 0) assert(gpu_nc_live_bytes() - live1 == (long long)extra);
         }
@@ -1231,12 +1233,12 @@ static void test_end_to_end_hot_warm_invariance(void) {
     nc_m3_synth_clean(dir);
 }
 
-static void nc_m3_synth_256_ex(const char *dir, bool two_moe) {
+static void nc_m3_synth_256_nexp(const char *dir, bool two_moe, int n_exp) {
     const int D = 256, FF = 512, V = M3_VOCAB;
     const int H_mqa = 8, HKV = 1, HD = 32;
     const int IDX_H = 2, IDX_D = 32;
     const int GDP_H = 8, GDP_QK = 32, GDP_V = 32, GDP_K = 4;
-    const int E = 8, E_USED = 4, E_FF = 256, LAT = 256;
+    const int E = n_exp, E_USED = 4, E_FF = 256, LAT = 256;
 
     char params_path[512], st_path[512];
     snprintf(params_path, sizeof params_path, "%s/params.json", dir);
@@ -1343,10 +1345,11 @@ static void nc_m3_synth_256_ex(const char *dir, bool two_moe) {
         snprintf(nm, sizeof nm, "%s.shortcut_moe_pre_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+6, 1.0f);
         snprintf(nm, sizeof nm, "%s.gate.weight", pfx); sb_add_bf16(&b, nm, 2, E, D, sd+7, 0.4f);
 
-        float rbias[8];
+        float rbias[64];
+        assert(E <= 64);
         for (int e = 0; e < E; e++) rbias[e] = (float)(e * 0.15f) - 0.5f;
         snprintf(nm, sizeof nm, "%s.router_biases", pfx);
-        sb_add(&b, nm, "F32", 1, E, 1, rbias, sizeof(rbias));
+        sb_add(&b, nm, "F32", 1, E, 1, rbias, sizeof(float) * (size_t)E);
 
         snprintf(nm, sizeof nm, "%s.routed_expert_down_proj.weight", pfx); sb_add_bf16(&b, nm, 2, LAT, D, sd+8, 0.35f);
         snprintf(nm, sizeof nm, "%s.routed_expert_norm.weight", pfx); sb_add_bf16(&b, nm, 1, LAT, 1, sd+9, 1.0f);
@@ -1369,6 +1372,7 @@ static void nc_m3_synth_256_ex(const char *dir, bool two_moe) {
     sb_free(&b);
 }
 
+static void nc_m3_synth_256_ex(const char *dir, bool two_moe) { nc_m3_synth_256_nexp(dir, two_moe, 8); }
 static void nc_m3_synth_256(const char *dir) { nc_m3_synth_256_ex(dir, false); }
 
 static void run_mixed_arm(const char *path, int hot_exp, bool gpu_off, bool solo,
@@ -1768,6 +1772,106 @@ static void test_kv_to_moe_elastic_lending(void) {
         }
         model_free(&s1);
         model_free(&s0);
+    }
+
+    // 5. Direct PTX parity of GPU_NC_K_MQA_SPARSE_FAST vs GPU_NC_K_MQA_SPARSE_FAST_PAGED at head_dim = 128
+    // on non-associative V = (1, -1, 2^-25) + end-to-end E=64 fast TC route 0-ULP parity (RUNNER_NC_KV_LEND 0 vs 1):
+    {
+        gpu_tc_force(-1);
+        gpu_nc *g = gpu_nc_open();
+        assert(g && gpu_nc_fast_ok(g));
+        int nh = 1, hd = 128, T = 1, pos = 2, top = 64, shift = 4;
+        uint64_t base = 0, pt = 0, q = 0, o = 0, sel = 0, off = 0, sz = 2048;
+        assert(gpu_nc_alloc(g, &base, 4352) && gpu_nc_alloc(g, &pt, 8) &&
+               gpu_nc_alloc(g, &q, 512) && gpu_nc_alloc(g, &o, 512) && gpu_nc_alloc(g, &sel, 256));
+        uint64_t v = base + sz, sc = v + sz;
+        unsigned char fp[384];
+        memset(fp, 0x38, sizeof fp);
+        memset(fp + 128, 0xb8, 128);
+        float scales[12] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0x1p-25f, 1 }, a[128], b[128];
+        assert(gpu_nc_memset_zero(g, base, 4352) && gpu_nc_memset_zero(g, q, 512) &&
+               gpu_nc_htod(g, pt, &base, 8) && gpu_nc_htod(g, v, fp, sizeof fp) &&
+               gpu_nc_htod(g, sc, scales, sizeof scales));
+        void *ar[] = { &q, &base, &v, &sc, &sel, &o, &nh, &hd, &top, &pos, &T };
+        void *ap[] = { &q, &pt, &off, &sz, &sz, &sel, &o, &nh, &hd, &top, &shift, &pos, &T };
+        assert(gpu_nc_launch(g, GPU_NC_K_MQA_SPARSE_FAST, 1, 1, 1, 256, 1, 1, 320, 0, ar) &&
+               gpu_nc_sync_stream(g, 0) && gpu_nc_dtoh(g, a, o, sizeof a));
+        assert(gpu_nc_launch(g, GPU_NC_K_MQA_SPARSE_FAST_PAGED, 1, 1, 1, 256, 1, 1, 320, 0, ap) &&
+               gpu_nc_sync_stream(g, 0) && gpu_nc_dtoh(g, b, o, sizeof b));
+        assert(memcmp(a, b, sizeof a) == 0);
+        gpu_nc_free_ptr(g, base); gpu_nc_free_ptr(g, pt); gpu_nc_free_ptr(g, q);
+        gpu_nc_free_ptr(g, o); gpu_nc_free_ptr(g, sel); gpu_nc_close(g);
+
+        // End-to-end E=64 fast TC route: RUNNER_NC_KV_LEND=0 vs RUNNER_NC_KV_LEND=1 across 64 solo tokens -> 0-ULP!
+        gpu_tc_force(-1);
+        char e64_dir_tmpl[] = "/tmp/test-nemochonk-e64-XXXXXX";
+        char *e64_dir = mkdtemp(e64_dir_tmpl);
+        assert(e64_dir);
+        nc_m3_synth_256_nexp(e64_dir, true, 64);
+        char e64_path[512];
+        snprintf(e64_path, sizeof e64_path, "%s/e64.gguf", e64_dir);
+        nemochonk_derive_opts eo = dopts;
+        eo.src_path = e64_dir;
+        eo.out_path = e64_path;
+        assert(nemochonk_derive_ingest(&eo) == 0);
+        float *e64_flat = calloc(64 * (size_t)V, sizeof(float));
+        float *e64_page = calloc(64 * (size_t)V, sizeof(float));
+        assert(e64_flat && e64_page);
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", "1");
+        plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "16");
+        plat_setenv("RUNNER_NC_KV_LEND", "0");
+        run_mixed_arm(e64_path, 3, false, true, toks, 64, e64_flat, V);
+        plat_setenv("RUNNER_NC_KV_LEND", "1");
+        run_mixed_arm(e64_path, 3, false, true, toks, 64, e64_page, V);
+        assert(memcmp(e64_flat, e64_page, sizeof(float) * 64 * (size_t)V) == 0);
+        plat_setenv("RUNNER_NC_KV_LEND", "");
+        free(e64_flat); free(e64_page);
+        char erm[600];
+        snprintf(erm, sizeof erm, "%s.derive.json", e64_path); unlink(erm);
+        snprintf(erm, sizeof erm, "%s.README.md", e64_path); unlink(erm);
+        unlink(e64_path);
+        nc_m3_synth_clean(e64_dir);
+    }
+
+    // 6. Reserve & zero-OS-budget pool bounds:
+    // - Under --reserve vram=5 and RUNNER_NC_VRAM_FLOOR_MIB=0 without test_eb override, actual device bytes stay
+    //   strictly <= 5% of total VRAM AND opt_pool_bytes is capped at the fixture's 5 usable warm rungs.
+    // - Under RUNNER_TEST_GPU_OS_BUDGET=1048576,1048576 (0 available OS budget), --info fit reports
+    //   vram_budget_bytes == 0 and load allocates 0 opportunistic pool bytes.
+    {
+        size_t fr = 0, tot = 0;
+        assert(gpu_mem_info(&fr, &tot) && tot > 0);
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", "");
+        plat_setenv("RUNNER_NC_VRAM_FLOOR_MIB", "0");
+        model_t mr = { 0 };
+        model_params mpr = { .n_ctx = N_CTX, .n_batch = 36, .n_threads = 4, .gpu_mode = GPU_AUTO,
+                             .no_mtp = true, .reserve_vram_pct = 5 };
+        assert(model_load(&mr, out_path, &mpr));
+        assert(model_nemochonk_device_bytes(&mr) <= (uint64_t)(tot / 100 * 5));
+        assert(model_nemochonk_opt_pool_bytes(&mr) == 5 * rung_bytes);
+        model_free(&mr);
+        plat_setenv("RUNNER_NC_VRAM_FLOOR_MIB", "");
+
+        plat_setenv("RUNNER_TEST_GPU_OS_BUDGET", "1048576,1048576");
+        gguf_file gf;
+        assert(gguf_open(&gf, out_path));
+        fj wf;
+        fj_begin(&wf, out_path);
+        model_params mpf = { .n_ctx = N_CTX, .n_batch = 36, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+        (void)model_nemochonk_fit_print(&gf, out_path, N_CTX, &mpf, 1, &wf);
+        fj_finish(&wf);
+        jv *jf = json_parse(wf.b.s, wf.b.n);
+        jv *ndet = jv_get(jv_get(jf, "detail"), "nemochonk");
+        assert(ndet && (uint64_t)jv_num(jv_get(ndet, "vram_budget_bytes"), 999) == 0);
+        jv_free(jf);
+        free(wf.b.s);
+        gguf_close(&gf);
+
+        model_t mz = { 0 };
+        assert(model_load(&mz, out_path, &mpf));
+        assert(model_nemochonk_opt_pool_bytes(&mz) == 0);
+        model_free(&mz);
+        plat_setenv("RUNNER_TEST_GPU_OS_BUDGET", "");
     }
 
     gpu_tc_force(-1);

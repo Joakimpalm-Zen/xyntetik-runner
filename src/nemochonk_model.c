@@ -1952,8 +1952,9 @@ typedef struct {
     int32_t        *bw_keys[NEMOCHONK_MAX_BLOCKS];   // exact-mode training: each MQA block's frozen selections
     int32_t        *bw_win[NEMOCHONK_MAX_BLOCKS];    // and each MoE block's frozen expert choices (T rows)
     int             bw_T;
-    uint64_t        dev_bytes;    // the device memory the layout asked for (nemochonk_layout_compute)
-    uint64_t        host_bytes;   // the runtime's explicit host allocations, counted
+    uint64_t        dev_bytes;       // the device memory the layout asked for (nemochonk_layout_compute)
+    uint64_t        opt_pool_bytes;  // opportunistic GDDR7/unified pool bytes allocated beyond dev_bytes
+    uint64_t        host_bytes;      // the runtime's explicit host allocations, counted
     uint64_t        d_toks;
     uint64_t        d_H;
     uint64_t        d_x;
@@ -3326,27 +3327,44 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
                               warm_homog && max_rem > 0 && slice_b > 0;
         const bool want_opp = !src_rt && (can_warm || (rt->mqa_paged && L.mqa_host > 0));
 
+        const size_t rung_b = (can_warm && sh->n_moe_blocks > 0)
+                            ? 2u * (size_t)sh->n_moe_blocks * slice_b : 0u;
+        const size_t max_warm_b = (can_warm && max_rem > 0) ? (size_t)max_rem * rung_b : 0u;
+        const size_t max_kv_b   = rt->mqa_paged ? (size_t)rt->mqa_n_chunks * rt->mqa_chunk_bytes : 0u;
+        const size_t max_useful_b = max_warm_b + max_kv_b;
+        const size_t max_opp_b    = max_useful_b > kv_floor_b ? max_useful_b - kv_floor_b : 0u;
+
         size_t opp_b = 0;
         if (test_eb && *test_eb) {
             unsigned long long tv = strtoull(test_eb, NULL, 10);
             if (tv > kv_floor_b) opp_b = (size_t)tv - kv_floor_b;
-        } else if (want_opp) {
+        } else if (want_opp && max_opp_b > 0) {
             model_gpu_budget_info gbi;
+            memset(&gbi, 0, sizeof gbi);
             size_t free_vram = 0, total_vram = 0;
             size_t avail = 0;
-            if (gpu_device_budget(rt->reserve_vram_pct, 0, false, &gbi) && gbi.budget > 0)
+            uint64_t held_b = rt->dev_bytes > (uint64_t)kv_floor_b
+                            ? rt->dev_bytes - (uint64_t)kv_floor_b : 0ULL;
+            if (gpu_device_budget(rt->reserve_vram_pct, held_b, false, &gbi))
                 avail = (size_t)gbi.budget;
             else if (gpu_mem_info(&free_vram, &total_vram))
                 avail = free_vram;
             size_t need_keep = kv_floor_b + sib_need + safety_floor;
-            if (avail > need_keep)
-                opp_b = nc_align256(avail - need_keep);
+            if (avail > need_keep) {
+                opp_b = (avail - need_keep) & ~(size_t)255u;
+                if (opp_b > max_opp_b) opp_b = max_opp_b;
+                if (L.mqa_host == 0)
+                    opp_b = rung_b > 0 ? (opp_b / rung_b) * rung_b : 0u;
+                else if (!can_warm)
+                    opp_b = rt->mqa_chunk_bytes > 0
+                          ? (opp_b / rt->mqa_chunk_bytes) * rt->mqa_chunk_bytes : 0u;
+            }
         }
 
         size_t pool_b = kv_floor_b + opp_b;
         if (pool_b > 0) {
             while (opp_b > 0 && !gpu_nc_alloc(g, &rt->d_warm_cache, kv_floor_b + opp_b)) {
-                opp_b = opp_b >= (64ULL << 20) ? nc_align256(opp_b / 2) : 0;
+                opp_b = opp_b >= (64ULL << 20) ? ((opp_b / 2) & ~(size_t)255u) : 0;
             }
             pool_b = kv_floor_b + opp_b;
             if (!rt->d_warm_cache && pool_b > 0) {
@@ -3357,6 +3375,8 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
             }
         }
         rt->elastic_pool_bytes = rt->d_warm_cache ? pool_b : 0;
+        rt->opt_pool_bytes = (rt->d_warm_cache && pool_b > kv_floor_b)
+                           ? (uint64_t)(pool_b - kv_floor_b) : 0ULL;
 
         if (rt->mqa_paged) {
             if (rt->elastic_pool_bytes >= rt->mqa_chunk_bytes && rt->mqa_chunk_bytes > 0) {
@@ -3376,7 +3396,6 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
         }
 
         if (can_warm && rt->d_warm_cache && sh->n_moe_blocks > 0) {
-            size_t rung_b = 2u * (size_t)sh->n_moe_blocks * slice_b;
             size_t used_kv_b = rt->mqa_paged ? (size_t)rt->kv_vram_chunks * rt->mqa_chunk_bytes : 0u;
             size_t rem_b = rt->elastic_pool_bytes > used_kv_b ? rt->elastic_pool_bytes - used_kv_b : 0u;
             int max_slot_cap = (int)(65535u / (2u * (unsigned)sh->n_moe_blocks));
@@ -3432,6 +3451,7 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
             rt->dev_bytes + (uint64_t)cache_b + (4ULL << 30) <= (uint64_t)ws &&
             rt->dev_bytes + (uint64_t)cache_b + L.host_runtime + (12ULL << 30) <= ram_tot &&
             gpu_nc_alloc(g, &rt->d_warm_cache, cache_b)) {
+            rt->opt_pool_bytes = (uint64_t)cache_b;
             size_t woff = 0;
             bool up_ok = true;
             for (int b = 0; b < sh->n_trunk && up_ok; b++) {
@@ -3585,6 +3605,7 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
             rt->kv_mapped_chunks = rt->kv_vram_chunks = 0;
             rt->max_extra_hot = rt->cur_extra_hot = 0;
             rt->elastic_pool_bytes = 0;
+            rt->opt_pool_bytes = 0;
             for (int b = 0; b < sh->n_trunk; b++) {
                 rt->blks[b].d_w1_extra = rt->blks[b].d_w2_extra = 0;
                 rt->blks[b].n_extra_hot = 0;
@@ -7295,7 +7316,12 @@ bool model_nemochonk_block_moe(const model_t *m, int l) {
 
 uint64_t model_nemochonk_device_bytes(const model_t *m) {
     const nc_rt *rt = nc_of(m);
-    return rt && rt->on_cuda ? rt->dev_bytes + rt->lp_bytes : 0;
+    return rt && rt->on_cuda ? rt->dev_bytes + rt->opt_pool_bytes + rt->lp_bytes : 0;
+}
+
+uint64_t model_nemochonk_opt_pool_bytes(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+    return rt && rt->on_cuda ? rt->opt_pool_bytes : 0;
 }
 
 uint64_t model_nemochonk_host_bytes(const model_t *m) {

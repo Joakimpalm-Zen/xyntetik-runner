@@ -116,7 +116,7 @@ def _q8_0(data):
     return bytes(out)
 
 
-def _tensors(no_scale_layer=None, scale_len=E, dense_nvfp4=False, dense="f32", factors=None, varied=False,
+def _tensors(no_scale_layer=None, scale_len=None, dense_nvfp4=False, dense="f32", factors=None, varied=False,
              iq4nl_experts=False, scaled_bf16_layer=None):
     """(name, ggml dims, type, bytes) for every tensor of the tiny model. dense: the type of the 2-D projections whose
     rows hold a whole number of 32-value blocks ("f32", "bf16", "q8_0" or "f16"); norms, vectors and short rows stay F32, as
@@ -124,6 +124,8 @@ def _tensors(no_scale_layer=None, scale_len=E, dense_nvfp4=False, dense="f32", f
     varied: the expert stacks' NVFP4 sub-block scales drawn per sub-block instead of all 0.5. scaled_bf16_layer: that
     layer's two stacks BF16 with their per-expert .scale (R4.48.52: a scaled stack in a type other than NVFP4, which
     the CUDA route stages on the host, as drofn's 16 GB file's IQ3_XXS and IQ3_S stacks)."""
+    if scale_len is None:
+        scale_len = E
     t = []
     seed = [0]
 
@@ -288,7 +290,11 @@ if __name__ == "__main__":
                          "its Q6_K twin from it with Runner's own --rewrite")
     ap.add_argument("--verify", action="store_true",
                     help="three passes over 14 of 20 blocks (48 applications), with SWA and dynamic full attention")
+    ap.add_argument("--experts", type=int, default=0,
+                    help="override expert count E (e.g. 32 for full-scale MoE short-context rules)")
     a = ap.parse_args()
+    if a.experts > 0:
+        E = a.experts
     if a.verify:
         N_BLOCK, LOOP_START, LOOP_END, PASSES = 20, 3, 17, 3
         NH, NKV, HD = 6, 2, 128

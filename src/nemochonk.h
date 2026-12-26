@@ -205,11 +205,12 @@ static inline bool nemochonk_host_adapter(const model_params *p) {
 int  model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                                const model_params *mp, int n_seq, struct fj *w);
 
-int  model_nemochonk_extra_hot_count(const model_t *m);
-int  model_nemochonk_max_extra_hot_count(const model_t *m);
-int  model_nemochonk_kv_vram_chunks(const model_t *m);
-int  model_nemochonk_kv_mapped_chunks(const model_t *m);
-long model_nemochonk_kv_evictions(const model_t *m);
-long model_nemochonk_kv_refills(const model_t *m);
+int      model_nemochonk_extra_hot_count(const model_t *m);
+int      model_nemochonk_max_extra_hot_count(const model_t *m);
+int      model_nemochonk_kv_vram_chunks(const model_t *m);
+int      model_nemochonk_kv_mapped_chunks(const model_t *m);
+long     model_nemochonk_kv_evictions(const model_t *m);
+long     model_nemochonk_kv_refills(const model_t *m);
+uint64_t model_nemochonk_opt_pool_bytes(const model_t *m);
 
 #endif

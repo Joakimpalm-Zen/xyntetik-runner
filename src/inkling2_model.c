@@ -164,6 +164,9 @@ typedef struct {
     uint64_t lora_pairs_id;
     size_t lora_pair_bytes;
     long n_lora_dev, n_lora_host, n_lora_pair_fail;
+    bool kv_explicit;
+    bool kv_auto_q8;
+    bool kv_auto_step;
     // --train-gpu (Metal, the reference route; model_inkling2_train_gpu): the model whose training context runs the
     // products, the instance's own ops while it trains (lin only: the matrices the device holds are marked with this
     // instance), the backward's products (model_inkling2_train_dev), the placed matrices by address (the backward's
@@ -750,6 +753,7 @@ typedef struct ink2_share {
     size_t lad_b, lad_short;         // their raw bytes, and how many bytes short the whole placement was
     uint64_t host_kv_mask;           // global applications whose K/V rings live in UVA zero-copy pinned host RAM
     size_t host_kv_b; int host_kv_n;
+    bool kv_explicit, kv_auto_q8, kv_auto_step;
     int refs;
     // 'C': the sentence each instance says. Sized for the longest: share_place's do-not-fit sentence, 182 fixed bytes
     // with a device name of up to 159 (cuda_bind's dev[160]) and its numbers, at most 363 bytes with the NUL, and 26 more
@@ -1463,6 +1467,30 @@ static int dev_prompt(void *dev, int p0, int T, const float *emb_rows, float *lo
     r->n_prompt++;
     return 0;
 }
+static void ink2_format_share_key(char *key, size_t cap, const char *path, uint64_t fsize, uint64_t fino, int64_t fmt,
+                                  bool cpu_moe, const char *dev, int n_ctx, int n_batch, int kv_kind, int n_slots,
+                                  int reserve_vram_pct) {
+    const char *pf = getenv("RUNNER_INKLING2_CUDA_TEST_PUT_FAIL"), *ne = getenv("RUNNER_INKLING2_CUDA_TEST_NO_EXP");
+    const char *capv = getenv("RUNNER_INKLING2_CUDA_TEST_FREE"), *nav = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN");
+    const char *nbv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_BLOCK"), *osbv = getenv("RUNNER_TEST_GPU_OS_BUDGET");
+    const bool step_req = step_requested();
+    const bool prompt_req = prompt_dev_requested();
+    const char *phv = getenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS"),
+               *ppv = getenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON"),
+               *atv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE"),
+               *dcv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE"),
+               *dwv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DECODE_WIDE")),
+               *dgv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP")),
+               *umv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE")),
+               *rbv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DENSE_RB"));
+    snprintf(key, cap,
+             "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|kv %d|slots %d|rsv %d|osb %s|pf %s|ne %s|cap %s|na %s|nb %s|"
+             "st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s|um %s|rb %s",
+             path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, cpu_moe ? 1 : 0, dev,
+             n_ctx, n_batch, kv_kind, n_slots, reserve_vram_pct, osbv ? osbv : "", pf ? pf : "", ne ? ne : "",
+             capv ? capv : "", nav ? nav : "", nbv ? nbv : "", step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap(),
+             phv ? phv : "", ppv ? ppv : "", atv ? atv : "", dcv ? dcv : "", dwv, dgv, umv, rbv);
+}
 static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     if (r->c.kv == INK2_KV_RT) {   // TEST-ONLY: the round trip is the CPU routes' reference, never a device ring's
         fprintf(stderr, "note: RUNNER_INKLING2_TEST_KV_RT is the CPU routes' alone; running on the CPU\n");
@@ -1517,29 +1545,13 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         fprintf(stderr, "note: inkling2_loop's file identity is unknown; running on the CPU\n");
         return 0;
     }
-    const char *pf = getenv("RUNNER_INKLING2_CUDA_TEST_PUT_FAIL"), *ne = getenv("RUNNER_INKLING2_CUDA_TEST_NO_EXP");
-    const char *capv = getenv("RUNNER_INKLING2_CUDA_TEST_FREE"), *nav = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN");
-    const char *nbv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_BLOCK"), *osbv = getenv("RUNNER_TEST_GPU_OS_BUDGET");
     // The test request changes the device allocations, so it is part of the share key.
     const bool step_req = step_requested();
     // R4.48.47 stage A (condition 2): the resident prompt's request, in the key beside the step's, read on its own
     const bool prompt_req = prompt_dev_requested();
-    // its TEST-ONLY head pieces and poison, read when the program is set: in the key too, so a test's variants never
-    // share a program
-    const char *phv = getenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS"), *ppv = getenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON"),
-               *atv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE"),   // read when the handle binds
-               *dcv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE"),   // R4.48.64.20: the same
-               // R4.48.64.22.6: the four switches by their effective state (on unless "0"), all four in the key
-               *dwv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DECODE_WIDE")),
-               *dgv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP")),
-               *umv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE")),
-               *rbv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DENSE_RB"));
     char key[1280];
-    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|kv %d|slots %d|rsv %d|osb %s|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s|um %s|rb %s",
-             m->path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, p->cpu_moe ? 1 : 0, dev,
-             m->n_ctx, m->n_batch, r->c.kv, n_slots, p->reserve_vram_pct, osbv ? osbv : "", pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
-             step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap(), phv ? phv : "", ppv ? ppv : "", atv ? atv : "",
-             dcv ? dcv : "", dwv, dgv, umv, rbv);
+    ink2_format_share_key(key, sizeof key, m->path, fsize, fino, fmt, p->cpu_moe, dev, m->n_ctx, m->n_batch,
+                          r->c.kv, n_slots, p->reserve_vram_pct);
     pthread_mutex_lock(&g_share_mu);
     ink2_share *sh = NULL;
     for (ink2_share *q = g_shares; q; q = q->next)
@@ -1554,6 +1566,9 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             return 0;
         }
         snprintf(sh->key, sizeof sh->key, "%s", key);
+        sh->kv_explicit  = r->kv_explicit;
+        sh->kv_auto_q8   = r->kv_auto_q8;
+        sh->kv_auto_step = r->kv_auto_step;
         share_place(sh, r, p->cpu_moe, m->n_batch, m->n_ctx, n_slots, dev, step_req, prompt_req, p->reserve_vram_pct, NULL);
         // D1d.3b: the step's small tensors after the block's, while the copy is new (no instance reads it yet)
         sh->step_base = -1;
@@ -1961,10 +1976,19 @@ static uint64_t cache_kv_bytes(const ink2_cache *c) {
 static bool fit_device(const char *path, const char *dev, int n_ctx, int n_batch, int slots, const model_params *mp, int kind,
                        ink2_dev_terms *t, char *why, size_t wn);
 
+static void ink2_auto_q8_note(char *note, size_t nn, int n_ctx, bool with_step) {
+    snprintf(note, nn, "inkling2_loop auto-selected q8 K/V for -c %d so every weight%s fit%s in VRAM "
+             "(pass --kv f32 for unquantized f32 K/V)",
+             n_ctx, with_step ? " and the resident step" : "", with_step ? "" : "s");
+}
+
 // Auto-select q8 K/V at short context (< 32K) on discrete CUDA when --kv is unspecified and f32 K/V
-// spills expert stacks off the GPU while q8 K/V fits every weight and the resident decode step in VRAM.
+// spills expert stacks off the GPU while q8 K/V fits every weight in VRAM.
 static int kv_kind_pick_for_file(const char *path, const ink2_shape *s, char route, int n_ctx, int n_batch,
-                                 int slots, const model_params *p, char *note, size_t nn) {
+                                 int slots, const model_params *p, bool is_runtime_load,
+                                 bool *auto_q8_out, bool *auto_step_out, char *note, size_t nn) {
+    if (auto_q8_out)   *auto_q8_out = false;
+    if (auto_step_out) *auto_step_out = false;
     int kind = kv_kind_pick(s, route, n_ctx, p, note, nn);
 #if defined(RUNNER_GPU_CUDA)
     if (kind == INK2_KV_F32 && path && *path && p && !p->kv_given && !p->kv_f32 && !p->kv_q8 &&
@@ -1975,29 +1999,39 @@ static int kv_kind_pick_for_file(const char *path, const ink2_shape *s, char rou
         if (!capv || !*capv) {
             char dev[160] = "";
             if (gpu_available(dev, sizeof dev)) {
-                // If an earlier sibling slot of this exact file/context/batch is already live in VRAM,
-                // match its cache format rather than re-probing diminished free VRAM.
+                // Only inherit from a true automatic sibling sharing the exact full share key
+                // (same file, slots, reserve, switches, and !kv_explicit) whose slot group is still filling.
                 uint64_t fsize = 0, fino = 0;
                 int64_t fmt = 0, fct = 0;
                 int ferr = 0;
-                if (plat_file_identity(path, &fsize, &fino, &fmt, &fct, &ferr)) {
-                    char pfx[768];
-                    snprintf(pfx, sizeof pfx, "%s|%llu|%llu|%lld|moe 0|%s|c %d|b %d|kv ",
-                             path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt,
-                             dev, n_ctx, n_batch);
-                    size_t plen = strlen(pfx);
+                if (is_runtime_load && (p->vram_sibling_slot || slots > 1) &&
+                    plat_file_identity(path, &fsize, &fino, &fmt, &fct, &ferr)) {
+                    char kf[1280], kq[1280];
+                    ink2_format_share_key(kf, sizeof kf, path, fsize, fino, fmt, p->cpu_moe, dev,
+                                          n_ctx, n_batch, INK2_KV_F32, slots, p->reserve_vram_pct);
+                    ink2_format_share_key(kq, sizeof kq, path, fsize, fino, fmt, p->cpu_moe, dev,
+                                          n_ctx, n_batch, INK2_KV_Q8, slots, p->reserve_vram_pct);
                     int live_kv = -1;
+                    bool live_step = false;
                     pthread_mutex_lock(&g_share_mu);
                     for (ink2_share *q = g_shares; q; q = q->next) {
-                        if (!strncmp(q->key, pfx, plen)) {
-                            live_kv = atoi(q->key + plen);
+                        if (q->kv_explicit) continue;
+                        if (!p->vram_sibling_slot && q->refs >= slots) continue;
+                        if (!strcmp(q->key, kf)) {
+                            live_kv = INK2_KV_F32;
+                            break;
+                        }
+                        if (q->kv_auto_q8 && !strcmp(q->key, kq)) {
+                            live_kv = INK2_KV_Q8;
+                            live_step = q->kv_auto_step;
                             break;
                         }
                     }
                     pthread_mutex_unlock(&g_share_mu);
                     if (live_kv == INK2_KV_Q8) {
-                        snprintf(note, nn, "inkling2_loop auto-selected q8 K/V for -c %d so every weight and the "
-                                 "resident step fit in VRAM (pass --kv f32 for unquantized f32 K/V)", n_ctx);
+                        if (auto_q8_out)   *auto_q8_out = true;
+                        if (auto_step_out) *auto_step_out = live_step;
+                        ink2_auto_q8_note(note, nn, n_ctx, live_step);
                         return INK2_KV_Q8;
                     }
                     if (live_kv == INK2_KV_F32)
@@ -2009,15 +2043,17 @@ static int kv_kind_pick_for_file(const char *path, const ink2_shape *s, char rou
                     !(tf.placed == 'W' && tf.lad_n == 0) &&
                     fit_device(path, dev, n_ctx, n_batch, slots, p, INK2_KV_Q8, &tq, why, sizeof why) &&
                     (tq.placed == 'W' && tq.lad_n == 0)) {
-                    snprintf(note, nn, "inkling2_loop auto-selected q8 K/V for -c %d so every weight and the "
-                             "resident step fit in VRAM (pass --kv f32 for unquantized f32 K/V)", n_ctx);
+                    bool with_step = tq.step_b > 0;
+                    if (auto_q8_out)   *auto_q8_out = true;
+                    if (auto_step_out) *auto_step_out = with_step;
+                    ink2_auto_q8_note(note, nn, n_ctx, with_step);
                     return INK2_KV_Q8;
                 }
             }
         }
     }
 #else
-    (void)path; (void)n_batch; (void)slots;
+    (void)path; (void)n_batch; (void)slots; (void)is_runtime_load;
 #endif
     return kind;
 }
@@ -2036,7 +2072,9 @@ bool model_inkling2_runtime(model_t *m, const model_params *p) {
     r->n_threads = p->n_threads > 0 ? p->n_threads : 1;
     char note[256];
     const int n_slots = p->n_seq > 1 ? p->n_seq : 1;
-    int kind = kv_kind_pick_for_file(m->path, &r->s, r->route, n_ctx, m->n_batch, n_slots, p, note, sizeof note);
+    r->kv_explicit = p->kv_given || p->kv_f32 || p->kv_q8 || p->kv_fp4 || p->kv_split || p->kv_f16;
+    int kind = kv_kind_pick_for_file(m->path, &r->s, r->route, n_ctx, m->n_batch, n_slots, p, true,
+                                     &r->kv_auto_q8, &r->kv_auto_step, note, sizeof note);
     if (note[0]) fprintf(stderr, "note: %s\n", note);
     const char *rt = getenv("RUNNER_INKLING2_TEST_KV_RT");
     if (rt && !strcmp(rt, "1") && ink2_kv_kind_ok(&r->s, INK2_KV_RT)) kind = INK2_KV_RT;
@@ -3112,7 +3150,8 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     // the engine's cache (ink2_cache_init_kind): K and V per application in the kind --kv asks, the sliding ones for
     // the window and the batch, plus each application's four convolution histories; one per slot
     char note[256];
-    const int kind = kv_kind_pick_for_file(path, &s, route, n_ctx, n_batch, slots, mp, note, sizeof note);
+    const int kind = kv_kind_pick_for_file(path, &s, route, n_ctx, n_batch, slots, mp, false,
+                                           NULL, NULL, note, sizeof note);
     const uint64_t cache = (uint64_t)slots * ink2_cache_plan_bytes(&s, n_ctx, n_batch, kind);
     int n_sliding = 0;
     for (int a = 0; a < s.n_app; a++) n_sliding += !ink2_app_global(&s, a);

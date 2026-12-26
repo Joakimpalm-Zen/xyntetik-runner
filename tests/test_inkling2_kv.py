@@ -736,3 +736,57 @@ def test_q8_engages_on_the_device(runner_bin, tiny):
         m = re.search(r"(\d+) (slot's|slots') K/V rings in q8", out)
         assert m and m.group(2) == _slots_possessive(int(m.group(1))), out
     assert re.search(r"\b2 slots' K/V rings in q8\b", fit2.stdout), fit2.stdout
+
+
+def test_short_ctx_auto_q8_note_checks_resident_step(runner_bin, tmp_path):
+    """At -c < 32768 with E >= 32, auto-selecting q8 K/V under tight VRAM promises the resident step only when
+    tq.step_b > 0 actually fitted one."""
+    import os
+    import inkling2_tiny as it
+    old_e = it.E
+    try:
+        it.E = 32
+        e32 = it._write(tmp_path / "e32.gguf", it._kvs(ctx=4096), it._tensors(dense="q8_0"))
+    finally:
+        it.E = old_e
+
+    base_env = dict(os.environ, RUNNER_INKLING2_CUDA="1")
+    base_env.pop("RUNNER_INKLING2_ROUTE", None)
+    base_env.pop("RUNNER_INKLING2_CUDA_TEST_FREE", None)
+
+    def fit_json(extra_args, extra_env):
+        env = dict(base_env, **extra_env)
+        r = subprocess.run(
+            [str(runner_bin), "-m", str(e32), "--gpu", "auto", "-c", "4096", "-b", "64",
+             "--info", "fit", "--format", "json", *extra_args],
+            capture_output=True, encoding="utf-8", errors="replace", env=env, timeout=120
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        return json.loads(r.stdout)
+
+    probe = fit_json(["--kv", "f32"], {})
+    dev = probe.get("detail", {}).get("inkling2", {}).get("device", {})
+    if not dev or dev.get("backend") != "cuda":
+        pytest.skip("no CUDA device here")
+
+    for step_on in (True, False):
+        senv = {} if step_on else {"RUNNER_INKLING2_CUDA_TEST_STEP": "0"}
+        df = fit_json(["--kv", "f32"], senv)["detail"]["inkling2"]["device"]
+        dq = fit_json(["--kv", "q8"], senv)["detail"]["inkling2"]["device"]
+        need_f32 = df["weight_bytes"] + df["non_weight_bytes"]
+        need_q8 = dq["weight_bytes"] + dq["non_weight_bytes"]
+        assert need_q8 < need_f32, (need_q8, need_f32)
+        # Set OS budget strictly between q8's whole need and f32's whole need
+        mid_budget = (need_q8 + need_f32) // 2
+        auto_env = dict(base_env, RUNNER_TEST_GPU_OS_BUDGET=f"{mid_budget},0", **senv)
+        r = subprocess.run(
+            [str(runner_bin), "-m", str(e32), "--gpu", "auto", "-c", "4096", "-b", "64", "--info", "fit"],
+            capture_output=True, encoding="utf-8", errors="replace", env=auto_env, timeout=120
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "auto-selected q8 K/V for -c 4096" in r.stdout, r.stdout
+        if step_on:
+            assert "so every weight and the resident step fit in VRAM" in r.stdout, r.stdout
+        else:
+            assert "so every weight fits in VRAM" in r.stdout, r.stdout
+            assert "and the resident step" not in r.stdout, r.stdout
