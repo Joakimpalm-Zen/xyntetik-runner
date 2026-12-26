@@ -744,14 +744,19 @@ static bool pfx_ring_serves(const model_t *m, const pfx_entry *p, int best) {
 
 static struct {
     pfx_entry      *head;
-    size_t          bytes, budget;
+    size_t          bytes, inflight, budget;
+    int             inflight_n;
+    uint64_t        clear_gen;
     double          ttl;
     bool            configured;
     uint64_t        hits, misses, stores, evictions, tokens_reused;
     double          saved_s, cost_per_tok;
     pthread_mutex_t mu;
-} PFX = { NULL, 0, 0, 600.0, false, 0, 0, 0, 0, 0, 0.0, 0.0,
+} PFX = { NULL, 0, 0, 0, 0, 0, 600.0, false, 0, 0, 0, 0, 0, 0.0, 0.0,
           PTHREAD_MUTEX_INITIALIZER };
+
+static void (*g_pfx_test_stage_hook)(void);
+void engine_test_pfx_stage_hook(void (*fn)(void)) { g_pfx_test_stage_hook = fn; }
 
 // caller holds mu
 static void pfx_defaults(void) {
@@ -799,6 +804,18 @@ static int pfx_count(void) {
     return n;
 }
 
+static void pfx_pinned_totals(size_t *bytes_out, int *count_out) {
+    size_t b = 0;
+    int n = 0;
+    for (pfx_entry *p = PFX.head; p; p = p->next) {
+        if (!p->pinned) continue;
+        b += p->bytes;
+        n++;
+    }
+    *bytes_out = b;
+    *count_out = n;
+}
+
 // Evict until `need` more bytes fit: least recently used, but unproven
 // entries first. Plain LRU fails in the case this cache exists for:
 // publishing stores the whole prompt, so one-shot requests push out the
@@ -806,8 +823,8 @@ static int pfx_count(void) {
 // An entry forked at least once has proved it is shared and is evicted only
 // when nothing unproven is left; within each class the order is LRU.
 static void pfx_trim(size_t need) {
-    while (PFX.head && (PFX.bytes + need > PFX.budget ||
-                        pfx_count() >= PFX_MAX_ENTRIES)) {
+    while (PFX.head && (PFX.bytes + PFX.inflight + need > PFX.budget ||
+                        pfx_count() + PFX.inflight_n >= PFX_MAX_ENTRIES)) {
         pfx_entry **victim = NULL;
         for (int proven = 0; proven <= 1 && !victim; proven++)
             for (pfx_entry **pp = &PFX.head; *pp; pp = &(*pp)->next) {
@@ -869,6 +886,7 @@ void prefix_cache_clear(void) {
     pthread_mutex_lock(&PFX.mu);
     while (PFX.head) pfx_drop(&PFX.head);
     PFX.bytes = 0;
+    PFX.clear_gen++;
     PFX.hits = PFX.misses = PFX.stores = PFX.evictions = PFX.tokens_reused = 0;
     PFX.saved_s = 0;
     pthread_mutex_unlock(&PFX.mu);
@@ -1036,90 +1054,131 @@ void engine_prefix_publish(engine *e, const int32_t *toks, int n,
 
     // Identical entries need only refresh. A longer entry covers a shorter
     // one only for non-recurrent models: a fold belongs to its own end.
-    int diverge_at = 0;   // longest prefix shared with an entry we diverge from
-    for (pfx_entry **pp = &PFX.head; *pp; ) {
-        pfx_entry *p = *pp;
-        int lim = p->n < store_n ? p->n : store_n, c = 0;
-        // an entry on the other LongRoPE set shares no rows with this prompt
-        if (p->key != e->model_key || p->cls != route ||
-            model_rope_wants_long(e->m, p->n) != e->m->rope_long) {
-            pp = &p->next;
-            continue;
-        }
-        while (c < lim && p->toks[c] == toks[c]) c++;
-        if (c == lim && (p->n == store_n || (!recur && p->n > store_n))) {
-            p->used = now;
-            pthread_mutex_unlock(&PFX.mu);
-            return;
-        }
-        if (c == lim && !p->pinned && !recur) pfx_drop(pp);   // ours strictly extends p
-        else if (c == lim) pp = &p->next;           // keep named and recurrent fork points
-        else {
-            if (c > diverge_at) diverge_at = c;
-            pp = &p->next;
-        }
-    }
-
-    // A diverging sibling stores nothing; it refreshes what it shares. Two
-    // requests in an agent session share a system prompt, a tool list and a
-    // schema, then differ. Storing each whole holds the shared block once per
-    // request. The block is already reusable as a leading slice of the entry
-    // we diverged from, so a truncated copy would be the duplication this
-    // prevents; the sibling's own tail is the part least worth a slot, and a
-    // repeat of the exact prompt recovers it from its slot's KV. So: touch the
-    // covering entry's clock and store nothing. Skipped for a recurrent model:
-    // a fold belongs to position n, not to diverge_at, so a recurrent sibling
-    // has nothing shareable at a shorter length.
-    if (!recur && diverge_at >= PFX_MIN_TOKENS && diverge_at < store_n) {
+    // A diverging sibling (!recur) sharing >= PFX_MIN_TOKENS refreshes the
+    // covering entry and stores nothing. Non-destructive here so a failed or
+    // raced pfx_save drops nothing prematurely; re-evaluated identically on
+    // relock before linking the staged entry.
+    for (int pass = 0; pass < 1; pass++) {
+        int diverge_at = 0;
         for (pfx_entry *p = PFX.head; p; p = p->next) {
-            if (p->key != e->model_key || p->cls != route || p->n < diverge_at ||
-                model_rope_wants_long(e->m, p->n) != e->m->rope_long) continue;
-            int c = 0;
-            while (c < diverge_at && p->toks[c] == toks[c]) c++;
-            if (c == diverge_at) { p->used = now; pthread_mutex_unlock(&PFX.mu); return; }
+            int lim = p->n < store_n ? p->n : store_n, c = 0;
+            if (p->key != e->model_key || p->cls != route ||
+                model_rope_wants_long(e->m, p->n) != e->m->rope_long)
+                continue;
+            while (c < lim && p->toks[c] == toks[c]) c++;
+            if (c == lim && (p->n == store_n || (!recur && p->n > store_n))) {
+                p->used = now;
+                pthread_mutex_unlock(&PFX.mu);
+                return;
+            }
+            if (c < lim && c > diverge_at) diverge_at = c;
+        }
+        if (!recur && diverge_at >= PFX_MIN_TOKENS && diverge_at < store_n) {
+            for (pfx_entry *p = PFX.head; p; p = p->next) {
+                if (p->key != e->model_key || p->cls != route || p->n < diverge_at ||
+                    model_rope_wants_long(e->m, p->n) != e->m->rope_long) continue;
+                int c = 0;
+                while (c < diverge_at && p->toks[c] == toks[c]) c++;
+                if (c == diverge_at) { p->used = now; pthread_mutex_unlock(&PFX.mu); return; }
+            }
         }
     }
 
     size_t need = prefix_cache_entry_bytes(e->m, store_n);
-    if (need > PFX.budget) { pthread_mutex_unlock(&PFX.mu); return; }
+    size_t pinned_b = 0;
+    int pinned_n = 0;
+    pfx_pinned_totals(&pinned_b, &pinned_n);
+    if (need > PFX.budget ||
+        pinned_b + PFX.inflight > PFX.budget ||
+        need > PFX.budget - (pinned_b + PFX.inflight) ||
+        pinned_n + PFX.inflight_n >= PFX_MAX_ENTRIES) {
+        pthread_mutex_unlock(&PFX.mu);
+        return;
+    }
+    pfx_trim(need);
+    if (PFX.bytes + PFX.inflight > PFX.budget ||
+        need > PFX.budget - (PFX.bytes + PFX.inflight) ||
+        pfx_count() + PFX.inflight_n >= PFX_MAX_ENTRIES) {
+        pthread_mutex_unlock(&PFX.mu);
+        return;
+    }
+    PFX.inflight += need;
+    PFX.inflight_n++;
+    uint64_t gen = PFX.clear_gen;
     pthread_mutex_unlock(&PFX.mu);
 
     // Stage the slot's GPU KV sync + host copy outside PFX.mu so concurrent
     // slots checking engine_prefix_reuse do not block behind multi-hundred-MB
-    // device readbacks; revalidate deduplication and trim under PFX.mu before
-    // publishing.
+    // device readbacks; revalidate all dedup/sibling rules and release the
+    // in-flight budget reservation under PFX.mu on every exit.
     pfx_entry *ne = calloc(1, sizeof(*ne));
     int32_t *nt = malloc(sizeof(int32_t) * (size_t)store_n);
     uint8_t *kv = malloc(need);
-    if (!ne || !nt || !kv || !pfx_save(e->m, kv, store_n)) {
+    if (g_pfx_test_stage_hook) g_pfx_test_stage_hook();
+    bool saved = ne && nt && kv && pfx_save(e->m, kv, store_n);
+    if (saved) {
+        memcpy(nt, toks, sizeof(int32_t) * (size_t)store_n);
+        pfx_ring_mark(e->m, ne, store_n, false);
+    }
+
+    pthread_mutex_lock(&PFX.mu);
+    PFX.inflight -= need;
+    PFX.inflight_n--;
+    if (!saved || PFX.clear_gen != gen || PFX.budget == 0) {
+        pthread_mutex_unlock(&PFX.mu);
         free(ne); free(nt); free(kv);
         return;
     }
-    memcpy(nt, toks, sizeof(int32_t) * (size_t)store_n);
-    pfx_ring_mark(e->m, ne, store_n, false);
-
-    pthread_mutex_lock(&PFX.mu);
     now = now_s();
-    for (pfx_entry **pp = &PFX.head; *pp; ) {
-        pfx_entry *p = *pp;
-        int lim = p->n < store_n ? p->n : store_n, c = 0;
-        if (p->key != e->model_key || p->cls != route ||
-            model_rope_wants_long(e->m, p->n) != e->m->rope_long) {
-            pp = &p->next;
-            continue;
+    pfx_expire(now);
+    {
+        int diverge_at = 0;
+        for (pfx_entry *p = PFX.head; p; p = p->next) {
+            int lim = p->n < store_n ? p->n : store_n, c = 0;
+            if (p->key != e->model_key || p->cls != route ||
+                model_rope_wants_long(e->m, p->n) != e->m->rope_long)
+                continue;
+            while (c < lim && p->toks[c] == toks[c]) c++;
+            if (c == lim && (p->n == store_n || (!recur && p->n > store_n))) {
+                p->used = now;
+                pthread_mutex_unlock(&PFX.mu);
+                free(ne); free(nt); free(kv);
+                return;
+            }
+            if (c < lim && c > diverge_at) diverge_at = c;
         }
-        while (c < lim && p->toks[c] == toks[c]) c++;
-        if (c == lim && (p->n == store_n || (!recur && p->n > store_n))) {
-            p->used = now;
-            pthread_mutex_unlock(&PFX.mu);
-            free(ne); free(nt); free(kv);
-            return;
+        if (!recur && diverge_at >= PFX_MIN_TOKENS && diverge_at < store_n) {
+            for (pfx_entry *p = PFX.head; p; p = p->next) {
+                if (p->key != e->model_key || p->cls != route || p->n < diverge_at ||
+                    model_rope_wants_long(e->m, p->n) != e->m->rope_long) continue;
+                int c = 0;
+                while (c < diverge_at && p->toks[c] == toks[c]) c++;
+                if (c == diverge_at) {
+                    p->used = now;
+                    pthread_mutex_unlock(&PFX.mu);
+                    free(ne); free(nt); free(kv);
+                    return;
+                }
+            }
         }
-        if (c == lim && !p->pinned && !recur) pfx_drop(pp);
-        else pp = &p->next;
+    }
+    if (!recur) {
+        for (pfx_entry **pp = &PFX.head; *pp; ) {
+            pfx_entry *p = *pp;
+            if (!p->pinned && p->n < store_n &&
+                p->key == e->model_key && p->cls == route &&
+                model_rope_wants_long(e->m, p->n) == e->m->rope_long &&
+                !memcmp(p->toks, toks, sizeof(int32_t) * (size_t)p->n)) {
+                pfx_drop(pp);
+            } else {
+                pp = &p->next;
+            }
+        }
     }
     pfx_trim(need);
-    if (PFX.bytes + need > PFX.budget) {
+    if (PFX.bytes + PFX.inflight > PFX.budget ||
+        need > PFX.budget - (PFX.bytes + PFX.inflight) ||
+        pfx_count() + PFX.inflight_n >= PFX_MAX_ENTRIES) {
         pthread_mutex_unlock(&PFX.mu);
         free(ne); free(nt); free(kv);
         return;
@@ -1196,7 +1255,7 @@ int prefix_context_pin(engine *e, const char *name, const int32_t *toks, int n) 
     size_t old_bytes = old ? (*old)->bytes : 0;
     pfx_expire(now);
     pfx_trim(need > old_bytes ? need - old_bytes : 0);
-    if (PFX.bytes - old_bytes + need > PFX.budget) {
+    if (PFX.bytes - old_bytes + PFX.inflight + need > PFX.budget) {
         pthread_mutex_unlock(&PFX.mu);
         free(ne); free(nt); free(kv);
         return PFX_CTX_NOSPACE;
@@ -1402,7 +1461,7 @@ int prefix_cache_load(const char *path, const engine *e) {
         pfx_entry *ne = calloc(1, sizeof(*ne));
         if (!ne) { free(toks); free(kv); bad = true; break; }
         pfx_trim((size_t)bytes);
-        if (PFX.bytes + bytes > PFX.budget) {   // does not fit the live budget
+        if (PFX.bytes + PFX.inflight + bytes > PFX.budget) {   // does not fit the live budget
             free(toks); free(kv); free(ne);
             continue;
         }
@@ -1639,7 +1698,7 @@ int prefix_context_import(const engine *e, const char *name, const char *path,
     size_t old_bytes = old ? (*old)->bytes : 0;
     pfx_expire(now);
     pfx_trim((size_t)bytes > old_bytes ? (size_t)bytes - old_bytes : 0);
-    if (PFX.bytes - old_bytes + bytes > PFX.budget) {
+    if (PFX.bytes - old_bytes + PFX.inflight + bytes > PFX.budget) {
         pthread_mutex_unlock(&PFX.mu);
         free(ne);
         rc = PFX_CTX_NOSPACE;
@@ -1713,9 +1772,13 @@ model_t *spec_draft_load(const char *path, const model_t *target,
         // (gpu_spec_keep_ok). Metal and CUDA full offload pass: the forward
         // emits every row's head for the walk, each row the solo step's bits
         // (model_forward_verify), so the walk is target-exact there too.
-        fprintf(stderr, "draft: this target's backend cannot serve the "
-                "speculative verify walk (device-resident recurrent state "
-                "under a partial split) — ignoring --draft\n");
+        if (target && target->ink2)
+            fprintf(stderr, "draft: speculative decoding is not supported on "
+                    "inkling2_loop models — ignoring --draft\n");
+        else
+            fprintf(stderr, "draft: this target's backend cannot serve the "
+                    "speculative verify walk (device-resident recurrent state "
+                    "under a partial split) — ignoring --draft\n");
         return NULL;
     }
     model_params dmp = *mp;

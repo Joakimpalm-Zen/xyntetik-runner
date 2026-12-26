@@ -3974,7 +3974,8 @@ float vec_dot_xs(int type, const void *row, const float *x, const float *xs, int
 
 #if RUNNER_AVX2 && defined(__AVX512F__)
 static inline float hsum16(__m512 v) {
-    return hsum8(_mm256_add_ps(_mm512_castps512_ps256(v), _mm512_extractf32x8_ps(v, 1)));
+    const __m512 hi = _mm512_shuffle_f32x4(v, v, 0xEE);
+    return hsum8(_mm256_add_ps(_mm512_castps512_ps256(v), _mm512_castps512_ps256(hi)));
 }
 
 // Tier B AVX-512 single+multi twins (NVFP4, BF16, Q8_0): each pair shares one 16-lane kernel so vec_dot and

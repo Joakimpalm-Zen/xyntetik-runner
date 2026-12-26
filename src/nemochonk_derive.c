@@ -3385,129 +3385,266 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
         }
     }
 
-    size_t side_size = strlen(opts->out_path) + 16;
-    char *rec_path = ok && !nc_derive_test_alloc_fail("sidecar") ? malloc(side_size) : NULL;
-    char *card_path = ok && !nc_derive_test_alloc_fail("sidecar") ? malloc(side_size) : NULL;
-    if (ok && (!rec_path || !card_path)) {
+    // Stage and verify OUT.derive.json, OUT.README.md, and optional OUT.LICENSE.md
+    // BEFORE replacing OUT so an unavailable/unwritable sidecar never clobbers an
+    // existing destination or reports success without a complete provenance record.
+    size_t side_size = strlen(opts->out_path) + 24;
+    size_t tmp_cap   = side_size + 64;
+    char *rec_path   = ok && !nc_derive_test_alloc_fail("sidecar") ? malloc(side_size) : NULL;
+    char *card_path  = ok && !nc_derive_test_alloc_fail("sidecar") ? malloc(side_size) : NULL;
+    char *lic_path   = ok && !nc_derive_test_alloc_fail("sidecar") ? malloc(side_size) : NULL;
+    char *rec_tmp    = ok && !nc_derive_test_alloc_fail("sidecar") ? calloc(1, tmp_cap) : NULL;
+    char *card_tmp   = ok && !nc_derive_test_alloc_fail("sidecar") ? calloc(1, tmp_cap) : NULL;
+    char *lic_tmp    = ok && !nc_derive_test_alloc_fail("sidecar") ? calloc(1, tmp_cap) : NULL;
+    char *card_bak   = ok && !nc_derive_test_alloc_fail("sidecar") ? calloc(1, tmp_cap) : NULL;
+    char *lic_bak    = ok && !nc_derive_test_alloc_fail("sidecar") ? calloc(1, tmp_cap) : NULL;
+    bool rec_made = false, card_made = false, lic_made = false;
+    bool has_card_bak = false, has_lic_bak = false;
+    bool tmp_owned = tmp_path != NULL;
+
+    if (ok && (!rec_path || !card_path || !lic_path || !rec_tmp || !card_tmp ||
+               !lic_tmp || !card_bak || !lic_bak)) {
         fprintf(stderr, "error: out of memory allocating provenance sidecar paths\n");
         ok = false;
     }
 
+    char fsha[65] = "";
     if (ok) {
-        if (plat_rename(tmp_path, opts->out_path) != 0) {
-            fprintf(stderr, "error: cannot rename %s to %s: %s\n",
-                    tmp_path, opts->out_path, strerror(errno));
+        snprintf(rec_path, side_size, "%s.derive.json", opts->out_path);
+        snprintf(card_path, side_size, "%s.README.md", opts->out_path);
+        snprintf(lic_path, side_size, "%s.LICENSE.md", opts->out_path);
+        if (!envelope_file_sha256(tmp_path, fsha)) {
+            fprintf(stderr, "error: cannot hash staged GGUF %s\n", tmp_path);
             ok = false;
         }
     }
-    if (!ok && tmp_path) plat_remove(tmp_path);
 
-    // Write OUT.derive.json provenance record & OUT.README.md model card
     if (ok) {
-        char fsha[65] = "";
-        if (!envelope_file_sha256(opts->out_path, fsha)) snprintf(fsha, sizeof fsha, "unknown");
-        {
-            snprintf(rec_path, side_size, "%s.derive.json", opts->out_path);
-            snprintf(card_path, side_size, "%s.README.md", opts->out_path);
-            FILE *rf = plat_fopen(rec_path, "wb");
-            if (rf) {
-                fprintf(rf,
-                        "{\"schema_version\":\"xyntetik.runner.nemochonk-derive.v1\","
-                        "\"runner_version\":\"%s\","
-                        "\"architecture\":\"nemochonk\","
-                        "\"base_model\":\"%s\","
-                        "\"license\":\"%s\","
-                        "\"file\":{\"path\":\"%s\",\"sha256\":\"%s\",\"bytes\":%" PRIu64 "},"
-                        "\"counts\":{\"raw_safetensors\":%d,\"vision_stripped\":%" PRIu64 ","
-                        "\"companion_qscale_skipped\":%" PRIu64 ",\"mtp_skipped\":%" PRIu64 ","
-                        "\"output_tensors\":%d,\"q8_0_matrices\":%" PRIu64 ","
-                        "\"bf16_tensors\":%" PRIu64 ",\"f32_tensors\":%" PRIu64 ","
-                        "\"trunk_routed_experts\":%" PRIu64 ",\"mtp_routed_experts\":%" PRIu64 ","
-                        "\"hot_experts_per_trunk_layer\":%d,"
-                        "\"warm_experts_per_trunk_layer\":%d,"
-                        "\"warm_region_offset\":%" PRIu64 ",\"vocab_size\":%d,\"bpe_merges\":%d},"
-                        "\"tensor_fnv1a64\":{",
-                        RUNNER_VERSION, repo, lic, plat_path_base(opts->out_path), fsha, final_bytes,
-                        st.n_tensors, n_vision_stripped, n_qscale_skipped, n_mtp_skipped,
-                        plan.n, n_q8_matrices, n_bf16_tensors, n_f32_tensors,
-                        n_mxfp4_experts_trunk, n_mxfp4_experts_mtp,
-                        hot_trunk, hp.n_expert - hot_trunk, warm_file_offset,
-                        vocab.n_vocab, vocab.n_merges);
-                for (int i = 0; i < plan.n; i++) {
-                    fprintf(rf, "%s\"%s\":\"%016" PRIx64 "\"",
-                            i ? "," : "", plan.list[i].name, plan.list[i].fnv1a64);
-                }
-                fprintf(rf, "}}\n");
-                fclose(rf);
+        FILE *rf = nc_derive_test_alloc_fail("rec_write")
+                 ? NULL : plat_fopen_partial(rec_path, "tmp", rec_tmp, tmp_cap, &rec_made);
+        if (!rf) {
+            fprintf(stderr, "error: cannot stage provenance record %s\n", rec_path);
+            ok = false;
+        } else {
+            fprintf(rf,
+                    "{\"schema_version\":\"xyntetik.runner.nemochonk-derive.v1\","
+                    "\"runner_version\":\"%s\","
+                    "\"architecture\":\"nemochonk\","
+                    "\"base_model\":\"%s\","
+                    "\"license\":\"%s\","
+                    "\"file\":{\"path\":\"%s\",\"sha256\":\"%s\",\"bytes\":%" PRIu64 "},"
+                    "\"counts\":{\"raw_safetensors\":%d,\"vision_stripped\":%" PRIu64 ","
+                    "\"companion_qscale_skipped\":%" PRIu64 ",\"mtp_skipped\":%" PRIu64 ","
+                    "\"output_tensors\":%d,\"q8_0_matrices\":%" PRIu64 ","
+                    "\"bf16_tensors\":%" PRIu64 ",\"f32_tensors\":%" PRIu64 ","
+                    "\"trunk_routed_experts\":%" PRIu64 ",\"mtp_routed_experts\":%" PRIu64 ","
+                    "\"hot_experts_per_trunk_layer\":%d,"
+                    "\"warm_experts_per_trunk_layer\":%d,"
+                    "\"warm_region_offset\":%" PRIu64 ",\"vocab_size\":%d,\"bpe_merges\":%d},"
+                    "\"tensor_fnv1a64\":{",
+                    RUNNER_VERSION, repo, lic, plat_path_base(opts->out_path), fsha, final_bytes,
+                    st.n_tensors, n_vision_stripped, n_qscale_skipped, n_mtp_skipped,
+                    plan.n, n_q8_matrices, n_bf16_tensors, n_f32_tensors,
+                    n_mxfp4_experts_trunk, n_mxfp4_experts_mtp,
+                    hot_trunk, hp.n_expert - hot_trunk, warm_file_offset,
+                    vocab.n_vocab, vocab.n_merges);
+            for (int i = 0; i < plan.n; i++) {
+                fprintf(rf, "%s\"%s\":\"%016" PRIx64 "\"",
+                        i ? "," : "", plan.list[i].name, plan.list[i].fnv1a64);
             }
-            FILE *cf = plat_fopen(card_path, "wb");
-            if (cf) {
-                const bool custom_lic = !strcmp(lic, "mistral-5-ecosystem-open-weight-license");
-                fprintf(cf, "---\nbase_model: %s\n", repo);
-                if (custom_lic) {
-                    fprintf(cf,
-                            "license: other\n"
-                            "license_name: %s\n"
-                            "license_link: LICENSE.md\n",
-                            lic);
-                } else {
-                    fprintf(cf, "license: %s\n", lic);
-                }
-                fprintf(cf,
-                        "tags:\n"
-                        "- gguf\n"
-                        "- nemochonk\n"
-                        "- mxfp4\n"
-                        "- xyntetik-runner\n"
-                        "---\n\n"
-                        "# %s (NemoChonk Text-Only Foundry Build)\n\n"
-                        "- Architecture: `nemochonk` (%d trunk blocks + %d MTP block from %d sublayers)\n"
-                        "- License: `%s`\n"
-                        "- Vision tower stripped: %" PRIu64 " tensors (%.2f GiB)\n"
-                        "- Companion MXFP8 `.qscale_weight` skipped on BF16 matrices: %" PRIu64 " tensors\n"
-                        "- Token embedding & LM head quantized to `%s`; shared/dense matrices to `%s`; GDP/DSA gates to `%s`\n"
-                        "- Routed experts: %" PRIu64 " trunk (`%d` `exps_hot` VRAM in `MXFP4` + `%d` `exps_warm` DDR5 in `%s` per layer) + %" PRIu64 " MTP (`MXFP4`)\n"
-                        "- Output size: %.2f GiB (`%" PRIu64 "` bytes, SHA-256 `%s`)\n",
-                        plat_path_base(opts->out_path),
-                        hp.n_trunk, hp.n_mtp, hp.n_sublayers, lic,
-                        n_vision_stripped, (double)bytes_vision_stripped / 1073741824.0,
-                        n_qscale_skipped, ggml_type_name(embd_quant), ggml_type_name(dense_quant),
-                        ggml_type_name(gate_quant),
-                        n_mxfp4_experts_trunk, hot_trunk, hp.n_expert - hot_trunk,
-                        ggml_type_name(warm_quant), n_mxfp4_experts_mtp,
-                        (double)final_bytes / 1073741824.0, final_bytes, fsha);
-                fclose(cf);
+            fprintf(rf, "}}\n");
+            bool w_ok = !ferror(rf) && fflush(rf) == 0;
+            if (fclose(rf) != 0 || !w_ok) {
+                fprintf(stderr, "error: failed writing provenance record %s\n", rec_path);
+                ok = false;
             }
-            char src_lic[4096];
-            snprintf(src_lic, sizeof src_lic, "%s/LICENSE.md", st.dir);
-            if (plat_file_readable(src_lic)) {
-                size_t lsz = 0;
-                char *ltxt = nc_read_small_file(src_lic, 1048576, &lsz);
-                size_t lic_size = strlen(opts->out_path) + 16;
-                char *lic_out = malloc(lic_size);
-                if (ltxt && lic_out) {
-                    snprintf(lic_out, lic_size, "%s.LICENSE.md", opts->out_path);
-                    FILE *lf = plat_fopen(lic_out, "wb");
-                    if (lf) {
-                        (void)fwrite(ltxt, 1, lsz, lf);
-                        fclose(lf);
-                    }
-                }
-                free(ltxt);
-                free(lic_out);
-            }
-            printf("derive: %s (%" PRIu64 " bytes, %.2f GiB) in %.1fs; stripped %" PRIu64 " vision tensors, "
-                   "skipped %" PRIu64 " companion qscale_weight tensors, wrote %d GGUF tensors "
-                   "(%" PRIu64 " Q8_0, %" PRIu64 " trunk + %" PRIu64 " MTP MXFP4 experts, hot=%d/warm=%d); "
-                   "record %s, card %s\n",
-                   opts->out_path, final_bytes, (double)final_bytes / 1073741824.0,
-                   plat_now() - t_start, n_vision_stripped, n_qscale_skipped,
-                   plan.n, n_q8_matrices, n_mxfp4_experts_trunk, n_mxfp4_experts_mtp,
-                   hot_trunk, hp.n_expert - hot_trunk, rec_path, card_path);
         }
+    }
+
+    if (ok) {
+        FILE *cf = nc_derive_test_alloc_fail("card_write")
+                 ? NULL : plat_fopen_partial(card_path, "tmp", card_tmp, tmp_cap, &card_made);
+        if (!cf) {
+            fprintf(stderr, "error: cannot stage model card %s\n", card_path);
+            ok = false;
+        } else {
+            const bool custom_lic = !strcmp(lic, "mistral-5-ecosystem-open-weight-license");
+            fprintf(cf, "---\nbase_model: %s\n", repo);
+            if (custom_lic) {
+                fprintf(cf,
+                        "license: other\n"
+                        "license_name: %s\n"
+                        "license_link: LICENSE.md\n",
+                        lic);
+            } else {
+                fprintf(cf, "license: %s\n", lic);
+            }
+            fprintf(cf,
+                    "tags:\n"
+                    "- gguf\n"
+                    "- nemochonk\n"
+                    "- mxfp4\n"
+                    "- xyntetik-runner\n"
+                    "---\n\n"
+                    "# %s (NemoChonk Text-Only Foundry Build)\n\n"
+                    "- Architecture: `nemochonk` (%d trunk blocks + %d MTP block from %d sublayers)\n"
+                    "- License: `%s`\n"
+                    "- Vision tower stripped: %" PRIu64 " tensors (%.2f GiB)\n"
+                    "- Companion MXFP8 `.qscale_weight` skipped on BF16 matrices: %" PRIu64 " tensors\n"
+                    "- Token embedding & LM head quantized to `%s`; shared/dense matrices to `%s`; GDP/DSA gates to `%s`\n"
+                    "- Routed experts: %" PRIu64 " trunk (`%d` `exps_hot` VRAM in `MXFP4` + `%d` `exps_warm` DDR5 in `%s` per layer) + %" PRIu64 " MTP (`MXFP4`)\n"
+                    "- Output size: %.2f GiB (`%" PRIu64 "` bytes, SHA-256 `%s`)\n",
+                    plat_path_base(opts->out_path),
+                    hp.n_trunk, hp.n_mtp, hp.n_sublayers, lic,
+                    n_vision_stripped, (double)bytes_vision_stripped / 1073741824.0,
+                    n_qscale_skipped, ggml_type_name(embd_quant), ggml_type_name(dense_quant),
+                    ggml_type_name(gate_quant),
+                    n_mxfp4_experts_trunk, hot_trunk, hp.n_expert - hot_trunk,
+                    ggml_type_name(warm_quant), n_mxfp4_experts_mtp,
+                    (double)final_bytes / 1073741824.0, final_bytes, fsha);
+            bool w_ok = !ferror(cf) && fflush(cf) == 0;
+            if (fclose(cf) != 0 || !w_ok) {
+                fprintf(stderr, "error: failed writing model card %s\n", card_path);
+                ok = false;
+            }
+        }
+    }
+
+    bool want_lic = false;
+    if (ok) {
+        char src_lic[4096];
+        snprintf(src_lic, sizeof src_lic, "%s/LICENSE.md", st.dir);
+        if (plat_file_readable(src_lic)) {
+            want_lic = true;
+            size_t lsz = 0;
+            char *ltxt = nc_read_small_file(src_lic, 1048576, &lsz);
+            FILE *lf = ltxt ? plat_fopen_partial(lic_path, "tmp", lic_tmp, tmp_cap, &lic_made) : NULL;
+            if (!ltxt || !lf) {
+                if (lf) fclose(lf);
+                free(ltxt);
+                fprintf(stderr, "error: cannot stage license sidecar %s\n", lic_path);
+                ok = false;
+            } else {
+                bool w_ok = fwrite(ltxt, 1, lsz, lf) == lsz && !ferror(lf) && fflush(lf) == 0;
+                free(ltxt);
+                if (fclose(lf) != 0 || !w_ok) {
+                    fprintf(stderr, "error: failed writing license sidecar %s\n", lic_path);
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    // Snapshot any existing card/license sidecars for rollback and reject directory/symlink collisions
+    // across all destination paths before touching anything.
+    if (ok) {
+        const char *chk[4] = { opts->out_path, rec_path, card_path, want_lic ? lic_path : NULL };
+        for (int ci = 0; ok && ci < 4; ci++) {
+            if (!chk[ci]) continue;
+            plat_stat_t pst;
+            bool is_link = false;
+            if (plat_stat_nofollow(chk[ci], &pst, &is_link) == 0) {
+                if (is_link || !S_ISREG(pst.st_mode)) {
+                    fprintf(stderr, "error: destination %s is not a replaceable regular file\n", chk[ci]);
+                    ok = false;
+                }
+            } else if (errno != ENOENT) {
+                fprintf(stderr, "error: cannot inspect destination %s: %s\n", chk[ci], strerror(errno));
+                ok = false;
+            }
+        }
+    }
+
+    for (int bi = 0; ok && bi < 2; bi++) {
+        const char *sp = bi == 0 ? card_path : (want_lic ? lic_path : NULL);
+        char *bp = bi == 0 ? card_bak : lic_bak;
+        bool *hb = bi == 0 ? &has_card_bak : &has_lic_bak;
+        if (!sp) continue;
+        plat_stat_t pst;
+        bool is_link = false;
+        if (plat_stat_nofollow(sp, &pst, &is_link) == 0) {
+            FILE *in = plat_fopen(sp, "rb");
+            bool bmade = false;
+            FILE *out = in ? plat_fopen_partial(sp, "bak", bp, tmp_cap, &bmade) : NULL;
+            if (!in || !out) {
+                if (in) fclose(in);
+                if (out) fclose(out);
+                if (bmade) plat_remove(bp);
+                ok = false;
+            } else {
+                char cbuf[8192];
+                size_t nr;
+                bool c_ok = true;
+                while ((nr = fread(cbuf, 1, sizeof cbuf, in)) > 0)
+                    if (fwrite(cbuf, 1, nr, out) != nr) { c_ok = false; break; }
+                if (ferror(in)) c_ok = false;
+                fclose(in);
+                if (fflush(out) != 0 || ferror(out)) c_ok = false;
+                if (fclose(out) != 0 || !c_ok) {
+                    if (bmade) plat_remove(bp);
+                    ok = false;
+                } else {
+                    *hb = true;
+                }
+            }
+        }
+    }
+
+    if (ok) {
+        bool card_installed = plat_replace_file(card_tmp, card_path);
+        if (card_installed) card_made = false;
+        bool lic_installed = !want_lic || (card_installed && plat_replace_file(lic_tmp, lic_path));
+        if (want_lic && lic_installed && card_installed) lic_made = false;
+        if (!card_installed || !lic_installed) {
+            if (card_installed) {
+                if (has_card_bak) { if (plat_replace_file(card_bak, card_path)) has_card_bak = false; }
+                else plat_remove(card_path);
+            }
+            fprintf(stderr, "error: cannot install sidecar %s (destination unchanged)\n",
+                    !card_installed ? card_path : lic_path);
+            ok = false;
+        } else {
+            // plat_publish_pair atomically backs up & installs rec_tmp -> rec_path, then tmp_path -> out_path,
+            // rolling back rec_path and removing tmp_path/rec_tmp on failure.
+            tmp_owned = false;
+            rec_made = false;
+            if (plat_publish_pair(tmp_path, opts->out_path, rec_tmp, rec_path, false, NULL, NULL) != 0) {
+                if (has_card_bak) { if (plat_replace_file(card_bak, card_path)) has_card_bak = false; }
+                else plat_remove(card_path);
+                if (want_lic) {
+                    if (has_lic_bak) { if (plat_replace_file(lic_bak, lic_path)) has_lic_bak = false; }
+                    else plat_remove(lic_path);
+                }
+                ok = false;
+            }
+        }
+    }
+
+    if (tmp_owned) plat_remove(tmp_path);
+    if (rec_made) plat_remove(rec_tmp);
+    if (card_made) plat_remove(card_tmp);
+    if (lic_made) plat_remove(lic_tmp);
+    if (has_card_bak) plat_remove(card_bak);
+    if (has_lic_bak) plat_remove(lic_bak);
+
+    if (ok) {
+        printf("derive: %s (%" PRIu64 " bytes, %.2f GiB) in %.1fs; stripped %" PRIu64 " vision tensors, "
+               "skipped %" PRIu64 " companion qscale_weight tensors, wrote %d GGUF tensors "
+               "(%" PRIu64 " Q8_0, %" PRIu64 " trunk + %" PRIu64 " MTP MXFP4 experts, hot=%d/warm=%d); "
+               "record %s, card %s\n",
+               opts->out_path, final_bytes, (double)final_bytes / 1073741824.0,
+               plat_now() - t_start, n_vision_stripped, n_qscale_skipped,
+               plan.n, n_q8_matrices, n_mxfp4_experts_trunk, n_mxfp4_experts_mtp,
+               hot_trunk, hp.n_expert - hot_trunk, rec_path, card_path);
     }
     free(rec_path);
     free(card_path);
+    free(lic_path);
+    free(rec_tmp);
+    free(card_tmp);
+    free(lic_tmp);
+    free(card_bak);
+    free(lic_bak);
 
     for (int b = 0; b < hp.n_blocks; b++) {
         free((void *)exp_w1_src[b]);

@@ -3973,11 +3973,14 @@ static bool creq_hints(const creq_ctx *c, completion_req *q, creq_err *err) {
             return false;
         }
         if (!e->lookup_on && !hints_take_lookup(s)) {
-            creq_set(err, 400, "draft_hints needs the lookup draft: start the "
-                                "server with --draft-lookup (on CUDA with every "
-                                "layer on the device a request with hints takes "
-                                "it by default); hints are proposed through the "
-                                "lookup draft's verify walk");
+            if (e->m && e->m->ink2)
+                creq_set(err, 400, "draft_hints is not supported on inkling2_loop models");
+            else
+                creq_set(err, 400, "draft_hints needs the lookup draft: start the "
+                                    "server with --draft-lookup (on CUDA with every "
+                                    "layer on the device a request with hints takes "
+                                    "it by default); hints are proposed through the "
+                                    "lookup draft's verify walk");
             return false;
         }
         // No byte count bounds a token count (tokenizer.h): a vocabulary may

@@ -1429,9 +1429,9 @@ static void test_derive_worker_alloc_refusal(void) {
         assert(sf && fwrite(sentinel, 1, sent_len, sf) == sent_len && fclose(sf) == 0);
     }
 
-    static const char *const seams[4] = { "mat2d", "mxfp4_tmp", "mxfp4_row", "sidecar" };
+    static const char *const seams[6] = { "mat2d", "mxfp4_tmp", "mxfp4_row", "sidecar", "rec_write", "card_write" };
     static const int threads[2] = { 1, 4 };
-    for (int si = 0; si < 4; si++) {
+    for (int si = 0; si < 6; si++) {
         for (int ti = 0; ti < 2; ti++) {
             assert(!plat_setenv("RUNNER_TEST_NC_DERIVE_ALLOC_FAIL", seams[si]));
             nemochonk_derive_opts dopts = {
@@ -1470,9 +1470,41 @@ static void test_derive_worker_alloc_refusal(void) {
         }
     }
     assert(!plat_setenv("RUNNER_TEST_NC_DERIVE_ALLOC_FAIL", ""));
+
+    // Sidecar directory collision checks (mkdir OUT.derive.json and mkdir OUT.README.md):
+    // must fail cleanly before overwriting sentinel out_path and leave the directory intact.
+    for (int di = 0; di < 2; di++) {
+        const char *collide = di == 0 ? rec_path : card_path;
+        const char *other   = di == 0 ? card_path : rec_path;
+        assert(plat_mkdir(collide, 0700) == 0);
+        nemochonk_derive_opts dopts = {
+            .src_path = dir,
+            .out_path = out_path,
+            .dense_quant = T_Q4_K,
+            .embd_quant = T_Q6_K,
+            .gate_quant = T_Q8_0,
+            .warm_quant = T_IQ3_XXS,
+            .hot_experts = 3,
+            .n_threads = 2,
+            .no_mtp = false,
+        };
+        assert(nemochonk_derive_ingest(&dopts) != 0);
+        FILE *cf = fopen(out_path, "rb");
+        assert(cf != NULL);
+        char buf[64] = { 0 };
+        size_t got = fread(buf, 1, sizeof(buf), cf);
+        fclose(cf);
+        assert(got == sent_len && memcmp(buf, sentinel, sent_len) == 0);
+        plat_stat_t dst;
+        assert(plat_stat(collide, &dst) == 0 && S_ISDIR(dst.st_mode));
+        assert(!plat_file_readable(other));
+        assert(!plat_file_readable(tmp_path));
+        assert(plat_rmdir(collide) == 0);
+    }
+
     unlink(out_path);
     nc_m3_synth_clean(dir);
-    printf("ok: NemoChonk derive worker/sidecar alloc refusal (1 & 4 threads, FTZ restored, destination intact)\n");
+    printf("ok: NemoChonk derive worker/sidecar alloc & directory refusal (1 & 4 threads, FTZ restored, destination intact)\n");
 }
 
 static void test_mixed_precision_zero_ulp(void) {

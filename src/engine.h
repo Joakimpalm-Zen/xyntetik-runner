@@ -815,5 +815,7 @@ int  prefix_context_import(const engine *e, const char *name, const char *path,
 // The origin a pinned context was imported with; false when it was built by
 // prefill (or is not pinned).
 bool prefix_context_origin(const char *name, char *out, size_t cap);
+// Test-only synchronization seam invoked during unlocked pfx_save staging.
+void engine_test_pfx_stage_hook(void (*fn)(void));
 
 #endif // RUNNER_ENGINE_H
