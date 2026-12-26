@@ -38,16 +38,16 @@ mergers (`tests/test_vision_encoders.c`, `tests/test_vision_metal.m`,
 | Family & vision architecture | Cosine similarity vs `transformers` float32 (CPU / CUDA / Metal 4) | Max `|diff|` (Metal 4) | Apple M5 Metal 4 encoder latency |
 |---|---:|---:|---:|
 | **Inkling 2 Mini** (`inkling2v`) | `1.00000000` / `1.00000000` / `1.000000000` | `3.46e-06` | **16.6 ms** |
-| **Qwen4-35B-A3B** (`qwen3vl_merger` + deepstack + 3D M-RoPE) | `1.00000000` / `1.00000000` / `1.000000000` | `5.93e-05` | **35.0 ms** |
+| **Qwen4-35B-A3B** (`qwen3vl_merger` 2x2 merger + 3D M-RoPE) | `1.00000000` / `1.00000000` / `1.000000000` | `5.93e-05` | **35.0 ms** |
 | **NemoChonk Nano 95B-A7B** (`pixtral` 30-layer 2D RoPE + 2x2 merger, [`mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-selective-Q4_K-MXFP4-IQ3_XXS-GGUF) `4de468cd...`) | `1.00000000` / `1.00000000` / `1.000000000` | `2.30e-05` | **113.0 ms** |
 | **Muse Glimmer 1.5 30B** (`muse-glimmer-1.5` pairwise 2D RoPE + bicubic `ij` pos_emb + SwiGLU merger) | `1.00000000` / `1.00000000` / `0.999999999` | `1.67e-03` | **118.1 ms** |
 
 ### 3. Reproduction commands
 
 ```sh
-# Inkling 2 Mini: whole-device 32K CUDA (or drop RUNNER_INKLING2_CUDA=1 and use -c 65536 on Apple Silicon)
-RUNNER_INKLING2_CUDA=1 RUNNER_GPU_FALLBACK=fail \
-  ./runner -m Inkling-2-Mini-selective-q4_k-expnvfp4.gguf --bench-json -c 32768 --kv q8 --kv-ring on -b 256
+# Inkling 2 Mini: whole-device 32K CUDA (CUDA and q8 KV at >=32K are now automatic; -c 32k shorthand works too)
+RUNNER_GPU_FALLBACK=fail \
+  ./runner -m Inkling-2-Mini-selective-q4_k-expnvfp4.gguf --bench-json -c 32k --kv q8 --kv-ring on -b 256
 
 # Qwen4-35B-A3B: 40/40 GPU layers at 1,048,576 (1M) FP4 context on a 16 GB CUDA GPU + 32+ GB RAM
 RUNNER_GPU_FALLBACK=fail \

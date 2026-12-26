@@ -19,6 +19,7 @@
 #include "inkling2_model.h"
 #include "fpclass.h"
 #include "pmath.h"
+#include "vision.h"
 
 #include <float.h>
 #include <math.h>
@@ -1459,9 +1460,15 @@ static bool ink2_lora_backward(model_t *m, const int32_t *toks, int T, const flo
     }
 
     if (ok) {
+        fw_c.mm_turn = m->mm_turn;
         for (int t = 0; t < T; t++) {
-            const float *erow = emb->data + (size_t)ids[t] * H;
-            f_rms_norm(erow, H, s->eps, emb_nw->data, ckpt[0] + (size_t)t * H);
+            const float *mm_e = runner_mm_emb_at(m->mm_turn, t);
+            if (mm_e) {
+                memcpy(ckpt[0] + (size_t)t * H, mm_e, sizeof(float) * (size_t)H);
+            } else {
+                const float *erow = emb->data + (size_t)ids[t] * H;
+                f_rms_norm(erow, H, s->eps, emb_nw->data, ckpt[0] + (size_t)t * H);
+            }
         }
         ink2_lora lcb = { m, ink2_lora_cb, NULL };
         ink2_status fst = ink2_forward_chunk_lora(s, w, &lcb, &fw_c, 0, T, ids, NULL, 0, app_out_buf, sel_buf);
@@ -1965,7 +1972,10 @@ static bool ink2_lora_backward(model_t *m, const int32_t *toks, int T, const flo
         free(lbuf); free(msgs); free(d_msgs); free(d_mo); free(role_msg_t[0]);
     }
 
-    if (ok && loss_out) *loss_out = total_loss;
+    if (ok) {
+        runner_mm_accum_dx(m->mm_turn, d_ckpt[0], T, H, 1);
+        if (loss_out) *loss_out = total_loss;
+    }
     for (int k = 0; k <= n_app; k++) { free(ckpt[k]); free(d_ckpt[k]); }
     free(ckpt); free(d_ckpt); free(meta); free(ids);
     ink2_set_tpool(prev_tp);

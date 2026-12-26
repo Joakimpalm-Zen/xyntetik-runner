@@ -72,6 +72,43 @@ static long long int_arg(const char *opt, const char *s, long long min,
     return v;
 }
 
+// Token/context counts accept human binary suffixes `<N>k` / `<N>K` (* 1024)
+// and `<N>m` / `<N>M` (* 1048576), e.g. `-c 64k`, `-c 256k`, `-c 1m`.
+static bool parse_tok_i64(const char *s, long long min, long long max, long long *out) {
+    if (!s || !*s) return false;
+    size_t n = strlen(s);
+    char last = s[n - 1];
+    long long mul = 1;
+    char buf[64];
+    if (n >= 2 && (last == 'k' || last == 'K' || last == 'm' || last == 'M')) {
+        if (n >= sizeof buf) return false;
+        memcpy(buf, s, n - 1);
+        buf[n - 1] = 0;
+        mul = (last == 'k' || last == 'K') ? 1024ll : 1048576ll;
+        s = buf;
+    }
+    long long base = 0;
+    if (!parse_i64(s, 0, LLONG_MAX / mul, &base)) {
+        if (mul == 1 && min < 0) return parse_i64(s, min, max, out);
+        return false;
+    }
+    long long v = base * mul;
+    if (v < min || v > max) return false;
+    *out = v;
+    return true;
+}
+
+static long long tok_arg(const char *opt, const char *s, long long min,
+                         long long max) {
+    long long v;
+    if (!parse_tok_i64(s, min, max, &v)) {
+        fprintf(stderr, "error: %s expects an integer (or <N>k / <N>m) in [%lld, %lld]\n",
+                opt, min, max);
+        exit(1);
+    }
+    return v;
+}
+
 static uint64_t u64_arg(const char *opt, const char *s) {
     uint64_t v;
     if (!parse_u64(s, 0, UINT64_MAX, &v)) {
@@ -473,12 +510,30 @@ static bool write_record(const char *artifact, const char *suffix,
 
 // first: the index of the example's first target token (the completion's
 // first token; 1 for a text window, whose every transition is a target)
-typedef struct { int32_t *t; float *w; int n, first; } train_ex;
+typedef struct { float *chw; int img_h, img_w; char rgba_sha256[65]; } train_mm_img;
+
+typedef struct {
+    int32_t *t;
+    float *w;
+    int n, first;
+    train_mm_img *imgs;
+    int n_imgs;
+    runner_mm_turn *mm;
+    bool mm_encoded;
+} train_ex;
+
+static void train_mm_imgs_free(train_mm_img *imgs, int n_imgs) {
+    if (!imgs) return;
+    for (int k = 0; k < n_imgs; k++) free(imgs[k].chw);
+    free(imgs);
+}
 
 static void train_examples_free(train_ex *exs, int n_ex) {
     for (int i = 0; i < n_ex; i++) {
         free(exs[i].t);
         free(exs[i].w);
+        train_mm_imgs_free(exs[i].imgs, exs[i].n_imgs);
+        runner_mm_turn_free(exs[i].mm);
     }
     free(exs);
 }
@@ -490,14 +545,16 @@ static bool train_line_blank(const char *s, size_t n) {
 }
 
 static bool train_example_append(train_ex **exs, int *n_ex,
-                                 int32_t *t, float *w, int n, int first) {
+                                 int32_t *t, float *w, int n, int first,
+                                 train_mm_img *imgs, int n_imgs,
+                                 runner_mm_turn *mm) {
     if (*n_ex == INT_MAX) return false;
     size_t count = (size_t)*n_ex + 1;
     if (count > SIZE_MAX / sizeof(**exs)) return false;
     train_ex *grown = realloc(*exs, sizeof(**exs) * count);
     if (!grown) return false;
     *exs = grown;
-    grown[(*n_ex)++] = (train_ex){ t, w, n, first };
+    grown[(*n_ex)++] = (train_ex){ t, w, n, first, imgs, n_imgs, mm, false };
     return true;
 }
 
@@ -737,12 +794,251 @@ static char *text_file_read(const char *path, size_t *n_out) {
     return b;
 }
 
+// Resolve an image URI from a JSONL training file: data: URIs, file:// URIs,
+// and absolute paths pass straight through; relative file paths are resolved
+// strictly against the JSONL file's directory so a caller's launch directory
+// can never shadow dataset-relative paths.
+static char *train_resolve_mm_uri(const char *jsonl_path, const char *uri) {
+    if (!uri || !*uri) return NULL;
+    if (!strncmp(uri, "data:", 5) || !strncmp(uri, "file://", 7) ||
+        !strncmp(uri, "http://", 7) || !strncmp(uri, "https://", 8) ||
+        uri[0] == '/' || uri[0] == '\\' ||
+        (isalpha((unsigned char)uri[0]) && uri[1] == ':'))
+        return strdup(uri);
+    const char *sl = strrchr(jsonl_path, '/');
+    const char *bsl = strrchr(jsonl_path, '\\');
+    if (bsl && (!sl || bsl > sl)) sl = bsl;
+    if (!sl) return strdup(uri);
+    size_t dlen = (size_t)(sl - jsonl_path);
+    size_t ulen = strlen(uri);
+    char *joined = malloc(dlen + 1 + ulen + 1);
+    if (!joined) return NULL;
+    memcpy(joined, jsonl_path, dlen);
+    joined[dlen] = '/';
+    memcpy(joined + dlen + 1, uri, ulen + 1);
+    return joined;
+}
+
+static void train_dataset_images_sha256(const train_ex *exs, int n_ex, char out_hex[65]) {
+    out_hex[0] = '\0';
+    bool any = false;
+    for (int i = 0; i < n_ex; i++) {
+        if (exs[i].n_imgs > 0) { any = true; break; }
+    }
+    if (!any) return;
+    char h[65];
+    const char *seed = "xyntetik.runner.train.images.v1";
+    envelope_data_sha256(seed, strlen(seed), h);
+    char step_buf[256];
+    for (int i = 0; i < n_ex; i++) {
+        for (int k = 0; k < exs[i].n_imgs; k++) {
+            int n = snprintf(step_buf, sizeof step_buf, "%s|%d|%d|%s",
+                             h, i, k, exs[i].imgs[k].rgba_sha256);
+            envelope_data_sha256(step_buf, (size_t)n, h);
+        }
+    }
+    memcpy(out_hex, h, 65);
+}
+
+// Parse optional "image" / "images" on a JSONL training row, decode & preprocess
+// into CHW float32 buffers, and expand the prompt's vision placeholder tokens
+// into `mm` spans (with d_embeds allocated for Vision LoRA backward).
+static bool train_row_attach_mm(runner_vision_model *vm, tokenizer *tok, int n_vocab,
+                                const char *path, int line_no, const jv *v,
+                                bool no_bos, bool ids_only,
+                                int32_t **tokens_io, int *np_io, int nc,
+                                train_mm_img **imgs_out, int *n_imgs_out,
+                                runner_mm_turn **mm_out) {
+    *imgs_out = NULL;
+    *n_imgs_out = 0;
+    *mm_out = NULL;
+    jv *iv = jv_get((jv *)v, "image");
+    jv *iav = jv_get((jv *)v, "images");
+    if (!iv && !iav) return true;
+    if (iv && iav) {
+        fprintf(stderr, "error: %s line %d cannot specify both \"image\" and \"images\"\n",
+                path, line_no);
+        return false;
+    }
+    const char *uris[16];
+    int n_imgs = 0;
+    if (iv) {
+        if (iv->type != J_STR || !iv->str[0]) {
+            fprintf(stderr, "error: %s line %d \"image\" must be a non-empty string path or data URI\n",
+                    path, line_no);
+            return false;
+        }
+        uris[n_imgs++] = iv->str;
+    } else {
+        if (iav->type != J_ARR || iav->n > 16) {
+            fprintf(stderr, "error: %s line %d \"images\" must be an array of up to 16 image strings\n",
+                    path, line_no);
+            return false;
+        }
+        for (int k = 0; k < iav->n; k++) {
+            const jv *el = iav->items[k];
+            if (!el || el->type != J_STR || !el->str[0]) {
+                fprintf(stderr, "error: %s line %d \"images\"[%d] must be a non-empty string\n",
+                        path, line_no, k);
+                return false;
+            }
+            uris[n_imgs++] = el->str;
+        }
+        if (n_imgs == 0) return true;
+    }
+    if (ids_only) {
+        fprintf(stderr, "error: %s line %d: --train-teacher does not support multimodal image rows\n",
+                path, line_no);
+        return false;
+    }
+    if (!vm) {
+        fprintf(stderr, "error: %s line %d has image(s) but no --mmproj is loaded\n",
+                path, line_no);
+        return false;
+    }
+
+    int32_t marker_id = runner_vision_marker_id(vm, tok);
+    if (marker_id < 0 || marker_id >= n_vocab) {
+        fprintf(stderr, "error: %s line %d: model vocabulary lacks the vision placeholder token for %s\n",
+                path, line_no, vm->proj_type);
+        return false;
+    }
+
+    train_mm_img *imgs = calloc((size_t)n_imgs, sizeof *imgs);
+    if (!imgs) {
+        fprintf(stderr, "error: out of memory loading %s line %d images\n", path, line_no);
+        return false;
+    }
+    runner_vision_embed stub[16];
+    memset(stub, 0, sizeof stub);
+    char verr[256] = "";
+    for (int k = 0; k < n_imgs; k++) {
+        char *resolved = train_resolve_mm_uri(path, uris[k]);
+        runner_vision_image raw = {0};
+        bool dok = resolved && runner_vision_decode_image_file(resolved, &raw, verr, sizeof verr);
+        free(resolved);
+        if (!dok || !runner_vision_preprocess(vm, &raw, &imgs[k].chw, &imgs[k].img_h,
+                                              &imgs[k].img_w, verr, sizeof verr)) {
+            runner_vision_image_free(&raw);
+            train_mm_imgs_free(imgs, n_imgs);
+            fprintf(stderr, "error: %s line %d image %d: %s\n", path, line_no, k + 1, verr);
+            return false;
+        }
+        {
+            char px_sha[65], hdr_buf[160];
+            size_t px_bytes = (size_t)raw.width * (size_t)raw.height * 4u;
+            envelope_data_sha256(raw.rgba, px_bytes, px_sha);
+            int hn = snprintf(hdr_buf, sizeof hdr_buf, "rgba|%dx%d|%s", raw.width, raw.height, px_sha);
+            envelope_data_sha256(hdr_buf, (size_t)hn, imgs[k].rgba_sha256);
+        }
+        runner_vision_image_free(&raw);
+        int ph = imgs[k].img_h / vm->patch_size;
+        int pw = imgs[k].img_w / vm->patch_size;
+        int mh = ph / vm->spatial_merge;
+        int mw = pw / vm->spatial_merge;
+        stub[k].data     = NULL;
+        stub[k].patch_h  = ph;
+        stub[k].patch_w  = pw;
+        stub[k].merged_h = mh;
+        stub[k].merged_w = mw;
+        stub[k].n_tokens = mh * mw;
+        stub[k].proj_dim = vm->proj_dim;
+    }
+
+    int32_t *orig = *tokens_io;
+    int np = *np_io;
+    int n_found = 0;
+    for (int i = 0; i < np; i++)
+        if (orig[i] == marker_id) n_found++;
+
+    int32_t *pbuf = NULL;
+    int np_in = np;
+    const int32_t *pin = orig;
+    if (n_found == 0) {
+        int32_t q4_vs = -1, q4_ve = -1;
+        if (vm->kind == RUNNER_VIS_QWEN3VL) {
+            q4_vs = tok_find(tok, "<|vision_start|>");
+            q4_ve = tok_find(tok, "<|vision_end|>");
+            if (q4_vs < 0 || q4_vs >= n_vocab || q4_ve < 0 || q4_ve >= n_vocab)
+                q4_vs = q4_ve = -1;
+        }
+        int per_img = (q4_vs >= 0) ? 3 : 1;
+        int ins_at = (!no_bos && tok->add_bos && np >= 1 && orig[0] == tok->bos_id) ? 1 : 0;
+        np_in = np + n_imgs * per_img;
+        pbuf = malloc(sizeof(*pbuf) * (size_t)np_in);
+        if (!pbuf) {
+            train_mm_imgs_free(imgs, n_imgs);
+            fprintf(stderr, "error: out of memory expanding %s line %d prompt\n", path, line_no);
+            return false;
+        }
+        int w = 0;
+        for (int i = 0; i < ins_at; i++) pbuf[w++] = orig[i];
+        for (int k = 0; k < n_imgs; k++) {
+            if (q4_vs >= 0) pbuf[w++] = q4_vs;
+            pbuf[w++] = marker_id;
+            if (q4_ve >= 0) pbuf[w++] = q4_ve;
+        }
+        for (int i = ins_at; i < np; i++) pbuf[w++] = orig[i];
+        pin = pbuf;
+    }
+
+    int32_t *exp_p = NULL;
+    int exp_np = 0;
+    runner_mm_turn *mm = NULL;
+    bool eok = runner_vision_expand_tokens(vm, tok, pin, np_in, stub, n_imgs,
+                                           &exp_p, &exp_np, &mm, verr, sizeof verr);
+    free(pbuf);
+    if (!eok) {
+        train_mm_imgs_free(imgs, n_imgs);
+        fprintf(stderr, "error: %s line %d: %s\n", path, line_no, verr);
+        return false;
+    }
+    for (int k = 0; k < mm->n_spans; k++) {
+        size_t n_el = (size_t)mm->spans[k].n_tokens * (size_t)mm->spans[k].proj_dim;
+        mm->spans[k].d_embeds = calloc(n_el ? n_el : 1u, sizeof(float));
+        if (!mm->spans[k].d_embeds) {
+            free(exp_p);
+            runner_mm_turn_free(mm);
+            train_mm_imgs_free(imgs, n_imgs);
+            fprintf(stderr, "error: out of memory allocating vision gradient spans\n");
+            return false;
+        }
+    }
+    if (exp_np > INT_MAX - 1 - nc) {
+        free(exp_p);
+        runner_mm_turn_free(mm);
+        train_mm_imgs_free(imgs, n_imgs);
+        fprintf(stderr, "error: %s line %d expanded prompt is too large\n", path, line_no);
+        return false;
+    }
+    int32_t *full = malloc(sizeof(*full) * ((size_t)exp_np + (size_t)nc + 1u));
+    if (!full) {
+        free(exp_p);
+        runner_mm_turn_free(mm);
+        train_mm_imgs_free(imgs, n_imgs);
+        fprintf(stderr, "error: out of memory assembling %s line %d multimodal tokens\n",
+                path, line_no);
+        return false;
+    }
+    memcpy(full, exp_p, sizeof(*full) * (size_t)exp_np);
+    if (nc > 0) memcpy(full + exp_np, orig + np, sizeof(*full) * (size_t)nc);
+    free(exp_p);
+    free(orig);
+    *tokens_io = full;
+    *np_io = exp_np;
+    *imgs_out = imgs;
+    *n_imgs_out = n_imgs;
+    *mm_out = mm;
+    return true;
+}
+
 // ids_only (--train-teacher): every line in the id form and no end-of-turn
 // token appended, since the teacher's positions are the completion tokens as
 // given and it has no row for a token added after them.
-static bool train_examples_load(tokenizer *tok, int n_vocab, const char *path,
-                                bool no_bos, int wctx, int eot_id, bool eot_all,
-                                bool ids_only, train_ex **out, int *out_n) {
+static bool train_examples_load(tokenizer *tok, int n_vocab, runner_vision_model *vm,
+                                const char *path, bool no_bos, int wctx,
+                                int eot_id, bool eot_all, bool ids_only,
+                                train_ex **out, int *out_n) {
     size_t data_n = 0;
     char *data = text_file_read(path, &data_n);
     if (!data) {
@@ -848,6 +1144,15 @@ static bool train_examples_load(tokenizer *tok, int n_vocab, const char *path,
                 jv_free(v);
                 goto fail;
             }
+            train_mm_img *row_imgs = NULL;
+            int row_n_imgs = 0;
+            runner_mm_turn *row_mm = NULL;
+            if (!train_row_attach_mm(vm, tok, n_vocab, path, line_no, v, no_bos, ids_only,
+                                     &tokens, &np, nc, &row_imgs, &row_n_imgs, &row_mm)) {
+                free(tokens);
+                jv_free(v);
+                goto fail;
+            }
             if (eot && np >= 0 && nc >= 0) tokens[np + nc++] = eot_id;
             int total = np >= 0 && nc >= 0 ? np + nc : -1;
             if (np < 1 || nc < 1 || total > wctx) {
@@ -858,6 +1163,8 @@ static bool train_examples_load(tokenizer *tok, int n_vocab, const char *path,
                 else
                     fprintf(stderr, "error: %s line %d does not tokenize into "
                             "a prompt and completion\n", path, line_no);
+                train_mm_imgs_free(row_imgs, row_n_imgs);
+                runner_mm_turn_free(row_mm);
                 free(tokens);
                 jv_free(v);
                 goto fail;
@@ -866,6 +1173,8 @@ static bool train_examples_load(tokenizer *tok, int n_vocab, const char *path,
             if (!weights) {
                 fprintf(stderr, "error: out of memory loading %s line %d\n",
                         path, line_no);
+                train_mm_imgs_free(row_imgs, row_n_imgs);
+                runner_mm_turn_free(row_mm);
                 free(tokens);
                 jv_free(v);
                 goto fail;
@@ -874,8 +1183,11 @@ static bool train_examples_load(tokenizer *tok, int n_vocab, const char *path,
             // transition np-1. Prompt transitions are fully masked.
             for (int i = 0; i < total - 1; i++)
                 weights[i] = i >= np - 1 ? (float)weight : 0.0f;
-            if (!train_example_append(&exs, &n_ex, tokens, weights, total, np)) {
+            if (!train_example_append(&exs, &n_ex, tokens, weights, total, np,
+                                      row_imgs, row_n_imgs, row_mm)) {
                 fprintf(stderr, "error: out of memory loading training data\n");
+                train_mm_imgs_free(row_imgs, row_n_imgs);
+                runner_mm_turn_free(row_mm);
                 free(tokens);
                 free(weights);
                 jv_free(v);
@@ -913,7 +1225,7 @@ static bool train_examples_load(tokenizer *tok, int n_vocab, const char *path,
                 goto fail;
             }
             memcpy(tokens, all + st, sizeof(*tokens) * (size_t)n);
-            if (!train_example_append(&exs, &n_ex, tokens, NULL, n, 1)) {
+            if (!train_example_append(&exs, &n_ex, tokens, NULL, n, 1, NULL, 0, NULL)) {
                 fprintf(stderr, "error: out of memory loading training data\n");
                 free(tokens);
                 free(all);
@@ -1252,11 +1564,14 @@ static void usage_to(FILE *f, const char *prog) {
         "  --require-signed-model  refuse to load -m unless its OMS signature\n"
         "                 verifies with --model-pubkey\n"
         "  --mmproj F     multimodal vision projector GGUF (Inkling 2, Qwen4,\n"
-        "                 NemoChonk / Pixtral, Muse-Glimmer-1.5) for --image\n"
-        "                 and HTTP image_url / input_image / image parts\n"
+        "                 NemoChonk / Pixtral, Muse-Glimmer-1.5; auto-detected\n"
+        "                 when a unique *mmproj*.gguf sits beside the model)\n"
+        "  --no-mmproj    disable automatic *mmproj*.gguf companion discovery\n"
+        "  --vision-lora M  vision LoRA scope for runner train with --mmproj:\n"
+        "                 all (default: ViT + projector), projector, or off\n"
         "  --image F      attach image file F (PNG, JPEG, PPM/PGM, BMP, or\n"
         "                 data:image/...;base64,...; repeatable up to 16) to\n"
-        "                 the prompt; requires --mmproj\n"
+        "                 a one-shot prompt or interactive chat (-i)\n"
         "  --lora-sig F   OMS bundle for the --lora adapter (default: its path\n"
         "                 + .sig when it exists); verified with --model-pubkey,\n"
         "                 and required by --require-signed-model like the model\n"
@@ -1295,13 +1610,14 @@ static void usage_to(FILE *f, const char *prog) {
         "                 the image's own (a reproducible fork)\n\n"
         "generation:\n"
         "  -n N           max tokens to generate (default 256, -1 = until EOS)\n"
-        "  -c N, --context N  context length (default: min(model max, 4096),\n"
+        "  -c N, --context N, --ctx N  context length, with optional k/m suffix\n"
+        "                 such as 64k or 1m (default: min(model max, 4096),\n"
         "                 or 262144 on nemochonk; under --reserve the default\n"
         "                 is the auto-fit instead, the context the reservation\n"
         "                 leaves after the weights)\n"
-        "  -b N           prompt batch size (default by total RAM: 64 below 6 GB,\n"
-        "                 256 below 12 GB, else 512; --gpu off, and an inkling2_loop\n"
-        "                 file outside its CUDA route, cap it at 256)\n"
+        "  -b N           prompt batch size, with optional k/m suffix (default\n"
+        "                 by total RAM: 64 below 6 GB, 256 below 12 GB, else 512;\n"
+        "                 --gpu off caps it at 256)\n"
         "  -t N           threads (default: physical cores, capped at 32)\n"
         "  -s N           RNG seed (default: time)\n"
         "  --think [on|off|auto]  in -i chat, request the family's thinking\n"
@@ -1458,8 +1774,8 @@ static void usage_to(FILE *f, const char *prog) {
         "                 CUDA or Metal block; fails closed otherwise)\n"
         "  --lora-scale F multiply the adapter's trained alpha/r (default 1.0)\n"
         "  --adapter NAME=PATH  with --serve: load a LoRA adapter once and serve\n"
-        "                 it per request as \"model\": \"<model>:NAME\" (CPU\n"
-        "                 hooks, --gpu off; repeatable, up to 16; exclusive\n"
+        "                 it per request as \"model\": \"<model>:NAME\" (on CPU,\n"
+        "                 CUDA and Metal; repeatable, up to 16; exclusive\n"
         "                 with --lora; --lora-scale applies)\n\n"
         "process:\n"
         "  --parent-pid N exit when process N dies, not when the thread that\n"
@@ -1586,12 +1902,16 @@ static void usage_train_to(FILE *f) {
     fprintf(f,
         "usage: runner train DATA -m model.gguf [options]\n\n"
         "DATA is plain text (CRLF read as LF), or .jsonl lines\n"
-        "{\"prompt\",\"completion\",\"weight\"}\n"
+        "{\"prompt\",\"completion\",\"weight\"} (with optional \"image\" or \"images\"\n"
+        "when --mmproj is loaded)\n"
         "with the prompt masked from the loss (or \"prompt_tokens\" and\n"
         "\"completion_tokens\" id arrays, used as given). Deterministic by\n"
         "default: same data + seed -> byte-identical adapter, written beside\n"
         "a provenance record.\n\n"
         "options:\n"
+        "  --vision-lora all|projector|off  with --mmproj: adapt ViT blocks and\n"
+        "                 multimodal projector alongside the text backbone (all,\n"
+        "                 the default), projector only, or freeze vision (off)\n"
         "  --dpo          DATA holds preference pairs {\"prompt\",\"chosen\",\n"
         "                 \"rejected\"}: DPO (arXiv 2305.18290) over the adapter;\n"
         "                 the reference policy is these same weights with the\n"
@@ -2897,6 +3217,8 @@ typedef struct {
     const char *keygen_algo, *lineage_path, *require_eval;
     const char *sign_record, *record_prev, *check_record;
     const char *replay_train, *replay_data;
+    bool replay_has_images_sha;
+    char replay_want_images_sha[65];
     const char *replay_segment;   // attest replay --segment A..B (R17.9 step 4)
     int replay_sample;            // attest replay --sample s (step 4b)
     bool sample_given;
@@ -2915,6 +3237,9 @@ typedef struct {
     const char *pack_attach[PACK_MAX_ATTACH];
     int n_pack_attach;
     const char *mmproj_path;
+    char *mmproj_auto_owned;
+    bool no_mmproj;
+    const char *vision_lora_mode;
     const char *image_paths[16];
     int n_images;
     const char *trust_key, *model_sig, *model_pubkey, *sign_model, *model_key;
@@ -3030,7 +3355,7 @@ static const char *opt_operand(int argc, char **argv, int *i) {
 // each. They were 130 arms of cli_parse's if-chain; what is left in the chain
 // is the options that do more than store a value. OPT_AT fails the build
 // when a row names a field of another type than its kind stores.
-typedef enum { OPT_STR, OPT_FLAG, OPT_INT, OPT_FLOAT, OPT_U64 } cli_opt_kind;
+typedef enum { OPT_STR, OPT_FLAG, OPT_INT, OPT_TOK, OPT_FLOAT, OPT_U64 } cli_opt_kind;
 typedef struct {
     const char *name, *alias;   // the flag and, for a few, a second spelling
     cli_opt_kind kind;
@@ -3049,8 +3374,9 @@ static const cli_opt CLI_OPTS[] = {
     { "-p", NULL, OPT_STR, false, OPT_AT(const char *, prompt), OPT_NONE, 0, 0 },
     { "-f", NULL, OPT_STR, false, OPT_AT(const char *, prompt_file), OPT_NONE, 0, 0 },
     { "-n", NULL, OPT_INT, false, OPT_AT(int, n_predict), OPT_AT(bool, n_given), -1, INT_MAX },
-    { "-c", "--context", OPT_INT, false, OPT_AT(int, mp.n_ctx), OPT_NONE, 0, INT_MAX },
-    { "-b", NULL, OPT_INT, false, OPT_AT(int, mp.n_batch), OPT_NONE, 0, INT_MAX },
+    { "-c", "--context", OPT_TOK, false, OPT_AT(int, mp.n_ctx), OPT_NONE, 0, INT_MAX },
+    { "--ctx", NULL, OPT_TOK, false, OPT_AT(int, mp.n_ctx), OPT_NONE, 0, INT_MAX },
+    { "-b", NULL, OPT_TOK, false, OPT_AT(int, mp.n_batch), OPT_NONE, 0, INT_MAX },
     { "-t", NULL, OPT_INT, false, OPT_AT(int, n_threads), OPT_NONE, 0, INT_MAX },
     { "-s", NULL, OPT_U64, false, OPT_AT(uint64_t, smp.rng), OPT_AT(bool, seed_given), 0, 0 },
     { "-i", NULL, OPT_FLAG, false, OPT_AT(bool, interactive), OPT_NONE, 0, 0 },
@@ -3170,7 +3496,7 @@ static const cli_opt CLI_OPTS[] = {
     { "--train-out", NULL, OPT_STR, false, OPT_AT(const char *, train_out), OPT_AT(bool, train_out_given), 0, 0 },
     { "--train-logprobs", NULL, OPT_STR, false, OPT_AT(const char *, train_lp_path), OPT_NONE, 0, 0 },
     { "--train-teacher", NULL, OPT_STR, false, OPT_AT(const char *, train_teacher), OPT_NONE, 0, 0 },
-    { "--train-ctx", NULL, OPT_INT, false, OPT_AT(int, train_ctx), OPT_NONE, 2, INT_MAX },
+    { "--train-ctx", NULL, OPT_TOK, false, OPT_AT(int, train_ctx), OPT_NONE, 2, INT_MAX },
     { "--lr", NULL, OPT_FLOAT, false, OPT_AT(float, train_lr), OPT_NONE, 0, 1 },
     { "--lora-rank", NULL, OPT_INT, false, OPT_AT(int, lora_rank), OPT_NONE, 1, 512 },
     { "--save-every", NULL, OPT_INT, false, OPT_AT(int, save_every), OPT_NONE, 0, INT_MAX },
@@ -3200,6 +3526,8 @@ static const cli_opt CLI_OPTS[] = {
     { "--format", NULL, OPT_STR, false, OPT_AT(const char *, fit_format), OPT_NONE, 0, 0 },
     { "--roster", NULL, OPT_STR, false, OPT_AT(const char *, roster_path), OPT_NONE, 0, 0 },
     { "--mmproj", NULL, OPT_STR, false, OPT_AT(const char *, mmproj_path), OPT_NONE, 0, 0 },
+    { "--no-mmproj", NULL, OPT_FLAG, false, OPT_AT(bool, no_mmproj), OPT_NONE, 0, 0 },
+    { "--vision-lora", NULL, OPT_STR, false, OPT_AT(const char *, vision_lora_mode), OPT_NONE, 0, 0 },
 };
 #undef OPT_AT
 
@@ -3226,6 +3554,9 @@ static bool cli_opt_apply(cli_opts *o, const char *a, int argc, char **argv, int
         case OPT_FLAG:  *(bool *)(base + c->at) = true; break;
         case OPT_INT:
             *(int *)(base + c->at) = (int)int_arg(a, v, (long long)c->lo, (long long)c->hi);
+            break;
+        case OPT_TOK:
+            *(int *)(base + c->at) = (int)tok_arg(a, v, (long long)c->lo, (long long)c->hi);
             break;
         case OPT_FLOAT: *(float *)(base + c->at) = (float)float_arg(a, v, c->lo, c->hi); break;
         case OPT_U64:   *(uint64_t *)(base + c->at) = u64_arg(a, v); break;
@@ -3381,6 +3712,7 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
         else if (!strcmp(a, "--kv")) {
             const char *v = cli_next(a, argc, argv, &i);
             o->kv_given = true;
+            o->mp.kv_given = true;
             o->mp.kv_q8 = o->mp.kv_fp4 = o->mp.kv_split = false;
             o->mp.kv_f16 = !strcmp(v, "f16");
             o->kv_f32_cli = false;
@@ -3668,6 +4000,22 @@ static bool cli_resolve_shape(cli_opts *o) {
     if (o->record_path) {
         if (o->serve) o->receipts_dir = o->record_path;
         else o->transcript_path = o->record_path;
+    }
+    if (o->n_images > 0) {
+        if (n > 0 && strcmp(verbs[0], "-i") != 0) {
+            fprintf(stderr, "error: --image attaches an image to a one-shot run or interactive chat (-i); "
+                            "%s does not take --image\n", verbs[0]);
+            return false;
+        }
+        if (o->session_out || o->suspend_after > 0) {
+            fprintf(stderr, "error: --image cannot be combined with %s\n",
+                    o->session_out ? "--session-out" : "--suspend-after");
+            return false;
+        }
+        if (o->transcript_path) {
+            fprintf(stderr, "error: --image cannot be combined with --record/--transcript\n");
+            return false;
+        }
     }
     // --format shapes the fit's report only (R10.32); --json keeps its
     // generation meaning
@@ -5210,6 +5558,87 @@ static bool stage_merge_sidecar(const char *tmp_path, const char *out_path,
 // --merge-lora: fold an adapter into the base weights at the requested
 // precision, refused when the output grid would erase the delta, and write
 // the provenance record with what survived.
+// Case-insensitive substring helper for companion *mmproj*.gguf auto-discovery.
+static bool str_contains_ci(const char *s, const char *sub) {
+    size_t m = strlen(sub);
+    if (!m) return true;
+    for (; *s; s++) {
+        size_t i = 0;
+        while (i < m && s[i] && tolower((unsigned char)s[i]) == tolower((unsigned char)sub[i])) i++;
+        if (i == m) return true;
+    }
+    return false;
+}
+
+static bool str_ends_ci(const char *s, const char *suf) {
+    size_t n = strlen(s), m = strlen(suf);
+    if (m > n) return false;
+    for (size_t i = 0; i < m; i++)
+        if (tolower((unsigned char)s[n - m + i]) != tolower((unsigned char)suf[i])) return false;
+    return true;
+}
+
+// Non-first shard of a multipart GGUF (`*-00002-of-00004.gguf`).
+static bool is_nonfirst_gguf_part(const char *base) {
+    size_t n = strlen(base);
+    const size_t tlen = sizeof("-00000-of-00000.gguf") - 1;
+    if (n <= tlen) return false;
+    const char *p = base + n - tlen;
+    if (p[0] != '-' || strncmp(p + 6, "-of-", 4) != 0) return false;
+    for (int i = 1; i <= 5; i++) if (!isdigit((unsigned char)p[i])) return false;
+    for (int i = 10; i <= 14; i++) if (!isdigit((unsigned char)p[i])) return false;
+    return atoi(p + 1) > 1;
+}
+
+// Auto-discover a unique sibling `*mmproj*.gguf` next to `load_path` (or from
+// `-hf`'s repository listing when 0 local siblings exist). Returns malloc'd
+// path ONLY when strictly 1 candidate exists; `*out_matches` receives count.
+static char *discover_sibling_mmproj(const cli_opts *o, const char *load_path, int *out_matches) {
+    if (out_matches) *out_matches = 0;
+    if (!load_path || !*load_path) return NULL;
+    const char *base_model = plat_path_base(load_path);
+    size_t dir_len = (size_t)(base_model - load_path);
+    char dir[2048];
+    if (dir_len == 0) {
+        strcpy(dir, ".");
+    } else {
+        while (dir_len > 1 && (load_path[dir_len - 1] == '/' || load_path[dir_len - 1] == '\\'))
+            dir_len--;
+        if (dir_len >= sizeof dir) return NULL;
+        memcpy(dir, load_path, dir_len);
+        dir[dir_len] = 0;
+    }
+
+    plat_dir *d = plat_opendir(dir);
+    char *found = NULL;
+    int matches = 0;
+    if (d) {
+        const char *ent;
+        while ((ent = plat_readdir(d)) != NULL) {
+            if (ent[0] == '.' || !strcmp(ent, base_model)) continue;
+            if (!str_ends_ci(ent, ".gguf") || !str_contains_ci(ent, "mmproj")) continue;
+            if (is_nonfirst_gguf_part(ent)) continue;
+            char cand[2560];
+            char sep = strchr(dir, '\\') ? '\\' : '/';
+            if (snprintf(cand, sizeof cand, "%s%c%s", dir, sep, ent) >= (int)sizeof cand) continue;
+            plat_stat_t st;
+            if (plat_stat(cand, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG) continue;
+            matches++;
+            if (matches == 1) found = strdup(cand);
+            else { free(found); found = NULL; }
+        }
+        plat_closedir(d);
+    }
+    if (matches == 0 && o && o->hf_spec) {
+        char hferr[256] = "";
+        int hf_m = 0;
+        found = hf_fetch_mmproj(o->hf_spec, &hf_m, hferr, sizeof hferr);
+        matches = hf_m;
+    }
+    if (out_matches) *out_matches = matches;
+    return matches == 1 ? found : NULL;
+}
+
 static int run_merge_lora(const cli_opts *o) {
     if (!o->lora_path) {
         fprintf(stderr, "error: --merge-lora requires --lora ADAPTER\n");
@@ -5623,11 +6052,13 @@ static int run_adapt_info(const cli_opts *o, cli_run *rt) {
     // inkling2_loop: Metal's fast route adds the deltas on the device (dev_lora); elsewhere they are host code
     bool can_device = can_s && gpu_there && (!rt->m.ink2 || model_inkling2_lora_device(&rt->m)) &&
                       (!rt->m.qwen35 || gpu_qwen35_ok());
-    // nemochonk's Metal device route applies the adapter itself (gpu_nc_lora_apply); its CUDA route serves it on the
-    // host
-#ifndef RUNNER_GPU_METAL
-    if (rt->m.nemochonk) can_device = false;
-#endif
+    // nemochonk's Metal and sm_120 CUDA device routes apply the adapter themselves (gpu_nc_lora_apply);
+    // --info adapter loads with GPU_OFF, so probe gpu_nc_open() directly without allocating model arenas.
+    if (rt->m.nemochonk && can_device) {
+        gpu_nc *nc_probe = gpu_nc_open();
+        can_device = nc_probe != NULL;
+        if (nc_probe) gpu_nc_close(nc_probe);
+    }
 #ifdef RUNNER_GPU_METAL
     // Metal can serve the direct query projection, but not the split q-lora pair.
     if (rt->m.deepseek2 && rt->m.mla_q_lora) can_device = false;
@@ -6007,8 +6438,12 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
         const char *refusal = NULL;
 #ifndef RUNNER_GPU_METAL
         const char *tg = getenv("RUNNER_TRAIN_GPU");
-        if (o->train_gpu || (tg && *tg && strcmp(tg, "0")))
+        if (tg && *tg && strcmp(tg, "0"))
             refusal = "requires Metal for --train-gpu";
+        else if (o->train_gpu && !rt->m.vision)
+            refusal = "requires Metal for --train-gpu";
+        else if (o->train_gpu && !rt->m.vision->gpu)
+            refusal = "requires a usable GPU for --train-gpu vision products";
         else
 #endif
         if (o->train_full)
@@ -6030,8 +6465,12 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
         else if (!o->train_gpu && tg && *tg && strcmp(tg, "0"))
             refusal = "cannot use the CUDA assist on Metal (unset RUNNER_TRAIN_GPU and use --train-gpu)";
 #else
-        if (o->train_gpu || o->gpu_requested || (tg && *tg && strcmp(tg, "0")))
+        if (o->gpu_requested || (tg && *tg && strcmp(tg, "0")))
             refusal = "is CPU-only (use --gpu off without --train-gpu or RUNNER_TRAIN_GPU)";
+        else if (o->train_gpu && !rt->m.vision)
+            refusal = "is CPU-only (use --gpu off without --train-gpu or RUNNER_TRAIN_GPU)";
+        else if (o->train_gpu && !rt->m.vision->gpu)
+            refusal = "requires a usable GPU for --train-gpu vision products";
 #endif
         else if (o->mtp_on || rt->m.mtp_ready)
             refusal = "does not use MTP (omit --mtp and --mtp-file)";
@@ -6101,6 +6540,16 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
             return false;
         }
     }
+    if (rt->m.vision) {
+        const char *vbad = o->train_full ? "--train-full (multimodal training writes LoRA adapters only)"
+                         : o->dpo_path ? "--train-dpo (multimodal training supports cross-entropy only)"
+                         : o->train_teacher ? "--train-teacher (multimodal training supports cross-entropy only)"
+                         : NULL;
+        if (vbad) {
+            fprintf(stderr, "error: --mmproj multimodal training does not take %s\n", vbad);
+            return false;
+        }
+    }
     if (o->train_full && !rt->m.gpu) return train_full_prepare(o, rt);
     if (rt->m.gpu) {
         // v1 trains on the CPU path only (D8 is CUDA training); refuse
@@ -6110,7 +6559,8 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
                 "--gpu off\n");
         return false;
     }
-    if (!rt->m.lora) {
+    bool fresh_lora = !rt->m.lora;
+    if (fresh_lora) {
         uint64_t iseed = o->seed_given ? o->seed : 0;
         if (!model_lora_train_init(&rt->m, o->lora_rank,
                                    2.0f * (float)o->lora_rank, iseed))
@@ -6118,6 +6568,38 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
         fprintf(stderr, "train: fresh rank-%d adapters on every %sprojection (alpha %g)\n",
                 o->lora_rank, rt->m.hyper_conn ? "mixer " : "",
                 (double)(2.0f * o->lora_rank));
+    }
+    if (rt->m.vision) {
+        const char *vms = o->vision_lora_mode ? o->vision_lora_mode : "all";
+        runner_vision_lora_mode vmode = !strcmp(vms, "off") ? RUNNER_VIS_LORA_OFF
+                                      : !strcmp(vms, "projector") ? RUNNER_VIS_LORA_PROJECTOR
+                                      : RUNNER_VIS_LORA_ALL;
+        uint64_t iseed = o->seed_given ? o->seed : 0;
+        int r = fresh_lora ? o->lora_rank : model_lora_rank(&rt->m);
+        if (r <= 0) r = o->lora_rank;
+        float eff_alpha = (!fresh_lora && rt->m.lora_alpha > 0.0f) ? rt->m.lora_alpha : 2.0f * (float)r;
+        float eff_scale = fresh_lora ? 1.0f : o->lora_scale;
+        int vis_nad = 0;
+        uint64_t vis_npar = 0;
+        char verr[256] = "";
+        if (!runner_vision_lora_train_configure(rt->m.vision, vmode, o->train_resume != NULL,
+                                                r, eff_alpha, eff_scale,
+                                                iseed ^ 0x5649534c4f524131ULL,
+                                                &vis_nad, &vis_npar, verr, sizeof verr)) {
+            fprintf(stderr, "error: %s\n", verr[0] ? verr : "failed to configure vision LoRA adapters");
+            return false;
+        }
+        if (!o->train_resume && vis_nad > 0)
+            fprintf(stderr, "train: %s rank-%d vision adapters on %d %s projection%s (%llu parameters)\n",
+                    fresh_lora ? "fresh" : "active", r, vis_nad,
+                    vmode == RUNNER_VIS_LORA_PROJECTOR ? "projector" : "ViT + projector",
+                    vis_nad == 1 ? "" : "s", (unsigned long long)vis_npar);
+        if (!runner_vision_lora_grad_alloc(rt->m.vision)) {
+            fprintf(stderr, "error: out of memory allocating vision LoRA gradients\n");
+            return false;
+        }
+        if (o->train_gpu && rt->m.vision->gpu && rt->m.vision->lora)
+            rt->m.vision->lora->train_gpu = true;
     }
     // Inkling's reference engine: on Metal, --train-gpu runs its float32 matrices' products on the device in the
     // CPU route's exact arithmetic (model_inkling2_train_gpu), as any model's --train-gpu: asked for by name, so no
@@ -6136,10 +6618,26 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
         rt->m.train_dev = true;
         return model_inkling2_train_gpu(&rt->m);
 #else
+        if (rt->m.vision) {
+            if (!rt->m.vision->gpu) {
+                fprintf(stderr, "error: --train-gpu needs a usable GPU; none is usable here\n");
+                return false;
+            }
+            fprintf(stderr, "train-gpu: inkling2_loop text trunk runs on CPU; offloading vision encoder products to %s\n",
+                    FIT_GPU_BACKEND);
+            return true;
+        }
         fprintf(stderr, "train-gpu: %s; --train-gpu has no effect\n", train_inkling_cpu_reason);
         return true;
 #endif
     }
+#ifndef RUNNER_GPU_METAL
+    if (o->train_gpu && rt->m.vision && (rt->m.nemochonk || !strcmp(rt->m.arch, "qwen4exp"))) {
+        fprintf(stderr, "train-gpu: %s text trunk runs on CPU; offloading vision encoder products to %s\n",
+                rt->m.arch, FIT_GPU_BACKEND);
+        return true;
+    }
+#endif
     // R8.19 --train-gpu: the weight products of a step (the forward, the
     // heads, the recompute, the transposed products) on the device. Asked
     // for by name, so no device is an error, not a quiet CPU run.
@@ -6601,7 +7099,7 @@ static bool train_evals_open(cli_opts *o, cli_run *rt, int wctx, int eot_id,
         e->rows_path = eq + 1;
         char *comma = strchr(eq + 1, ',');
         if (comma) { *comma = '\0'; e->teacher_dir = comma + 1; }
-        if (!train_examples_load(&rt->tok, rt->m.n_vocab, e->rows_path, o->no_bos, wctx,
+        if (!train_examples_load(&rt->tok, rt->m.n_vocab, rt->m.vision, e->rows_path, o->no_bos, wctx,
                                  eot_id, o->train_eot, e->teacher_dir != NULL,
                                  &e->exs, &e->n_ex))
             return false;
@@ -6623,6 +7121,31 @@ static void fput_json_str(FILE *f, const char *s) {
     if (b.s && !b.failed) fwrite(b.s, 1, b.n, f);
     else fputs("\"\"", f);
     free(b.s);
+}
+
+static inline bool train_vision_use_gpu(const model_t *m) {
+    return m && (m->train_dev || (m->vision && m->vision->lora && m->vision->lora->train_gpu));
+}
+
+static bool train_mm_populate_eval_embeds(runner_vision_model *vm, train_ex *ex,
+                                          bool allow_gpu, bool count_products) {
+    if (!ex || !ex->mm || !vm) return true;
+    char verr[256] = "";
+    for (int k = 0; k < ex->n_imgs; k++) {
+        runner_vision_embed emb = {0};
+        if (!runner_vision_lora_forward_frozen(vm, ex->imgs[k].chw, ex->imgs[k].img_h,
+                                               ex->imgs[k].img_w, allow_gpu, count_products,
+                                               &emb, verr, sizeof verr)) {
+            fprintf(stderr, "error: vision encode failed: %s\n", verr);
+            return false;
+        }
+        size_t eb = (size_t)ex->mm->spans[k].n_tokens * (size_t)ex->mm->spans[k].proj_dim * sizeof(float);
+        memcpy(ex->mm->spans[k].embeds, emb.data, eb);
+        runner_vision_embed_free(&emb);
+    }
+    ex->mm->epoch++;
+    ex->mm_encoded = true;
+    return true;
 }
 
 // Every set once, no update: one JSON line {"step","eval":{LABEL:{...}}} with
@@ -6649,8 +7172,19 @@ static bool train_evals_run(cli_opts *o, cli_run *rt, train_eval_set *ev, int st
                 free(accs);
                 return false;
             }
-            if (!model_lora_eval_row(&rt->m, e->exs[r].t, e->exs[r].n, e->exs[r].w,
-                                     e->has_tt ? &tch : NULL, acc)) {
+            if (e->exs[r].mm) {
+                bool need_reenc = !e->exs[r].mm_encoded ||
+                                  (rt->m.vision && runner_vision_lora_n_trainable(rt->m.vision) > 0);
+                if (need_reenc && !train_mm_populate_eval_embeds(rt->m.vision, &e->exs[r], train_vision_use_gpu(&rt->m), false)) {
+                    free(accs);
+                    return false;
+                }
+                rt->m.mm_turn = e->exs[r].mm;
+            }
+            bool row_ok = model_lora_eval_row(&rt->m, e->exs[r].t, e->exs[r].n, e->exs[r].w,
+                                              e->has_tt ? &tch : NULL, acc);
+            rt->m.mm_turn = NULL;
+            if (!row_ok) {
                 fprintf(stderr, "error: --train-eval %s: row %d failed\n", e->label, r + 1);
                 free(accs);
                 return false;
@@ -6887,11 +7421,38 @@ static int train_ce_steps(cli_opts *o, cli_run *rt, train_ex *exs, int n_ex,
             double loss = 0;
             train_lp_obs obs = { ex, lp, rt->m.n_vocab };
             rows[b] = r;
+            bool has_vis_lora = runner_vision_lora_n_trainable(rt->m.vision) > 0;
+            runner_vision_tape *vtapes[16];
+            memset(vtapes, 0, sizeof vtapes);
+            if (ex->mm) {
+                char verr[256] = "";
+                if (has_vis_lora) {
+                    for (int k = 0; ok && k < ex->n_imgs; k++) {
+                        size_t eb = (size_t)ex->mm->spans[k].n_tokens *
+                                    (size_t)ex->mm->spans[k].proj_dim * sizeof(float);
+                        memset(ex->mm->spans[k].d_embeds, 0, eb);
+                        runner_vision_embed emb = {0};
+                        if (!runner_vision_lora_forward_taped(rt->m.vision, ex->imgs[k].chw,
+                                                              ex->imgs[k].img_h, ex->imgs[k].img_w,
+                                                              &emb, &vtapes[k], verr, sizeof verr)) {
+                            fprintf(stderr, "error: vision LoRA forward failed: %s\n", verr);
+                            ok = false;
+                        } else {
+                            memcpy(ex->mm->spans[k].embeds, emb.data, eb);
+                            runner_vision_embed_free(&emb);
+                        }
+                    }
+                    ex->mm->epoch++;
+                } else if (!ex->mm_encoded) {
+                    ok = train_mm_populate_eval_embeds(rt->m.vision, ex, train_vision_use_gpu(&rt->m), true);
+                }
+            }
             if (lpf) {
                 rt->m.tape_logits_cb = train_lp_observe;
                 rt->m.tape_logits_ud = &obs;
             }
-            if (tt) {
+            rt->m.mm_turn = ex->mm;
+            if (ok && tt) {
                 lora_teacher tch = { tt->k, tids, tlp };
                 ok = train_teacher_rows(tt, r, ex, tids, tlp);
                 if (!ok)
@@ -6899,11 +7460,30 @@ static int train_ce_steps(cli_opts *o, cli_run *rt, train_ex *exs, int n_ex,
                             "%d's rows\n", r + 1);
                 ok = ok && model_lora_backward_kd(&rt->m, ex->t, ex->n, ex->w,
                                                   &tch, &loss);
-            } else {
+            } else if (ok) {
                 ok = model_lora_backward_w(&rt->m, ex->t, ex->n, ex->w, &loss);
             }
+            rt->m.mm_turn = NULL;
             rt->m.tape_logits_cb = NULL;
             rt->m.tape_logits_ud = NULL;
+            if (ex->mm && has_vis_lora) {
+                char verr[256] = "";
+                for (int k = 0; k < ex->n_imgs; k++) {
+                    if (!vtapes[k]) continue;
+                    if (ok) {
+                        if (!runner_vision_lora_backward(rt->m.vision, vtapes[k],
+                                                         ex->mm->spans[k].d_embeds,
+                                                         verr, sizeof verr)) {
+                            fprintf(stderr, "error: vision LoRA backward failed: %s\n", verr);
+                            ok = false;
+                        }
+                        vtapes[k] = NULL; // freed by runner_vision_lora_backward
+                    } else {
+                        runner_vision_tape_free(vtapes[k]);
+                        vtapes[k] = NULL;
+                    }
+                }
+            }
             if (ok && lpf && !train_lp_write(lpf, step, r, ex, lp)) {
                 fprintf(stderr, "error: cannot write --train-logprobs %s\n",
                         o->train_lp_path);
@@ -6933,8 +7513,9 @@ static int train_ce_steps(cli_opts *o, cli_run *rt, train_ex *exs, int n_ex,
         // R8.24.1 B R4: a step every window of which ran resident takes the
         // mean's scale, the norms and AdamW on the device; where it does not
         // (0: the reason said once), the host's below
+        bool has_vis_lora_step = rt->m.vision && rt->m.vision->lora && rt->m.vision->lora->n_active > 0;
         int dev = 0;
-        if (resident && !full && fp_finite_f64(ml)) {
+        if (resident && !full && !has_vis_lora_step && fp_finite_f64(ml)) {
             dev = model_lora_res_adam_step(&rt->m, mean && wsum > 0 ? (float)(1.0 / wsum) : 1.0f,
                                            (float)lr, (float)TRAIN_ADAM_BETA1,
                                            (float)TRAIN_ADAM_BETA2, (float)TRAIN_ADAM_EPS,
@@ -7131,7 +7712,8 @@ static bool train_common_reasons(sbuf *why) {
 // switch outside the inert set, and a build whose source is a clean commit.
 static const char *train_determinism(const cli_opts *o, const cli_run *rt,
                                      const train_teacher *tt, bool device_products, sbuf *why) {
-    if (rt->m.train_dev) {
+    bool vis_train_dev = rt->m.vision && rt->m.vision->lora && rt->m.vision->lora->train_gpu;
+    if (rt->m.train_dev || vis_train_dev) {
         train_reason(why, device_products ? "--train-gpu: products ran on the GPU"
                     : "--train-gpu: device mode was on; no product was recorded on the device");
         return "gpu-within-tolerance";
@@ -7148,6 +7730,7 @@ static const char *train_determinism(const cli_opts *o, const cli_run *rt,
     if (o->dpo_path) { exact = false; train_reason(why, train_record_c_library_reason(TRAIN_CLIB_DPO)); }
     if (tt) { exact = false; train_reason(why, train_record_c_library_reason(TRAIN_CLIB_KL_TEACHER)); }
     if (model_full_on(&rt->m)) { exact = false; train_reason(why, "--train-full: no cross-ISA check of full-weight training"); }
+    if (rt->m.vision) { exact = false; train_reason(why, "--mmproj: vision encoder uses ISA-native math"); }
     if (rt->m.n_expert) { exact = false; train_reason(why, "mixture of experts: no cross-ISA check"); }
     if (train_has_recurrent(&rt->m)) { exact = false; train_reason(why, train_record_c_library_reason(TRAIN_CLIB_RECURRENT)); }
     if (!model_canon_gaps(&rt->m, gaps, sizeof gaps) || gaps[0]) {
@@ -7170,7 +7753,7 @@ static const char *train_determinism(const cli_opts *o, const cli_run *rt,
 }
 
 static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
-                         const char *from_adapter, const train_teacher *tt,
+                         const char *from_adapter, const char *images_sha, const train_teacher *tt,
                          const train_eval_set *ev, int resumed_at,
                          const char *resume_optim_sha, int wctx, int eot_id,
                          double first_loss, double last_loss) {
@@ -7195,9 +7778,12 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
     }
     long ncc[8] = { 0 };   // NemoChonk's products by kind and side (model_nemochonk_train_counts)
     if (rt->m.nemochonk && rt->m.train_dev) model_nemochonk_train_counts(&rt->m, ncc);
+    long vis_dev = (rt->m.vision && rt->m.vision->lora)
+                   ? (rt->m.vision->lora->train_dev_fwd + rt->m.vision->lora->train_dev_bwd) : 0;
     bool device_products = on_dev > 0 || dn_dev > 0 || ab_dev > 0 || ink2_xdev > 0
                       || ncc[0] > 0 || ncc[2] > 0 || ncc[4] > 0 || ncc[6] > 0
-                      || rt->m.train_res_steps > 0 || rt->m.train_res_adam_steps > 0;
+                      || rt->m.train_res_steps > 0 || rt->m.train_res_adam_steps > 0
+                      || vis_dev > 0;
     // The running binary's own hash and build identity, so a report tells
     // "same executable" from "same source": determinism is artifact-level (same
     // binary and inputs, same adapter bytes); another ISA profile changes the
@@ -7292,6 +7878,18 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
     }
     sb_lit(&rec, ",\"base\":");
     lineage_put_input(&rec, load_path, bsha);
+    if (rt->m.vision && o->mmproj_path) {
+        char mmsha[65] = "";
+        sb_lit(&rec, ",\"mmproj\":");
+        if (!envelope_file_sha256(o->mmproj_path, mmsha) ||
+            !lineage_put_input(&rec, o->mmproj_path, mmsha)) {
+            fprintf(stderr, "error: cannot hash --mmproj %s for the provenance record\n", o->mmproj_path);
+            free(rec.s);
+            return false;
+        }
+        const char *vms = runner_vision_lora_effective_scope(rt->m.vision);
+        sb_fmt(&rec, ",\"vision_lora\":\"%s\"", vms);
+    }
     if (from_adapter) {
         sb_lit(&rec, ",\"from_adapter\":");
         sb_lit(&rec, from_adapter);
@@ -7317,6 +7915,8 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
     }
     sb_lit(&rec, ",\"data\":");
     lineage_put_input(&rec, data_path, dsha);
+    if (images_sha && images_sha[0])
+        sb_fmt(&rec, ",\"images_sha256\":\"%s\"", images_sha);
     if (o->unlearn_parent) {
         // R17.9(c): the parent record, the dropped rows by digest only (D stays
         // with whoever holds the data), how many rows went and how many lines D
@@ -7360,7 +7960,8 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
             first_loss, last_loss);
     // R8.19: a device-mode run names its device; its adapter is the CPU's
     // within tolerance, so a reader comparing two records must know
-    if (rt->m.train_dev) {
+    bool vis_train_dev = rt->m.vision && rt->m.vision->lora && rt->m.vision->lora->train_gpu;
+    if (rt->m.train_dev || vis_train_dev) {
         // the build's device: CUDA, or (Metal training) the Apple GPU
         const char *dev_word = !strcmp(FIT_GPU_BACKEND, "metal") ? "Metal" : "CUDA";
         char gname[128];
@@ -7371,25 +7972,28 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
         long k_out = 0, k_guard = 0, k_fail = 0, kx_dev = 0, kx_host = 0, kx_fail = 0, kx_up = 0, kx_ev = 0;
         size_t kx_peak = 0, kx_cap = 0;
         bool kx_off = false;
-        if (rt->m.ink2) {
+        if (rt->m.ink2 && rt->m.train_dev) {
             model_inkling2_train_counts(&rt->m, &k_placed, &k_mats, &k_exp, &k_exp_b, &k_out, &k_guard, &k_fail);
             model_inkling2_train_expert_counts(&rt->m, &kx_dev, &kx_host, &kx_fail);
             gpu_train_ink2_expert_stats(&rt->m, &kx_up, &kx_ev, &kx_peak, &kx_cap, &kx_off);
         }
         // the experts' products: all on the device, mixed, or the CPU's (their stacks resident on the CPU either way)
         const char *kx_where = kx_dev > 0 && kx_host == 0 ? "device" : kx_dev > 0 ? "mixed" : "cpu";
-        if (device_products && rt->m.ink2)
+        if (device_products && rt->m.ink2 && rt->m.train_dev)
             fprintf(stderr, "train-gpu: training products ran on %s (%d of %d float32 matrices on the device; the "
                     "%d expert stacks resident on the CPU, their products %s: %ld device calls, %ld host); every device "
                     "output is the CPU route's bits (%ld guarded outputs recomputed on the host, %ld failed calls "
                     "recomputed whole)\n", dev_word, k_placed, k_mats, k_exp, kx_where, kx_dev, kx_host, k_guard,
                     k_fail + kx_fail);
-        else if (device_products && rt->m.nemochonk)
+        else if (device_products && rt->m.nemochonk && rt->m.train_dev)
             fprintf(stderr, "train-gpu: training products ran on %s, its kernels in the CPU's order (%d weight tensors "
                     "and expert slices on the device): forward, trunk and head %ld device calls and %ld on the CPU, "
                     "experts %ld and %ld; transposed, trunk and head %ld and %ld, experts %ld and %ld; the adapter "
                     "deltas on the CPU\n", dev_word, on_dev, ncc[0], ncc[1], ncc[2], ncc[3], ncc[4], ncc[5], ncc[6],
                     ncc[7]);
+        else if (device_products && !rt->m.train_dev && vis_train_dev)
+            fprintf(stderr, "train-gpu: vision encoder products ran on %s (%ld forward, %ld transposed calls; text trunk on CPU)\n",
+                    dev_word, rt->m.vision->lora->train_dev_fwd, rt->m.vision->lora->train_dev_bwd);
         else if (device_products)
             fprintf(stderr, "train-gpu: training products ran on %s (%d weight tensors on the device); "
                     "the adapter matches a CPU run within tolerance, with possible byte differences\n",
@@ -7417,14 +8021,14 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
                rt->m.train_res_adam_steps);
         // Inkling 2 Mini reports CPU-resident stacks separately from the device products of their decoded rows.
         // NemoChonk: its products by kind and side, the run's (the profile's counts reset each window, these do not)
-        if (rt->m.nemochonk)
+        if (rt->m.nemochonk && rt->m.train_dev)
             sb_fmt(&rec, ",\"nemochonk\":{\"forward_device_calls\":%ld,\"forward_host_calls\":%ld,"
                          "\"expert_forward_device_calls\":%ld,\"expert_forward_host_calls\":%ld,"
                          "\"transposed_device_calls\":%ld,\"transposed_host_calls\":%ld,"
                          "\"expert_transposed_device_calls\":%ld,\"expert_transposed_host_calls\":%ld,"
                          "\"adapter_deltas\":\"cpu\"}",
                    ncc[0], ncc[1], ncc[2], ncc[3], ncc[4], ncc[5], ncc[6], ncc[7]);
-        if (rt->m.ink2)
+        if (rt->m.ink2 && rt->m.train_dev)
             sb_fmt(&rec, ",\"inkling2\":{\"route\":\"reference\",\"matrices_on_device\":%d,\"matrices\":%d,"
                          "\"experts\":\"%s\",\"expert_stacks_on_cpu\":%d,\"expert_bytes\":%llu,"
                          "\"expert_device_calls\":%ld,\"expert_host_calls\":%ld,\"expert_failed_calls\":%ld,"
@@ -7434,6 +8038,12 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
                    k_placed, k_mats, kx_where, k_exp, (unsigned long long)k_exp_b, kx_dev, kx_host, kx_fail, kx_up, kx_ev,
                    (unsigned long long)kx_peak, (unsigned long long)kx_cap, kx_off ? "true" : "false", k_out, k_guard,
                    k_fail + kx_fail);
+        if (rt->m.vision && rt->m.vision->lora)
+            sb_fmt(&rec, ",\"vision\":{\"forward_device_calls\":%ld,\"forward_host_calls\":%ld,"
+                         "\"transposed_device_calls\":%ld,\"transposed_host_calls\":%ld,"
+                         "\"adapter_deltas\":\"cpu\"}",
+                   rt->m.vision->lora->train_dev_fwd, rt->m.vision->lora->train_host_fwd,
+                   rt->m.vision->lora->train_dev_bwd, rt->m.vision->lora->train_host_bwd);
         sb_lit(&rec, "},");
     } else if (rt->m.ink2 && o->train_gpu) {
         const char *reason = train_inkling_cpu_reason;
@@ -7525,6 +8135,8 @@ static int run_train(cli_opts *o, cli_run *rt, int tmpl_override, const char *lo
     // (prompt masked to weight 0, completion at the example weight). Same data
     // and seed give a byte-identical adapter: fixed init seed unless -s, fixed order.
     if (!train_prepare(o, rt)) return 1;
+    if (rt->m.vision && rt->m.vision->lora && o->train_gpu && rt->m.vision->gpu)
+        rt->m.vision->lora->train_gpu = true;
     train_ex *exs = NULL;
     int n_ex = 0;
     dpo_pair *pairs = NULL;
@@ -7536,8 +8148,20 @@ static int run_train(cli_opts *o, cli_run *rt, int tmpl_override, const char *lo
     if (o->dpo_path) {
         if (!dpo_pairs_load(&rt->tok, o->dpo_path, o->no_bos, wctx, eot_id, o->train_eot,
                             &pairs, &n_pair)) return 1;
-    } else if (!train_examples_load(&rt->tok, rt->m.n_vocab, o->train_path, o->no_bos, wctx, eot_id, o->train_eot,
-                                    o->train_teacher != NULL, &exs, &n_ex)) return 1;
+    } else if (!train_examples_load(&rt->tok, rt->m.n_vocab, rt->m.vision, o->train_path, o->no_bos, wctx,
+                                    eot_id, o->train_eot, o->train_teacher != NULL, &exs, &n_ex)) return 1;
+    char images_sha[65] = "";
+    train_dataset_images_sha256(exs, n_ex, images_sha);
+    if (o->replay_train && (o->replay_has_images_sha || images_sha[0])) {
+        const char *want_im = o->replay_has_images_sha ? o->replay_want_images_sha : "(none)";
+        const char *got_im  = images_sha[0] ? images_sha : "(none)";
+        if (strcmp(want_im, got_im) != 0) {
+            int mrc = 0;
+            train_record_fail(&mrc, "images_sha256", want_im, got_im);
+            train_examples_free(exs, n_ex);
+            return mrc;
+        }
+    }
     if (!o->dpo_path && !o->replay_train) train_risk_warn(o, exs, n_ex, eot_id);
     train_teacher tt = {0};
     if (o->train_teacher &&
@@ -7560,6 +8184,14 @@ static int run_train(cli_opts *o, cli_run *rt, int tmpl_override, const char *lo
     train_state st = {0, 0};
     ok = ok && train_evals_open(o, rt, wctx, eot_id, ev) &&
          (!o->train_resume || train_optim_load(o->train_resume, rt, &st, ev, o->n_eval));
+    if (ok && o->train_resume && rt->m.vision && o->vision_lora_mode) {
+        const char *eff = runner_vision_lora_effective_scope(rt->m.vision);
+        if (strcmp(o->vision_lora_mode, eff) != 0) {
+            fprintf(stderr, "error: --train-resume checkpoint has vision_lora='%s', which conflicts with --vision-lora %s\n",
+                    eff, o->vision_lora_mode);
+            ok = false;
+        }
+    }
     char resume_optim_sha[65] = "";
     if (ok && o->train_resume) {
         char ropt[4096];
@@ -7603,7 +8235,7 @@ static int run_train(cli_opts *o, cli_run *rt, int tmpl_override, const char *lo
     if (!rc && !((model_full_on(&rt->m) || model_lora_save(&rt->m, o->train_out)) &&
                  (o->replay_train != NULL ||
                   ((!sidecar || train_optim_save(o->train_out, rt, &st, ev, o->n_eval)) &&
-                   train_record(o, rt, load_path, from.s, o->train_teacher ? &tt : NULL,
+                   train_record(o, rt, load_path, from.s, images_sha, o->train_teacher ? &tt : NULL,
                                 ev, resumed_at, resume_optim_sha, wctx, eot_id,
                                 first_loss, last_loss)))))
         rc = 1;
@@ -7646,6 +8278,8 @@ static bool cli_prepare_replay_train(cli_opts *o, cli_replay *rp, int *rc) {
     };
     train_record_opts to = {
         .model_path = o->model_path,
+        .mmproj_path = o->mmproj_path,
+        .vision_lora_mode = o->vision_lora_mode,
         .train_path = o->train_path,
         .train_out = o->train_out,
         .dpo_path = o->dpo_path,
@@ -7709,6 +8343,8 @@ static bool cli_prepare_replay_train(cli_opts *o, cli_replay *rp, int *rc) {
     }
     bool ret = train_record_prepare(&host, &to, rp, rc);
     o->model_path = to.model_path;
+    o->mmproj_path = to.mmproj_path;
+    o->vision_lora_mode = to.vision_lora_mode;
     o->train_path = to.train_path;
     o->train_out = to.train_out;
     o->dpo_path = to.dpo_path;
@@ -7720,6 +8356,8 @@ static bool cli_prepare_replay_train(cli_opts *o, cli_replay *rp, int *rc) {
     o->train_lp_path = to.train_lp_path;
     o->replay_train = to.replay_train;
     o->replay_data = to.replay_data;
+    o->replay_has_images_sha = rp->has_images_sha;
+    memcpy(o->replay_want_images_sha, rp->want_images_sha, sizeof o->replay_want_images_sha);
     o->unlearn_retained = to.unlearn_retained;
     o->unlearn_count = to.unlearn_count;
     o->unlearn_distinct = to.unlearn_distinct;
@@ -9630,6 +10268,160 @@ static int run_resume(cli_opts *o, cli_run *rt, session_image *simg, const char 
     return rc;
 }
 
+static bool cli_decode_and_encode_images(const cli_opts *o, runner_vision_model *vm,
+                                         runner_vision_embed embs[16]) {
+    if (!vm) {
+        fprintf(stderr, "error: --image requires --mmproj FILE\n");
+        return false;
+    }
+    char verr[256] = "";
+    for (int k = 0; k < o->n_images; k++) {
+        runner_vision_image img = {0};
+        if (!runner_vision_decode_image_file(o->image_paths[k], &img, verr, sizeof verr) ||
+            !runner_vision_encode_image(vm, &img, &embs[k], verr, sizeof verr)) {
+            runner_vision_image_free(&img);
+            for (int j = 0; j <= k; j++) runner_vision_embed_free(&embs[j]);
+            fprintf(stderr, "error: --image %s: %s\n", o->image_paths[k], verr);
+            return false;
+        }
+        runner_vision_image_free(&img);
+    }
+    return true;
+}
+
+static bool cli_expand_mm_turn(const cli_opts *o, cli_run *rt, const char *user_text,
+                               bool raw_first, int tmpl, bool add_bos,
+                               const runner_vision_embed *embs, int n_images,
+                               bool *out_chat_mode, render_state *out_rs, int *out_n_prompt) {
+    if (out_chat_mode) *out_chat_mode = false;
+    if (out_rs) memset(out_rs, 0, sizeof *out_rs);
+    char verr[256] = "";
+    int32_t *exp_toks = NULL;
+    int exp_n = 0;
+    runner_mm_turn *mm_t = NULL;
+    bool expanded = false;
+
+    if (raw_first) {
+        int32_t *base_toks = NULL;
+        int base_n = tok_encode_fit(&rt->tok, user_text ? user_text : "", add_bos, TOK_RAW, 0, &base_toks);
+        expanded = (base_n > 0) &&
+                   runner_vision_expand_tokens(rt->m.vision, &rt->tok, base_toks, base_n,
+                                               embs, n_images, &exp_toks, &exp_n, &mm_t,
+                                               verr, sizeof verr);
+        free(base_toks);
+    }
+
+    int32_t *chat_base_toks = NULL;
+    int chat_base_n = -1;
+    if (!expanded) {
+        template_bind_think_tags(tmpl, &rt->m.think_open, &rt->m.think_close);
+        template_bind_tokenizer(tmpl, &rt->tok);
+        template_bind_split_tags(tmpl, &rt->tok, rt->m.think_open, &rt->m.split_open,
+                                 &rt->m.split_close);
+        engine_bind_think_tokens(&rt->e);
+
+        sbuf jb = {0};
+        sb_lit(&jb, "{\"role\":\"user\",\"content\":[");
+        for (int k = 0; k < n_images; k++) {
+            if (k > 0) sb_lit(&jb, ",");
+            sb_lit(&jb, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"img\"}}");
+        }
+        if (user_text && user_text[0]) {
+            sb_lit(&jb, ",{\"type\":\"text\",\"text\":\"");
+            sb_esc(&jb, user_text, strlen(user_text));
+            sb_lit(&jb, "\"}");
+        }
+        sb_lit(&jb, "]}");
+        jv *umsg = !jb.failed ? json_parse(jb.s, jb.n) : NULL;
+        free(jb.s);
+        if (!umsg) {
+            fprintf(stderr, "error: out of memory building multimodal message\n");
+            return false;
+        }
+        const char *sys_p = o->system_prompt
+                          ? o->system_prompt
+                          : template_default_system(tmpl, gguf_get_str(&rt->m.gf, "tokenizer.chat_template", NULL), false);
+        chat_msg msgs[2];
+        int n_msgs = 0;
+        if (sys_p && sys_p[0])
+            msgs[n_msgs++] = (chat_msg){ .role = "system", .content = sys_p };
+        msgs[n_msgs++] = (chat_msg){ .role = "user", .content = "", .source = umsg };
+        if (tmpl == TMPL_INKLING2 && o->thinking == THINK_OFF)
+            msgs[0].effort = template_inkling_effort_none();
+        render_state local_rs = {0};
+        char *rendered = render_prompt_state_alloc(tmpl, msgs, n_msgs, true,
+                                                   o->thinking | THINK_VISION_OK, NULL,
+                                                   (user_text ? strlen(user_text) : 0) + 1024, &local_rs);
+        jv_free(umsg);
+        if (!rendered) {
+            fprintf(stderr, "error: failed to render multimodal chat template (%s)\n", template_name(tmpl));
+            return false;
+        }
+        if (out_rs) *out_rs = local_rs;
+        chat_base_n = tok_encode_fit(&rt->tok, rendered, add_bos, TOK_PROMPT, 0, &chat_base_toks);
+        free(rendered);
+        verr[0] = 0;
+        expanded = (chat_base_n > 0) &&
+                   runner_vision_expand_tokens(rt->m.vision, &rt->tok, chat_base_toks, chat_base_n,
+                                               embs, n_images, &exp_toks, &exp_n, &mm_t,
+                                               verr, sizeof verr);
+        if (expanded && out_chat_mode) *out_chat_mode = true;
+    }
+
+    if (!expanded) {
+        // Raw/base or fallback-template GGUF without vision placeholder tokens: insert markers right after BOS.
+        int32_t mid = runner_vision_marker_id(rt->m.vision, &rt->tok);
+        int32_t *raw_t = NULL;
+        int raw_n = -1;
+        if (!raw_first && chat_base_n > 0) {
+            raw_t = chat_base_toks;
+            raw_n = chat_base_n;
+            chat_base_toks = NULL;
+        } else if (mid >= 0 && mid < rt->m.n_vocab) {
+            raw_n = tok_encode_fit(&rt->tok, user_text ? user_text : "", add_bos, TOK_RAW, 0, &raw_t);
+        }
+        if (raw_n >= 0 && mid >= 0 && mid < rt->m.n_vocab) {
+            int ins = (add_bos && rt->tok.add_bos && raw_n >= 1 && raw_t[0] == rt->tok.bos_id) ? 1 : 0;
+            int32_t *mbuf = malloc(sizeof(*mbuf) * ((size_t)raw_n + (size_t)n_images));
+            if (mbuf) {
+                int w = 0;
+                for (int i = 0; i < ins; i++) mbuf[w++] = raw_t[i];
+                for (int k = 0; k < n_images; k++) mbuf[w++] = mid;
+                for (int i = ins; i < raw_n; i++) mbuf[w++] = raw_t[i];
+                verr[0] = 0;
+                expanded = runner_vision_expand_tokens(rt->m.vision, &rt->tok, mbuf, w,
+                                                       embs, n_images, &exp_toks, &exp_n, &mm_t,
+                                                       verr, sizeof verr);
+                if (expanded && !raw_first && out_chat_mode) *out_chat_mode = true;
+                free(mbuf);
+            }
+        }
+        free(raw_t);
+    }
+    free(chat_base_toks);
+
+    if (!expanded) {
+        fprintf(stderr, "error: multimodal token expansion failed: %s\n", verr);
+        return false;
+    }
+    if ((size_t)exp_n > rt->tok_cap) {
+        int32_t *nt = realloc(rt->toks, (size_t)exp_n * sizeof(int32_t));
+        if (!nt) {
+            free(exp_toks);
+            runner_mm_turn_free(mm_t);
+            fprintf(stderr, "error: out of memory growing prompt token buffer\n");
+            return false;
+        }
+        rt->toks = nt;
+        rt->tok_cap = (size_t)exp_n;
+    }
+    memcpy(rt->toks, exp_toks, (size_t)exp_n * sizeof(int32_t));
+    free(exp_toks);
+    *out_n_prompt = exp_n;
+    model_mm_set_turn(&rt->m, mm_t);
+    return true;
+}
+
 static int run_oneshot(cli_opts *o, cli_run *rt, const char *load_path, bool wm_on,
                        const wm_key *wmk, const wm_state *cli_wm, int tmpl_override) {
     double ptime, gtime, t0;
@@ -9640,121 +10432,21 @@ static int run_oneshot(cli_opts *o, cli_run *rt, const char *load_path, bool wm_
     // one-shot completion (or multimodal vision turn when --image is given)
     char *p = prompt_copy(o->prompt);
     if (o->n_images > 0) {
-        if (!rt->m.vision) {
-            fprintf(stderr, "error: --image requires --mmproj FILE\n");
-            free(p);
-            return 1;
-        }
         runner_vision_embed embs[16];
         memset(embs, 0, sizeof embs);
-        char verr[256] = "";
-        for (int k = 0; k < o->n_images; k++) {
-            runner_vision_image img = {0};
-            if (!runner_vision_decode_image_file(o->image_paths[k], &img, verr, sizeof verr) ||
-                !runner_vision_encode_image(rt->m.vision, &img, &embs[k], verr, sizeof verr)) {
-                runner_vision_image_free(&img);
-                for (int j = 0; j <= k; j++) runner_vision_embed_free(&embs[j]);
-                fprintf(stderr, "error: --image %s: %s\n", o->image_paths[k], verr);
-                free(p);
-                return 1;
-            }
-            runner_vision_image_free(&img);
-        }
-
-        int32_t *base_toks = NULL;
-        int base_n = tok_encode_fit(&rt->tok, p, !o->no_bos, TOK_RAW, 0, &base_toks);
-        int32_t *exp_toks = NULL;
-        int exp_n = 0;
-        runner_mm_turn *mm_t = NULL;
-        bool expanded = (base_n > 0) &&
-                        runner_vision_expand_tokens(rt->m.vision, &rt->tok, base_toks, base_n,
-                                                    embs, o->n_images, &exp_toks, &exp_n, &mm_t,
-                                                    verr, sizeof verr);
-        free(base_toks);
-
-        if (!expanded) {
-            // Render a 1-turn multimodal chat prompt in the model's native chat template
-            mm_tmpl = tmpl_override >= 0 ? tmpl_override
-                    : template_detect(gguf_get_str(&rt->m.gf, "tokenizer.chat_template", NULL), &rt->tok);
-            template_bind_think_tags(mm_tmpl, &rt->m.think_open, &rt->m.think_close);
-            template_bind_tokenizer(mm_tmpl, &rt->tok);
-            template_bind_split_tags(mm_tmpl, &rt->tok, rt->m.think_open, &rt->m.split_open,
-                                     &rt->m.split_close);
-            engine_bind_think_tokens(&rt->e);
-
-            sbuf jb = {0};
-            sb_lit(&jb, "{\"role\":\"user\",\"content\":[");
-            for (int k = 0; k < o->n_images; k++) {
-                if (k > 0) sb_lit(&jb, ",");
-                sb_lit(&jb, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"img\"}}");
-            }
-            if (p && p[0]) {
-                sb_lit(&jb, ",{\"type\":\"text\",\"text\":\"");
-                sb_esc(&jb, p, strlen(p));
-                sb_lit(&jb, "\"}");
-            }
-            sb_lit(&jb, "]}");
-            jv *umsg = !jb.failed ? json_parse(jb.s, jb.n) : NULL;
-            free(jb.s);
-            if (!umsg) {
-                for (int j = 0; j < o->n_images; j++) runner_vision_embed_free(&embs[j]);
-                fprintf(stderr, "error: out of memory building multimodal message\n");
-                free(p);
-                return 1;
-            }
-            const char *sys_p = o->system_prompt
-                              ? o->system_prompt
-                              : template_default_system(mm_tmpl, gguf_get_str(&rt->m.gf, "tokenizer.chat_template", NULL), false);
-            chat_msg msgs[2];
-            int n_msgs = 0;
-            if (sys_p && sys_p[0])
-                msgs[n_msgs++] = (chat_msg){ .role = "system", .content = sys_p };
-            msgs[n_msgs++] = (chat_msg){ .role = "user", .content = "", .source = umsg };
-            if (mm_tmpl == TMPL_INKLING2 && o->thinking == THINK_OFF)
-                msgs[0].effort = template_inkling_effort_none();
-            char *rendered = render_prompt_state_alloc(mm_tmpl, msgs, n_msgs, true,
-                                                       o->thinking | THINK_VISION_OK, NULL,
-                                                       strlen(p) + 1024, &mm_rs);
-            jv_free(umsg);
-            if (!rendered) {
-                for (int j = 0; j < o->n_images; j++) runner_vision_embed_free(&embs[j]);
-                fprintf(stderr, "error: failed to render multimodal chat template (%s)\n", template_name(mm_tmpl));
-                free(p);
-                return 1;
-            }
-            base_toks = NULL;
-            base_n = tok_encode_fit(&rt->tok, rendered, !o->no_bos, TOK_PROMPT, 0, &base_toks);
-            free(rendered);
-            verr[0] = 0;
-            expanded = (base_n > 0) &&
-                       runner_vision_expand_tokens(rt->m.vision, &rt->tok, base_toks, base_n,
-                                                   embs, o->n_images, &exp_toks, &exp_n, &mm_t,
-                                                   verr, sizeof verr);
-            free(base_toks);
-            mm_chat_mode = true;
-        }
-        for (int j = 0; j < o->n_images; j++) runner_vision_embed_free(&embs[j]);
-        if (!expanded) {
-            fprintf(stderr, "error: multimodal token expansion failed: %s\n", verr);
+        if (!cli_decode_and_encode_images(o, rt->m.vision, embs)) {
             free(p);
             return 1;
         }
-        if ((size_t)exp_n > rt->tok_cap) {
-            int32_t *nt = realloc(rt->toks, (size_t)exp_n * sizeof(int32_t));
-            if (!nt) {
-                free(exp_toks);
-                runner_mm_turn_free(mm_t);
-                fprintf(stderr, "error: out of memory growing prompt token buffer\n");
-                free(p);
-                return 1;
-            }
-            rt->toks = nt;
-            rt->tok_cap = (size_t)exp_n;
+        mm_tmpl = tmpl_override >= 0 ? tmpl_override
+                : template_detect(gguf_get_str(&rt->m.gf, "tokenizer.chat_template", NULL), &rt->tok);
+        bool mm_ok = cli_expand_mm_turn(o, rt, p, true, mm_tmpl, !o->no_bos,
+                                        embs, o->n_images, &mm_chat_mode, &mm_rs, &n_prompt);
+        for (int j = 0; j < o->n_images; j++) runner_vision_embed_free(&embs[j]);
+        if (!mm_ok) {
+            free(p);
+            return 1;
         }
-        memcpy(rt->toks, exp_toks, (size_t)exp_n * sizeof(int32_t));
-        free(exp_toks);
-        n_prompt = exp_n;
-        model_mm_set_turn(&rt->m, mm_t);
     } else {
         n_prompt = tok_encode(&rt->tok, p, rt->toks, (int)rt->tok_cap, !o->no_bos,
                                   !rt->tok.literal_controls);
@@ -9994,10 +10686,18 @@ static int run_chat(cli_opts *o, cli_run *rt, int tmpl_override) {
             tmpl, gguf_get_str(&rt->m.gf, "tokenizer.chat_template", NULL),
             false);
     if (!o->system_prompt) o->system_prompt = "You are a helpful assistant.";
+
+    runner_vision_embed chat_embs[16];
+    memset(chat_embs, 0, sizeof chat_embs);
+    bool pending_images = (o->n_images > 0);
+    if (pending_images && !cli_decode_and_encode_images(o, rt->m.vision, chat_embs))
+        return 1;
+
     fprintf(stderr, "chat mode (template: %s) — Ctrl-D or /exit to quit\n\n",
             template_name(tmpl));
 
     bool first_turn = true;
+    int fatal_rc = 0;
     for (;;) {
         fprintf(stderr, "> ");
         bool line_oom = false;
@@ -10009,32 +10709,44 @@ static int run_chat(cli_opts *o, cli_run *rt, int tmpl_override) {
         if (!strcmp(line, "/exit") || !strcmp(line, "/quit")) { free(line); break; }
         if (!line[0]) { free(line); continue; }
 
-        chat_msg msgs[2];
-        int n_msgs = 0;
-        if (first_turn && o->system_prompt[0])
-            msgs[n_msgs++] = (chat_msg){
-                .role = "system", .content = o->system_prompt,
-            };
-        msgs[n_msgs++] = (chat_msg){ .role = "user", .content = line };
-        if (tmpl == TMPL_INKLING2 && o->thinking == THINK_OFF)
-            msgs[0].effort = template_inkling_effort_none();
-        // Measured, never estimated — the same rule the server holds itself
-        // to. render_messages truncates the TAIL, so a fixed buffer that a
-        // long --system overruns does not fail the turn, it deletes the
-        // question and the generation header and asks something else.
         render_state rs;
-        char *rendered = render_prompt_state_alloc(tmpl, msgs, n_msgs, true, o->thinking,
-                                                   NULL, strlen(line) +
-                                                   strlen(o->system_prompt) + 1024, &rs);
-        free(line);   // the render is the only reader; every path below is safe
-        if (!rendered) {
-            fprintf(stderr, "[out of memory rendering the prompt — turn skipped]\n");
-            continue;
+        memset(&rs, 0, sizeof rs);
+        if (pending_images) {
+            bool mm_ok = cli_expand_mm_turn(o, rt, line, false, tmpl,
+                                            first_turn && !o->no_bos,
+                                            chat_embs, o->n_images, NULL, &rs, &n_prompt);
+            free(line);
+            for (int j = 0; j < o->n_images; j++) runner_vision_embed_free(&chat_embs[j]);
+            pending_images = false;
+            if (!mm_ok) { fatal_rc = 1; break; }
+            first_turn = false;
+        } else {
+            chat_msg msgs[2];
+            int n_msgs = 0;
+            if (first_turn && o->system_prompt[0])
+                msgs[n_msgs++] = (chat_msg){
+                    .role = "system", .content = o->system_prompt,
+                };
+            msgs[n_msgs++] = (chat_msg){ .role = "user", .content = line };
+            if (tmpl == TMPL_INKLING2 && o->thinking == THINK_OFF)
+                msgs[0].effort = template_inkling_effort_none();
+            // Measured, never estimated — the same rule the server holds itself
+            // to. render_messages truncates the TAIL, so a fixed buffer that a
+            // long --system overruns does not fail the turn, it deletes the
+            // question and the generation header and asks something else.
+            char *rendered = render_prompt_state_alloc(tmpl, msgs, n_msgs, true, o->thinking,
+                                                       NULL, strlen(line) +
+                                                       strlen(o->system_prompt) + 1024, &rs);
+            free(line);   // the render is the only reader; every path below is safe
+            if (!rendered) {
+                fprintf(stderr, "[out of memory rendering the prompt — turn skipped]\n");
+                continue;
+            }
+            n_prompt = tok_encode_prompt(&rt->tok, rendered, rt->toks, (int)rt->tok_cap,
+                                         first_turn && !o->no_bos);
+            free(rendered);
+            first_turn = false;
         }
-        n_prompt = tok_encode_prompt(&rt->tok, rendered, rt->toks, (int)rt->tok_cap,
-                                     first_turn && !o->no_bos);
-        free(rendered);
-        first_turn = false;
 
         if (n_prompt < 0) {
             fprintf(stderr, "[out of memory tokenizing input — turn skipped]\n");
@@ -10101,7 +10813,9 @@ static int run_chat(cli_opts *o, cli_run *rt, int tmpl_override) {
             break;
         }
     }
-    return cli_fwd_fault(&rt->e) ? 1 : 0;
+    if (pending_images)
+        for (int j = 0; j < o->n_images; j++) runner_vision_embed_free(&chat_embs[j]);
+    return (fatal_rc || cli_fwd_fault(&rt->e)) ? 1 : 0;
 }
 
 // The prompt buffer cli_resolve_inputs builds (-p unescaped, -f appended)
@@ -10511,36 +11225,95 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     if (!cli_require_eval_ok(o, load_path)) return 1;
 
 
-    if (o->n_images > 0 && !o->mmproj_path) {
-        fprintf(stderr, "error: --image requires --mmproj FILE\n");
+    if (o->mmproj_path && o->no_mmproj) {
+        fprintf(stderr, "error: cannot combine --mmproj and --no-mmproj\n");
         return 1;
     }
-    oms_policy signing = { o->model_sig, o->model_pubkey, o->require_signed_model };
-    if (cli_load_model(o, rt, load_path, registry, tmpl_override, &signing, &rc))
-        return rc;
+    if (o->vision_lora_mode) {
+        if (!o->train_path) {
+            fprintf(stderr, "error: --vision-lora shapes a --train run; pass it with --train\n");
+            return 1;
+        }
+        if (strcmp(o->vision_lora_mode, "all") &&
+            strcmp(o->vision_lora_mode, "projector") &&
+            strcmp(o->vision_lora_mode, "off")) {
+            fprintf(stderr, "error: --vision-lora expects all, projector or off (got %s)\n",
+                    o->vision_lora_mode);
+            return 1;
+        }
+    }
+
+    int mm_auto_matches = 0;
+    if (!o->mmproj_path && !o->no_mmproj && !registry && (o->n_images > 0 || o->serve)) {
+        o->mmproj_auto_owned = discover_sibling_mmproj(o, load_path, &mm_auto_matches);
+        if (o->mmproj_auto_owned) {
+            o->mmproj_path = o->mmproj_auto_owned;
+            o->mp.vision_auto = (o->n_images == 0);
+        }
+    }
+    if (o->n_images > 0 && !o->mmproj_path) {
+        if (mm_auto_matches > 1)
+            fprintf(stderr, "error: --image found %d *mmproj*.gguf files beside %s; choose one with --mmproj FILE\n",
+                    mm_auto_matches, plat_path_base(load_path));
+        else
+            fprintf(stderr, "error: --image requires --mmproj FILE\n");
+        return 1;
+    }
+    if (o->vision_lora_mode && strcmp(o->vision_lora_mode, "off") != 0 && !o->mmproj_path) {
+        fprintf(stderr, "error: --vision-lora %s requires --mmproj FILE\n", o->vision_lora_mode);
+        return 1;
+    }
+
     runner_vision_model *vis_loaded = NULL;
     if (o->mmproj_path) {
         if (registry) {
             fprintf(stderr, "error: --mmproj requires a single model (-m FILE), not a swap registry\n");
+            free(o->mmproj_auto_owned);
             return 1;
         }
         char verr[256] = "";
-        vis_loaded = runner_vision_load(o->mmproj_path, o->n_threads,
-                                        o->mp.gpu_mode != GPU_OFF, verr, sizeof verr);
+        // Phase 1: open & validate GGUF headers (use_gpu=false) BEFORE cli_load_model so the
+        // text LLM gets full VRAM priority and joint text+vision --lora adapters bind cleanly.
+        vis_loaded = runner_vision_load(o->mmproj_path, o->n_threads, false, verr, sizeof verr);
         if (!vis_loaded) {
-            fprintf(stderr, "error: --mmproj %s: %s\n", o->mmproj_path, verr);
-            cli_cleanup(NULL, NULL, &rt->tok, &rt->m);
-            return 1;
+            if (o->mp.vision_auto) {
+                fprintf(stderr, "note: ignoring auto-discovered %s: %s\n",
+                        plat_path_base(o->mmproj_path), verr);
+                o->mmproj_path = NULL;
+            } else {
+                fprintf(stderr, "error: --mmproj %s: %s\n", o->mmproj_path, verr);
+                free(o->mmproj_auto_owned);
+                return 1;
+            }
+        } else {
+            o->mp.vision = vis_loaded;
         }
-        if (vis_loaded->proj_dim != rt->m.n_embd) {
-            fprintf(stderr, "error: --mmproj projection_dim (%d) does not match model n_embd (%d)\n",
-                    vis_loaded->proj_dim, rt->m.n_embd);
-            runner_vision_free(vis_loaded);
-            cli_cleanup(NULL, NULL, &rt->tok, &rt->m);
-            return 1;
-        }
-        rt->m.vision = vis_loaded;
-        fprintf(stderr, "vision: %s (%s, %d layers, dim %d -> %d, %s)\n",
+    }
+
+    oms_policy signing = { o->model_sig, o->model_pubkey, o->require_signed_model };
+    if (cli_load_model(o, rt, load_path, registry, tmpl_override, &signing, &rc)) {
+        runner_vision_free(vis_loaded);
+        free(o->mmproj_auto_owned);
+        return rc;
+    }
+    if (vis_loaded && rt->m.vision != vis_loaded) {
+        // Auto-discovered sibling had mismatched proj_dim and was declined in model_load.
+        // Clear o->mp.vision so --parallel > 1 slots and /unload reloads never touch it.
+        runner_vision_free(vis_loaded);
+        vis_loaded = NULL;
+        o->mmproj_path = NULL;
+        free(o->mmproj_auto_owned);
+        o->mmproj_auto_owned = NULL;
+        o->mp.vision = NULL;
+        o->mp.vision_auto = false;
+    }
+    if (vis_loaded) {
+        // Phase 2: bind GPU vision context AFTER the LLM has claimed its VRAM budget,
+        // so 16 GB cards automatically take the <40 MiB layer-streamed vision workspace!
+        bool want_vis_gpu = (o->mp.gpu_mode != GPU_OFF && !o->train_path && !o->dpo_path) || o->train_gpu;
+        if (want_vis_gpu) (void)runner_vision_bind_gpu(vis_loaded);
+        fprintf(stderr, "vision: %s%s (%s, %d layers, dim %d -> %d, %s)\n",
+                o->mmproj_auto_owned ? "auto-discovered " : "",
                 plat_path_base(o->mmproj_path), vis_loaded->proj_type,
                 vis_loaded->n_layers, vis_loaded->n_embd, vis_loaded->proj_dim,
                 vis_loaded->gpu ? "gpu" : "cpu");
@@ -10554,6 +11327,8 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
         fprintf(stderr, "error: %s %s: %s\n", o->suspend_after ? "--suspend-after with --session-out" : "--session-out",
                 o->session_out, ENGINE_STATE_UNRESUMABLE);
         cli_cleanup(NULL, NULL, &rt->tok, &rt->m);
+        runner_vision_free(vis_loaded);
+        free(o->mmproj_auto_owned);
         return 1;
     }
 
@@ -10561,6 +11336,7 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
         int src = run_serve(o, rt, &wmk, wm_on, registry, tmpl_override, &signing);
         server_set_vision(NULL);
         runner_vision_free(vis_loaded);
+        free(o->mmproj_auto_owned);
         return src;
     }
 
@@ -10591,6 +11367,7 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     // while the successful run was clean.
     cli_cleanup(&rt->e, rt->toks, &rt->tok, &rt->m);
     runner_vision_free(vis_loaded);
+    free(o->mmproj_auto_owned);
     return rc;
 }
 

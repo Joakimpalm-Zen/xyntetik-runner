@@ -1374,6 +1374,11 @@ typedef struct {
     // R8.25.2: K and V rows as f32 (kind 3), for a training run only
     // (--train-kv-f32); the CPU path, no tied V, never asked by inference
     bool  kv_f32;
+    // true when --kv (or --train-kv-f32) was explicitly passed by the caller
+    bool  kv_given;
+    // optional pre-opened multimodal vision model (mmap-loaded before model_lora_load so joint adapters bind cleanly)
+    struct runner_vision_model *vision;
+    bool  vision_auto;
     // R4.48.19: a training load (--train, --dpo, and a training record's replay). inkling2_loop takes its reference
     // route then, whose float32 matrices its backward reads (the fast route serves views of the stored rows).
     bool  train;

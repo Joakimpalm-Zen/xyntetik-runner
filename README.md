@@ -70,7 +70,7 @@ It takes about a minute to try: [quick start](#quick-start).
   <a href="docs/community-results.md">Community results</a>
 </p>
 
-> **Published release: 1.29.0.** Runner brings Apple Silicon Metal 4 TensorOps across all four Tier 1 model families, native `--mmproj` multimodal vision encoders across CPU, CUDA and Metal, `1,048,576`-token (`1M`) hybrid context admittance on 16 GB CUDA cards + 64 GB host RAM, and selective mixed-precision NemoChonk builds with zero-sync `--draft mtp` drafting. Inkling 2 CUDA remains opt-in with `RUNNER_INKLING2_CUDA=1`, Metal 4 TensorOps paths require a Metal 4 capable Apple Silicon GPU and macOS runtime (falling back to Metal 3 kernels on earlier systems), and some model-specific operations and training steps still run on the CPU. See the [CHANGELOG](CHANGELOG.md) for behaviour changes, gate results and per-model limits.
+> **Published release: 1.29.0.** Runner brings Apple Silicon Metal 4 TensorOps across all four Tier 1 model families, native `--mmproj` multimodal vision encoders and joint text + Vision LoRA across CPU, CUDA and Metal, `1,048,576`-token (`1M`) hybrid context admittance on 16 GB CUDA cards + 64 GB host RAM, zero-guesswork launch defaults (default-on Inkling 2 CUDA, `-c 64k` / `-c 1m` shorthands, automatic companion `*mmproj*.gguf` discovery), and selective mixed-precision NemoChonk builds with zero-sync `--draft mtp` drafting. Metal 4 TensorOps paths require a Metal 4 capable Apple Silicon GPU and macOS runtime (falling back to Metal 3 kernels on earlier systems), and some model-specific operations and training steps still run on the CPU. See the [CHANGELOG](CHANGELOG.md) for behaviour changes, gate results and per-model limits.
 >
 > **Version `1.29.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
@@ -121,11 +121,13 @@ Face and serves it on `http://127.0.0.1:8080`:
 ./runner -hf ibm-granite/granite-4.1-3b-GGUF:Q8_0 --serve
 ```
 
-On macOS 15 or later, Apple Silicon Metal is used automatically (including
-the resident Metal 4 `inkling2_loop` and mixed-precision `nemochonk` paths on
-Metal 4 devices). On
-an NVIDIA GPU, prefix the Inkling command with `RUNNER_INKLING2_CUDA=1`. Not
-sure what fits your machine? [Check in seconds before downloading](#fit).
+On macOS 15 or later and on NVIDIA CUDA GPUs, GPU acceleration is used
+automatically across all four Tier 1 families (including resident Metal 4 and
+CUDA `inkling2_loop`, automatic `q8` KV on Inkling 2 at `-c 32k` and up, and
+mixed-precision `nemochonk`; pass `--gpu off` or `RUNNER_INKLING2_CUDA=0` to
+force CPU). Context and batch flags accept `k` and `m` shorthands (`-c 64k`,
+`-c 1m`, `-b 2k`). Not sure what fits your machine?
+[Check in seconds before downloading](#fit).
 
 **3. Send a request** (or chat directly in the terminal with `./runner -m model.gguf -i`):
 
@@ -277,17 +279,17 @@ Use `./runner recommend` to list supported files that fit this machine offline,
 
 On `main`, Runner decodes PNG, JPEG, PPM and BMP images in pure C and executes
 the native vision encoders and multimodal projectors for all four flagship
-families — `inkling2v` (Inkling 2), `qwen3vl_merger` with deepstack visual
-residuals and 3D interleaved M-RoPE (Qwen4), `pixtral` 2D RoPE (NemoChonk), and
+families — `inkling2v` (Inkling 2), `qwen3vl_merger` (`2x2` spatial merger) with
+3D interleaved M-RoPE (Qwen4), `pixtral` 2D RoPE (NemoChonk), and
 `muse-glimmer-1.5` pairwise 2D RoPE + bicubic position embeddings — across
 SIMD CPU, CUDA Tensor Cores and Apple Silicon Metal 4 `mpp::tensor_ops`:
 
 ```sh
-# CLI image turn
-./runner -m model.gguf --mmproj mmproj.gguf --image diagram.png \
+# CLI image turn (auto-discovers a unique sibling *mmproj*.gguf beside -m or in -hf; --no-mmproj opts out)
+./runner -m model.gguf --image diagram.png \
   -p "Summarize the architecture shown in this diagram."
 
-# Multimodal HTTP server (OpenAI Chat Completions, Responses & Anthropic Messages image blocks)
+# Multimodal HTTP server (spell --mmproj explicitly when choosing among multiple projectors)
 ./runner -m model.gguf --mmproj mmproj.gguf --serve
 ```
 
@@ -373,12 +375,12 @@ Runner attacks KV memory on three levels so weights stay resident:
    VRAM.
 
 ```sh
-./runner -m model.gguf --serve -c 65536 --kv k8v4
+./runner -m model.gguf --serve -c 64k --kv k8v4
 # 1,048,576-token (1M) context on a 16 GB GPU + 64 GB RAM (main):
-./runner -m Qwen4-35B-A3B-Q4_0-PLE-Q4_K-IQ3-recovered.gguf --serve -c 1048576 --kv fp4
+./runner -m Qwen4-35B-A3B-Q4_0-PLE-Q4_K-IQ3-recovered.gguf --serve -c 1m --kv fp4
 ```
 
-Run `--info fit -c 1048576` first to inspect exact VRAM and host-RAM budgets on
+Run `--info fit -c 1m` first to inspect exact VRAM and host-RAM budgets on
 your hardware. [Cache formats and measured cost](MANUAL.md#long-contexts)
 
 <a id="designed-to-stay-on"></a>
@@ -461,13 +463,21 @@ scores the resulting adapter at the same `1.00`.
 
 `--train-gpu` offloads weight products to CUDA (~10 s/step on a consumer NVIDIA
 GPU vs 90 s on CPU for a 7B model) or Apple Silicon Metal, covering dense
-models, Qwen3.5/Clef hybrids and attention adapters on sparse-MoE models, while
-`runner train --full` updates float32 weights directly:
+models, Qwen3.5/Clef hybrids, attention adapters on sparse-MoE models, and base
+vision encoder GEMMs across all four multimodal families (`--vision-lora
+all|projector|off` with `"image"` / `"images"` JSONL rows). Fixed `--lora` and
+per-request `--adapter` deltas run directly on the GPU across dense models,
+Inkling 2 (CUDA & Metal), NemoChonk (`sm_120+` CUDA & Metal) and Qwen4 (Metal),
+and `--merge-lora` folds joint or single-domain adapters into either `model.gguf`
+or `mmproj.gguf`:
 
 ```sh
 ./runner train data.jsonl -m base-Q4_K_M.gguf --steps 200 \
   --lora-rank 8 --train-gpu --out adapter.gguf
-./runner -m base-Q4_K_M.gguf --lora adapter.gguf --serve
+# Joint text + Vision LoRA across Inkling 2, Qwen4, NemoChonk (Pixtral) & Muse-1.5:
+./runner train vlm.jsonl -m model.gguf --mmproj mmproj.gguf \
+  --vision-lora all --train-gpu --out vlm-adapter.gguf
+./runner -m model.gguf --mmproj mmproj.gguf --lora vlm-adapter.gguf --serve
 ```
 
 [Train-serve parity vs vLLM and transformers](docs/train-serve-mismatch-2026-11.md) ·

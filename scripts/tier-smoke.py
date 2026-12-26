@@ -700,7 +700,7 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
     if backend == "metal" and row.get("architecture") == "inkling2_loop":
         m = INKLING_BANNER_RE.search(server_log)
     if backend == "cuda" and row.get("architecture") == "inkling2_loop":
-        m = INKLING_BANNER_RE.search(server_log) if backend_env.get("RUNNER_INKLING2_CUDA") == "1" else None
+        m = INKLING_BANNER_RE.search(server_log) if backend_env.get("RUNNER_INKLING2_CUDA") != "0" else None
     if backend == "metal" and row.get("architecture") == "qwen4exp":
         m = QWEN4_METAL_BANNER_RE.search(server_log)
     if backend == "metal" and row.get("architecture") == "nemochonk":

@@ -569,17 +569,40 @@ Around the matvec:
   load makes. The message step's buffers used to grow in the first prompt
   forward, outside the fit: 54.19 MiB on a 16 GB community file at `-b 256`.
   - Gate: `test-inkling2-cuda` (a) and (b) at `-b` 8, 256 and 2048.
-- **Inkling 2 Mini's CUDA decode.** The resident decode step (+ per-slot CUDA Graph
+- **Inkling 2 Mini's CUDA decode and device LoRA.** The resident decode step (+ per-slot CUDA Graph
   capture) is the default (`step=on`) across all device-supported expert stack
   formats whenever all weights fit on the device, with an F32 router and
-  quantized loop gates. `RUNNER_INKLING2_CUDA_TEST_STEP=0` selects the per-op
+  quantized loop gates (`RUNNER_INKLING2_CUDA` is on by default under `--gpu auto`;
+  `RUNNER_INKLING2_CUDA=0` forces CPU, and `-c >= 32768` auto-selects `q8` KV when
+  `--kv` is omitted). `RUNNER_INKLING2_CUDA_TEST_STEP=0` selects the per-op
   decode route (`step=off`), and the fit omits the resident step's buffers
-  when disabled or ineligible.
+  when disabled or ineligible. Fixed `--lora` and per-request `--adapter`
+  deltas on `inkling2_loop` run on the CUDA device via `k_ink2_lora_a` and
+  `k_ink2_lora_b` using the host's exact serial `fmaf` order (bit-exact 0-ULP
+  obligation against host adapter evaluation; gated in
+  `tests/test_inkling2_lora_metal.py`).
   - Among the validated files, only whole UD-Q8_K_XL on a 24 GB or larger
     card changes route. On a 24 GB slice with the 1.23.0 release pin `53d050a5` (binary sha256 `a8434611...`, the build named in the 1.23.0 release notes),
     the step added 5.469 ms/token at 4K and 5.290 at 64K. Per-op lowered
     median decode time by 12.5% and 11.8% respectively. Per-op won all ten
     pairs across the two reads.
+- **NemoChonk `sm_120+` CUDA device LoRA (`nc_lora_t`, `nc_lora_y`).** On
+  `nemochonk` CUDA (`sm_120+`), fixed `--lora` and per-request `--adapter`
+  deltas on trunk Gated Delta Product, Sparse-MQA, dense FFN and shared-expert
+  projections run on the device in exact host serial `fmaf` order
+  (`gpu_nc_lora_apply`), reporting `lora=dev:N,host:M,pairs:P,bytes:B` in
+  `backend_detail`. Gate: `tests/test_nemochonk_lora.py`.
+- **Multimodal vision encoders & Vision LoRA (`src/vision.c`, `src/cuda.c`, `src/vision_metal.m`).**
+  Vision encoders (`inkling2v`, `qwen3vl_merger`, `pixtral`, `muse-glimmer-1.5`)
+  and Vision LoRA deltas (`v.blk.*`, `mm.*`) execute in float32 across SIMD CPU,
+  CUDA (resident VRAM or `< 40 MiB` layer-streamed via `RUNNER_VISION_CUDA_STREAM=1`;
+  `RUNNER_VISION_CUDA=0` forces CPU), and Apple Silicon Metal 4 `mpp::tensor_ops`
+  with automatic fallback to Metal 3 `simdgroup` kernels (`RUNNER_VISION_NO_MPP=1`
+  forces the Metal 3 path on Metal 4 hardware). Under `--train-gpu`, base vision
+  linear forward and backward-input GEMMs (`gpu_vision_linear_fwd`,
+  `gpu_vision_linear_bwd_x`) run on CUDA or Metal within float32 tolerance while
+  LoRA `dA`/`dB` accumulation and AdamW stay deterministic on the host. Gates:
+  `test-vision-lora-grad-bin`, `test-vision-lora-metal-bin`, `tests/test_vision_lora.py`.
 - **MoE families on the tensor cores (moe-tc) and grouped (moe-grouped).**
   qwen3moe and gpt-oss run their dense projections through the tensor-core
   GEMM (and TC2 on 8.0+), and qwen3moe's prefill groups a tile's columns by
