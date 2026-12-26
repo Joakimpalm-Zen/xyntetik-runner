@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1410,17 +1411,52 @@ static void run_mixed_arm(const char *path, int hot_exp, bool gpu_off, bool solo
     model_free(&m);
 }
 
+static void nc_assert_no_partials_in_dir(const char *dir) {
+    plat_dir *pd = plat_opendir(dir);
+    assert(pd != NULL);
+    const char *ent;
+    while ((ent = plat_readdir(pd)) != NULL) {
+        if (!strcmp(ent, ".") || !strcmp(ent, "..")) continue;
+        assert(strstr(ent, ".partial") == NULL);
+        assert(strstr(ent, ".tmp") == NULL);
+        assert(strstr(ent, ".bak") == NULL);
+        assert(strstr(ent, ".publish.lock") == NULL);
+    }
+    plat_closedir(pd);
+}
+
+typedef struct {
+    nemochonk_derive_opts opts;
+    pthread_mutex_t *mu;
+    pthread_cond_t  *cv;
+    int             *ready;
+    int              rc;
+} nc_par_writer;
+
+static void *nc_par_derive_fn(void *arg) {
+    nc_par_writer *w = arg;
+    pthread_mutex_lock(w->mu);
+    (*w->ready)++;
+    pthread_cond_broadcast(w->cv);
+    while (*w->ready < 2)
+        pthread_cond_wait(w->cv, w->mu);
+    pthread_mutex_unlock(w->mu);
+    w->rc = nemochonk_derive_ingest(&w->opts);
+    return NULL;
+}
+
 static void test_derive_worker_alloc_refusal(void) {
     char dir_tmpl[] = "/tmp/test-nemochonk-oom-XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     assert(dir);
     nc_m3_synth_256(dir);
 
-    char out_path[512], tmp_path[540], rec_path[540], card_path[540];
+    char out_path[512], rec_path[540], card_path[540], lic_src[540], lic_path[540];
     snprintf(out_path, sizeof out_path, "%s/intact-dest.gguf", dir);
-    snprintf(tmp_path, sizeof tmp_path, "%s.tmp", out_path);
     snprintf(rec_path, sizeof rec_path, "%s.derive.json", out_path);
     snprintf(card_path, sizeof card_path, "%s.README.md", out_path);
+    snprintf(lic_src, sizeof lic_src, "%s/LICENSE.md", dir);
+    snprintf(lic_path, sizeof lic_path, "%s.LICENSE.md", out_path);
 
     static const char sentinel[] = "KEEP-INTACT-DEST!\n";
     const size_t sent_len = sizeof(sentinel) - 1;
@@ -1464,9 +1500,9 @@ static void test_derive_worker_alloc_refusal(void) {
             size_t got = fread(buf, 1, sizeof(buf), cf);
             fclose(cf);
             assert(got == sent_len && memcmp(buf, sentinel, sent_len) == 0);
-            assert(!plat_file_readable(tmp_path));
             assert(!plat_file_readable(rec_path));
             assert(!plat_file_readable(card_path));
+            nc_assert_no_partials_in_dir(dir);
         }
     }
     assert(!plat_setenv("RUNNER_TEST_NC_DERIVE_ALLOC_FAIL", ""));
@@ -1498,13 +1534,92 @@ static void test_derive_worker_alloc_refusal(void) {
         plat_stat_t dst;
         assert(plat_stat(collide, &dst) == 0 && S_ISDIR(dst.st_mode));
         assert(!plat_file_readable(other));
-        assert(!plat_file_readable(tmp_path));
+        nc_assert_no_partials_in_dir(dir);
         assert(plat_rmdir(collide) == 0);
+    }
+
+    // Concurrent two-writer publication to the same destination (Q4_K vs Q5_K, with LICENSE.md):
+    // exclusive partial staging + outer publish lock must keep GGUF, .derive.json, .README.md, and
+    // .LICENSE.md 100% consistent with one winner and zero leftover partial/lock files.
+    {
+        static const char lic_body[] = "Test License Text\n";
+        FILE *lf = fopen(lic_src, "wb");
+        assert(lf && fwrite(lic_body, 1, sizeof(lic_body) - 1, lf) == sizeof(lic_body) - 1 && fclose(lf) == 0);
+
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t  cv = PTHREAD_COND_INITIALIZER;
+        int ready = 0;
+        nc_par_writer w[2];
+        for (int wi = 0; wi < 2; wi++) {
+            memset(&w[wi], 0, sizeof w[wi]);
+            w[wi].opts = (nemochonk_derive_opts){
+                .src_path = dir,
+                .out_path = out_path,
+                .dense_quant = wi ? T_Q5_K : T_Q4_K,
+                .embd_quant = T_Q6_K,
+                .gate_quant = T_Q8_0,
+                .warm_quant = T_IQ3_XXS,
+                .hot_experts = 3,
+                .n_threads = 2,
+                .no_mtp = false,
+            };
+            w[wi].mu = &mu;
+            w[wi].cv = &cv;
+            w[wi].ready = &ready;
+            w[wi].rc = -1;
+        }
+        pthread_t th;
+        assert(pthread_create(&th, NULL, nc_par_derive_fn, &w[0]) == 0);
+        nc_par_derive_fn(&w[1]);
+        assert(pthread_join(th, NULL) == 0);
+        assert(w[0].rc == 0 && w[1].rc == 0);
+        nc_assert_no_partials_in_dir(dir);
+
+        char actual_sha[65] = "";
+        assert(envelope_file_sha256(out_path, actual_sha));
+        plat_stat_t ost;
+        assert(plat_stat(out_path, &ost) == 0 && ost.st_size > 0);
+
+        gguf_file wg;
+        assert(gguf_open(&wg, out_path));
+        gguf_tensor *wt = gguf_find_tensor(&wg, "blk.0.ffn_up.weight");
+        assert(wt && (wt->type == T_Q4_K || wt->type == T_Q5_K));
+        const char *win_qname = ggml_type_name(wt->type);
+        gguf_close(&wg);
+
+        FILE *rf = fopen(rec_path, "rb");
+        assert(rf != NULL);
+        char rbuf[16384] = { 0 };
+        size_t rn = fread(rbuf, 1, sizeof(rbuf) - 1, rf);
+        fclose(rf);
+        jv *rj = json_parse(rbuf, rn);
+        assert(rj != NULL);
+        jv *rf_obj = jv_get(rj, "file");
+        assert(rf_obj != NULL);
+        assert(strcmp(jv_str(jv_get(rf_obj, "sha256"), ""), actual_sha) == 0);
+        assert((int64_t)jv_num(jv_get(rf_obj, "bytes"), -1) == (int64_t)ost.st_size);
+        jv_free(rj);
+
+        FILE *cf = fopen(card_path, "rb");
+        assert(cf != NULL);
+        char cbuf[8192] = { 0 };
+        size_t cn = fread(cbuf, 1, sizeof(cbuf) - 1, cf);
+        fclose(cf);
+        assert(cn > 0 && strstr(cbuf, actual_sha) != NULL);
+        char want_dense[64];
+        snprintf(want_dense, sizeof want_dense, "shared/dense matrices to `%s`", win_qname);
+        assert(strstr(cbuf, want_dense) != NULL);
+        assert(plat_file_readable(lic_path));
+
+        unlink(lic_path);
+        unlink(lic_src);
+        unlink(rec_path);
+        unlink(card_path);
     }
 
     unlink(out_path);
     nc_m3_synth_clean(dir);
-    printf("ok: NemoChonk derive worker/sidecar alloc & directory refusal (1 & 4 threads, FTZ restored, destination intact)\n");
+    printf("ok: NemoChonk derive worker/sidecar alloc, directory, & two-writer concurrent publish (destination intact & consistent)\n");
 }
 
 static void test_mixed_precision_zero_ulp(void) {

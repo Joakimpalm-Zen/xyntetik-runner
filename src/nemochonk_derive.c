@@ -2268,6 +2268,16 @@ static bool nc_derive_test_alloc_fail(const char *which) {
     return e && *e && strcmp(e, which) == 0;
 }
 
+static int nc_pub_already_locked(const char *path, void **lock_out) {
+    (void)path;
+    if (lock_out) *lock_out = NULL;
+    return (int)PLAT_LOCK_OK;
+}
+
+static void nc_pub_noop_unlock(void *lock) {
+    (void)lock;
+}
+
 static void nc_mat2d_worker(void *ctx, int r0, int r1) {
     nc_mat2d_job *j = (nc_mat2d_job *)ctx;
     if (atomic_load_explicit(&j->failed, memory_order_relaxed)) return;
@@ -3022,16 +3032,16 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
     const char *repo = opts->base_model && *opts->base_model
                      ? opts->base_model : "mistralai/NemoChonk-Nano-95B-A7B-Preview";
 
-    size_t tmp_size = strlen(opts->out_path) + 16;
-    char *tmp_path = malloc(tmp_size);
+    size_t tmp_size = strlen(opts->out_path) + 80;
+    char *tmp_path = calloc(1, tmp_size);
+    bool tmp_made = false;
     if (!tmp_path) ok = false;
-    else snprintf(tmp_path, tmp_size, "%s.partial", opts->out_path);
 
     nc_gwriter gw = { 0 };
     if (ok) {
-        gw.f = plat_fopen(tmp_path, "wb");
+        gw.f = plat_fopen_partial(opts->out_path, "partial", tmp_path, tmp_size, &tmp_made);
         if (!gw.f) {
-            fprintf(stderr, "error: cannot open %s for writing: %s\n", tmp_path, strerror(errno));
+            fprintf(stderr, "error: cannot stage %s for writing: %s\n", opts->out_path, strerror(errno));
             ok = false;
         } else {
             gw.ok = true;
@@ -3400,7 +3410,7 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
     char *lic_bak    = ok && !nc_derive_test_alloc_fail("sidecar") ? calloc(1, tmp_cap) : NULL;
     bool rec_made = false, card_made = false, lic_made = false;
     bool has_card_bak = false, has_lic_bak = false;
-    bool tmp_owned = tmp_path != NULL;
+    bool tmp_owned = tmp_made;
 
     if (ok && (!rec_path || !card_path || !lic_path || !rec_tmp || !card_tmp ||
                !lic_tmp || !card_bak || !lic_bak)) {
@@ -3535,6 +3545,19 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
         }
     }
 
+    // Acquire the cross-process publish lock ONCE around destination validation,
+    // card/license backup & replacement, receipt+GGUF publish, and rollback so two
+    // concurrent writers never interleave sidecars and GGUF payloads.
+    void *pub_lock = NULL;
+    if (ok) {
+        plat_lock_status lrc = plat_publish_lock(opts->out_path, &pub_lock);
+        if (lrc == PLAT_LOCK_ERROR) {
+            fprintf(stderr, "error: cannot lock %s for publish (destination unchanged)\n",
+                    opts->out_path);
+            ok = false;
+        }
+    }
+
     // Snapshot any existing card/license sidecars for rollback and reject directory/symlink collisions
     // across all destination paths before touching anything.
     if (ok) {
@@ -3597,28 +3620,60 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
         if (want_lic && lic_installed && card_installed) lic_made = false;
         if (!card_installed || !lic_installed) {
             if (card_installed) {
-                if (has_card_bak) { if (plat_replace_file(card_bak, card_path)) has_card_bak = false; }
-                else plat_remove(card_path);
+                if (has_card_bak) {
+                    if (plat_replace_file(card_bak, card_path)) {
+                        has_card_bak = false;
+                    } else {
+                        fprintf(stderr, "error: rollback of %s failed; backup retained at %s\n",
+                                card_path, card_bak);
+                        has_card_bak = false;
+                    }
+                } else {
+                    plat_remove(card_path);
+                }
             }
             fprintf(stderr, "error: cannot install sidecar %s (destination unchanged)\n",
                     !card_installed ? card_path : lic_path);
             ok = false;
         } else {
             // plat_publish_pair atomically backs up & installs rec_tmp -> rec_path, then tmp_path -> out_path,
-            // rolling back rec_path and removing tmp_path/rec_tmp on failure.
+            // rolling back rec_path and removing tmp_path/rec_tmp on failure, under our outer pub_lock.
+            plat_publish_ops locked_ops = {
+                .lock_pub   = nc_pub_already_locked,
+                .unlock_pub = nc_pub_noop_unlock,
+            };
             tmp_owned = false;
             rec_made = false;
-            if (plat_publish_pair(tmp_path, opts->out_path, rec_tmp, rec_path, false, NULL, NULL) != 0) {
-                if (has_card_bak) { if (plat_replace_file(card_bak, card_path)) has_card_bak = false; }
-                else plat_remove(card_path);
+            if (plat_publish_pair(tmp_path, opts->out_path, rec_tmp, rec_path, false, NULL, &locked_ops) != 0) {
+                if (has_card_bak) {
+                    if (plat_replace_file(card_bak, card_path)) {
+                        has_card_bak = false;
+                    } else {
+                        fprintf(stderr, "error: rollback of %s failed; backup retained at %s\n",
+                                card_path, card_bak);
+                        has_card_bak = false;
+                    }
+                } else {
+                    plat_remove(card_path);
+                }
                 if (want_lic) {
-                    if (has_lic_bak) { if (plat_replace_file(lic_bak, lic_path)) has_lic_bak = false; }
-                    else plat_remove(lic_path);
+                    if (has_lic_bak) {
+                        if (plat_replace_file(lic_bak, lic_path)) {
+                            has_lic_bak = false;
+                        } else {
+                            fprintf(stderr, "error: rollback of %s failed; backup retained at %s\n",
+                                    lic_path, lic_bak);
+                            has_lic_bak = false;
+                        }
+                    } else {
+                        plat_remove(lic_path);
+                    }
                 }
                 ok = false;
             }
         }
     }
+    if (pub_lock) plat_publish_unlock(pub_lock);
 
     if (tmp_owned) plat_remove(tmp_path);
     if (rec_made) plat_remove(rec_tmp);
