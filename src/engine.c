@@ -32,6 +32,7 @@ static void constraint_reset(engine *e) {
                             ? CP_PROBE : CP_OUTPUT;
     e->constraint_tag_possible = e->constraint_phase == CP_PROBE;
     e->constraint_payload_dead = false;
+    e->constraint_saw_think = false;
     e->constraint_tag_match = 0;
     e->constraint_close_match = 0;
 }
@@ -2271,6 +2272,7 @@ static bool constraint_feed(engine *e, bool schema, const char *bytes, int n,
         if (match != ol) continue;
 
         e->constraint_phase = CP_THINK;
+        e->constraint_saw_think = true;
         e->constraint_tag_possible = false;
         e->constraint_tag_match = 0;
         e->constraint_close_match = 0;
@@ -2688,10 +2690,28 @@ static void note_pattern_fault(engine *e) {
 
 static int constraint_accept(engine *e, bool schema, const char *bytes, int n,
                              gen_cb cb, void *ud) {
+    int prev_phase = e->constraint_phase;
+    int prev_match = e->constraint_tag_match;
     int visible;
     bool fed = constraint_feed(e, schema, bytes, n, &visible);
     schema_trace(e, schema, bytes, n, visible, fed);
     if (!fed) { if (schema) note_pattern_fault(e); return 1; }
+    if (e->constraint_phase == CP_PROBE) {
+        // Hold back partial think_open prefix bytes while probing so a budget
+        // cutoff before think_open completes never leaks a half-spelled tag
+        // into the visible constrained payload; leading match==0 whitespace
+        // remains optional JSON/prelude whitespace.
+        int added_match = e->constraint_tag_match - prev_match;
+        int ws_n = n - added_match;
+        if (ws_n > 0 && e->emit_think_prelude && cb)
+            return cb(ud, bytes, ws_n);
+        return 0;
+    }
+    if (prev_phase == CP_PROBE && prev_match > 0 && cb &&
+        (e->constraint_saw_think ? e->emit_think_prelude : true)) {
+        int rc = cb(ud, e->m->think_open, prev_match);
+        if (rc) return rc;
+    }
     // the hidden span is the thinking prelude (tags included); chat serving
     // opts in to receive it so its splitter can surface the reasoning
     int hidden = visible >= 0 ? visible : n;

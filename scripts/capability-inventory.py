@@ -86,16 +86,16 @@ CLI_RULES = {
         "runner recommend", "runner cached",
     },
     "execution": {
-        "--hot-experts", "--mtp-vocab", "--no-mtp", "--pcie-frac", "--context",
+        "--hot-experts", "--mtp-vocab", "--no-mtp", "--pcie-frac", "--context", "--ctx",
         "-t", "-b", "-c", "--gpu", "--gpu-route", "--kv", "--kv-ring", "--rope", "--cpu-moe",
         "--moe-prefetch", "--mlock", "--draft", "--draft-k", "--draft-required",
         "--bench-json",
     },
-    "substrate": {"-m", "--mmproj", "--lora", "--lora-scale", "--adapter", "--no-bos"},
+    "substrate": {"-m", "--mmproj", "--no-mmproj", "--lora", "--lora-scale", "--adapter", "--no-bos"},
     "production": {
         "--rewrite", "--quant", "--type-plan", "--type-plan-strict", "--type-plan-show", "--imatrix",
         "--prune-experts", "--remove-sublayer", "--merge-lora", "--merge-allow-erased",
-        "--context-surgery", "--quant-error", "runner train", "runner derive",
+        "--context-surgery", "--quant-error", "--vision-lora", "runner train", "runner derive",
     },
     "proof": {
         "--record", "--record-keep", "--record-prev", "--verify", "--sign-key", "--trust-key",
@@ -148,7 +148,7 @@ RECORD_RULES = {
                    "nemochonk-derive", "gold-logits", "ref-logits"},
     "proof": {"transcript", "verify", "bundle", "envelope", "evidence-pack", "signkey",
               "watermark_key", "watermark.key_id", "watermark_detect", "train.chain",
-              "train.sample", "sample"},
+              "train.sample", "train.images", "sample"},
 }
 
 PYTHON_RULES = {"runtime": {"xyntetik_runner"}}

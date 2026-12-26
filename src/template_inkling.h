@@ -146,6 +146,8 @@ static size_t render_inkling(const chat_msg *msgs, int n_msgs, const jv *tools,
                     // Template placeholder only; this is not image encoding.
                     inkling_header(&b, m->role, name, "<|content_image|>");
                     pl_lit(&b, "<|unused_200054|><|end_message|>");
+                } else if (!strcmp(type, "tool_result") && !strcmp(m->role, "user")) {
+                    continue;
                 } else { free(b.s); return SIZE_MAX; }
             }
         } else if ((!content || content->type == J_NULL) &&

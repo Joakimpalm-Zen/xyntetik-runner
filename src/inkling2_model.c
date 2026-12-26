@@ -17,12 +17,20 @@
 #define INK2_DEV "Metal"
 #define INK2_BACKEND "metal"
 #define INK2_METAL 1
+#define INK2_HAS_DEV 1
 #define INK2_DEVICE_HELP "Metal requires macOS 15 or later; RUNNER_INKLING2_METAL=0 selects CPU"
+#elif defined(RUNNER_GPU_CUDA)
+#define INK2_DEV "CUDA"
+#define INK2_BACKEND "cuda"
+#define INK2_METAL 0
+#define INK2_HAS_DEV 1
+#define INK2_DEVICE_HELP "RUNNER_INKLING2_CUDA=0 selects CPU"
 #else
 #define INK2_DEV "CUDA"
 #define INK2_BACKEND "cuda"
 #define INK2_METAL 0
-#define INK2_DEVICE_HELP "RUNNER_INKLING2_CUDA=1 opts the fast route into CUDA"
+#define INK2_HAS_DEV 0
+#define INK2_DEVICE_HELP "built without GPU offload"
 #endif
 
 static bool ink2_device_requested(void) {
@@ -31,14 +39,18 @@ static bool ink2_device_requested(void) {
         // Keep explicit settings during the transition to auto; retire the
         // override once existing deployments have migrated to --gpu off.
         const char *on = getenv("RUNNER_INKLING2_METAL");
-        if (on) return !strcmp(on, "1");
+        if (on && *on) return !strcmp(on, "1");
         const char *cuda = getenv("RUNNER_INKLING2_CUDA");
         return !cuda || strcmp(cuda, "1") != 0;
     }
     return false;
-#else
+#elif defined(RUNNER_GPU_CUDA)
     const char *on = getenv("RUNNER_INKLING2_CUDA");
-    return on && !strcmp(on, "1");
+    if (on && *on) return !strcmp(on, "1");
+    const char *metal = getenv("RUNNER_INKLING2_METAL");
+    return !metal || strcmp(metal, "1") != 0;
+#else
+    return false;
 #endif
 }
 
@@ -1451,8 +1463,16 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             return 0;
         }
         fprintf(stderr, "note: inkling2_loop is running on the CPU; " INK2_DEVICE_HELP "\n");
+#elif defined(RUNNER_GPU_CUDA)
+        const char *metal = getenv("RUNNER_INKLING2_METAL");
+        if (metal && !strcmp(metal, "1")) {
+            snprintf(m->route_fallback, sizeof m->route_fallback, "no Metal device for inkling2_loop");
+            fprintf(stderr, "note: no Metal device for inkling2_loop; running on the CPU\n");
+            return 0;
+        }
+        fprintf(stderr, "note: inkling2_loop is running on the CPU; " INK2_DEVICE_HELP "\n");
 #else
-        fprintf(stderr, "note: inkling2_loop runs on the CPU by default; " INK2_DEVICE_HELP "\n");
+        fprintf(stderr, "note: inkling2_loop is running on the CPU; " INK2_DEVICE_HELP "\n");
 #endif
         return 0;
     }
@@ -1892,20 +1912,27 @@ static int ink2_batch_default(int n_batch, int n_ctx, int n_expert, const model_
 static const char *kv_kind_name(int kind) { return kind == INK2_KV_Q8 ? "q8" : kind == INK2_KV_RT ? "f32 round trip" : "f32"; }
 // the kind for a shape, a route and the asked --kv, with the sentence a load prints as a note and the fit as a line
 // (empty when there is none to say). The TEST-ONLY round trip is the runtime's alone.
-static int kv_kind_pick(const ink2_shape *s, char route, const model_params *p, char *note, size_t nn) {
+static int kv_kind_pick(const ink2_shape *s, char route, int n_ctx, const model_params *p, char *note, size_t nn) {
     note[0] = 0;
     if (p->kv_fp4 || p->kv_split || p->kv_f16) {
         snprintf(note, nn, "inkling2_loop's K/V cache is f32 or q8; --kv %s is not one of its formats, so it keeps f32",
                  p->kv_fp4 ? "fp4" : p->kv_split ? "k8v4" : "f16");
         return INK2_KV_F32;
     }
-    if (!p->kv_q8) return INK2_KV_F32;
+    if (!p->kv_q8) {
+        if (!p->kv_given && !p->kv_f32 && !p->train && route == 'F' && n_ctx >= 32768 &&
+            ink2_kv_kind_ok(s, INK2_KV_Q8)) {
+            snprintf(note, nn, "inkling2_loop auto-selected q8 K/V for -c %d (pass --kv f32 for unquantized f32 K/V)",
+                     n_ctx);
+            return INK2_KV_Q8;
+        }
+        return INK2_KV_F32;
+    }
     if (!ink2_kv_kind_ok(s, INK2_KV_Q8)) {
         snprintf(note, nn, "inkling2_loop --kv q8 needs every head_dim to be a multiple of 32 (this file's are %d and %d); "
                  "it keeps f32", s->head_dim, s->swa_head_dim);
         return INK2_KV_F32;
     }
-    (void)route;   // q8 on every route: the CPU's cores and the device's rings (gates (a) to (c))
     return INK2_KV_Q8;
 }
 static const char RING_NOTE[] = "inkling2_loop's sliding applications always keep a window ring (window - 1 + batch "
@@ -1930,7 +1957,7 @@ bool model_inkling2_runtime(model_t *m, const model_params *p) {
     m->spec_batch = m->n_batch;
     r->n_threads = p->n_threads > 0 ? p->n_threads : 1;
     char note[256];
-    int kind = kv_kind_pick(&r->s, r->route, p, note, sizeof note);
+    int kind = kv_kind_pick(&r->s, r->route, n_ctx, p, note, sizeof note);
     if (note[0]) fprintf(stderr, "note: %s\n", note);
     const char *rt = getenv("RUNNER_INKLING2_TEST_KV_RT");
     if (rt && !strcmp(rt, "1") && ink2_kv_kind_ok(&r->s, INK2_KV_RT)) kind = INK2_KV_RT;
@@ -2123,7 +2150,7 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
     tpool *prev_tp = ink2_set_tpool(m->tp);
     r->c.mm_turn = m->mm_turn;
     ink2_lora lcb = { m, ink2_lora_slot_cb, &r->n_lora_host };
-    const ink2_lora *lora = (m->lora && (!INK2_METAL || ink2_lora_has_nonzero_scale(m, r->s.n_block))) ? &lcb : NULL;
+    const ink2_lora *lora = (m->lora && ink2_lora_has_nonzero_scale(m, r->s.n_block)) ? &lcb : NULL;
     r->lora_active = (lora != NULL);
     // Drop the previous adapter even when the new one has scale zero
     // or all its projections run on the host and never enter dev_lora.
@@ -2731,9 +2758,9 @@ void model_inkling2_free(model_t *m) {
     if (r->ec) ink2_ec_free(r->ec);
     gpu_ink2_kv_free(r->kv);   // this instance's rings, before the copy whose context they live in
     r->kv = NULL;
-    share_release(r);   // the file's shared device copy: freed with its last instance
+    lora_pairs_drop(r);    // this instance's adapter copies, before the shared handle releases its context
+    share_release(r);      // the file's shared device copy: freed with its last instance
     free(r->dev_of);
-    lora_pairs_drop(r);    // this instance's adapter copies (its own buffers, not the shared handle's)
     if (getenv("RUNNER_TEST_INK2_LORA_LIVE"))   // TEST-ONLY: the cleanup check
         fprintf(stderr, "inkling2_loop: adapter device pairs alive after this instance's free: %ld\n",
                 gpu_ink2_lora_pairs_live());
@@ -3004,7 +3031,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     // the engine's cache (ink2_cache_init_kind): K and V per application in the kind --kv asks, the sliding ones for
     // the window and the batch, plus each application's four convolution histories; one per slot
     char note[256];
-    const int kind = kv_kind_pick(&s, route, mp, note, sizeof note);
+    const int kind = kv_kind_pick(&s, route, n_ctx, mp, note, sizeof note);
     const uint64_t cache = (uint64_t)slots * ink2_cache_plan_bytes(&s, n_ctx, n_batch, kind);
     int n_sliding = 0;
     for (int a = 0; a < s.n_app; a++) n_sliding += !ink2_app_global(&s, a);
@@ -3070,7 +3097,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     if (t.placed == 'C' && !t.total_b) {
         TXT("  device        the CPU: %s\n", dwhy);
         if (w) ink2_json_tail(w, &jh, NULL, NULL, "runs_on_cpu", dwhy);
-        return INK2_METAL && avail && total > avail ? 1 : 0;
+        return avail && total > avail ? 1 : 0;
     }
     const size_t rest = t.reserved + t.small + t.slots + t.kept + t.prompt_b;
     char tl[200] = "";
@@ -3144,9 +3171,10 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     // the generic vocabulary: FITS WITH --kv q8 when the f32 cache leaves the weights off the device and q8 does not
     model_params alt = *mp;
     char anote[256];
+    alt.kv_given = true;
     alt.kv_q8 = kind != INK2_KV_Q8;
     alt.kv_fp4 = alt.kv_split = alt.kv_f16 = false;
-    const int akind = kv_kind_pick(&s, route, &alt, anote, sizeof anote);
+    const int akind = kv_kind_pick(&s, route, n_ctx, &alt, anote, sizeof anote);
     if (akind != kind) {
         ink2_dev_terms ta;
         char awhy[512] = "";
@@ -3214,7 +3242,7 @@ bool model_inkling2_last_ok(const model_t *m) {
 bool model_inkling2_lora_device(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
     const char *hd = getenv("RUNNER_TEST_INK2_HOST_DELTA");
-    return INK2_METAL && r && r->route == 'F' && ink2_device_requested() && !(hd && !strcmp(hd, "1"));
+    return INK2_HAS_DEV && r && r->route == 'F' && ink2_device_requested() && !(hd && !strcmp(hd, "1"));
 }
 // the device failed under this instance (gpu_err): it refuses every forward from then on
 bool model_inkling2_device_failed(const model_t *m) {

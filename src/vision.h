@@ -7,9 +7,11 @@
 #include "gguf.h"
 #include "tokenizer.h"
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define RUNNER_VISION_MAX_BLOCKS 64
 
@@ -75,6 +77,10 @@ typedef struct runner_vision_model {
     runner_vision_block blocks[RUNNER_VISION_MAX_BLOCKS];
     int                 n_threads;
     gpu_vision_ctx     *gpu;
+    pthread_mutex_t     gpu_mu;     // serializes shared vm->gpu scratch across --parallel N slots
+    bool                gpu_mu_init;
+    struct runner_vision_lora *lora;
+    uint64_t            lora_epoch; // bumped (>0) whenever vm->lora loads, updates, scales, or clears
 } runner_vision_model;
 
 typedef struct {
@@ -98,6 +104,8 @@ typedef struct {
 // active backend's GPU vision context if supported, falling back cleanly to CPU.
 runner_vision_model *runner_vision_load(const char *mmproj_path, int n_threads,
                                         bool use_gpu, char *err, size_t err_cap);
+bool runner_vision_bind_gpu(runner_vision_model *vm);
+bool runner_vision_arch_compatible(const char *model_arch, const runner_vision_model *vm);
 void runner_vision_free(runner_vision_model *vm);
 
 // Decode PNG, JPEG, PPM/PGM, BMP, or `data:image/...;base64,...` bytes/files into RGBA8.
@@ -124,12 +132,120 @@ bool runner_vision_encode_image(runner_vision_model *vm, const runner_vision_ima
                                 runner_vision_embed *out, char *err, size_t err_cap);
 void runner_vision_embed_free(runner_vision_embed *emb);
 
-// Backend GPU hooks (vision_cuda.c on CUDA, vision_metal.m on Metal, gpu_none.c on CPU-only).
+// Backend GPU hooks (vision_cuda.c / cuda.c on CUDA, vision_metal.m on Metal, gpu_none.c on CPU-only).
 gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm);
 void            gpu_vision_free(gpu_vision_ctx *vc);
 bool            gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
                                   const float *chw, int img_h, int img_w,
                                   runner_vision_embed *out);
+
+// ============================================================================
+// Vision LoRA (Projector + ViT Blocks): Serving, Taped Backward & --train-gpu
+// ============================================================================
+#define RUNNER_VISION_HAS_LORA 1
+#define RUNNER_VISION_LORA_R_MAX 512
+#define RUNNER_VISION_MAX_LORA_SITES (RUNNER_VISION_MAX_BLOCKS * 8 + 8)
+
+typedef enum {
+    RUNNER_VIS_LORA_OFF       = 0, // freeze vision encoder & projector (adapt text backbone only)
+    RUNNER_VIS_LORA_PROJECTOR = 1, // adapt multimodal merger/projector linear layers (mm.*)
+    RUNNER_VIS_LORA_ALL       = 2, // adapt all ViT block linear projections (v.blk.*) + projector (mm.*)
+} runner_vision_lora_mode;
+
+typedef struct {
+    const gguf_tensor *base;      // pointer into vm->gf.tensors[] (non-NULL when site exists in vm)
+    char               name[96];  // canonical base tensor name, e.g. "v.blk.0.attn_qkv.weight" or "mm.2.weight"
+    bool               is_proj;   // true for mm.* projector/merger tensors, false for v.blk.* ViT tensors
+    bool               trainable; // true when this site is updated in the active training run
+    int                n_in;      // base->ne[0]
+    int                n_out;     // base->ne[1]
+    int                r;         // active LoRA rank (0 when unadapted)
+    float              scale;     // user_scale * (alpha / r)
+    float             *a;         // [r * n_in], row-major: row k has length n_in (ne[0]=n_in, ne[1]=r)
+    float             *b;         // [n_out * r], row-major: row j has length r   (ne[0]=r, ne[1]=n_out)
+    float             *ga, *gb;   // gradients (same shapes as a, b), allocated for training
+    float             *ma, *va;   // AdamW 1st & 2nd moments for a
+    float             *mb, *vb;   // AdamW 1st & 2nd moments for b
+} runner_vision_lora_w;
+
+typedef struct runner_vision_lora {
+    int                  n_sites;    // total discoverable 2D linear sites in vm
+    int                  n_active;   // count of sites with r > 0
+    float                alpha;      // adapter.lora.alpha
+    float                user_scale; // --lora-scale multiplier (default 1.0f)
+    bool                 train_gpu;  // true when --train-gpu requests GPU base products
+    long                 train_dev_fwd, train_host_fwd;
+    long                 train_dev_bwd, train_host_bwd;
+    runner_vision_lora_w sites[RUNNER_VISION_MAX_LORA_SITES];
+} runner_vision_lora;
+
+typedef struct runner_vision_tape runner_vision_tape;
+
+static inline const runner_vision_lora_w *runner_vision_lora_find(
+        const runner_vision_model *vm, const gguf_tensor *base) {
+    if (!vm || !vm->lora || !base || vm->lora->n_active <= 0) return NULL;
+    const runner_vision_lora *vl = vm->lora;
+    for (int i = 0; i < vl->n_sites; i++) {
+        if (vl->sites[i].base == base) {
+            return (vl->sites[i].r > 0 && vl->sites[i].a && vl->sites[i].b)
+                       ? &vl->sites[i] : NULL;
+        }
+    }
+    return NULL;
+}
+
+bool runner_vision_lora_is_tensor_name(const char *tname);
+bool runner_vision_lora_ensure(runner_vision_model *vm, float alpha, float user_scale);
+void runner_vision_lora_clear(runner_vision_model *vm);
+void runner_vision_lora_set_user_scale(runner_vision_model *vm, float user_scale);
+bool runner_vision_lora_parse_tensor(runner_vision_model *vm, const gguf_tensor *t,
+                                     uint64_t *id_inout, char *err, size_t err_cap);
+bool runner_vision_lora_finalize_load(runner_vision_model *vm, char *err, size_t err_cap);
+bool runner_vision_lora_train_init(runner_vision_model *vm, runner_vision_lora_mode mode,
+                                   int rank, float alpha, float user_scale, uint64_t seed,
+                                   int *out_n_adapted, uint64_t *out_n_params);
+bool runner_vision_lora_train_configure(runner_vision_model *vm, runner_vision_lora_mode mode,
+                                        bool is_resume, int rank, float alpha, float user_scale,
+                                        uint64_t seed, int *out_n_adapted, uint64_t *out_n_params,
+                                        char *err, size_t err_cap);
+int         runner_vision_lora_n_trainable(const runner_vision_model *vm);
+const char *runner_vision_lora_effective_scope(const runner_vision_model *vm);
+bool runner_vision_lora_grad_alloc(runner_vision_model *vm);
+void runner_vision_lora_grad_zero(runner_vision_model *vm);
+void runner_vision_lora_grad_scale(runner_vision_model *vm, float s);
+void runner_vision_lora_grad_norms(const runner_vision_model *vm,
+                                   double *max_l2_inout, double *sum_l2_inout, int *n_layers_inout);
+bool runner_vision_lora_grads_finite(const runner_vision_model *vm);
+void runner_vision_lora_adam_step(runner_vision_model *vm, int step, float lr,
+                                  float beta1, float beta2, float eps, float wd);
+bool runner_vision_lora_optim_write(const runner_vision_model *vm, FILE *f);
+bool runner_vision_lora_optim_read(runner_vision_model *vm, FILE *f, char *why, size_t cap);
+int32_t runner_vision_marker_id(const runner_vision_model *vm, tokenizer *tok);
+
+bool runner_vision_lora_forward_frozen(runner_vision_model *vm, const float *chw,
+                                       int img_h, int img_w,
+                                       bool allow_gpu, bool count_products,
+                                       runner_vision_embed *out,
+                                       char *err, size_t err_cap);
+bool runner_vision_lora_forward_taped(runner_vision_model *vm, const float *chw,
+                                      int img_h, int img_w,
+                                      runner_vision_embed *out_emb,
+                                      runner_vision_tape **out_tape,
+                                      char *err, size_t err_cap);
+bool runner_vision_lora_backward(runner_vision_model *vm, runner_vision_tape *tape,
+                                 const float *d_emb, char *err, size_t err_cap);
+void runner_vision_tape_free(runner_vision_tape *tape);
+
+// Optional GPU dense linear helpers for Vision LoRA `--train-gpu` (implemented in vision_metal.m on Metal
+// and cuda.c on CUDA; gpu_none.c stubs return false so vision.c falls back to SIMD CPU):
+// 1) Base linear forward / recompute: Y[N, O] = X[N, K] @ W[O, K]^T + (B ? B[O] : 0)  (overwrites Y, no LoRA delta)
+bool gpu_vision_linear_fwd(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                           const gguf_tensor *W, const gguf_tensor *B,
+                           const float *X, int N, int K, int O, float *Y);
+// 2) Base linear input gradient: dX[N, K] = dY[N, O] @ W[O, K]  (overwrites dX, no LoRA delta)
+bool gpu_vision_linear_bwd_x(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                             const gguf_tensor *W,
+                             const float *dY, int N, int K, int O, float *dX);
 
 // ============================================================================
 // Per-Turn Multimodal Token Expansion, Embedding Spans & Qwen4 3D M-RoPE
@@ -144,6 +260,7 @@ typedef struct {
     int    proj_dim;
     bool   pixtral_2d;  // true for Pixtral: each row has merged_w [IMG] + 1 [IMG_BREAK]/[IMG_END]
     float *embeds;      // [n_tokens * proj_dim], heap-owned
+    float *d_embeds;    // optional [n_tokens * proj_dim] gradient buffer populated at end of layer-0 backward
 } runner_mm_span;
 
 typedef struct runner_mm_turn {
@@ -178,6 +295,50 @@ static inline const float *runner_mm_emb_at(const runner_mm_turn *mm, int pos) {
     return NULL;
 }
 
+static inline bool runner_mm_wants_dx(const runner_mm_turn *mm) {
+    if (!mm) return false;
+    for (int i = 0; i < mm->n_spans; i++)
+        if (mm->spans[i].d_embeds) return true;
+    return false;
+}
+
+static inline void runner_mm_accum_dx(const runner_mm_turn *mm, const float *dx,
+                                      int T, int n_embd, int n_streams) {
+    if (!mm || !dx || T <= 0 || n_embd <= 0 || n_streams <= 0) return;
+    const size_t row_w = (size_t)n_streams * (size_t)n_embd;
+    for (int i = 0; i < mm->n_spans; i++) {
+        const runner_mm_span *s = &mm->spans[i];
+        if (!s->d_embeds || s->proj_dim != n_embd) continue;
+        if (!s->pixtral_2d) {
+            for (int k = 0; k < s->n_tokens; k++) {
+                int pos = s->pos_start + k;
+                if (pos < 0 || pos >= T) continue;
+                float *dst = s->d_embeds + (size_t)k * (size_t)n_embd;
+                const float *src0 = dx + (size_t)pos * row_w;
+                for (int c = 0; c < n_streams; c++) {
+                    const float *sc = src0 + (size_t)c * (size_t)n_embd;
+                    for (int d = 0; d < n_embd; d++) dst[d] += sc[d];
+                }
+            }
+        } else {
+            const int stride = s->merged_w + 1;
+            for (int r = 0; r < s->merged_h; r++) {
+                for (int col = 0; col < s->merged_w; col++) {
+                    int pos = s->pos_start + r * stride + col;
+                    int k   = r * s->merged_w + col;
+                    if (pos < 0 || pos >= T || k >= s->n_tokens) continue;
+                    float *dst = s->d_embeds + (size_t)k * (size_t)n_embd;
+                    const float *src0 = dx + (size_t)pos * row_w;
+                    for (int c = 0; c < n_streams; c++) {
+                        const float *sc = src0 + (size_t)c * (size_t)n_embd;
+                        for (int d = 0; d < n_embd; d++) dst[d] += sc[d];
+                    }
+                }
+            }
+        }
+    }
+}
+
 void runner_mm_turn_free(runner_mm_turn *mm);
 
 // Expand single-token vision placeholders in `in_toks[0..n_in)` for `embs[0..n_images)`
@@ -188,6 +349,9 @@ bool runner_vision_expand_tokens(const runner_vision_model *vm, tokenizer *tok,
                                  int32_t **out_toks, int *out_n,
                                  runner_mm_turn **out_mm,
                                  char *err, size_t err_cap);
+
+// Return true if `arr` (chat `messages` or Responses `input`) contains any image content part.
+bool runner_vision_json_has_images(const struct jv *arr);
 
 // Extract and encode all image content parts in chronological order from an OpenAI
 // chat `messages` array ("chat"), Responses `input` array ("responses"), or Anthropic

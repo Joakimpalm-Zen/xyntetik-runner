@@ -48,6 +48,13 @@ bool hf_is_first_part(const char *name, unsigned *count, size_t *prefix_len);
 // sent as a bearer token so gated repositories work.
 char *hf_fetch(const char *spec, char *err, size_t errcap);
 
+// When a repository cached/fetched by `-hf owner/repo[:TAG]` contains a unique
+// companion `*mmproj*.gguf` vision projector, downloads/verifies it and returns
+// its malloc'd local path (`*out_matches` receives the number of mmproj GGUFs
+// listed in the repository: 0, 1, or >1). Returns NULL if 0 or >1 exist or on
+// transfer error (`err` filled when `*out_matches == 1` and transfer failed).
+char *hf_fetch_mmproj(const char *spec, int *out_matches, char *err, size_t errcap);
+
 // Where a file hf_fetch returned came from, for a receipt:
 // "hf:<owner>/<repo>@<revision>", the revision being the commit the Hub's
 // listing named (its files were verified against that listing), or "main"

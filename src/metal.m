@@ -4991,6 +4991,7 @@ bool gpu_train_res_head(model_t *mm, int n, int pos, const int *run_b, const int
 }
 bool gpu_train_res_layer_bw(model_t *mm, int l) { (void)mm; (void)l; return false; }
 bool gpu_train_res_bw_end(model_t *mm) { (void)mm; return false; }
+bool gpu_train_res_dx_pull(model_t *mm, float *dx, int T) { (void)mm; (void)dx; (void)T; return false; }
 bool gpu_train_add_check(model_t *mm, const tadd_args *a, float *x, const float *y) {
     (void)mm; (void)a; (void)x; (void)y;
     return false;
@@ -15299,6 +15300,7 @@ gpu_nc *gpu_nc_open(void) {
         if (g->mpp_lib) {
             bool fok = true;
             for (int k = 0; fok && k < GPU_NC_FAST_COUNT; k++) {
+                if (!NC_MTL_FAST_K[k].name) continue;
                 NSError *err = nil;
                 id<MTLFunction> fn = [g->mpp_lib newFunctionWithName:
                                           [NSString stringWithUTF8String:NC_MTL_FAST_K[k].name]];

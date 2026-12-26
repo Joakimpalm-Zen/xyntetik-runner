@@ -320,6 +320,7 @@ bool gpu_train_res_head(model_t *m, int n, int pos, const int *run_b, const int 
 }
 bool gpu_train_res_layer_bw(model_t *m, int l) { (void)m; (void)l; return false; }
 bool gpu_train_res_bw_end(model_t *m) { (void)m; return false; }
+bool gpu_train_res_dx_pull(model_t *m, float *dx, int T) { (void)m; (void)dx; (void)T; return false; }
 bool gpu_train_add_check(model_t *m, const tadd_args *a, float *x, const float *y) {
     (void)m; (void)a; (void)x; (void)y;
     return false;
@@ -746,13 +747,11 @@ void    gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot) {
 #ifdef RUNNER_GPU_METAL
 long long gpu_nc_live_bytes(void) { return -1; }
 #endif
-#ifndef RUNNER_GPU_CUDA
 bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt, int r,
                        int n_in, int n_out, int T, float s) {
     (void)g; (void)dx; (void)dy; (void)dA; (void)dB; (void)dt; (void)r; (void)n_in; (void)n_out; (void)T; (void)s;
     return false;
 }
-#endif
 bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) { (void)g; if (dptr) *dptr = 0; (void)nbytes; return false; }
 void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr) { (void)g; (void)dptr; }
 void   *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out) { (void)g; if (pinned_out) *pinned_out = false; return nbytes ? malloc(nbytes) : NULL; }
@@ -776,6 +775,18 @@ void gpu_vision_free(gpu_vision_ctx *vc) { (void)vc; }
 bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
                        const float *chw, int img_h, int img_w, runner_vision_embed *out) {
     (void)vc; (void)vm; (void)chw; (void)img_h; (void)img_w; (void)out;
+    return false;
+}
+bool gpu_vision_linear_fwd(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                           const gguf_tensor *W, const gguf_tensor *B,
+                           const float *X, int N, int K, int O, float *Y) {
+    (void)vc; (void)vm; (void)W; (void)B; (void)X; (void)N; (void)K; (void)O; (void)Y;
+    return false;
+}
+bool gpu_vision_linear_bwd_x(gpu_vision_ctx *vc, const runner_vision_model *vm,
+                             const gguf_tensor *W,
+                             const float *dY, int N, int K, int O, float *dX) {
+    (void)vc; (void)vm; (void)W; (void)dY; (void)N; (void)K; (void)O; (void)dX;
     return false;
 }
 

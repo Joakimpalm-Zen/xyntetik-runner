@@ -190,7 +190,7 @@ void nemochonk_compute_fit_plan_ex(const nemochonk_shape *s, int n_ctx, int n_ba
 
 // Keep the planner and the runtime on the same backend for a load-time adapter.
 static inline bool nemochonk_host_adapter(const model_params *p) {
-#ifdef RUNNER_GPU_METAL
+#if defined(RUNNER_GPU_METAL) || defined(RUNNER_GPU_CUDA)
     (void)p;
     return false;
 #else

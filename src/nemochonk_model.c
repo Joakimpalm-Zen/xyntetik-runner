@@ -6823,7 +6823,9 @@ bool model_nemochonk_lora_backward(model_t *m, const int32_t *toks, int T, const
         size_t emb_rb = ggml_row_size(rt->tok_embd.t->type, D);
         for (int t = 0; t < T; t++) {
             float *H0 = ckpt[0] + (size_t)t * 3u * (size_t)D;
-            dequant_row(rt->tok_embd.t->type, (const uint8_t *)rt->tok_embd.t->data + (size_t)toks[t] * emb_rb, H0, D);
+            const float *mm_e = runner_mm_emb_at(m->mm_turn, t);
+            if (mm_e) memcpy(H0, mm_e, sizeof(float) * (size_t)D);
+            else dequant_row(rt->tok_embd.t->type, (const uint8_t *)rt->tok_embd.t->data + (size_t)toks[t] * emb_rb, H0, D);
             memcpy(H0 + D, H0, sizeof(float) * (size_t)D);
             memcpy(H0 + 2 * D, H0, sizeof(float) * (size_t)D);
         }
@@ -6895,7 +6897,10 @@ done:
                         "transposed: trunk device %ld host %ld, experts device %ld host %ld\n",
                 rt->n_tr_dev - c0[0], rt->n_tr_host - c0[1], rt->n_mxf_dev - c0[2], rt->n_mxf_host - c0[3],
                 rt->n_tt_dev - c0[4], rt->n_tt_host - c0[5], rt->n_mxt_dev - c0[6], rt->n_mxt_host - c0[7]);
-    if (ok && loss_out) *loss_out = total;
+    if (ok) {
+        runner_mm_accum_dx(m->mm_turn, dH, T, D, 3);
+        if (loss_out) *loss_out = total;
+    }
     for (int b = 0; b <= NT; b++) free(ckpt[b]);
     free(ckpt);
     free(H); free(dH); free(xh); free(uh); free(invh); free(raw); free(dlog); free(dxh); free(scr);
@@ -6928,7 +6933,9 @@ bool model_nemochonk_train_logits(model_t *m, const int32_t *toks, int T, float 
     size_t emb_rb = ggml_row_size(rt->tok_embd.t->type, D);
     for (int t = 0; t < T; t++) {
         float *H0 = H + (size_t)t * 3u * (size_t)D;
-        dequant_row(rt->tok_embd.t->type, (const uint8_t *)rt->tok_embd.t->data + (size_t)toks[t] * emb_rb, H0, D);
+        const float *mm_e = runner_mm_emb_at(m->mm_turn, t);
+        if (mm_e) memcpy(H0, mm_e, sizeof(float) * (size_t)D);
+        else dequant_row(rt->tok_embd.t->type, (const uint8_t *)rt->tok_embd.t->data + (size_t)toks[t] * emb_rb, H0, D);
         memcpy(H0 + D, H0, sizeof(float) * (size_t)D);
         memcpy(H0 + 2 * D, H0, sizeof(float) * (size_t)D);
     }
@@ -7002,9 +7009,9 @@ const char *model_nemochonk_route_detail(const model_t *m) {
 }
 
 bool model_nemochonk_device_lora(const model_t *m) {
-#ifdef RUNNER_GPU_METAL
+#if defined(RUNNER_GPU_METAL) || defined(RUNNER_GPU_CUDA)
     const nc_rt *rt = nc_of(m);
-    return rt && rt->on_cuda;   // the Metal device route applies the adapter itself (gpu_nc_lora_apply)
+    return rt && rt->on_cuda;   // the Metal and CUDA device routes apply the adapter themselves (gpu_nc_lora_apply)
 #else
     (void)m;
     return false;

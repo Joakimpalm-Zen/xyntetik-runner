@@ -417,6 +417,7 @@ TEST_NEMOCHONK_M3 = $(TEST_BATCH:test-batch%=test-nemochonk-m3-bin%)
 TEST_NEMOCHONK_M4 = $(TEST_BATCH:test-batch%=test-nemochonk-m4-bin%)
 TEST_NEMOCHONK_M5 = $(TEST_BATCH:test-batch%=test-nemochonk-m5-bin%)
 TEST_VISION_ENCODERS = $(TEST_BATCH:test-batch%=test-vision-encoders-bin%)
+TEST_VISION_LORA_GRAD = $(TEST_BATCH:test-batch%=test-vision-lora-grad-bin%)
 
 # Every module header, so a change to any of them rebuilds. runner.h was one
 # file until 0.1.5; the split (RNR-018) would otherwise have quietly narrowed
@@ -654,12 +655,24 @@ $(TEST_VISION_ENCODERS): $(TEST_VISION_ENCODERS_SRC) tests/test_stdout.h $(HDR)
 test-vision-encoders: $(TEST_VISION_ENCODERS)
 	./$(TEST_VISION_ENCODERS) $(VISION_MMPROJ_DIR) $(VISION_GOLD_DIR)
 
+TEST_VISION_LORA_GRAD_SRC = tests/test_vision_lora_grad.c $(filter-out tests/test_nemochonk_m3.c,$(TEST_NEMOCHONK_M3_SRC))
+$(TEST_VISION_LORA_GRAD): $(TEST_VISION_LORA_GRAD_SRC) tests/test_stdout.h $(HDR)
+	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_VISION_LORA_GRAD_SRC) -o $@ $(LDFLAGS)
+
+test-vision-lora-grad: $(TEST_VISION_LORA_GRAD)
+	./$(TEST_VISION_LORA_GRAD)
+
 TEST_VISION_METAL = $(TEST_BATCH:test-batch%=test-vision-metal-bin%)
+TEST_VISION_LORA_METAL = $(TEST_BATCH:test-batch%=test-vision-lora-metal-bin%)
 TEST_NC_METAL_MIXED = $(TEST_BATCH:test-batch%=test-nemochonk-metal-mixed-bin%)
 ifeq ($(BUILD_OS),Darwin)
 TEST_VISION_METAL_SRC = tests/test_vision_metal.m $(OBJDIR)/npy.o $(filter-out tests/test_nemochonk_m3.c,$(TEST_NEMOCHONK_M3_SRC))
 $(TEST_VISION_METAL): $(TEST_VISION_METAL_SRC) tests/test_stdout.h $(HDR) src/kernels_metal_vision.h
 	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_VISION_METAL_SRC) -o $@ $(LDFLAGS)
+
+TEST_VISION_LORA_METAL_SRC = tests/test_vision_lora_metal.m $(OBJDIR)/npy.o $(filter-out tests/test_nemochonk_m3.c,$(TEST_NEMOCHONK_M3_SRC))
+$(TEST_VISION_LORA_METAL): $(TEST_VISION_LORA_METAL_SRC) tests/test_stdout.h $(HDR) src/kernels_metal_vision.h
+	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_VISION_LORA_METAL_SRC) -o $@ $(LDFLAGS)
 
 TEST_NC_METAL_MIXED_SRC = tests/test_nemochonk_metal_mixed.m $(filter-out tests/test_nemochonk_m3.c,$(TEST_NEMOCHONK_M3_SRC))
 $(TEST_NC_METAL_MIXED): $(TEST_NC_METAL_MIXED_SRC) tests/test_stdout.h $(HDR) src/kernels_metal_nc.h src/kernels_metal_mpp.h
@@ -668,15 +681,20 @@ $(TEST_NC_METAL_MIXED): $(TEST_NC_METAL_MIXED_SRC) tests/test_stdout.h $(HDR) sr
 test-vision-metal: $(TEST_VISION_METAL)
 	RUNNER_VISION_MMPROJ_DIR="$(VISION_MMPROJ_DIR)" ./$(TEST_VISION_METAL)
 
+test-vision-lora-metal: $(TEST_VISION_LORA_METAL)
+	./$(TEST_VISION_LORA_METAL)
+
 test-nemochonk-metal-mixed: $(TEST_NC_METAL_MIXED)
 	./$(TEST_NC_METAL_MIXED)
 else
 test-vision-metal:
 	@echo "test-vision-metal: skipped (not a Metal build)"
+test-vision-lora-metal:
+	@echo "test-vision-lora-metal: skipped (not a Metal build)"
 test-nemochonk-metal-mixed:
 	@echo "test-nemochonk-metal-mixed: skipped (not a Metal build)"
 endif
-.PHONY: test-vision-encoders test-vision-metal test-nemochonk-metal-mixed
+.PHONY: test-vision-encoders test-vision-lora-grad test-vision-metal test-vision-lora-metal test-nemochonk-metal-mixed
 
 # Require the Metal device route, its expert placement and zero live buffers on teardown.
 # Compare the CPU and Metal trunk, ring restores and all three draft depths under dense
@@ -4718,6 +4736,7 @@ test-metal:
 	$(MAKE) --no-print-directory test-nemochonk-metal PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-iquants PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-vision-lora-metal PYTHON="$(PYTHON)"
 	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-metal
 test-metal: SHELL := $(GATE_SHELL)
 test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-metal
@@ -5135,7 +5154,7 @@ test-gates-core: $(TEST_QWEN4_TRAIN_GRAD) $(OBJDIR)/test-kv-lazy-h32.gguf test-d
                  test-load-oom-moe.ggroup.gguf test-load-oom-moe.gptoss-mxfp4.gguf test-load-oom-moe.moe4.gguf \
                  test-load-oom-moe.rsigmoid.gguf test-load-oom-moe.shexp.gguf test-load-oom-moe.shexpg.gguf \
                  test-load-oom-hybrid.gguf test-load-oom-nemotron.gguf \
-                 test-load-oom-cut.gguf test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
+                 test-load-oom-cut.gguf test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_VISION_LORA_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
       $(TEST_TOKENIZER) $(TEST_TOK_MERGE) $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) \
       $(TEST_TEMPLATE_OOM) $(TEST_ATEM_OOM) $(TEST_TEMPLATE_FAMILIES) \
       $(OBJDIR)/test-kv-lazy-h32.gguf \
@@ -5396,6 +5415,7 @@ test-gates-core-run:
 	RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_MOE_REPLAY=$(QWEN4_TRAIN_TOY)-routes.jsonl RUNNER_TRAIN_ROWS=5 \
 	    RUNNER_QSA_REPLAY=$(QWEN4_TRAIN_TOY)-qsa \
 	    ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf sparse
+	./$(TEST_VISION_LORA_GRAD)
 	@# R8.19: the same gates in --train-gpu's device mode (every weight
 	@# product on the GPU, batch-invariant, not the CPU's bits): its own
 	@# central differences hold its gradient only if the taped forward and
@@ -6016,6 +6036,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_kv_ring.py \
     tests/test_kv_snapshots.py \
     tests/test_kvist_metal.py \
+    tests/test_launch_ux.py \
     tests/test_lfm2.py \
     tests/test_lfm2_autograd.py \
     tests/test_lineage.py \
@@ -6230,6 +6251,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_utf8_io.py \
     tests/test_verify_gguf.py \
     tests/test_verify_tc_compat.py \
+    tests/test_vision_lora.py \
     tests/test_vision_multimodal.py \
     tests/test_watermark.py \
     tests/test_weight_io_bench.py \
@@ -6561,7 +6583,7 @@ clean:
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
 	      $(TEST_SPLIT_GUARD) split-guard.out test-swap-race-bin test-tokenizer-race-bin test-inkling2-threads-tsan-bin test-decide-race-bin test-decide-race-gpu-bin \
-	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_NC_METAL_SPANS) $(TEST_VISION_ENCODERS)
+	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_NC_METAL_SPANS) $(TEST_VISION_ENCODERS) $(TEST_VISION_LORA_GRAD) $(TEST_VISION_METAL) $(TEST_VISION_LORA_METAL) $(TEST_NC_METAL_MIXED)
 	rm -rf test-attn
 	rm -rf .build
 	rm -f shared-noid.out
@@ -6784,7 +6806,8 @@ test-cuda-gated: runner $(CUDA_GATED_FIXTURES)
 # resident prompt, the IQ4_NL alignment. A skip for want of the device fails the step (scripts/cuda-gate.sh's
 # ink2-pytest step); about 50 s on a 16 GB card.
 INK2_CUDA_PYTEST = tests/test_inkling2_device_fail.py tests/test_inkling2_iq4nl_align.py tests/test_inkling2_kept.py \
-                   tests/test_inkling2_kv.py tests/test_inkling2_ladder.py tests/test_inkling2_prompt_dev.py
+                   tests/test_inkling2_kv.py tests/test_inkling2_ladder.py tests/test_inkling2_lora_metal.py \
+                   tests/test_inkling2_prompt_dev.py
 test-cuda-ink2-pytest: runner
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-pytest.xml $(INK2_CUDA_PYTEST)
@@ -6993,7 +7016,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
     $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) $(TEST_METAL_SOFTF64) $(TEST_METAL_DN_SUBNORMAL) \
-    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_NC_METAL_SPANS) $(TEST_VISION_ENCODERS) $(TEST_VISION_METAL) $(TEST_NC_METAL_MIXED)
+    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_NC_METAL_SPANS) $(TEST_VISION_ENCODERS) $(TEST_VISION_LORA_GRAD) $(TEST_VISION_METAL) $(TEST_VISION_LORA_METAL) $(TEST_NC_METAL_MIXED)
 # The wait: make compares whole seconds, so a root binary of the old
 # configuration linked in the second the stamp is written (and not rebuilt by
 # the run that switched) would be as new as the stamp and called up to date in

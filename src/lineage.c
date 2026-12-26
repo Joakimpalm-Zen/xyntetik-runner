@@ -111,7 +111,7 @@ static const char *step_of(jv *rec, const char **out_key) {
 
 // The input keys each step records, in the order they print.
 static const char *const INPUT_KEYS[] = {
-    "base", "from_adapter", "adapter", "data", "prune_experts", "type_plan",
+    "base", "mmproj", "from_adapter", "adapter", "data", "prune_experts", "type_plan",
 };
 
 // The deepest a walk goes, in printed links (an input and its record are two):

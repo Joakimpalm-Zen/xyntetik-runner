@@ -105,8 +105,9 @@ def test_the_adapter_verdicts_name_the_engine(runner_bin, fx):
     assert info["architecture"] == "nemochonk"
     serving, training = info["adapter_serving"], info["training"]
     assert serving["supported"] is True and serving["reason"] is None, info   # the CPU route's hooks
-    # the Metal device route applies the adapter itself; CUDA's serves it on the host
-    want_dev = "metal" if _backend(runner_bin, fx) == "metal" else None
+    # the Metal and sm_120 CUDA device routes apply the adapter themselves; CPU builds report None
+    b = _backend(runner_bin, fx)
+    want_dev = b if b in ("metal", "cuda") else None
     assert serving["device_kernels"] == want_dev, info
     assert training["supported"] is True and training["reason"] is None, info   # the CPU route's backward
 
@@ -260,9 +261,9 @@ def _lora_counts(detail):
 
 
 def test_a_device_load_serves_or_refuses_the_adapter(runner_bin, fx):
-    """Metal applies every delta on the device. CUDA falls back for --lora and refuses per-request adapters."""
+    """Metal and sm_120 CUDA apply every delta on the device; CPU builds serve on the CPU route."""
     backend = _backend(runner_bin, fx)
-    if backend == "metal":
+    if backend in ("metal", "cuda"):
         for extra in ([], ["--hot-experts", "16"]):
             for env in ({}, {"RUNNER_SCORE_CHUNKED": "1"}):
                 dev, ddet = _score_route(runner_bin, fx, "--lora", str(fx["all"]), *extra, env=env)
@@ -286,17 +287,11 @@ def test_a_device_load_serves_or_refuses_the_adapter(runner_bin, fx):
     ))
     assert fit["plans"]["device"] is None and fit["detail"]["nemochonk"]["vram_total_bytes"] == 0
     assert b"backend=cpu," in p.stderr
-    if backend == "cuda":
-        route = next(line for line in p.stderr.splitlines() if line.startswith(b"score: route "))
-        assert "served on the CPU route" in json.loads(route[len(b"score: route "):])["fallback"]
-        s = subprocess.run([runner_bin, "-m", str(fx["model"]), "--serve", "--port", "1", "-t", "2", "--adapter",
-                            f"t={fx['all']}"], cwd=ROOT, capture_output=True, timeout=30, check=False)
-        assert s.returncode > 0 and b"applies no adapter yet (load with --gpu off)" in s.stderr, s.stderr[-600:]
 
 
 def test_a_trained_adapter_runs_on_the_metal_device(runner_bin, fx):
     """A trained adapter and a second adapter can alternate on the same server without changing the base."""
-    metal = _backend(runner_bin, fx) == "metal"
+    on_dev = _backend(runner_bin, fx) in ("metal", "cuda")
     one = fx["dir"] / "one-dev.jsonl"
     one.write_text(json.dumps({"prompt": "the runner 1", "completion": " trains for the device 1"}) + "\n")
     out = fx["dir"] / "trained-dev.gguf"
@@ -304,7 +299,7 @@ def test_a_trained_adapter_runs_on_the_metal_device(runner_bin, fx):
                         "4", "--lr", "0.01", "--train-out", str(out), "-t", "2"], cwd=ROOT, capture_output=True,
                        timeout=600, check=False)
     assert p.returncode == 0, p.stderr.decode(errors="replace")[-800:]
-    if metal:
+    if on_dev:
         dev, ddet = _score_route(runner_bin, fx, "--lora", str(out))
         cpu, _ = _score_route(runner_bin, fx, "--lora", str(out), "--gpu", "off")
         assert dev == cpu
@@ -317,7 +312,7 @@ def test_a_trained_adapter_runs_on_the_metal_device(runner_bin, fx):
         with RunnerServer(runner_bin, fx["model"], extra_args=[*args, "--gpu", "off", *extra]) as srv:
             expected.append(_answer(srv))
     assert expected[0] != expected[1] and expected[0] != expected[2]
-    gpu = [] if metal else ["--gpu", "off"]
+    gpu = [] if on_dev else ["--gpu", "off"]
     with RunnerServer(runner_bin, fx["model"], extra_args=[
         *args, *gpu, "--adapter", f"t={out}", "--adapter", f"u={fx['all']}"
     ]) as srv:
@@ -487,7 +482,8 @@ def test_fit_charges_the_live_adapter_buffers(runner_bin, fx, tmp_path):
         assert off["device"] is None and off["host"]["required_host_bytes"] == active["host"]["required_host_bytes"]
         host = active["host"]["required_host_bytes"] - plain["host"]["required_host_bytes"]
         assert host >= size
-        if _backend(runner_bin, fx) != "metal":
+        b = _backend(runner_bin, fx)
+        if b not in ("metal", "cuda"):
             assert active["device"] is None
             continue
         _, detail = _score_route(runner_bin, fx, "--lora", str(path), "-c", "128", "-b", str(batch))
@@ -496,7 +492,8 @@ def test_fit_charges_the_live_adapter_buffers(runner_bin, fx, tmp_path):
         before, after = plain["device"], active["device"]
         assert after["placement"]["device_bytes"] - before["placement"]["device_bytes"] == expected
         assert after["placement"]["device_weight_bytes"] - before["placement"]["device_weight_bytes"] == size
-        assert after["required_host_bytes"] - before["required_host_bytes"] == host + expected
+        want_host_delta = (host + expected) if b == "metal" else host
+        assert after["required_host_bytes"] - before["required_host_bytes"] == want_host_delta
         single = fit("--lora", fx["adapter"])
         routed = fit("--adapter", f"wide={path}", "--adapter", f"small={fx['adapter']}")
         small_host = single["host"]["required_host_bytes"] - plain["host"]["required_host_bytes"]

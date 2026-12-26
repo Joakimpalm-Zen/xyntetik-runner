@@ -4500,8 +4500,37 @@ bool model_load(model_t *m, const char *path, const model_params *p) {
     if (!path || !p) return false;
     m->kv_tap = p->kv_tap;   // R6.161.1 test seam, NULL unless a harness set it
     m->mla_naive_why = mla_naive_reason(p);
-    if (!model_load_inner(m, path, p) ||
-        (p->lora_path && !model_lora_load(m, p->lora_path, p->lora_scale))) {
+    if (!model_load_inner(m, path, p)) {
+        model_free(m);
+        return false;
+    }
+    if (p->vision) {
+        if (!runner_vision_arch_compatible(m->arch, p->vision)) {
+            if (p->vision_auto) {
+                fprintf(stderr, "note: ignoring auto-discovered mmproj (projector_type '%s' is not compatible with model architecture '%s')\n",
+                        p->vision->proj_type, m->arch);
+            } else {
+                fprintf(stderr, "error: --mmproj projector_type '%s' is not compatible with model architecture '%s'\n",
+                        p->vision->proj_type, m->arch);
+                model_free(m);
+                return false;
+            }
+        } else if (p->vision->proj_dim != m->n_embd) {
+            if (p->vision_auto) {
+                fprintf(stderr, "note: ignoring auto-discovered mmproj (projection_dim %d != model n_embd %d)\n",
+                        p->vision->proj_dim, m->n_embd);
+            } else {
+                fprintf(stderr, "error: --mmproj projection_dim (%d) does not match model n_embd (%d)\n",
+                        p->vision->proj_dim, m->n_embd);
+                model_free(m);
+                return false;
+            }
+        } else {
+            m->vision = p->vision;
+        }
+    }
+    if (p->lora_path && !model_lora_load(m, p->lora_path, p->lora_scale)) {
+        m->vision = NULL;
         model_free(m);
         return false;
     }
@@ -9393,6 +9422,13 @@ static bool runtime_gpu_admit(model_t *m, const model_params *p, size_t kv_claim
                     m->n_layer, (m->kv_fp4 || m->kv_split) ? "" : m->kv_q8
                         ? " or --kv k8v4 (about a quarter less)"
                         : " or --kv q8 (about half)");
+        } else if (m->gpu_layers < m->n_layer && !p->kv_given &&
+                   p->gpu_layers_override <= 0 && !m->kv_q8 && !m->kv_split && !m->kv_fp4 &&
+                   m->n_layer > 0 && kv_dev / 2 >= wb / (uint64_t)m->n_layer) {
+            fprintf(stderr,
+                    "note: f16 KV cache uses %.2f GB on the device at -c %d (%d of %d layers offloaded);"
+                    " pass --kv q8 (or --kv k8v4) to fit more layers on the GPU\n",
+                    kv_dev / 1e9, m->n_ctx, m->gpu_layers, m->n_layer);
         }
     }
     return true;
@@ -14947,9 +14983,16 @@ static bool lora_parse_header(const model_t *m, gguf_file *g, const char *path,
         return false;
     }
     const char *aarch = gguf_get_str(g, "general.architecture", "");
-    if (!model_lora_arch_ok(m->arch, aarch)) {
+    bool clip_vis_ok = (m->vision != NULL && strcmp(aarch, "clip") == 0);
+    if (!clip_vis_ok && !model_lora_arch_ok(m->arch, aarch)) {
         fprintf(stderr, "error: adapter architecture '%s' does not match "
                 "the model's '%s'\n", aarch, m->arch);
+        return false;
+    }
+    const char *vptype = gguf_get_str(g, "adapter.lora.vision_projector_type", "");
+    if (vptype[0] && m->vision && strcmp(vptype, m->vision->proj_type) != 0) {
+        fprintf(stderr, "error: adapter vision_projector_type '%s' does not match --mmproj '%s'\n",
+                vptype, m->vision->proj_type);
         return false;
     }
     float alpha = gguf_get_f32(g, "adapter.lora.alpha", 0.0f);
@@ -15069,7 +15112,7 @@ static bool lora_parse_tensor(model_t *m, struct lora_w *tab, gguf_tensor *t,
 // each pair's scale folds alpha, the rank and the user's scale. Returns the
 // pair count, or -1 having said why.
 static int lora_parse_pairs(const model_t *m, struct lora_w *tab, float alpha,
-                            float user_scale) {
+                            float user_scale, int vis_pairs) {
     int n_pairs = 0, nl = lora_n_layer(m);
     for (int l = 0; l < nl; l++)
         for (int s = 0; s < LW_SLOTS; s++) {
@@ -15084,7 +15127,7 @@ static int lora_parse_pairs(const model_t *m, struct lora_w *tab, float alpha,
             lw->scale = alpha / (float)lw->r * user_scale;
             n_pairs++;
         }
-    if (!n_pairs) {
+    if (n_pairs + vis_pairs == 0) {
         fprintf(stderr, "error: adapter carries no lora_a/lora_b pairs\n");
         return -1;
     }
@@ -15096,8 +15139,10 @@ static int lora_parse_pairs(const model_t *m, struct lora_w *tab, float alpha,
 // with its identity and alpha, or NULL having said why on stderr. Shared by
 // --lora (installed, owned) and --adapter (loaded once, borrowed per request).
 static struct lora_w *lora_parse(model_t *m, const char *path, float user_scale,
-                                 uint64_t *id_out, float *alpha_out,
-                                 int *pairs_out) {
+                                 bool allow_vision, uint64_t *id_out,
+                                 float *alpha_out, int *pairs_out,
+                                 int *vis_pairs_out) {
+    if (vis_pairs_out) *vis_pairs_out = 0;
     // The offloaded half is bound after this function, once the adapter has
     // parsed, and a backend that cannot apply it refuses there.
     char why[256];
@@ -15112,11 +15157,20 @@ static struct lora_w *lora_parse(model_t *m, const char *path, float user_scale,
     }
     struct lora_w *ok = NULL;
     float alpha = 0.0f;
+    int vis_pairs = 0;
+    bool touched_vis = false;
     if (!lora_parse_header(m, &g, path, &alpha)) goto done;
     int nl = lora_n_layer(m);
     struct lora_w *tab =
         calloc((size_t)nl * LW_SLOTS, sizeof(struct lora_w));
     if (!tab) goto done;
+    if (allow_vision && m->vision) {
+        if (!runner_vision_lora_ensure(m->vision, alpha, user_scale)) goto fail_tab;
+        runner_vision_lora_clear(m->vision);
+        m->vision->lora->alpha = alpha;
+        m->vision->lora->user_scale = user_scale;
+        touched_vis = true;
+    }
     uint64_t id = 0xCBF29CE484222325ull;
     for (uint64_t c = 0; path[c]; c++)
         id = (id ^ (uint8_t)path[c]) * 0x100000001B3ull;
@@ -15124,9 +15178,37 @@ static struct lora_w *lora_parse(model_t *m, const char *path, float user_scale,
     // tensor's geometry — an unknown or misshapen tensor refuses the whole
     // adapter (the hostile-GGUF discipline; a silently skipped tensor would
     // serve a model that is not the one the adapter trained)
-    for (uint64_t ti = 0; ti < g.n_tensors; ti++)
-        if (!lora_parse_tensor(m, tab, &g.tensors[ti], &id)) goto fail_tab;
-    int n_pairs = lora_parse_pairs(m, tab, alpha, user_scale);
+    for (uint64_t ti = 0; ti < g.n_tensors; ti++) {
+        gguf_tensor *t = &g.tensors[ti];
+        if (runner_vision_lora_is_tensor_name(t->name)) {
+            if (!allow_vision) {
+                fprintf(stderr, "error: per-request --adapter does not swap vision LoRA tensors ('%s'); use --lora FILE\n",
+                        t->name);
+                goto fail_tab;
+            }
+            if (!m->vision) {
+                fprintf(stderr, "error: adapter tensor '%s' targets vision weights, but no --mmproj is loaded\n",
+                        t->name);
+                goto fail_tab;
+            }
+            char verr[256] = "";
+            if (!runner_vision_lora_parse_tensor(m->vision, t, &id, verr, sizeof verr)) {
+                fprintf(stderr, "error: %s\n", verr);
+                goto fail_tab;
+            }
+            continue;
+        }
+        if (!lora_parse_tensor(m, tab, t, &id)) goto fail_tab;
+    }
+    if (touched_vis) {
+        char verr[256] = "";
+        if (!runner_vision_lora_finalize_load(m->vision, verr, sizeof verr)) {
+            fprintf(stderr, "error: %s\n", verr);
+            goto fail_tab;
+        }
+        vis_pairs = m->vision->lora ? m->vision->lora->n_active : 0;
+    }
+    int n_pairs = lora_parse_pairs(m, tab, alpha, user_scale, vis_pairs);
     if (n_pairs < 0) goto fail_tab;
     // alpha scales every delta, so two files that differ only in
     // adapter.lora.alpha are different adapters; without it in the id the
@@ -15140,9 +15222,11 @@ static struct lora_w *lora_parse(model_t *m, const char *path, float user_scale,
     *id_out = id ^ (uint64_t)(int64_t)(user_scale * 65536.0f);
     *alpha_out = alpha;
     *pairs_out = n_pairs;
+    if (vis_pairs_out) *vis_pairs_out = vis_pairs;
     ok = tab;
     goto done;
 fail_tab:
+    if (touched_vis && m->vision) runner_vision_lora_clear(m->vision);
     lora_tab_free(tab, lora_n_layer(m));
 done:
     gguf_close(&g);
@@ -15152,18 +15236,24 @@ done:
 bool model_lora_load(model_t *m, const char *path, float user_scale) {
     uint64_t id = 0;
     float alpha = 0;
-    int n_pairs = 0;
-    struct lora_w *tab = lora_parse(m, path, user_scale, &id, &alpha, &n_pairs);
+    int n_pairs = 0, vis_pairs = 0;
+    struct lora_w *tab = lora_parse(m, path, user_scale, true, &id, &alpha, &n_pairs, &vis_pairs);
     if (!tab) return false;
     lora_attach_owned(m, tab, alpha, id);
-    fprintf(stderr, "lora: %s — %d adapted projections, alpha %g, "
-            "scale x%g\n", path, n_pairs, (double)alpha,
-            (double)user_scale);
+    if (vis_pairs > 0) {
+        fprintf(stderr, "lora: %s — %d text + %d vision adapted projections, alpha %g, "
+                "scale x%g\n", path, n_pairs, vis_pairs, (double)alpha,
+                (double)user_scale);
+    } else {
+        fprintf(stderr, "lora: %s — %d adapted projections, alpha %g, "
+                "scale x%g\n", path, n_pairs, (double)alpha,
+                (double)user_scale);
+    }
     // The offloaded blocks apply the adapter on the device; the host hooks
     // cover whatever the split left behind. A backend without an adapter
     // path says so and the load fails, because the alternative is serving a
     // model that quietly ignored the adapter on most of its layers.
-    if (m->gpu && !gpu_lora_bind(m)) {
+    if (n_pairs > 0 && m->gpu && !gpu_lora_bind(m)) {
         model_lora_free(m);   // owns tab now
         return false;
     }
@@ -15183,7 +15273,7 @@ lora_set *model_lora_set_load(model_t *m, const char *path, float scale) {
     lora_set *ls = calloc(1, sizeof *ls);
     if (!ls) return NULL;
     int n_pairs = 0;
-    ls->tab = lora_parse(m, path, scale, &ls->id, &ls->alpha, &n_pairs);
+    ls->tab = lora_parse(m, path, scale, false, &ls->id, &ls->alpha, &n_pairs, NULL);
     if (!ls->tab) { free(ls); return NULL; }
     ls->n_layer = lora_n_layer(m);
     fprintf(stderr, "adapter: %s — %d adapted projections, alpha %g, "
@@ -15782,8 +15872,10 @@ static void rope_unapply(model_t *m, float *v, int n_heads, int pos,
     int half = model_rope_dim(m, layer) / 2;
     const float *fr = local ? m->rope_inv_freq_local : m->rope_inv_freq;
     float ms = model_rope_mscale(m, layer);
+    const runner_mm_turn *mm = (!local && m->mm_turn && m->mm_turn->mrope_active) ? m->mm_turn : NULL;
     for (int j = 0; j < half; j++) {
-        float a = pos * fr[j];
+        int rpos = !mm ? pos : (pos < mm->mrope_n ? mm->mrope_pos[3 * pos + (j % 3)] : (pos + mm->mrope_delta));
+        float a = (float)rpos * fr[j];
         float c = cosf(a) * ms, s = sinf(a) * ms;
         for (int h = 0; h < n_heads; h++) {
             float *p = v + h * hd;
@@ -16127,6 +16219,7 @@ void model_lora_grad_zero(model_t *m) {
             if (lw->gb) memset(lw->gb, 0,
                 sizeof(float) * (size_t)n_out * (size_t)lw->r);
         }
+    if (m->vision) runner_vision_lora_grad_zero(m->vision);
 }
 
 float *model_lora_param(model_t *m, int layer, int slot, int which,
@@ -16167,6 +16260,7 @@ bool model_lora_grad_alloc(model_t *m) {
             if (!lw->gb) lw->gb = calloc((size_t)n_out * (size_t)lw->r, sizeof(float));
             if (!lw->ga || !lw->gb) return false;
         }
+    if (m->vision && !runner_vision_lora_grad_alloc(m->vision)) return false;
     return true;
 }
 
@@ -16218,6 +16312,7 @@ void model_lora_grad_scale(model_t *m, float f) {
                 if (!g) continue;
                 grad_scale_buf(g, (size_t)cnt, f);
             }
+    if (m->vision) runner_vision_lora_grad_scale(m->vision, f);
 }
 
 // The normalizer of one row of logits for every training loss: the maximum
@@ -19558,7 +19653,7 @@ void model_lora_tape_end(model_t *m) {
 // and its forward product (k_tmmw) decodes the weights once per 32 columns
 // of a round instead of once per 16.
 static int lora_fw_rows(const model_t *m) {
-    if (m->gpu) return 1;
+    if (m->gpu || m->ink2 || m->nemochonk) return 1;
     return train_fw_rows(m->n_batch, m->train_dev);
 }
 
@@ -19876,6 +19971,7 @@ static bool lora_layers_bw(model_t *m, const int32_t *toks, int T, float *dx) {
         ok = gpu_train_res_bw_begin(m, m->train_res_head ? NULL : dx, T);   // R3: dx is resident already
         for (int l = L - 1; ok && l >= 0; l--) ok = gpu_train_res_layer_bw(m, l);
         ok = ok && gpu_train_res_bw_end(m);
+        if (ok && runner_mm_wants_dx(m->mm_turn)) ok = gpu_train_res_dx_pull(m, dx, T);
         if (!ok) fprintf(stderr, "error: --train-gpu: the resident backward failed on the device\n");
         free(m->bw_dk_share); free(m->bw_dv_share); free(m->bw_ple);
         m->bw_dk_share = m->bw_dv_share = m->bw_ple = NULL;
@@ -20073,6 +20169,7 @@ static bool lora_backward_run(model_t *m, const int32_t *toks, int T,
     bool ok = dx && lora_taped_forward(m, toks, T, pos_w, tch, dx, &loss);
     if (ok && prof) { pt_fw = plat_now(); pd_fw = gpu_train_dev_wall(m); }
     if (ok) ok = lora_layers_bw(m, toks, T, dx);
+    if (ok) runner_mm_accum_dx(m->mm_turn, dx, T, m->n_embd, m->hyper_conn ? m->hc_count : 1);
     if (ok && prof) {
         double dmm, dmvt, kmm, kmvt;
         long nmm, nmvt;
@@ -20430,6 +20527,7 @@ bool model_lora_adam_step(model_t *m, float lr, float beta1, float beta2,
                      (size_t)n_out * (size_t)lw->r, lr, beta1, beta2, eps,
                      wd, bc1, bc2);
         }
+    if (m->vision) runner_vision_lora_adam_step(m->vision, step, lr, beta1, beta2, eps, wd);
     m->train_opt_dev = false;   // the device's moments are older now
     if (m->train_gpu && lbw_prof_on())
         fprintf(stderr, "train-prof: optimizer on the host %.3fs (AdamW)\n", plat_now() - t0);
@@ -20895,6 +20993,10 @@ bool model_lora_grad_norms(model_t *m, double *max_out, double *mean_out) {
         sum += nrm;
         layers++;
     }
+    if (m->vision) {
+        if (!runner_vision_lora_grads_finite(m->vision)) return false;
+        runner_vision_lora_grad_norms(m->vision, &mx, &sum, &layers);
+    }
     if (max_out) *max_out = mx;
     if (mean_out) *mean_out = layers ? sum / layers : 0.0;
     return true;
@@ -20934,6 +21036,7 @@ bool model_lora_optim_write(model_t *m, FILE *f) {
                 }
             }
         }
+    if (m->vision && !runner_vision_lora_optim_write(m->vision, f)) return false;
     return true;
 }
 
@@ -20970,6 +21073,8 @@ bool model_lora_optim_read(model_t *m, FILE *f, char *why, size_t cap) {
                 return false;
             }
         }
+    if (m->vision && !runner_vision_lora_optim_read(m->vision, f, why, cap))
+        return false;
     if (fgetc(f) != EOF) {
         snprintf(why, cap, "it has bytes past the last slot");
         return false;
@@ -21051,19 +21156,29 @@ static int install_lora_file(const char *tmp_path, const char *path) {
 // pair's A and B, every section 32-byte aligned. False when the header's
 // end cannot be told (the stream's own errors are the caller's to read).
 static bool lora_write_gguf(model_t *m, FILE *f) {
-    // collect live pairs
-    int n_t = 0, nl = lora_n_layer(m);
+    // collect live pairs (text + optional vision)
+    int n_t = 0, n_vis_t = 0, nl = lora_n_layer(m);
     for (int l = 0; l < nl; l++)
         for (int s = 0; s < LW_SLOTS; s++)
             if (m->lora[(size_t)l * LW_SLOTS + s].r &&
                 lora_slot_dims(m, l, s, NULL, NULL, NULL, 0)) n_t += 2;
+    const runner_vision_lora *vl = (m->vision && m->vision->lora) ? m->vision->lora : NULL;
+    if (vl) {
+        for (int i = 0; i < vl->n_sites; i++)
+            if (vl->sites[i].r > 0 && vl->sites[i].a && vl->sites[i].b) n_vis_t += 2;
+    }
     put_u32(f, 0x46554747); put_u32(f, 3);
-    put_u64(f, (uint64_t)n_t); put_u64(f, 4);
+    put_u64(f, (uint64_t)(n_t + n_vis_t)); put_u64(f, n_vis_t > 0 ? 5 : 4);
     put_str(f, "general.architecture"); put_u32(f, 8); put_str(f, m->arch);
     put_str(f, "general.type"); put_u32(f, 8); put_str(f, "adapter");
     put_str(f, "adapter.type"); put_u32(f, 8); put_str(f, "lora");
     put_str(f, "adapter.lora.alpha"); put_u32(f, 6);
     fwrite(&m->lora_alpha, 4, 1, f);
+    if (n_vis_t > 0) {
+        put_str(f, "adapter.lora.vision_projector_type");
+        put_u32(f, 8);
+        put_str(f, m->vision->proj_type);
+    }
     uint64_t off = 0;
     for (int l = 0; l < nl; l++)
         for (int s = 0; s < LW_SLOTS; s++) {
@@ -21087,6 +21202,24 @@ static bool lora_write_gguf(model_t *m, FILE *f) {
             off = (off + sizeof(float) * (uint64_t)n_out * lw->r + 31)
                   & ~31ull;
         }
+    if (vl && n_vis_t > 0) {
+        for (int i = 0; i < vl->n_sites; i++) {
+            const runner_vision_lora_w *vs = &vl->sites[i];
+            if (vs->r <= 0 || !vs->a || !vs->b) continue;
+            uint64_t n_in = (uint64_t)vs->n_in, n_out = (uint64_t)vs->n_out;
+            char nm[160];
+            snprintf(nm, sizeof nm, "%s.lora_a", vs->name);
+            put_str(f, nm); put_u32(f, 2);
+            put_u64(f, n_in); put_u64(f, (uint64_t)vs->r);
+            put_u32(f, 0); put_u64(f, off);
+            off = (off + sizeof(float) * (uint64_t)vs->r * n_in + 31) & ~31ull;
+            snprintf(nm, sizeof nm, "%s.lora_b", vs->name);
+            put_str(f, nm); put_u32(f, 2);
+            put_u64(f, (uint64_t)vs->r); put_u64(f, n_out);
+            put_u32(f, 0); put_u64(f, off);
+            off = (off + sizeof(float) * (uint64_t)n_out * (uint64_t)vs->r + 31) & ~31ull;
+        }
+    }
     long hdr_end = ftell(f);
     static const char zeros[32] = {0};
     if (hdr_end >= 0) {
@@ -21105,6 +21238,18 @@ static bool lora_write_gguf(model_t *m, FILE *f) {
             fwrite(lw->b, 1, nb, f);
             fwrite(zeros, 1, (size_t)((-(long)nb) & 31), f);
         }
+    if (vl && n_vis_t > 0) {
+        for (int i = 0; i < vl->n_sites; i++) {
+            const runner_vision_lora_w *vs = &vl->sites[i];
+            if (vs->r <= 0 || !vs->a || !vs->b) continue;
+            size_t na = sizeof(float) * (size_t)vs->r * (size_t)vs->n_in;
+            size_t nb = sizeof(float) * (size_t)vs->n_out * (size_t)vs->r;
+            fwrite(vs->a, 1, na, f);
+            fwrite(zeros, 1, (size_t)((-(long)na) & 31), f);
+            fwrite(vs->b, 1, nb, f);
+            fwrite(zeros, 1, (size_t)((-(long)nb) & 31), f);
+        }
+    }
     return hdr_end >= 0;
 }
 
@@ -23382,7 +23527,7 @@ float *model_score_row_logits(model_t *m, int b) {
 // transform, the head transforms after (raw logits without).
 static bool rows_logits(model_t *m, int n, float *out, bool transform) {
     int xdim = m->xdim, V = m->n_vocab;
-    if (m->gpu || !mv_begin(m)) return false;
+    if (m->ink2 || m->nemochonk || m->gpu || !mv_begin(m)) return false;
     if (n < 1) return true;   // an empty round has no heads to compute
 #ifdef RUNNER_GPU_METAL
     if (m->metal_products && gpu_qwen4_metal_head_rows(m, 0, n, out)) {

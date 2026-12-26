@@ -4542,3 +4542,31 @@ extern "C" __global__ void __launch_bounds__(128) nc_##TAG##_grouped_tc_w2( \
 NC_DEF_IQ3_FAST_AND_TC(iq3_xxs, 98u,  nc_iq3xxs_unpack32_s8)
 NC_DEF_IQ3_FAST_AND_TC(iq3_s,   110u, nc_iq3s_unpack32_s8)
 #undef NC_DEF_IQ3_FAST_AND_TC
+
+// -----------------------------------------------------------------------------
+// 10. NemoChonk 0-ULP Host-Chain Twin LoRA Kernels (matching kernels_nc.metal)
+// -----------------------------------------------------------------------------
+extern "C" __global__ void nc_lora_t(const float *x, const float *A, float *tb,
+                                     int n_in, int r, int T) {
+    const int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int t = (int)blockIdx.y;
+    if (k >= r || t >= T) return;
+    const float *ak = A + (size_t)k * (size_t)n_in;
+    const float *xr = x + (size_t)t * (size_t)n_in;
+    float acc = 0.0f;
+    for (int i = 0; i < n_in; i++) acc = __fmaf_rn(ak[i], xr[i], acc);
+    tb[(size_t)t * (size_t)r + (size_t)k] = acc;
+}
+
+extern "C" __global__ void nc_lora_y(const float *tb, const float *B, float *y,
+                                     int r, int n_out, int T, float s) {
+    const int j = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int t = (int)blockIdx.y;
+    if (j >= n_out || t >= T) return;
+    const float *bj = B + (size_t)j * (size_t)r;
+    const float *tr = tb + (size_t)t * (size_t)r;
+    float *yr = y + (size_t)t * (size_t)n_out;
+    float acc = 0.0f;
+    for (int k = 0; k < r; k++) acc = __fmaf_rn(bj[k], tr[k], acc);
+    yr[j] = __fmaf_rn(s, acc, yr[j]);
+}

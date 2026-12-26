@@ -473,6 +473,7 @@ def test_cuda_route_fields_and_receipt_verify(runner_bin, tiny, tmp_path):
     assert v_ok.returncode == 0, v_ok.stdout + v_ok.stderr[-2000:]
 
     env_cpu = {k: v for k, v in os.environ.items() if k != "RUNNER_INKLING2_CUDA"}
+    env_cpu["RUNNER_INKLING2_CUDA"] = "0"
     v_cpu = subprocess.run([str(runner_bin), "-m", str(tiny), "--verify", str(rec_path)],
                            capture_output=True, encoding="utf-8", errors="replace", env=env_cpu, timeout=600)
     assert v_cpu.returncode == 3, v_cpu.stdout + v_cpu.stderr[-2000:]

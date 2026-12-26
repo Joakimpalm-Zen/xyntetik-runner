@@ -332,7 +332,125 @@ kernel void k_vis_linear_f32(device const uchar *W         [[buffer(0)]],
             if (a.has_bias) v += bias[row0 + r];
             if (a.has_row_scale) v *= row_scale[row0 + r];
             device float *ydst = Y + ulong(col0 + c) * ulong(a.y_stride) + ulong(row0 + r);
-            *ydst = a.accum ? (*ydst + v) : v;
+            if (a.accum) {
+                if (v != 0.0f) *ydst += v;
+            } else {
+                *ydst = v;
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 1b. Transposed FP32 Linear Backward-X GEMM (Vision LoRA --train-gpu):
+//     dX[N, n_in] = dY[N, n_out] @ W[n_out, n_in]
+//     Apple M5 Metal 4: pure FP32 32x32x32 mpp::tensor_ops::matmul2d
+//     Metal 3 fallback: pure FP32 32x32x32 simdgroup_float8x8
+// =============================================================================
+kernel void k_vis_linear_bwd_x_f32(device const uchar *W       [[buffer(0)]],
+                                   device const float *dY      [[buffer(1)]],
+                                   device float       *dX      [[buffer(2)]],
+                                   constant vis_linear_args &a [[buffer(3)]],
+                                   uint3  tgpig [[threadgroup_position_in_grid]],
+                                   ushort tiitg [[thread_index_in_threadgroup]],
+                                   ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BM = 32u, BN = 32u, BO = 32u;
+    threadgroup float tg_w[BO * BM];
+    threadgroup float tg_dy[BN * BO];
+
+    const uint k0 = tgpig.x * BM;
+    const uint n0 = tgpig.y * BN;
+    if (k0 >= a.n_in || n0 >= a.N) return;
+
+    const ulong rb = vis_row_bytes(a.w_type, a.n_in);
+    const uint ld_r = uint(tiitg >> 2);         // 0..31
+    const uint ld_c = uint(tiitg & 3u) * 8u;    // 0, 8, 16, 24
+
+#if defined(VISION_USE_MPP) && VISION_USE_MPP
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            int(BN), int(BM), int(BO), false, false, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm_bwd;
+    auto tDY  = tensor(tg_dy, dextents<int32_t, 2>(int(BO), int(BN)));
+    auto tW   = tensor(tg_w,  dextents<int32_t, 2>(int(BM), int(BO)));
+    auto cAcc = mm_bwd.get_destination_cooperative_tensor<decltype(tDY), decltype(tW), float>();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < cAcc.get_capacity(); ++i) {
+        if (cAcc.is_valid_element(i)) cAcc[i] = 0.0f;
+    }
+#else
+    const uint sg_c = (uint(sgitg) >> 1) * 16u;
+    const uint sg_r = (uint(sgitg) & 1u) * 16u;
+    simdgroup_float8x8 acc[2][2];
+    #pragma clang loop unroll(full)
+    for (int ic = 0; ic < 2; ++ic)
+        #pragma clang loop unroll(full)
+        for (int ir = 0; ir < 2; ++ir)
+            acc[ic][ir] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#endif
+
+    for (uint o0 = 0u; o0 < a.n_out; o0 += BO) {
+        threadgroup float *dstW = tg_w + ld_r * BM + ld_c;
+        if (o0 + ld_r < a.n_out) {
+            vis_deq_w8(W + ulong(o0 + ld_r) * rb, a.w_type, a.n_in, k0, ld_c, dstW);
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) dstW[j] = 0.0f;
+        }
+
+        threadgroup float *dstDY = tg_dy + ld_r * BO + ld_c;
+        if (n0 + ld_r < a.N) {
+            device const float *dyr = dY + ulong(n0 + ld_r) * ulong(a.y_stride);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) {
+                uint ocol = o0 + ld_c + j;
+                dstDY[j] = (ocol < a.n_out) ? dyr[ocol] : 0.0f;
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) dstDY[j] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if defined(VISION_USE_MPP) && VISION_USE_MPP
+        (void)sgitg;
+        mm_bwd.run(tDY, tW, cAcc);
+#else
+        #pragma clang loop unroll(full)
+        for (uint os = 0u; os < BO; os += 8u) {
+            simdgroup_float8x8 mdy[2], mw[2];
+            simdgroup_load(mdy[0], tg_dy + (sg_c + 0u) * BO + os, BO, ulong2(0, 0), false);
+            simdgroup_load(mdy[1], tg_dy + (sg_c + 8u) * BO + os, BO, ulong2(0, 0), false);
+            simdgroup_load(mw[0],  tg_w  + os * BM + (sg_r + 0u), BM, ulong2(0, 0), false);
+            simdgroup_load(mw[1],  tg_w  + os * BM + (sg_r + 8u), BM, ulong2(0, 0), false);
+            simdgroup_multiply_accumulate(acc[0][0], mdy[0], mw[0], acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], mdy[0], mw[1], acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], mdy[1], mw[0], acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], mdy[1], mw[1], acc[1][1]);
+        }
+#endif
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+#if defined(VISION_USE_MPP) && VISION_USE_MPP
+    auto tOut = tensor(tg_w, dextents<int32_t, 2>(int(BM), int(BN)));
+    cAcc.store(tOut);
+#else
+    #pragma clang loop unroll(full)
+    for (int ic = 0; ic < 2; ++ic)
+        #pragma clang loop unroll(full)
+        for (int ir = 0; ir < 2; ++ir)
+            simdgroup_store(acc[ic][ir], tg_w + (sg_c + uint(ic) * 8u) * BM + (sg_r + uint(ir) * 8u),
+                            BM, ulong2(0, 0), false);
+#endif
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = uint(tiitg); idx < BN * BM; idx += 128u) {
+        uint c = idx >> 5;
+        uint r = idx & 31u;
+        if (n0 + c < a.N && k0 + r < a.n_in) {
+            dX[ulong(n0 + c) * ulong(a.x_stride) + ulong(k0 + r)] = tg_w[c * BM + r];
         }
     }
 }

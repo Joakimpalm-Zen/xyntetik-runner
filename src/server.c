@@ -41,6 +41,7 @@
 #include "session.h"
 #include "envelope.h"
 #include "gpu.h"
+#include "vision.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -808,6 +809,10 @@ jv *q4_turn_source(q4_turn **list, jv *content, char *flat, jv *calls, jv *call_
         for (int i = 0; i < n; i++) {
             jv *part = content->items[i];
             const char *type = jv_str(jv_get(part, "type"), "");
+            if (!strcmp(type, "image") || !strcmp(type, "input_image") || !strcmp(type, "image_url")) {
+                q->parts[q->body.n++] = part;
+                continue;
+            }
             if (strcmp(type, "text") && strcmp(type, "input_text") && strcmp(type, "output_text")) continue;
             jv *text = jv_get(part, "text");
             if (text && text->type == J_STR) q->parts[q->body.n++] = text;
@@ -1349,6 +1354,10 @@ out:
 static void readout_turn_begin(engine *e) {
     engine_set_prefill_yield(e, sched_prefill_yield, NULL);
     sched_prefill_begin();
+    if (e->m && e->m->mm_turn) {
+        model_mm_clear(e->m);
+        engine_reset(e);
+    }
 }
 
 static void readout_turn_end(engine *e) {
@@ -1990,6 +1999,13 @@ static void handle_context_create(slot_t *s, sock_t fd, jv *req) {
         context_pin_prompt(s, fd, prompt->str, false, req);
         return;
     }
+    if (runner_vision_json_has_images(jv_get(req, "messages"))) {
+        send_error_detail(fd, 400,
+                          "named contexts cannot pin multimodal image messages: pinned KV prefixes "
+                          "store token ids only, without vision embeddings or M-RoPE position state",
+                          "messages", "context_unsupported");
+        return;
+    }
     // rendered WITHOUT the assistant generation prompt: the context is what
     // a later request's messages start with, not a turn to answer
     handle_chat_render(s, fd, req, false, context_from_chat);
@@ -2265,13 +2281,16 @@ static void handle_embeddings(slot_t *s, sock_t fd, jv *req) {
     if (n_in == 0) { send_error(fd, 400, "missing input"); return; }
 
     model_t *m = s->m;
-    // inkling2_loop keeps its hidden rows inside its own engine: there is no
-    // readout to pool, and reading the dense model's rows served whatever
-    // they held (the server died on it). Refused by name.
-    if (m->ink2) {
-        send_error_detail(fd, 400, "this model (inkling2_loop) has no embedding readout: "
-                          "/v1/embeddings needs a model whose hidden states Runner can pool",
-                          "input", "embeddings_unsupported");
+    // inkling2_loop and nemochonk keep their hidden rows inside their own
+    // engines: there is no readout to pool, and reading the dense model's
+    // rows served whatever they held. Refused by name.
+    if (m->ink2 || m->nemochonk) {
+        char msg[160];
+        snprintf(msg, sizeof msg,
+                 "this model (%s) has no embedding readout: "
+                 "/v1/embeddings needs a model whose hidden states Runner can pool",
+                 m->ink2 ? "inkling2_loop" : "nemochonk");
+        send_error_detail(fd, 400, msg, "input", "embeddings_unsupported");
         return;
     }
     // The checkpoint says how its vectors are read out. Mean and last are
@@ -4701,8 +4720,11 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
             }
             if (mp->mtp) {
                 if (!model_mtp_ready(s->m)) {
-                    fprintf(stderr, "error: --mtp: slot %d needs the CPU "
-                                    "path (rerun with --gpu off)\n", i);
+                    if (s->m->ink2)
+                        fprintf(stderr, "error: --mtp is not supported on inkling2_loop models\n");
+                    else
+                        fprintf(stderr, "error: --mtp: slot %d needs the CPU "
+                                        "path (rerun with --gpu off)\n", i);
                     return serve_start_end(base, tok, 1);
                 }
                 s->e.mtp_on = true;
@@ -4710,9 +4732,12 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
             }
             if (draft_lookup) {
                 if (!model_spec_verify_ok(s->m)) {
-                    fprintf(stderr, "error: --draft-lookup: slot %d needs "
-                                    "host-readable hidden work (rerun with "
-                                    "--gpu off)\n", i);
+                    if (s->m->ink2)
+                        fprintf(stderr, "error: --draft-lookup is not supported on inkling2_loop models\n");
+                    else
+                        fprintf(stderr, "error: --draft-lookup: slot %d needs "
+                                        "host-readable hidden work (rerun with "
+                                        "--gpu off)\n", i);
                     return serve_start_end(base, tok, 1);
                 }
                 s->e.lookup_on = true;
