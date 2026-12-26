@@ -22,9 +22,12 @@
 // NULL on allocation failure. Every caller already propagates NULL as "this
 // node did not compile", so the failure has a path home without a new
 // convention; schema_compile supplies the message.
+static _Atomic uint64_t g_snode_uid = 0;
+
 snode *sn_new(int kind) {
     snode *n = calloc(1, sizeof(snode));
     if (!n) return NULL;
+    n->uid = atomic_fetch_add_explicit(&g_snode_uid, 1, memory_order_relaxed) + 1;
     n->kind = kind;
     n->max_items = -1;
     if (kind == SN_OBJ) {
@@ -4001,6 +4004,98 @@ bool sval_trial(const sval *v, sval *scratch, const char *s, int n) {
     scratch->root = v->root;
     scratch->trial = true;   // dies with this call: its DFA states are not kept
     return sval_feed(scratch, s, n);
+}
+
+int sval_forced_byte(const sval *v) {
+    if (!v || v->done || v->depth < 1) return SVAL_FORCED_NONE;
+    const sframe *f = &v->stack[v->depth - 1];
+    const snode *n = f->node;
+    if (!n || n->kind == SN_ANY) return SVAL_FORCED_UNKNOWN;
+    switch (f->phase) {
+    case P_OBJ_KEY1:
+    case P_OBJ_KEY:
+    case P_OBJ_COLON:
+    case P_OBJ_NEXT:
+    case P_ARR_FIRST:
+    case P_ARR_NEXT:
+        // All six structural phases unconditionally accept ' ', '\t', '\n', '\r'.
+        return SVAL_FORCED_MULTI;
+    case P_OBJ_INKEY:
+        if (n->kind == SN_OBJ) {
+            int found = -1;
+            for (int i = 0; i < n->n_props; i++) {
+                if (!(f->alive & (1ull << i))) continue;
+                int ch = (f->lit_pos == n->key_len[i]) ? '"'
+                       : (f->lit_pos < n->key_len[i] ? (uint8_t)n->keys[i][f->lit_pos] : -1);
+                if (ch > 0) {
+                    if (found < 0) found = ch;
+                    else if (found != ch) return SVAL_FORCED_MULTI;
+                }
+            }
+            return found > 0 ? found : SVAL_FORCED_NONE;
+        }
+        return SVAL_FORCED_UNKNOWN;
+    case P_LIT:
+        if (n->kind == SN_ENUM && n->order && f->idx == 0) {
+            int lo = (int)(uint32_t)f->alive, hi = (int)(uint32_t)(f->alive >> 32);
+            if (lo >= hi || lo < 0 || hi > n->n_lits) return SVAL_FORCED_NONE;
+            uint8_t c0 = (uint8_t)n->lits[n->order[lo]][f->lit_pos];
+            uint8_t c1 = (uint8_t)n->lits[n->order[hi - 1]][f->lit_pos];
+            if (c0 == 0) return SVAL_FORCED_UNKNOWN;
+            return c0 == c1 ? (int)c0 : SVAL_FORCED_MULTI;
+        }
+        return SVAL_FORCED_UNKNOWN;
+    default:
+        return SVAL_FORCED_UNKNOWN;
+    }
+}
+
+size_t sval_memo_pack(const sval *v, void *dst, size_t cap) {
+    if (!v || v->done || v->depth < 1 || v->depth > 16) return 0;
+    if (v->root && v->root->re_fault) return 0;
+    for (int i = 0; i < v->depth; i++) {
+        const snode *fn = v->stack[i].node;
+        if (!fn || !fn->uid || fn->kind == SN_ANY || fn->re != NULL) return 0;
+    }
+    int ns = v->n_seen > MAP_SEEN_MAX ? MAP_SEEN_MAX : (int)v->n_seen;
+    size_t nl = (size_t)v->num_len;
+    uint64_t root_uid = v->root ? v->root->uid : 0;
+    size_t need = sizeof(uint64_t) + sizeof(int) * 2 + 2 + nl +
+                  (size_t)ns * (sizeof(uint32_t) + 1) +
+                  (size_t)v->depth * (sizeof(uint64_t) + 3 + sizeof(int32_t) * 2 +
+                                      sizeof(uint16_t) * 2 + sizeof(uint64_t) * 2);
+    if (!dst || need > cap) return 0;
+    uint8_t *p = (uint8_t *)dst;
+    #define MP_PUT(val) do { memcpy(p, &(val), sizeof(val)); p += sizeof(val); } while (0)
+    MP_PUT(root_uid);
+    MP_PUT(v->depth);
+    MP_PUT(v->last_enum);
+    uint8_t u_nl = v->num_len, u_ns = v->n_seen;
+    MP_PUT(u_nl);
+    MP_PUT(u_ns);
+    if (nl) { memcpy(p, v->num_text, nl); p += nl; }
+    if (ns) {
+        memcpy(p, v->seen_hash, (size_t)ns * sizeof(uint32_t));
+        p += (size_t)ns * sizeof(uint32_t);
+        memcpy(p, v->seen_depth, (size_t)ns);
+        p += (size_t)ns;
+    }
+    for (int i = 0; i < v->depth; i++) {
+        const sframe *f = &v->stack[i];
+        uint64_t fn_uid = f->node->uid;
+        MP_PUT(fn_uid);
+        MP_PUT(f->phase);
+        MP_PUT(f->sub);
+        MP_PUT(f->utf8_state);
+        MP_PUT(f->idx);
+        MP_PUT(f->lit_pos);
+        MP_PUT(f->disc);
+        MP_PUT(f->esc);
+        MP_PUT(f->alive);
+        MP_PUT(f->num_abs);
+    }
+    #undef MP_PUT
+    return (size_t)(p - (uint8_t *)dst);
 }
 
 bool sval_pattern_fault(const sval *v, char *msg, int cap) {

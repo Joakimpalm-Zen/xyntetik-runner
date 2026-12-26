@@ -3093,10 +3093,12 @@ static void test_schema_number_bounds_across_frames(void) {
 static void trial_matches_full_copy(const snode *schema, const char *doc) {
     sval v; sval_init(&v, schema);
     for (int i = 0; doc[i]; i++) {
+        int n_ok = 0, only_c = -1;
         for (int c = 1; c < 256; c++) {
             char b = (char)c;
             sval full = v;
             bool want = sval_feed(&full, &b, 1);
+            if (want) { n_ok++; only_c = c; }
             sval scratch;
             memset(&scratch, 0xA5, sizeof(scratch));
             bool got = sval_trial(&v, &scratch, &b, 1);
@@ -3116,6 +3118,10 @@ static void trial_matches_full_copy(const snode *schema, const char *doc) {
                                full.n_seen));
             }
         }
+        int fb = sval_forced_byte(&v);
+        if (fb == SVAL_FORCED_NONE) assert(n_ok == 0);
+        else if (fb == SVAL_FORCED_MULTI) assert(n_ok >= 2);
+        else if (fb > 0) assert(n_ok == 1 && only_c == fb);
         // the probe must leave the real validator untouched
         sval before = v;
         char b = doc[i];
@@ -5123,6 +5129,33 @@ int main(void) {
     test_free_key_order_close_and_prefix();
     test_free_key_order_discriminated_and_kill_switch();
     test_jv_int_and_float_range_helpers();
+    {
+        char err[128];
+        const char *s1_src = "{\"const\":1e20}";
+        jv *j1 = json_parse(s1_src, strlen(s1_src));
+        assert(j1 != NULL);
+        snode *n1 = schema_compile(j1, err, sizeof(err));
+        assert(n1 != NULL && n1->uid > 0);
+        uint64_t uid1 = n1->uid;
+        sval v1; sval_init(&v1, n1);
+        uint8_t k1[256], k2[256];
+        size_t l1 = sval_memo_pack(&v1, k1, sizeof(k1));
+        assert(l1 > 0);
+        schema_free(n1);
+        jv_free(j1);
+
+        const char *s2_src = "{\"const\":1e20,\"enum\":[100000000000000000000]}";
+        jv *j2 = json_parse(s2_src, strlen(s2_src));
+        assert(j2 != NULL);
+        snode *n2 = schema_compile(j2, err, sizeof(err));
+        assert(n2 != NULL && n2->uid > uid1);
+        sval v2; sval_init(&v2, n2);
+        size_t l2 = sval_memo_pack(&v2, k2, sizeof(k2));
+        assert(l2 > 0);
+        assert(l1 != l2 || memcmp(k1, k2, l1) != 0);
+        schema_free(n2);
+        jv_free(j2);
+    }
     puts("json/schema tests ok");
     return 0;
 }

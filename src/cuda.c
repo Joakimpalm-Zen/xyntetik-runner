@@ -890,6 +890,8 @@ typedef struct {
     model_ple4_cuda ple4;
     CUdeviceptr  ple4_work, ple4_hist;
     void        *ple4_frame;
+    void        *ple4_batch_pinned;
+    size_t       ple4_batch_cap;
     float       *ple4_ref, *ple4_actual;
     void        *ple4_copied;
     bool         ple4_pending, ple4_live, ple4_step, ple4_batch;
@@ -5501,6 +5503,12 @@ bool gpu_init(model_t *m) {
         if (cu.EventCreate(&g->ple4_copied, 2) == 0 &&
             cu.MemAllocHost(&g->ple4_frame, p.frame) == 0) {
             g->ple4 = p;
+            int ed = m->ple4_n_heads * m->ple4_head_dim;
+            if (g->win > 1 && ed > 0) {
+                size_t bcap = sizeof(float) * (size_t)g->win * (size_t)ed;
+                if (cu.MemAllocHost(&g->ple4_batch_pinned, bcap) == 0)
+                    g->ple4_batch_cap = bcap;
+            }
             if (p.trace) {
                 g->ple4_ref = malloc(p.trace);
                 g->ple4_actual = malloc(p.history > p.trace ? p.history : p.trace);
@@ -6880,6 +6888,7 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
     route_replay_flush(g);
     if (g->ple4_pending && g->stream) cu.StreamSynchronize(g->stream);
     if (g->ple4_frame) cu.MemFreeHost(g->ple4_frame);
+    if (g->ple4_batch_pinned) cu.MemFreeHost(g->ple4_batch_pinned);
     if (g->ple4_copied) cu.EventDestroy(g->ple4_copied);
     free(g->ple4_ref);
     free(g->ple4_actual);
@@ -7754,8 +7763,16 @@ static bool ple4_stage_engram_1(gpu_t *g, model_t *m, int32_t token, int pos) {
 
 static bool ple4_stage_batch(gpu_t *g, model_t *m, const int32_t *tokens, int tn, int pos) {
     int ed = m->ple4_n_heads * m->ple4_head_dim;
+    size_t nb = sizeof(float) * (size_t)tn * (size_t)ed;
+    if (g->ple4_batch_pinned && nb <= g->ple4_batch_cap && g->stream && cu.MemcpyHtoDAsync) {
+        if (g->ple4_pending && cu.EventSynchronize(g->ple4_copied) != 0) return false;
+        model_ple4_gather_rows(m, tokens, tn, pos, (float *)g->ple4_batch_pinned);
+        if (cu.MemcpyHtoDAsync(g->x, g->ple4_batch_pinned, nb, g->stream) != 0) return false;
+        g->ple4_pending = true;
+        return cu.EventRecord(g->ple4_copied, g->stream) == 0;
+    }
     model_ple4_gather_rows(m, tokens, tn, pos, m->ple4_emb);
-    return cu.MemcpyHtoD(g->x, m->ple4_emb, sizeof(float) * (size_t)tn * (size_t)ed) == 0;
+    return cu.MemcpyHtoD(g->x, m->ple4_emb, nb) == 0;
 }
 
 static bool ple4_apply_seq_dev(gpu_t *g, model_t *m, int tn) {

@@ -678,6 +678,14 @@ static inline void scale16(float *y, float d) {
     _mm256_storeu_ps(y,     _mm256_mul_ps(_mm256_loadu_ps(y),     dv));
     _mm256_storeu_ps(y + 8, _mm256_mul_ps(_mm256_loadu_ps(y + 8), dv));
 }
+static void dq_q4_0_avx2(const block_q4_0 *b, float *y) {
+    const __m128i mF = _mm_set1_epi8(0xF), m8 = _mm_set1_epi8(8);
+    float d = f16_to_f32(b->d);
+    __m128i q = _mm_loadu_si128((const __m128i *)b->qs);
+    st16i(y,      _mm_sub_epi8(_mm_and_si128(q, mF), m8));
+    st16i(y + 16, _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), mF), m8));
+    scale16(y, d); scale16(y + 16, d);
+}
 static void dq_q8_0_avx2(const block_q8_0 *b, float *y) {
     float d = f16_to_f32(b->d);
     st16i(y,      _mm_loadu_si128((const __m128i *)b->qs));
@@ -711,6 +719,47 @@ static void dq_q4_K_avx2(const block_q4_K *b, float *y) {
             }
         }
         q += 32; is += 2; y += 64;
+    }
+}
+static void dq_q5_K_avx2(const block_q5_K *b, float *y) {
+    const __m128i mF = _mm_set1_epi8(0xF), m10 = _mm_set1_epi8(0x10), z = _mm_setzero_si128();
+    float d = f16_to_f32(b->d), dmin = f16_to_f32(b->dmin);
+    const uint8_t *q = b->qs, *qh = b->qh;
+    int is = 0;
+    uint8_t u1 = 1, u2 = 2;
+    for (int j = 0; j < QK_K; j += 64) {
+        uint8_t sc, mn;
+        get_scale_min_k4(is + 0, b->scales, &sc, &mn);
+        float d1 = d * sc, m1 = dmin * mn;
+        get_scale_min_k4(is + 1, b->scales, &sc, &mn);
+        float d2 = d * sc, m2 = dmin * mn;
+        __m256 d1v = _mm256_set1_ps(d1), m1v = _mm256_set1_ps(m1);
+        __m256 d2v = _mm256_set1_ps(d2), m2v = _mm256_set1_ps(m2);
+        __m128i u1v = _mm_set1_epi8((char)u1), u2v = _mm_set1_epi8((char)u2);
+        for (int l = 0; l < 32; l += 16) {
+            __m128i qv = _mm_loadu_si128((const __m128i *)(q + l));
+            __m128i hv = _mm_loadu_si128((const __m128i *)(qh + l));
+            __m128i h1 = _mm_andnot_si128(_mm_cmpeq_epi8(_mm_and_si128(hv, u1v), z), m10);
+            __m128i h2 = _mm_andnot_si128(_mm_cmpeq_epi8(_mm_and_si128(hv, u2v), z), m10);
+            __m128i lo = _mm_add_epi8(_mm_and_si128(qv, mF), h1);
+            __m128i hi = _mm_add_epi8(_mm_and_si128(_mm_srli_epi16(qv, 4), mF), h2);
+            st16i(y + l, lo);
+            st16i(y + 32 + l, hi);
+            for (int o = 0; o < 16; o += 8) {
+#if defined(RUNNER_CANON_KERNELS)
+                _mm256_storeu_ps(y + l + o, _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_loadu_ps(y + l + o), d1v), m1v));
+                _mm256_storeu_ps(y + 32 + l + o, _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_loadu_ps(y + 32 + l + o), d2v), m2v));
+#else
+                _mm256_storeu_ps(y + l + o, _mm256_fmsub_ps(
+                    _mm256_loadu_ps(y + l + o), d1v, m1v));
+                _mm256_storeu_ps(y + 32 + l + o, _mm256_fmsub_ps(
+                    _mm256_loadu_ps(y + 32 + l + o), d2v, m2v));
+#endif
+            }
+        }
+        q += 32; is += 2; y += 64; u1 <<= 2; u2 <<= 2;
     }
 }
 static void dq_q6_K_avx2(const block_q6_K *b, float *y) {
@@ -1586,8 +1635,10 @@ static void dq_iq1_m_neon(const block_iq1_m *b, float *y) {
 static void dequant_block(int type, const void *src, float *dst) {
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
     switch (type) {
+        case T_Q4_0: dq_q4_0_avx2(src, dst); return;
         case T_Q8_0: dq_q8_0_avx2(src, dst); return;
         case T_Q4_K: dq_q4_K_avx2(src, dst); return;
+        case T_Q5_K: dq_q5_K_avx2(src, dst); return;
         case T_Q6_K: dq_q6_K_avx2(src, dst); return;
         case T_IQ2_XXS: dq_iq2_xxs_avx2(src, dst); return;
         case T_IQ2_XS: dq_iq2_xs_avx2(src, dst); return;
@@ -1841,9 +1892,11 @@ void f32_tile_avx2(const float *const *w, const float *x, int x_stride, int nc,
         }
 }
 
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__AVX512F__)
-// Runtime-dispatched AVX-512 dual-column-packed 8x6 / 4x6 register tile for
-// portable x86-64-v3 builds running on AVX-512 hosts (Zen 4/5, Ice Lake+):
+#if (defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__FMA__)) || \
+    ((defined(__GNUC__) || defined(__clang__)) && !defined(__AVX512F__))
+#define F32_TILE_HAVE_AVX512 1
+// Native AVX-512 builds (-march=native on Zen 4/5, Ice Lake+) and runtime-dispatched
+// portable x86-64-v3 builds both use the dual-column-packed 8x6 / 4x6 ZMM register tile:
 // each 512-bit ZMM accumulator packs two independent 8-lane __m256 column
 // accumulators (col 2*p in lanes 0..7, col 2*p+1 in lanes 8..15) and
 // broadcasts each 256-bit weight slice w[r][i..i+7] across both halves via
@@ -1851,6 +1904,11 @@ void f32_tile_avx2(const float *const *w, const float *x, int x_stride, int nc,
 // ZMM registers (+ 3 activation ZMMs + 1 weight ZMM = 28 of 32 ZMMs, zero
 // spills) while preserving 0-ULP bit-for-bit identity with f32_tile_avx2 and
 // vec_dot_f32_multi at every length and column count.
+#if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__FMA__)
+#define F32_TILE_AVX512_ATTR __attribute__((noinline))
+static inline bool f32_tile_has_avx512(void) { return true; }
+#else
+#define F32_TILE_AVX512_ATTR __attribute__((target("avx512f,avx512dq,avx512vl,fma"), noinline))
 static _Atomic int g_f32_tile_avx512_cap = -1;
 
 static inline bool f32_tile_has_avx512(void) {
@@ -1864,13 +1922,6 @@ static inline bool f32_tile_has_avx512(void) {
     }
     return cap != 0;
 }
-
-#if defined(__clang__)
-#define F32_TILE_NOVECTOR _Pragma("clang loop vectorize(disable)")
-#elif defined(__GNUC__) && __GNUC__ >= 14
-#define F32_TILE_NOVECTOR _Pragma("GCC novector")
-#else
-#define F32_TILE_NOVECTOR
 #endif
 
 #define F32_TILE_ZMM_REDUCE_PAIR(zacc, wr0, xp0, xp1, idx_end, n_len, dst0, dst1) do { \
@@ -1883,12 +1934,8 @@ static inline bool f32_tile_has_avx512(void) {
     l0_ = _mm_add_ss(l0_, _mm_shuffle_ps(l0_, l0_, 1));                                \
     l1_ = _mm_add_ss(l1_, _mm_shuffle_ps(l1_, l1_, 1));                                \
     float s0_ = _mm_cvtss_f32(l0_), s1_ = _mm_cvtss_f32(l1_);                          \
-    F32_TILE_NOVECTOR                                                                  \
-    for (int k_ = (idx_end); k_ < (n_len); k_++) {                                     \
-        float wk_ = (wr0)[k_];                                                         \
-        s0_ = fmaf(wk_, (xp0)[k_], s0_);                                               \
-        s1_ = fmaf(wk_, (xp1)[k_], s1_);                                               \
-    }                                                                                  \
+    s0_ = f32_dot_tail(s0_, (wr0), (xp0), (idx_end), (n_len));                         \
+    s1_ = f32_dot_tail(s1_, (wr0), (xp1), (idx_end), (n_len));                         \
     *(dst0) = s0_;                                                                     \
     *(dst1) = s1_;                                                                     \
 } while (0)
@@ -1896,7 +1943,7 @@ static inline bool f32_tile_has_avx512(void) {
 #define F32_LOAD_XPAIR(p0, p1, idx) \
     _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_loadu_ps((p0) + (idx))), _mm256_loadu_ps((p1) + (idx)), 1)
 
-__attribute__((target("avx512f,avx512dq,avx512vl,fma"), noinline))
+F32_TILE_AVX512_ATTR
 static void f32_tile_avx512_r8_p3(const float *const *w, const float *x, int x_stride,
                                   int n, float *out, int out_stride) {
     const size_t xs = (size_t)x_stride;
@@ -1954,7 +2001,7 @@ static void f32_tile_avx512_r8_p3(const float *const *w, const float *x, int x_s
     F32_TILE_ZMM_REDUCE_PAIR(a72, w7, xp4, xp5, i, n, out + 7 * os + 4, out + 7 * os + 5);
 }
 
-__attribute__((target("avx512f,avx512dq,avx512vl,fma"), noinline))
+F32_TILE_AVX512_ATTR
 static void f32_tile_avx512_r8_p2(const float *const *w, const float *x, int x_stride,
                                   int n, float *out, int out_stride) {
     const size_t xs = (size_t)x_stride;
@@ -2002,7 +2049,7 @@ static void f32_tile_avx512_r8_p2(const float *const *w, const float *x, int x_s
     F32_TILE_ZMM_REDUCE_PAIR(a71, w7, xp2, xp3, i, n, out + 7 * os + 2, out + 7 * os + 3);
 }
 
-__attribute__((target("avx512f,avx512dq,avx512vl,fma"), noinline))
+F32_TILE_AVX512_ATTR
 static void f32_tile_avx512_r8_p1(const float *const *w, const float *x, int x_stride,
                                   int n, float *out, int out_stride) {
     const float *xp0 = x, *xp1 = x + x_stride;
@@ -2033,7 +2080,7 @@ static void f32_tile_avx512_r8_p1(const float *const *w, const float *x, int x_s
     F32_TILE_ZMM_REDUCE_PAIR(a7, w7, xp0, xp1, i, n, out + 7 * os + 0, out + 7 * os + 1);
 }
 
-__attribute__((target("avx512f,avx512dq,avx512vl,fma"), noinline))
+F32_TILE_AVX512_ATTR
 static void f32_tile_avx512_r4_pairs(const float *const *w, const float *x, int x_stride,
                                      int np, int n, float *out, int out_stride) {
     const size_t xs = (size_t)x_stride, os = (size_t)out_stride;
@@ -2109,7 +2156,6 @@ static void f32_tile_avx512_r4_pairs(const float *const *w, const float *x, int 
         F32_TILE_ZMM_REDUCE_PAIR(a3, w3, xp0, xp1, i, n, out + 3 * os + 0, out + 3 * os + 1);
     }
 }
-#undef F32_TILE_NOVECTOR
 #endif
 #endif
 
@@ -2152,7 +2198,7 @@ void vec_dot_f32_tile(const float *const *w, int nrow, const float *x,
                       int x_stride, int nb, int n, float *out, int out_stride) {
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
     if (nrow % F32_TILE_ROWS == 0 && nrow <= VEC_DOT_F32_TILE_ROWS) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__AVX512F__)
+#if defined(F32_TILE_HAVE_AVX512)
         if (f32_tile_has_avx512() && nb >= 2) {
             int b = 0;
             while (b + 2 <= nb) {
@@ -2818,6 +2864,76 @@ static float dot_q6_K_avx2(const block_q6_K *b, const float *x, int n) {
     }
     return hsum8(acc);
 }
+
+#if !defined(RUNNER_CANON_KERNELS) && defined(F32_TILE_HAVE_AVX512)
+F32_TILE_AVX512_ATTR
+static void dot_q6_K_pair_avx512(const block_q6_K *b0, const block_q6_K *b1,
+                                 const float *x, int n, float *out0, float *out1) {
+    const __m128i mF = _mm_set1_epi8(0xF), m3 = _mm_set1_epi8(3), m32 = _mm_set1_epi8(32);
+    __m512 acc = _mm512_setzero_ps();
+    for (int i = 0; i < n / QK_K; i++, b0++, b1++) {
+        float d0 = f16_to_f32(b0->d), d1 = f16_to_f32(b1->d);
+        const uint8_t *ql0 = b0->ql, *qh0 = b0->qh;
+        const uint8_t *ql1 = b1->ql, *qh1 = b1->qh;
+        const int8_t *sc0 = b0->scales, *sc1 = b1->scales;
+        const float *xp = x + i * QK_K;
+        for (int half = 0; half < 2; half++) {
+            for (int base = 0; base < 32; base += 16) {
+                int is = base / 16;
+                __m128i l00 = _mm_loadu_si128((const __m128i *)(ql0 + base));
+                __m128i l01 = _mm_loadu_si128((const __m128i *)(ql0 + base + 32));
+                __m128i h0  = _mm_loadu_si128((const __m128i *)(qh0 + base));
+                __m128i l10 = _mm_loadu_si128((const __m128i *)(ql1 + base));
+                __m128i l11 = _mm_loadu_si128((const __m128i *)(ql1 + base + 32));
+                __m128i h1  = _mm_loadu_si128((const __m128i *)(qh1 + base));
+
+                __m128i q0_1 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(l00, mF),
+                        _mm_slli_epi16(_mm_and_si128(h0, m3), 4)), m32);
+                __m128i q0_2 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(l01, mF),
+                        _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(h0, 2), m3), 4)), m32);
+                __m128i q0_3 = _mm_sub_epi8(_mm_or_si128(
+                        _mm_and_si128(_mm_srli_epi16(l00, 4), mF),
+                        _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(h0, 4), m3), 4)), m32);
+                __m128i q0_4 = _mm_sub_epi8(_mm_or_si128(
+                        _mm_and_si128(_mm_srli_epi16(l01, 4), mF),
+                        _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(h0, 6), m3), 4)), m32);
+
+                __m128i q1_1 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(l10, mF),
+                        _mm_slli_epi16(_mm_and_si128(h1, m3), 4)), m32);
+                __m128i q1_2 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(l11, mF),
+                        _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(h1, 2), m3), 4)), m32);
+                __m128i q1_3 = _mm_sub_epi8(_mm_or_si128(
+                        _mm_and_si128(_mm_srli_epi16(l10, 4), mF),
+                        _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(h1, 4), m3), 4)), m32);
+                __m128i q1_4 = _mm_sub_epi8(_mm_or_si128(
+                        _mm_and_si128(_mm_srli_epi16(l11, 4), mF),
+                        _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(h1, 6), m3), 4)), m32);
+
+                #define Q6_PAIR_SUB(qA, qB, xoff, sc_idx) do { \
+                    __m512 xlo = _mm512_broadcast_f32x8(_mm256_loadu_ps(xp + (xoff))); \
+                    __m512 xhi = _mm512_broadcast_f32x8(_mm256_loadu_ps(xp + (xoff) + 8)); \
+                    __m512 wlo = _mm512_insertf32x8(_mm512_castps256_ps512(i8lo_ps(qA)), i8lo_ps(qB), 1); \
+                    __m512 whi = _mm512_insertf32x8(_mm512_castps256_ps512(i8hi_ps(qA)), i8hi_ps(qB), 1); \
+                    __m512 sub = _mm512_fmadd_ps(whi, xhi, _mm512_mul_ps(wlo, xlo)); \
+                    __m512 sv  = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(d0 * sc0[sc_idx])), \
+                                                    _mm256_set1_ps(d1 * sc1[sc_idx]), 1); \
+                    acc = _mm512_fmadd_ps(sv, sub, acc); \
+                } while (0)
+                Q6_PAIR_SUB(q0_1, q1_1, base,      is);
+                Q6_PAIR_SUB(q0_2, q1_2, 32 + base, 2 + is);
+                Q6_PAIR_SUB(q0_3, q1_3, 64 + base, 4 + is);
+                Q6_PAIR_SUB(q0_4, q1_4, 96 + base, 6 + is);
+                #undef Q6_PAIR_SUB
+            }
+            ql0 += 64; qh0 += 32; sc0 += 8;
+            ql1 += 64; qh1 += 32; sc1 += 8;
+            xp += 128;
+        }
+    }
+    *out0 = hsum8(_mm512_castps512_ps256(acc));
+    *out1 = hsum8(_mm512_extractf32x8_ps(acc, 1));
+}
+#endif
 // IQ4: the nibble is an index into the 16-entry kvalues table — pshufb does
 // the whole lookup in one instruction
 static float dot_iq4_nl_avx2(const block_iq4_nl *b, const float *x, int n) {
@@ -4184,6 +4300,19 @@ float vec_dot(int type, const void *row, const float *x, int n) {
             return s;
         }
     }
+}
+
+bool vec_dot_pair(int type, const void *row0, const void *row1, const float *x,
+                  int n, float *out0, float *out1) {
+#if !defined(RUNNER_CANON_KERNELS) && defined(F32_TILE_HAVE_AVX512)
+    if (type == T_Q6_K && f32_tile_has_avx512()) {
+        dot_q6_K_pair_avx512((const block_q6_K *)row0, (const block_q6_K *)row1,
+                             x, n, out0, out1);
+        return true;
+    }
+#endif
+    (void)type; (void)row0; (void)row1; (void)x; (void)n; (void)out0; (void)out1;
+    return false;
 }
 
 // ------------------------------------------------ multi-column dot (a tile)

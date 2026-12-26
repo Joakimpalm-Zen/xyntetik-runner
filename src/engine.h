@@ -121,6 +121,7 @@ typedef struct {
     // from under it. Lives for one generation; see cdoc_release.
     char *cdoc; int cdoc_n, cdoc_cap;
     bool  cdoc_rec;
+    struct engine_mask_memo *mask_memo;
     // True while the generation callback is receiving the engine's synthesized
     // closing tail rather than the model's output. A sink that filters model
     // text — a client `stop` sequence is the one that exists — must pass this

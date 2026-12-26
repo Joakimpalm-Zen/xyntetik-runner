@@ -25,6 +25,7 @@ static uint64_t model_identity(const model_t *m, const tokenizer *tok, bool prio
 // the constrained document recorded for engine_constraint_truncate; defined
 // with the rest of the constraint layer
 static void cdoc_release(engine *e);
+static void mask_memo_free(engine *e);
 
 static void constraint_reset(engine *e) {
     e->constraint_phase = !e->constraint_includes_prelude &&
@@ -50,6 +51,7 @@ void engine_release(engine *e) {
     if (!e) return;
     free(e->hist);
     free(e->cdoc);
+    mask_memo_free(e);
     e->hist = NULL;
     e->cdoc = NULL;
     e->cdoc_n = e->cdoc_cap = 0;
@@ -1079,24 +1081,49 @@ void engine_prefix_publish(engine *e, const int32_t *toks, int n,
     }
 
     size_t need = prefix_cache_entry_bytes(e->m, store_n);
-    pfx_trim(need);
-    if (PFX.bytes + need > PFX.budget) { pthread_mutex_unlock(&PFX.mu); return; }
+    if (need > PFX.budget) { pthread_mutex_unlock(&PFX.mu); return; }
+    pthread_mutex_unlock(&PFX.mu);
 
+    // Stage the slot's GPU KV sync + host copy outside PFX.mu so concurrent
+    // slots checking engine_prefix_reuse do not block behind multi-hundred-MB
+    // device readbacks; revalidate deduplication and trim under PFX.mu before
+    // publishing.
     pfx_entry *ne = calloc(1, sizeof(*ne));
     int32_t *nt = malloc(sizeof(int32_t) * (size_t)store_n);
     uint8_t *kv = malloc(need);
-    if (!ne || !nt || !kv) {
+    if (!ne || !nt || !kv || !pfx_save(e->m, kv, store_n)) {
         free(ne); free(nt); free(kv);
-        pthread_mutex_unlock(&PFX.mu);
         return;
     }
     memcpy(nt, toks, sizeof(int32_t) * (size_t)store_n);
-    if (!pfx_save(e->m, kv, store_n)) {
-        free(ne); free(nt); free(kv);
+    pfx_ring_mark(e->m, ne, store_n, false);
+
+    pthread_mutex_lock(&PFX.mu);
+    now = now_s();
+    for (pfx_entry **pp = &PFX.head; *pp; ) {
+        pfx_entry *p = *pp;
+        int lim = p->n < store_n ? p->n : store_n, c = 0;
+        if (p->key != e->model_key || p->cls != route ||
+            model_rope_wants_long(e->m, p->n) != e->m->rope_long) {
+            pp = &p->next;
+            continue;
+        }
+        while (c < lim && p->toks[c] == toks[c]) c++;
+        if (c == lim && (p->n == store_n || (!recur && p->n > store_n))) {
+            p->used = now;
+            pthread_mutex_unlock(&PFX.mu);
+            free(ne); free(nt); free(kv);
+            return;
+        }
+        if (c == lim && !p->pinned && !recur) pfx_drop(pp);
+        else pp = &p->next;
+    }
+    pfx_trim(need);
+    if (PFX.bytes + need > PFX.budget) {
         pthread_mutex_unlock(&PFX.mu);
+        free(ne); free(nt); free(kv);
         return;
     }
-    pfx_ring_mark(e->m, ne, store_n, false);
     ne->key = e->model_key; ne->toks = nt; ne->n = store_n;
     ne->cls = route;
     ne->kv = kv; ne->bytes = need; ne->used = now;
@@ -2362,7 +2389,97 @@ static bool constraint_spelling_ok(engine *e, int id, bool schema) {
 // validity filter for constrained mode. Before a declared thinking block
 // closes, ordinary tokens are allowed; stop/control tokens remain valid only
 // inside that prelude or after the constrained payload is complete.
-static bool constraint_token_ok(engine *e, int id, bool schema) {
+enum { MASK_MEMO_SLOTS = 16, MASK_MEMO_KEY_CAP = 1024 };
+typedef struct {
+    uint64_t     schema_uid;
+    const tokenizer *tok;
+    int          n_vocab;
+    size_t       key_len;
+    uint64_t     lru_tick;
+    uint8_t      key[MASK_MEMO_KEY_CAP];
+    uint32_t    *bits;   // 2 bits per token id: 0 = unknown, 2 = false, 3 = true
+} mask_memo_slot;
+
+struct engine_mask_memo {
+    uint64_t       tick;
+    int            armed_slot;
+    mask_memo_slot slots[MASK_MEMO_SLOTS];
+};
+
+static void mask_memo_free(engine *e) {
+    if (!e || !e->mask_memo) return;
+    for (int i = 0; i < MASK_MEMO_SLOTS; i++)
+        free(e->mask_memo->slots[i].bits);
+    free(e->mask_memo);
+    e->mask_memo = NULL;
+}
+
+static void mask_memo_arm(engine *e) {
+    if (!e) return;
+    if (e->mask_memo) e->mask_memo->armed_slot = -1;
+    const snode *root = (const snode *)e->schema;
+    if (!root || !root->uid || e->constraint_phase != CP_OUTPUT || e->sv.done ||
+        e->constraint_scratch || !e->m || e->m->n_vocab <= 0 || !e->tok)
+        return;
+    uint8_t key[MASK_MEMO_KEY_CAP];
+    // Prefix the packed validator state with request stop/prelude flags that constraint_token_ok reads.
+    if (e->n_stop < 0 || e->n_req_stop < 0) return;
+    size_t s1 = (size_t)e->n_stop * sizeof(int);
+    size_t s2 = (size_t)e->n_req_stop * sizeof(int);
+    size_t hdr = sizeof(bool) + sizeof(int) * 2 + s1 + s2;
+    if (hdr >= sizeof(key)) return;
+    uint8_t *kp = key;
+    memcpy(kp, &e->prelude_exhausted, sizeof(bool)); kp += sizeof(bool);
+    memcpy(kp, &e->n_stop, sizeof(int)); kp += sizeof(int);
+    if (s1) { memcpy(kp, e->stop_ids, s1); kp += s1; }
+    memcpy(kp, &e->n_req_stop, sizeof(int)); kp += sizeof(int);
+    if (s2) { memcpy(kp, e->req_stop_ids, s2); kp += s2; }
+    size_t sv_len = sval_memo_pack(&e->sv, key + hdr, sizeof(key) - hdr);
+    if (!sv_len) return;
+    size_t klen = hdr + sv_len;
+
+    if (!e->mask_memo) {
+        e->mask_memo = calloc(1, sizeof(*e->mask_memo));
+        if (!e->mask_memo) return;
+        e->mask_memo->armed_slot = -1;
+    }
+    struct engine_mask_memo *mm = e->mask_memo;
+    int V = e->m->n_vocab;
+    size_t words = ((size_t)V * 2u + 31u) / 32u;
+    int victim = 0;
+    for (int i = 0; i < MASK_MEMO_SLOTS; i++) {
+        mask_memo_slot *sl = &mm->slots[i];
+        if (sl->schema_uid == root->uid && sl->tok == e->tok && sl->n_vocab == V &&
+            sl->key_len == klen && !memcmp(sl->key, key, klen) && sl->bits) {
+            sl->lru_tick = ++mm->tick;
+            mm->armed_slot = i;
+            return;
+        }
+        if (sl->lru_tick < mm->slots[victim].lru_tick) victim = i;
+    }
+    mask_memo_slot *sl = &mm->slots[victim];
+    if (!sl->bits || sl->n_vocab != V) {
+        uint32_t *nb = calloc(words, sizeof(uint32_t));
+        if (!nb) return;
+        free(sl->bits);
+        sl->bits = nb;
+    } else {
+        memset(sl->bits, 0, words * sizeof(uint32_t));
+    }
+    sl->schema_uid = root->uid;
+    sl->tok = e->tok;
+    sl->n_vocab = V;
+    sl->key_len = klen;
+    memcpy(sl->key, key, klen);
+    sl->lru_tick = ++mm->tick;
+    mm->armed_slot = victim;
+}
+
+static void mask_memo_disarm(engine *e) {
+    if (e && e->mask_memo) e->mask_memo->armed_slot = -1;
+}
+
+static bool constraint_token_ok_uncached(engine *e, int id, bool schema) {
     // Stop and control tokens are valid only inside a declared thinking
     // prelude or once the constrained payload is complete. (Refusing a STOP in
     // CP_THINK too is unmeasured and not done.) After a closed thinking block
@@ -2410,6 +2527,23 @@ static bool constraint_token_ok(engine *e, int id, bool schema) {
                                     // automaton states are not kept (R2.18)
     int visible;
     return constraint_feed(&tmp, schema, buf, n, &visible);
+}
+
+static bool constraint_token_ok(engine *e, int id, bool schema) {
+    struct engine_mask_memo *mm = e ? e->mask_memo : NULL;
+    if (schema && mm && mm->armed_slot >= 0 && !e->constraint_scratch) {
+        mask_memo_slot *sl = &mm->slots[mm->armed_slot];
+        if (id >= 0 && id < sl->n_vocab && sl->bits) {
+            size_t wi = (size_t)id >> 4;
+            unsigned sh = (unsigned)(id & 15) * 2u;
+            uint32_t st = (sl->bits[wi] >> sh) & 3u;
+            if (st >= 2u) return st == 3u;
+            bool ans = constraint_token_ok_uncached(e, id, true);
+            sl->bits[wi] |= (ans ? 3u : 2u) << sh;
+            return ans;
+        }
+    }
+    return constraint_token_ok_uncached(e, id, schema);
 }
 
 // See engine.h. Replay, not rollback: the validator has no un-feed, but it is
@@ -2499,6 +2633,7 @@ static int engine_pick(engine *e, float *logits, int n_vocab,
     bool hex = s->temp > 0 && ok && e->constraint_phase == CP_OUTPUT &&
                (e->schema ? sval_in_u_escape(&e->sv)
                           : e->json_mode && jsonv_in_u_escape(&e->jv));
+    if (ok) mask_memo_arm(e);
     if (hex) {
         float t0 = s->temp;
         s->temp = 0;
@@ -2514,6 +2649,7 @@ static int engine_pick(engine *e, float *logits, int n_vocab,
         tok = sample_pick(s, logits, n_vocab, ok, e);
         s->temp = t0; s->top_p = p0; s->min_p = m0; s->top_k = k0;
     }
+    if (ok) mask_memo_disarm(e);
     s->reweight = NULL;
     s->reweight_ud = NULL;
     return tok;
@@ -2887,17 +3023,24 @@ static int grammar_forced_bytes(const engine *e, bool schema,
     int n = 0;
     while (n < cap) {
         int legal = -1;
-        for (int c = 1; c < 256; c++) {          // NUL is never a legal byte
-            char b = (char)c;
-            bool ok;
-            // 255 trials per pinned byte, so the trial API's short copy is
-            // what keeps this affordable: a full sval copy here was 2240
-            // bytes against roughly 300.
-            if (schema) { sval  t; ok = sval_trial(&sv, &t, &b, 1); }
-            else        { jsonv t; ok = jsonv_trial(&jstate, &t, &b, 1); }
-            if (!ok) continue;
-            if (legal >= 0) return n;            // a real choice: stop here
-            legal = c;
+        if (schema) {
+            int fb = sval_forced_byte(&sv);
+            if (fb == SVAL_FORCED_MULTI || fb == SVAL_FORCED_NONE) return n;
+            if (fb > 0) legal = fb;
+        }
+        if (legal < 0) {
+            for (int c = 1; c < 256; c++) {      // NUL is never a legal byte
+                char b = (char)c;
+                bool ok;
+                // 255 trials per pinned byte, so the trial API's short copy is
+                // what keeps this affordable: a full sval copy here was 2240
+                // bytes against roughly 300.
+                if (schema) { sval  t; ok = sval_trial(&sv, &t, &b, 1); }
+                else        { jsonv t; ok = jsonv_trial(&jstate, &t, &b, 1); }
+                if (!ok) continue;
+                if (legal >= 0) return n;        // a real choice: stop here
+                legal = c;
+            }
         }
         if (legal < 0) return n;                 // completion boundary
         char b = (char)legal;
@@ -3235,24 +3378,27 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         // following positions. Provisional rows land at pos+1.. and are
         // overwritten by the true pairs once those tokens are known.
         if (pf.on) pf.tp = now_s();
-        if (!nd && !dm && e->mtp_on) {
+        int k_cap = K;
+        if (max_new >= 0 && k_cap > max_new - e->gen_count)
+            k_cap = max_new - e->gen_count;
+        if (!nd && !dm && e->mtp_on && k_cap > 0) {
             if (model_mtp_position(m) != e->pos + 1)
                 model_mtp_reset(m, e->pos + 1); // desynced: no draft this round
             float *ml = model_mtp_draft_logits(m);
             const float *h = model_mtp_hidden(m);
             int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
-            while (ml && nd < K && e->pos + nd + 1 < lim) {
+            while (ml && nd < k_cap && e->pos + nd + 1 < lim) {
                 int best = sample_argmax(ml, mv);
                 d[nd++] = best;
                 e->spec_st.drafted++;
-                if (nd >= K) break;
+                if (nd >= k_cap) break;
                 ml = model_mtp_step(m, h, best, e->pos + nd);
                 h = model_mtp_hidden(m);
             }
         }
         // catch the draft model up on hist[dpos..pos], the pending token
         // included, so its drafts start at pos+1
-        while (!nd && dm && e->dpos <= e->pos) {
+        while (!nd && dm && k_cap > 0 && e->dpos <= e->pos) {
             int want = e->pos + 1 - e->dpos;
             int chunk = want < dm->n_batch ? want : dm->n_batch;
             if (e->dpos + chunk > dm->n_ctx) { dl = NULL; break; }
@@ -3263,10 +3409,10 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         }
         // a recurrent draft's fold now covers hist[0..pos], the pending token
         // included: the point a rejection returns to (dpos_rewind)
-        if (!nd && dl && dm && model_has_recurrent(dm))
+        if (!nd && dl && dm && k_cap > 0 && model_has_recurrent(dm))
             e->dsnap = model_recurrent_snapshot(dm, e->dpos) ? e->dpos : -1;
-        // draft up to K tokens greedily (nd == 0 degrades to plain decoding)
-        while (!gr && dl && nd < K && e->pos + nd + 1 < lim &&
+        // draft up to k_cap tokens greedily (nd == 0 degrades to plain decoding)
+        while (!gr && dl && nd < k_cap && e->pos + nd + 1 < lim &&
                e->dpos + 1 < dm->n_ctx) {
             int best = sample_argmax(dl, dm->n_vocab);
             if (best >= m->n_vocab) break; // padding id the target can't embed
@@ -3705,30 +3851,35 @@ bool engine_lookup_default(const engine *e, bool source_chosen) {
 }
 
 int engine_lookup_draft(const int32_t *hist, int len, int k, int32_t *out) {
-    if (!hist || !out || k <= 0) return 0;
-    for (int n = ENGINE_LOOKUP_N_MAX; n >= ENGINE_LOOKUP_N_MIN; n--) {
-        // an earlier occurrence starts at j, ends at j+n-1, and needs at
-        // least one token after it (j+n <= len-1) to propose; the suffix
-        // itself starts at len-n, so j <= len-n-1 also excludes it
-        if (len < n + 1) continue;
-        const int32_t *suf = hist + len - n;
-        for (int j = len - n - 1; j >= 0; j--) {
-            if (hist[j + n - 1] != suf[n - 1]) continue; // cheap reject first
-            int i = 0;
-            while (i < n - 1 && hist[j + i] == suf[i]) i++;
-            if (i < n - 1) continue;
-            // what followed the occurrence, through the context end; past
-            // it the proposal continues its own period (the occurrence sits
-            // P = len-(j+n) tokens before the suffix, so the context has
-            // repeated with period P since j and the guess is that it keeps
-            // doing so: a run "t t t t" proposes "t t t t", not one "t")
-            int nd = 0, P = len - (j + n);
-            for (int t = j + n; nd < k; t++, nd++)
+    if (!hist || !out || k <= 0 || len < ENGINE_LOOKUP_N_MIN + 1) return 0;
+    // Single-pass reverse scan anchored on the mandatory trailing 3-gram
+    // (ENGINE_LOOKUP_N_MIN == 3, ENGINE_LOOKUP_N_MAX == 5): every 3-, 4-, or
+    // 5-gram match ends at `end` <= len - 2 with hist[end-2..end] == hist[len-3..len-1].
+    _Static_assert(ENGINE_LOOKUP_N_MIN == 3 && ENGINE_LOOKUP_N_MAX == 5,
+                   "single-pass reverse lookup assumes N_MIN=3, N_MAX=5");
+    const int32_t s0 = hist[len - 1], s1 = hist[len - 2], s2 = hist[len - 3];
+    const int32_t s3 = len >= 5 ? hist[len - 4] : 0;
+    const int32_t s4 = len >= 6 ? hist[len - 5] : 0;
+    int best4_end = -1, best3_end = -1;
+    for (int end = len - 2; end >= 2; end--) {
+        if (hist[end] != s0 || hist[end - 1] != s1 || hist[end - 2] != s2) continue;
+        if (len >= 6 && end >= 4 && hist[end - 3] == s3 && hist[end - 4] == s4) {
+            int nd = 0, next = end + 1, P = len - next;
+            for (int t = next; nd < k; t++, nd++)
                 out[nd] = t < len ? hist[t] : out[nd - P];
             return nd;
         }
+        if (best4_end < 0 && len >= 5 && end >= 3 && hist[end - 3] == s3)
+            best4_end = end;
+        else if (best3_end < 0)
+            best3_end = end;
     }
-    return 0;
+    int win_end = best4_end >= 0 ? best4_end : best3_end;
+    if (win_end < 0) return 0;
+    int nd = 0, next = win_end + 1, P = len - next;
+    for (int t = next; nd < k; t++, nd++)
+        out[nd] = t < len ? hist[t] : out[nd - P];
+    return nd;
 }
 
 int engine_hint_draft(const int32_t *hist, int len, const int32_t *hint,

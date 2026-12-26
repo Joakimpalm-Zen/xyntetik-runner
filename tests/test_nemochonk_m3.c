@@ -26,6 +26,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 #ifdef RUNNER_GPU_METAL
 #define NC_TEST_DEVICE "Metal"
@@ -1407,6 +1410,71 @@ static void run_mixed_arm(const char *path, int hot_exp, bool gpu_off, bool solo
     model_free(&m);
 }
 
+static void test_derive_worker_alloc_refusal(void) {
+    char dir_tmpl[] = "/tmp/test-nemochonk-oom-XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir);
+    nc_m3_synth_256(dir);
+
+    char out_path[512], tmp_path[540], rec_path[540], card_path[540];
+    snprintf(out_path, sizeof out_path, "%s/intact-dest.gguf", dir);
+    snprintf(tmp_path, sizeof tmp_path, "%s.tmp", out_path);
+    snprintf(rec_path, sizeof rec_path, "%s.derive.json", out_path);
+    snprintf(card_path, sizeof card_path, "%s.README.md", out_path);
+
+    static const char sentinel[] = "KEEP-INTACT-DEST!\n";
+    const size_t sent_len = sizeof(sentinel) - 1;
+    {
+        FILE *sf = fopen(out_path, "wb");
+        assert(sf && fwrite(sentinel, 1, sent_len, sf) == sent_len && fclose(sf) == 0);
+    }
+
+    static const char *const seams[4] = { "mat2d", "mxfp4_tmp", "mxfp4_row", "sidecar" };
+    static const int threads[2] = { 1, 4 };
+    for (int si = 0; si < 4; si++) {
+        for (int ti = 0; ti < 2; ti++) {
+            assert(!plat_setenv("RUNNER_TEST_NC_DERIVE_ALLOC_FAIL", seams[si]));
+            nemochonk_derive_opts dopts = {
+                .src_path = dir,
+                .out_path = out_path,
+                .dense_quant = T_Q4_K,
+                .embd_quant = T_Q6_K,
+                .gate_quant = T_Q8_0,
+                .warm_quant = T_IQ3_XXS,
+                .hot_experts = 3,
+                .n_threads = threads[ti],
+                .no_mtp = false,
+            };
+#if defined(__x86_64__) || defined(_M_X64)
+            unsigned int saved_ftz = _MM_GET_FLUSH_ZERO_MODE();
+            _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+#endif
+            int rc = nemochonk_derive_ingest(&dopts);
+#if defined(__x86_64__) || defined(_M_X64)
+            unsigned int after_ftz = _MM_GET_FLUSH_ZERO_MODE();
+            _MM_SET_FLUSH_ZERO_MODE(saved_ftz);
+            assert(after_ftz == _MM_FLUSH_ZERO_ON);
+#endif
+            assert(rc != 0);
+
+            // Pre-existing destination must remain byte-for-byte intact and no partial tmp/sidecars left behind.
+            FILE *cf = fopen(out_path, "rb");
+            assert(cf != NULL);
+            char buf[64] = { 0 };
+            size_t got = fread(buf, 1, sizeof(buf), cf);
+            fclose(cf);
+            assert(got == sent_len && memcmp(buf, sentinel, sent_len) == 0);
+            assert(!plat_file_readable(tmp_path));
+            assert(!plat_file_readable(rec_path));
+            assert(!plat_file_readable(card_path));
+        }
+    }
+    assert(!plat_setenv("RUNNER_TEST_NC_DERIVE_ALLOC_FAIL", ""));
+    unlink(out_path);
+    nc_m3_synth_clean(dir);
+    printf("ok: NemoChonk derive worker/sidecar alloc refusal (1 & 4 threads, FTZ restored, destination intact)\n");
+}
+
 static void test_mixed_precision_zero_ulp(void) {
     char dir_tmpl[] = "/tmp/test-nemochonk-mixed-XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
@@ -2309,6 +2377,7 @@ int main(int argc, char **argv) {
     test_mxfp4_canonical_zero_ulp();
     test_gdp_recurrence_and_wy();
     test_end_to_end_hot_warm_invariance();
+    test_derive_worker_alloc_refusal();
     test_mixed_precision_zero_ulp();
 #ifdef RUNNER_GPU_CUDA
     test_kv_to_moe_elastic_lending();

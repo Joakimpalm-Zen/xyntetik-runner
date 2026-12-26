@@ -2260,16 +2260,30 @@ typedef struct {
     int             gdp_heads;
     int             gdp_r;
     int             gdp_per;
+    _Atomic int     failed;
 } nc_mat2d_job;
+
+static bool nc_derive_test_alloc_fail(const char *which) {
+    const char *e = getenv("RUNNER_TEST_NC_DERIVE_ALLOC_FAIL");
+    return e && *e && strcmp(e, which) == 0;
+}
 
 static void nc_mat2d_worker(void *ctx, int r0, int r1) {
     nc_mat2d_job *j = (nc_mat2d_job *)ctx;
+    if (atomic_load_explicit(&j->failed, memory_order_relaxed)) return;
     nc_fp_state csr = nc_ftz_clear();
     float *row_f32 = NULL;
     if (j->out_type == T_Q4_K || j->out_type == T_Q5_K || j->out_type == T_Q6_K) {
-        row_f32 = malloc((size_t)j->cols * sizeof(float));
+        if (!nc_derive_test_alloc_fail("mat2d"))
+            row_f32 = malloc((size_t)j->cols * sizeof(float));
+        if (!row_f32) {
+            atomic_store_explicit(&j->failed, 1, memory_order_relaxed);
+            nc_ftz_restore(csr);
+            return;
+        }
     }
     for (int r = r0; r < r1; r++) {
+        if (atomic_load_explicit(&j->failed, memory_order_relaxed)) break;
         int src_r = r;
         if (j->reorder_gdp) {
             // dst row r is (u, h, p) -> src row is (h, u, p)
@@ -2305,10 +2319,12 @@ typedef struct {
     int64_t                     cols;
     size_t                      slice_bytes;
     int                         out_type;
+    _Atomic int                 failed;
 } nc_mxfp4_job;
 
 static void nc_mxfp4_worker(void *ctx, int i0, int i1) {
     nc_mxfp4_job *j = (nc_mxfp4_job *)ctx;
+    if (atomic_load_explicit(&j->failed, memory_order_relaxed)) return;
     if (j->out_type == T_MXFP4) {
         for (int i = i0; i < i1; i++) {
             nc_repack_mxfp4_matrix(j->w_src[i]->data, j->s_src[i]->data,
@@ -2320,22 +2336,28 @@ static void nc_mxfp4_worker(void *ctx, int i0, int i1) {
     nc_fp_state csr = nc_ftz_clear();
     const size_t mx_row_bytes = ggml_row_size(T_MXFP4, j->cols);
     const size_t dst_row_bytes = ggml_row_size(j->out_type, j->cols);
-    uint8_t *tmp_mx = malloc(mx_row_bytes);
-    float *row_f32 = malloc((size_t)j->cols * sizeof(float));
-    if (tmp_mx && row_f32) {
-        for (int i = i0; i < i1; i++) {
-            const uint8_t *wp = j->w_src[i]->data;
-            const uint8_t *sp = j->s_src[i]->data;
-            uint8_t *slice_dst = j->dst + (size_t)i * j->slice_bytes;
-            for (int64_t r = 0; r < j->rows; r++) {
-                nc_repack_mxfp4_matrix(wp + r * (j->cols / 2),
-                                       sp + r * (j->cols / 32),
-                                       tmp_mx, 1, j->cols);
-                dequant_row_mxfp4_ref(tmp_mx, row_f32, (int)j->cols);
-                uint8_t *dp = slice_dst + (size_t)r * dst_row_bytes;
-                if (j->out_type == T_IQ3_XXS) nc_quantize_row_iq3_xxs(row_f32, dp, (int)j->cols);
-                else                          nc_quantize_row_iq3_s(row_f32, dp, (int)j->cols);
-            }
+    uint8_t *tmp_mx = nc_derive_test_alloc_fail("mxfp4_tmp") ? NULL : malloc(mx_row_bytes);
+    float *row_f32 = nc_derive_test_alloc_fail("mxfp4_row") ? NULL : malloc((size_t)j->cols * sizeof(float));
+    if (!tmp_mx || !row_f32) {
+        free(tmp_mx);
+        free(row_f32);
+        nc_ftz_restore(csr);
+        atomic_store_explicit(&j->failed, 1, memory_order_relaxed);
+        return;
+    }
+    for (int i = i0; i < i1; i++) {
+        if (atomic_load_explicit(&j->failed, memory_order_relaxed)) break;
+        const uint8_t *wp = j->w_src[i]->data;
+        const uint8_t *sp = j->s_src[i]->data;
+        uint8_t *slice_dst = j->dst + (size_t)i * j->slice_bytes;
+        for (int64_t r = 0; r < j->rows; r++) {
+            nc_repack_mxfp4_matrix(wp + r * (j->cols / 2),
+                                   sp + r * (j->cols / 32),
+                                   tmp_mx, 1, j->cols);
+            dequant_row_mxfp4_ref(tmp_mx, row_f32, (int)j->cols);
+            uint8_t *dp = slice_dst + (size_t)r * dst_row_bytes;
+            if (j->out_type == T_IQ3_XXS) nc_quantize_row_iq3_xxs(row_f32, dp, (int)j->cols);
+            else                          nc_quantize_row_iq3_s(row_f32, dp, (int)j->cols);
         }
     }
     free(tmp_mx);
@@ -3188,6 +3210,10 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
             };
             if (tp && rows >= 32) tpool_run(tp, nc_mat2d_worker, &job, rows);
             else nc_mat2d_worker(&job, 0, rows);
+            if (atomic_load_explicit(&job.failed, memory_order_relaxed)) {
+                fprintf(stderr, "error: out of memory quantizing %s\n", t->name);
+                ok = false;
+            }
             break;
         }
         case NC_OP_SSM_CONV1D: {
@@ -3283,6 +3309,10 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
             };
             if (tp && t->slot_count > 1) tpool_run(tp, nc_mxfp4_worker, &job, t->slot_count);
             else nc_mxfp4_worker(&job, 0, t->slot_count);
+            if (atomic_load_explicit(&job.failed, memory_order_relaxed)) {
+                fprintf(stderr, "error: out of memory quantizing expert stack %s\n", t->name);
+                ok = false;
+            }
             break;
         }
         default:
@@ -3355,6 +3385,14 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
         }
     }
 
+    size_t side_size = strlen(opts->out_path) + 16;
+    char *rec_path = ok && !nc_derive_test_alloc_fail("sidecar") ? malloc(side_size) : NULL;
+    char *card_path = ok && !nc_derive_test_alloc_fail("sidecar") ? malloc(side_size) : NULL;
+    if (ok && (!rec_path || !card_path)) {
+        fprintf(stderr, "error: out of memory allocating provenance sidecar paths\n");
+        ok = false;
+    }
+
     if (ok) {
         if (plat_rename(tmp_path, opts->out_path) != 0) {
             fprintf(stderr, "error: cannot rename %s to %s: %s\n",
@@ -3368,10 +3406,7 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
     if (ok) {
         char fsha[65] = "";
         if (!envelope_file_sha256(opts->out_path, fsha)) snprintf(fsha, sizeof fsha, "unknown");
-        size_t side_size = strlen(opts->out_path) + 16;
-        char *rec_path = malloc(side_size);
-        char *card_path = malloc(side_size);
-        if (rec_path && card_path) {
+        {
             snprintf(rec_path, side_size, "%s.derive.json", opts->out_path);
             snprintf(card_path, side_size, "%s.README.md", opts->out_path);
             FILE *rf = plat_fopen(rec_path, "wb");
@@ -3470,9 +3505,9 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
                    plan.n, n_q8_matrices, n_mxfp4_experts_trunk, n_mxfp4_experts_mtp,
                    hot_trunk, hp.n_expert - hot_trunk, rec_path, card_path);
         }
-        free(rec_path);
-        free(card_path);
     }
+    free(rec_path);
+    free(card_path);
 
     for (int b = 0; b < hp.n_blocks; b++) {
         free((void *)exp_w1_src[b]);

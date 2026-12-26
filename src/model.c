@@ -9865,7 +9865,19 @@ static void mv_rows(void *ctx, int i0, int i1) {
                 }
                 return;
             }
-            for (int r = i0; r < i1; r++) {
+            int r = i0;
+            if (type == T_Q6_K) {
+                for (; r + 2 <= i1; r += 2) {
+                    float o0, o1;
+                    if (!vec_dot_pair(type, base + (size_t)r * j->rsz,
+                                      base + (size_t)(r + 1) * j->rsz,
+                                      j->x, n_in, &o0, &o1))
+                        break;
+                    j->y[r]     = o0 * sc + (j->bias ? j->bias[r]     : 0.0f);
+                    j->y[r + 1] = o1 * sc + (j->bias ? j->bias[r + 1] : 0.0f);
+                }
+            }
+            for (; r < i1; r++) {
                 const void *row = base + (size_t)r * j->rsz;
                 j->y[r] = vec_dot(type, row, j->x, n_in) * sc + (j->bias ? j->bias[r] : 0.0f);
             }
@@ -9969,6 +9981,8 @@ static void mv_rows(void *ctx, int i0, int i1) {
 #if defined(__aarch64__) && defined(__ARM_NEON) && \
     !(defined(__AVX2__) && defined(__FMA__) && defined(__F16C__))
                 enum { TCOLS = 32 };
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+                enum { TCOLS = 24 };
 #else
                 enum { TCOLS = 16 };
 #endif
@@ -21537,18 +21551,53 @@ static void ple4_rows(const model_t *m, int32_t tok, int pos, int32_t *rows) {
     }
 }
 
-static void ple4_gather(model_t *m, int32_t token, int pos, float *out) {
+static void ple4_gather_recorded(const model_t *m, int32_t token, int pos, float *out,
+                                 int32_t pf_tok, int pf_pos) {
     const int D = m->ple4_head_dim;
     int32_t rows[64];
-    m->ple4_prev[pos] = token;
     ple4_rows(m, token, pos, rows);
     size_t ers = ggml_row_size(m->ple4_table->type, D);
+    const uint8_t *base = (const uint8_t *)m->ple4_table->data;
+#if defined(__GNUC__) || defined(__clang__)
+    if (pf_pos >= 0) {
+        int32_t pf_rows[64];
+        ple4_rows(m, pf_tok, pf_pos, pf_rows);
+        for (int h = 0; h < m->ple4_n_heads; h++)
+            __builtin_prefetch(base + (size_t)pf_rows[h] * ers, 0, 0);
+    }
+#else
+    (void)pf_tok; (void)pf_pos;
+#endif
     for (int h = 0; h < m->ple4_n_heads; h++) {
         float *row = out + (size_t)h * D;
-        dequant_row(m->ple4_table->type,
-                    (const uint8_t *)m->ple4_table->data + (size_t)rows[h] * ers, row, D);
+        dequant_row(m->ple4_table->type, base + (size_t)rows[h] * ers, row, D);
         if (m->ple4_table->scale != 1.0f)
             for (int j = 0; j < D; j++) row[j] *= m->ple4_table->scale;
+    }
+}
+
+static void ple4_gather(model_t *m, int32_t token, int pos, float *out) {
+    m->ple4_prev[pos] = token;
+    ple4_gather_recorded(m, token, pos, out, 0, -1);
+}
+
+typedef struct {
+    const model_t *m;
+    const int32_t *tokens;
+    int            n;
+    int            pos;
+    float         *out;
+} ple4_gather_job;
+
+static void ple4_gather_worker(void *ctx, int b0, int b1) {
+    const ple4_gather_job *j = (const ple4_gather_job *)ctx;
+    const int ed = j->m->ple4_n_heads * j->m->ple4_head_dim;
+    for (int b = b0; b < b1; b++) {
+        int pf = (b + 2 < j->n) ? (b + 2) : -1;
+        ple4_gather_recorded(j->m, j->tokens[b], j->pos + b,
+                             j->out + (size_t)b * (size_t)ed,
+                             pf >= 0 ? j->tokens[pf] : 0,
+                             pf >= 0 ? j->pos + pf : -1);
     }
 }
 
@@ -21565,8 +21614,7 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
     const int E = m->n_embd, hc = m->hc_count, hcd = hc * E;
     const int ed = m->ple4_n_heads * m->ple4_head_dim;
     const int K = m->ple4_conv_kernel, dil = m->ple4_ngram, hist = (K - 1) * dil;
-    for (int b = 0; b < n; b++)
-        ple4_gather(m, tokens[b], pos + b, m->ple4_emb + (size_t)b * ed);
+    model_ple4_gather_rows(m, tokens, n, pos, m->ple4_emb);
     float *key   = m->ple4_tmp;                          // [n][hcd]
     float *query = key + (size_t)n * hcd;                // [n][hcd]
     float *gated = query + (size_t)n * hcd;              // [n][hcd]
@@ -23084,9 +23132,13 @@ void model_ple4_stage(model_t *m, int32_t token, int pos, float *frame) {
 }
 
 void model_ple4_gather_rows(model_t *m, const int32_t *tokens, int n, int pos, float *out) {
-    const int ed = m->ple4_n_heads * m->ple4_head_dim;
-    for (int b = 0; b < n; b++)
-        ple4_gather(m, tokens[b], pos + b, out + (size_t)b * (size_t)ed);
+    if (n <= 0) return;
+    for (int b = 0; b < n; b++) m->ple4_prev[pos + b] = tokens[b];
+    ple4_gather_job job = { m, tokens, n, pos, out };
+    if (m->tp && n >= 4 && tpool_size(m->tp) > 1)
+        tpool_run(m->tp, ple4_gather_worker, &job, n);
+    else
+        ple4_gather_worker(&job, 0, n);
 }
 
 // The backbone's input rows in m->x: the token embeddings, transformed as the
