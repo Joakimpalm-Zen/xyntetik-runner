@@ -69,14 +69,17 @@ static inline uint32_t fp_ord_key_raw(uint32_t u) {
 static inline int fp_argmax_f32(const float *x, int n) {
     if (!x || n <= 0) return 0;
     if (fp_nan_f32(x[0])) return 0;
-    const uint32_t *ux = (const uint32_t *)x;
     uint32_t mx = 0u;
     for (int i = 0; i < n; i++) {
-        uint32_t k = fp_ord_key_raw(ux[i]);
+        uint32_t u;
+        memcpy(&u, x + i, sizeof u);
+        uint32_t k = fp_ord_key_raw(u);
         if (k > mx) mx = k;
     }
     for (int i = 0; i < n; i++) {
-        if (fp_ord_key_raw(ux[i]) == mx) return i;
+        uint32_t u;
+        memcpy(&u, x + i, sizeof u);
+        if (fp_ord_key_raw(u) == mx) return i;
     }
     return 0;
 }
