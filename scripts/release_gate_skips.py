@@ -485,6 +485,8 @@ _CHECK_GENERATED = re.compile(r"^\S*python[\d.]*(?:\.exe)?\s+scripts[/\\]check-g
 _HYBRID_METAL_SKIPS = {
     "qwen4 metal: SKIP (Metal-only backend)": "test-metal-qwen4",
     "inkling2 metal: SKIP (Metal-only backend)": "test-inkling2-metal",
+    "test-vision-lora-metal: skipped (not a Metal build)": "test-vision-lora-metal",
+    "dflash metal: SKIP (Metal-only backend)": "test-metal-dflash",
 }
 
 

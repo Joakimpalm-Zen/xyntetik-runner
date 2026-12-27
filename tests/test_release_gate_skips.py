@@ -123,14 +123,34 @@ qwen4 metal: SKIP (Metal-only backend)
 make.exe --no-print-directory test-inkling2-metal PYTHON="python3"
 quantize: test-inkling2-wide-f32.gguf -> test-inkling2-wide-q6k.gguf
 inkling2 metal: SKIP (Metal-only backend)
+make --no-print-directory test-vision-lora-metal PYTHON="python3"
+test-vision-lora-metal: skipped (not a Metal build)
+make --no-print-directory test-metal-dflash PYTHON="python3"
+dflash metal: SKIP (Metal-only backend)
 make.exe --no-print-directory test-metal-mamba2 PYTHON="python3"
 test-metal-mamba2 skipped: macOS-only backend
 """
     assert gate.c_skips(log) == [
         ("test-metal-qwen4", "qwen4 metal: SKIP (Metal-only backend)"),
         ("test-inkling2-metal", "inkling2 metal: SKIP (Metal-only backend)"),
+        ("test-vision-lora-metal", "test-vision-lora-metal: skipped (not a Metal build)"),
+        ("test-metal-dflash", "dflash metal: SKIP (Metal-only backend)"),
         ("./test-attn-bw", "test-metal-mamba2 skipped: macOS-only backend"),
     ]
+
+
+def test_vision_lora_and_dflash_metal_skips_are_cuda_only():
+    entries = gate.load()
+    for target, message in (
+        ("test-vision-lora-metal", "test-vision-lora-metal: skipped (not a Metal build)"),
+        ("test-metal-dflash", "dflash metal: SKIP (Metal-only backend)"),
+    ):
+        for system in ("linux", "win32"):
+            cuda = gate.for_platform(entries, "c", system, "cuda")
+            assert gate.match(cuda, target, message)
+            assert not gate.match(cuda, target, message + " after a device error")
+        metal = gate.for_platform(entries, "c", "darwin", "metal")
+        assert not gate.match(metal, target, message)
 
 
 def test_the_c_check_fails_an_unlisted_line_and_an_unmatched_entry():
