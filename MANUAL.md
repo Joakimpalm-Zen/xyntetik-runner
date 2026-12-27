@@ -2445,10 +2445,12 @@ the route's own plain decode. It is **off by default** because it is not the
 float route's bits: device against CPU `--score` on the same file moves from 0
 to 3 argmax flips in 480 positions (max |dlogprob| 0.003 to 0.67; 1.0009x mean
 KL, Wilcoxon p 0.041).
-`RUNNER_TPOOL_SPIN` sets how many relax iterations a pool worker spins before
-parking (default 3000, roughly 50 us); `0` restores a pure condvar pool. The
-spin window only changes when threads wake, never which rows they compute, so
-output is unaffected either way. See [docs/performance.md](docs/performance.md).
+`RUNNER_TPOOL_SPIN` sets how many relax iterations a pool worker spins between
+dispatches inside an active forward pass before parking (default 3000, roughly
+50 us; `0` restores a pure condvar pool, and workers park immediately at forward
+end with zero idle spin between requests). The spin window only changes when
+threads wake, never which rows they compute, so output is unaffected either way.
+See [docs/performance.md](docs/performance.md).
 
 Vulkan is not implemented; AMD and Intel GPUs use the CPU path.
 
@@ -3501,7 +3503,7 @@ no longer sit on that grid's steps; its effect on behaviour is not measured.
 <a id="cli-lora"></a>
 #### `--lora FILE`, `--lora-scale F`
 
-Load a LoRA adapter GGUF beside the frozen quantized base (llama.cpp adapter naming:
+Load one or more LoRA adapter GGUFs (repeatable up to 8 stacked adapters on inference/serve routes, applied sequentially in CLI order; positional `--lora-scale F` pairs per `--lora` or broadcasts a single scale across the stack) beside the frozen quantized base (llama.cpp adapter naming:
 `blk.N.<proj>.weight.lora_a/_b`, plus `v.blk.N.<proj>.weight.lora_a/_b` and
 `mm.<proj>.weight.lora_a/_b` for multimodal Vision LoRA when `--mmproj` is loaded, +
 `adapter.lora.alpha`; F32, F16 or BF16 tensors - F16
@@ -3557,10 +3559,10 @@ and Nemotron-H, CPU and Metal also apply adapters to the Mamba-2
 projections `ssm_in` and `ssm_out`. Use `--gpu off` on CUDA builds for
 these adapters. On LFM2 and LFM2.5 (`lfm2`, `lfm2moe`), CPU and Metal also apply
 adapters to each convolution block's `shortconv.in_proj` and `shortconv.out_proj`,
-under those names. For per-request adapters (`--adapter`), use `--gpu off`
-on standard transformer routes. Inkling 2 (CUDA and Metal), NemoChonk (`sm_120+`
-CUDA and Metal) and Qwen4 text exports (Metal) apply both fixed `--lora` and
-per-request `--adapter` updates directly on the device.
+under those names. Per-request adapters (`--adapter`) run directly on the device
+on CUDA (`SoloSpec` per-slot binding with decode and verify CUDA graphs), as well
+as on Inkling 2 (CUDA and Metal), NemoChonk (`sm_120+` CUDA and Metal), and Qwen4
+text exports (Metal); Metal standard transformer routes use `--gpu off`.
 Runner rejects mismatched shapes or ranks, unknown targets
 and adapters targeting routed experts. A zero adapter is gated byte-identical to the bare base; a real
 adapter is gated against the merged-weights reference. The adapter id joins the engine's
@@ -3582,10 +3584,10 @@ re-keys the slot's prefix identity and drops the KV the slot holds, so no row
 computed under one adapter serves another (the test caught exactly that: a bare
 request after an adapted one reused the slot's rows until this reset). Each
 response's `runner_telemetry.adapter` names the adapter and its sha256, and
-`/v1/runner/provenance` lists the loaded set. Standard transformer routes use
-CPU hooks (`--gpu off`), while Inkling 2 (CUDA and Metal), NemoChonk (`sm_120+`
-CUDA and Metal) and Qwen4 text exports (Metal) apply per-request `--adapter`
-deltas directly on the device;
+`/v1/runner/provenance` lists the loaded set. CUDA standard transformer routes
+(`SoloSpec` per-slot device binding), Inkling 2 (CUDA and Metal), NemoChonk (`sm_120+`
+CUDA and Metal), and Qwen4 text exports (Metal) apply per-request `--adapter`
+deltas directly on the device (Metal standard transformer routes use `--gpu off`);
 one model served by path (not a swap registry), exclusive with `--lora`;
 `--lora-scale` applies to every adapter. A routed request answers exactly as a
 server started with `--lora` on the same adapter, and the zero adapter exactly as
@@ -4889,6 +4891,9 @@ a training record.
 | `RUNNER_CUDA_TC_DECODE` | unset (`off`) | Opt-in, CUDA (`sm_80+`): route both single-token (`batch == 1`) solo decode and small-batch (`W = 2..8`) speculative verify through unified register-B Tensor-Core GEMMs (`k_stage_xh_sb` + `k_gemm2_sb_80_*` and `k_gemm2_moe_sb_80_*`), preserving `0-ULP` column parity between `W = 1` solo decode and `W = 2..8` speculative verification. Off by default so default solo decode retains scalar GEMV identity while non-verify small batches (MTP draft tiles, short prompts, tail tiles) take `k_gemm2_sb_80_*` automatically. |
 | `RUNNER_CUDA_ATTN_DEC_TC` | unset (`on`) | CUDA (`sm_80+`): Tensor-Core GQA-16 grouped FlashDecoding (`k_attn_dec_gqa16_tc_80` / `_seq`, `mma.m16n8k16.f32` with dual-FP16 Q & P) for `head_dim == 128` and GQA ratio `>= 8` across `f16`, `q8`, `fp4`, and `k8v4` KV caches on quantized models, matching solo decode, speculative verify, and slot microbatch bit for bit (`0-ULP`). Set `0` or `off` to keep scalar `k_attn_dec_gqa`. |
 | `RUNNER_SPEC_ALWAYS` | unset (`off`) | Speculative decoding (`--draft`, `--mtp`, `--draft-lookup`): set `1` or `on` to keep speculation active on every round and disable the online EMA `tok/ms` throughput governor (which otherwise auto-pauses drafting for 32-token intervals when low-acceptance rounds measure net-slower than solo decoding; also disabled automatically during `--record`, `--verify`, and `--receipts`). |
+| `RUNNER_SPEC_TREE` | unset (`off`) | Opt-in, dense-KV speculative decoding (`--draft`, `--draft-lookup`, `--mtp` on CPU and full-offload CUDA): set `1` or `on` to draft and verify multi-sibling prefix tries (`W <= 16` nodes per verify pass) using branch-private physical KV slots, `0-ULP` ancestor-mapped FlashDecoding, exact SpecInfer sequential residual rejection (`temp > 0`), and selected-ancestry KV compaction (`0-ULP` multi-turn continuation). Automatically falls back to linear speculation on recurrent, QSA, Inkling 2, NemoChonk, partial offload, or Metal routes. |
+| `RUNNER_CUDA_VMM` | unset (`off`) | Opt-in, CUDA (`cuMemCreate` / `cuMemMap`, dynamically querying device allocation granularity via `cuMemGetAllocationGranularity`): back resident flat KV caches and KV-to-MoE lent expert pools (`RUNNER_MOE_KV_LEND=1` on generic `--cpu-moe`, and NemoChonk `sm_120+` elastic GDDR7 pools) with single-owner physical VMM handles under stable virtual address reservations so KV virtual pointers stay invariant across dynamic page remaps and `--info fit` charges physical pages once (`RUNNER_TEST_CUDA_VMM_FAIL_AT` is a test-only fault-injection seam). |
+| `RUNNER_MOE_WARM_SHARE` | unset (`off`) | Opt-in, CUDA (`--cpu-moe` and NemoChonk `sm_120+`): fraction (`0.0` to `0.90`; `1`, `on`, or `auto` = `0.20`) of routed host/warm MoE expert groups streamed asynchronously onto a secondary non-blocking CUDA stream overlapping CPU thread-pool execution (`0-ULP` bit-identical on NemoChonk `sm_120+`, and within `gpu-identity` float32 tolerance on generic `--cpu-moe`; `RUNNER_TEST_MOE_WARM_SHARE_FAIL_AT` is a test-only fault-injection seam). |
 | `RUNNER_VISION_CACHE_MB` | `128` | Multimodal (`--mmproj`): maximum MiB per loaded vision encoder reserved for the thread-safe LRU cache of immutable post-projector `runner_vision_embed` tensors keyed by SHA-256 over image RGBA pixels, geometry, preprocessor parameters, active backend, and Vision LoRA epoch/scales. Set `0` to disable caching; requests with `"cache_prompt": false` and active training runs bypass the cache automatically. |
 | `RUNNER_DEBUG_ROUTE` | unset/off | Print one stderr line describing the route a forward actually took whenever it changes, written after the forward, so a device forward that fell back is reported on the CPU it finished on: `backend` and `device`, the layer `split`, `experts_on_host` under `--cpu-moe`, `moe_hot` (the expert slots `RUNNER_MOE_HOT` holds on the device), the `rows` and `path` (`solo`, `batch`, `keep` for speculative verification, `mtp`, `micro` for a slot microbatch), the `kv` type, the `weights` types by share, the CPU's activation (`cpu_act`: `f32`, with `+int8-prefill` appended under `RUNNER_CPU_I8_PREFILL` and `+int8k-decode` under `RUNNER_CPU_I8K`), the backend's own selections (CUDA `graph`, `tc`, `q8x`, `i8`, `small_batch`, `moe`; Metal `fusion`, `mm`, `mv`, `attn`, `moe_mm`, `tensor`), the reason for a CPU `fallback` when a GPU was asked for, the `build` with its codegen flags, and every `RUNNER_*` variable set (`tuning`; a name containing KEY, TOKEN, SECRET or PASS shows only that it is set). Off, a forward costs two stores and a compare. `--bench-json` reports the run's record as its `route` object. |
 | `RUNNER_DEBUG_TIME` | unset/off | Print the forwards' CPU wall time per block stage at the end of a run, summed over every forward: `ple`, `hc_mix`, `attention` (the mixer through its post-norm, so the Q/K/V and output projections are inside it), `deltanet/ssm`, `moe_route`, `experts`, `shared_expert`, `dense_ffn`, `hc_combine` and `head`, each with its share of the total. Under `attention` an `attn core` line times only the scores, softmax and values pass, the part an attention kernel can change. CUDA and Metal time their phases with their own profilers. Off, a stage costs one cached flag test. |

@@ -3550,17 +3550,48 @@ extern "C" __global__ void k_store_kv_seq(const float *k, const float *v,
                      vs, kv_dim, vq8, i);
 }
 
-// Flash-decoding attention over N sequences. Body is k_attn_dec verbatim with
-// pos and the cache pointers taken per column; the within-slice reduction, the
-// split count and the partial layout are untouched, so k_attn_merge (which
-// reads neither position nor cache) serves this path unchanged and each
-// column's result is bitwise what the unbatched decode produces.
+struct tree_anc_map {
+    int     pos_base;
+    ulong64 anc_nibbles; // 16 x 4-bit physical offsets [0..15] for depths 0..15
+};
+
+__device__ __forceinline__ tree_anc_map
+tree_make_map(int pos_base, unsigned mask) {
+    tree_anc_map m;
+    m.pos_base = pos_base;
+    ulong64 nib = 0ULL;
+    int n = 0;
+    while (mask && n < 16) {
+        ulong64 idx = (ulong64)(__ffs((int)mask) - 1) & 15ULL;
+        nib |= (idx << (n * 4));
+        mask &= mask - 1u;
+        n++;
+    }
+    m.anc_nibbles = nib;
+    return m;
+}
+
+template <bool TREE>
+__device__ __forceinline__ ulong64
+kv_slot_t(int t, int ring, const tree_anc_map &tm) {
+    int phys = t;
+    if (TREE && t >= tm.pos_base) {
+        unsigned d = (unsigned)(t - tm.pos_base) & 15u;
+        phys = tm.pos_base + (int)((tm.anc_nibbles >> (d * 4u)) & 15ULL);
+    }
+    return kv_slot(phys, ring);
+}
+
+// Flash-decoding attention over N sequences (TREE=false) or W<=16 speculative
+// tree nodes (TREE=true, mapping logical position t >= pos_base to node
+// ancestry physical KV slot pos_base + anc[t - pos_base] at 0 ULP).
 // LAUNCH INVARIANT: blockDim.x must be a power of two and <= 128 (red[]'s
 // size) for the tree reduction and shared indexing here. Host launches with 128.
-extern "C" __global__ void k_attn_dec_seq(const float *q, const ulong64 *kcp,
-                                          const ulong64 *vcp, float *att,
-                                          float *part, attn_args a,
-                                          const int *posp) {
+template <bool TREE>
+__device__ __forceinline__ void
+attn_dec_seq_body(const float *q, const ulong64 *kcp, const ulong64 *vcp,
+                  float *att, float *part, const attn_args &a, const int *posp,
+                  const tree_anc_map &tm) {
     __shared__ float red[128];
     int h = blockIdx.x, sp = blockIdx.y, tk = blockIdx.z;
     int tid = threadIdx.x, tpg = blockDim.x;
@@ -3590,7 +3621,7 @@ extern "C" __global__ void k_attn_dec_seq(const float *q, const ulong64 *kcp,
     float *ah = att + ((ulong64)tk * a.n_head + h) * a.n_ctx;
 
     for (int t = s0 + tid; t < s1; t += tpg)
-        ah[t] = kv_dot(kc + base + kv_slot(t, a.ring) * row_b, qh, hd, a.q8) * a.scale;
+        ah[t] = kv_dot(kc + base + kv_slot_t<TREE>(t, a.ring, tm) * row_b, qh, hd, a.q8) * a.scale;
     __syncthreads();
     float mx = -1e30f;
     for (int t = s0 + tid; t < s1; t += tpg) mx = fmaxf(mx, ah[t]);
@@ -3619,7 +3650,7 @@ extern "C" __global__ void k_attn_dec_seq(const float *q, const ulong64 *kcp,
     for (int i2 = tid; i2 < hd / 2; i2 += tpg) {
         float o0 = 0, o1 = 0;
         for (int t = s0; t < s1; t++) {
-            float2 vf = kv_pair(vc + base_v + kv_slot(t, a.ring) * row_v, i2, a.vq8);
+            float2 vf = kv_pair(vc + base_v + kv_slot_t<TREE>(t, a.ring, tm) * row_v, i2, a.vq8);
             o0 += ah[t] * vf.x;
             o1 += ah[t] * vf.y;
         }
@@ -3627,6 +3658,23 @@ extern "C" __global__ void k_attn_dec_seq(const float *q, const ulong64 *kcp,
         P[2 * i2 + 1] = o1;
     }
     if (tid == 0) { P[hd] = mx; P[hd + 1] = sum; }
+}
+
+extern "C" __global__ void k_attn_dec_seq(const float *q, const ulong64 *kcp,
+                                          const ulong64 *vcp, float *att,
+                                          float *part, attn_args a,
+                                          const int *posp) {
+    tree_anc_map tm = { 0, 0ULL };
+    attn_dec_seq_body<false>(q, kcp, vcp, att, part, a, posp, tm);
+}
+
+extern "C" __global__ void k_attn_dec_tree(const float *q, const ulong64 *kcp,
+                                           const ulong64 *vcp, float *att,
+                                           float *part, attn_args a,
+                                           const int *posp, const unsigned *tree_mask,
+                                           int pos_base) {
+    tree_anc_map tm = tree_make_map(pos_base, tree_mask[blockIdx.z]);
+    attn_dec_seq_body<true>(q, kcp, vcp, att, part, a, posp, tm);
 }
 
 // ---- multi-column twins of the decode GEMVs ----
@@ -8351,9 +8399,11 @@ k_gemm2_q4_0(const uchar *wb, const __half *xh, float *y, mv_args a, const float
 // The body for one query column: q, the cache pair, part and pos are that
 // column's own, so k_attn_dec_gqa (the solo decode) and k_attn_dec_gqa_seq
 // (the decode microbatch, one column per sequence) run the same arithmetic.
+template <bool TREE = false>
 __device__ __forceinline__ void
 attn_dec_gqa_body(const float *q, const unsigned char *kc, const unsigned char *vc,
-                  float *part, const attn_args &a, const int pos) {
+                  float *part, const attn_args &a, const int pos,
+                  const tree_anc_map &tm = { 0, 0ULL }) {
     extern __shared__ float ad_sm[];
     const int G_full = a.n_head / a.n_head_kv;
     const int ngh = (G_full + AD_GMAX - 1) / AD_GMAX;
@@ -8407,13 +8457,13 @@ attn_dec_gqa_body(const float *q, const unsigned char *kc, const unsigned char *
             int nw = nbytes / 4;
             for (int i = tid; i < AD_TK * nw; i += AD_THREADS) {
                 int k = i / nw, w = i - k * nw, t = kt + k;
-                dst[k * bws + w] = t < s1 ? *(const unsigned *)(cache + b0 + kv_slot(t, a.ring) * rb + (ulong64)w * 4)
+                dst[k * bws + w] = t < s1 ? *(const unsigned *)(cache + b0 + kv_slot_t<TREE>(t, a.ring, tm) * rb + (ulong64)w * 4)
                                           : 0u;
             }
         } else {
             for (int i = tid; i < AD_TK * nbytes; i += AD_THREADS) {
                 int k = i / nbytes, c = i - k * nbytes, t = kt + k;
-                ((unsigned char *)(dst + k * bws))[c] = t < s1 ? cache[b0 + kv_slot(t, a.ring) * rb + (ulong64)c] : 0;
+                ((unsigned char *)(dst + k * bws))[c] = t < s1 ? cache[b0 + kv_slot_t<TREE>(t, a.ring, tm) * rb + (ulong64)c] : 0;
             }
         }
     };
@@ -8442,7 +8492,7 @@ attn_dec_gqa_body(const float *q, const unsigned char *kc, const unsigned char *
             if (i >= nch) break;
             const int k = i / nc, c = i - k * nc, t = kt + k;
             const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-            const ulong64 slot = t < s1 ? kv_slot(t, a.ring) : 0;
+            const ulong64 slot = t < s1 ? kv_slot_t<TREE>(t, a.ring, tm) : 0;
             kr[j] = t < s1 ? *(const uint4 *)(kc + base + slot * row_b + (ulong64)c * 16) : z;
             vr[j] = t < s1 ? *(const uint4 *)(vc + base_v + slot * row_v + (ulong64)c * 16) : z;
         }
@@ -8604,6 +8654,18 @@ k_attn_dec_gqa_seq(const float *q, const ulong64 *kcp, const ulong64 *vcp,
                       part + (ulong64)tk * a.n_head * AD_SPLITS * (a.head_dim + 2), a, posp[tk]);
 }
 
+extern "C" __global__ void __launch_bounds__(AD_THREADS, 3)
+k_attn_dec_gqa_tree(const float *q, const ulong64 *kcp, const ulong64 *vcp,
+                    float *part, attn_args a, const int *posp,
+                    const unsigned *tree_mask, int pos_base) {
+    const int tk = blockIdx.z;
+    tree_anc_map tm = tree_make_map(pos_base, tree_mask[tk]);
+    attn_dec_gqa_body<true>(q + (ulong64)tk * a.qs, (const unsigned char *)kcp[tk],
+                            (const unsigned char *)vcp[tk],
+                            part + (ulong64)tk * a.n_head * AD_SPLITS * (a.head_dim + 2),
+                            a, posp[tk], tm);
+}
+
 // k_attn_merge over AD_SPLITS partials (its arithmetic, a different count),
 // for one column's partials into that column's output
 __device__ __forceinline__ void
@@ -8672,9 +8734,11 @@ extern "C" __global__ void k_attn_merge32_seq(float *out, const float *part,
 #define MD_NJ 8        // V pairs a thread owns: G * (hd - vlo) / 2 <= MD_NJ * MD_THREADS
 #define MD_KR 5        // 16-byte chunks a thread prefetches: the fast tile, hd <= 640
 
+template <bool TREE = false>
 __device__ __forceinline__ void
 attn_dec_mla_body(const float *q, const unsigned char *kc, float *part,
-                  const attn_args &a, const int pos, const int vlo) {
+                  const attn_args &a, const int pos, const int vlo,
+                  const tree_anc_map &tm = { 0, 0ULL }) {
     extern __shared__ float md_sm[];
     const int kvh = blockIdx.x, sp = blockIdx.y, tid = threadIdx.x;
     const int hd = a.head_dim, G = a.n_head / a.n_head_kv, h0 = kvh * G;
@@ -8723,7 +8787,7 @@ attn_dec_mla_body(const float *q, const unsigned char *kc, float *part,
             const int i = tid + j * MD_THREADS;
             if (i >= nch) break;
             const int k = i / nc, c = i - k * nc, t = kt + k;
-            const ulong64 slot = t < s1 ? kv_slot(t, a.ring) : 0;
+            const ulong64 slot = t < s1 ? kv_slot_t<TREE>(t, a.ring, tm) : 0;
             kr[j] = t < s1 ? *(const uint4 *)(kc + base + slot * row_b + (ulong64)c * 16)
                            : make_uint4(0u, 0u, 0u, 0u);
         }
@@ -8742,13 +8806,13 @@ attn_dec_mla_body(const float *q, const unsigned char *kc, float *part,
             int nw = kbytes / 4;
             for (int i = tid; i < AD_TK * nw; i += MD_THREADS) {
                 int k = i / nw, w = i - k * nw, t = kt + k;
-                Ks[k * bws + w] = t < s1 ? *(const unsigned *)(kc + base + kv_slot(t, a.ring) * row_b + (ulong64)w * 4)
+                Ks[k * bws + w] = t < s1 ? *(const unsigned *)(kc + base + kv_slot_t<TREE>(t, a.ring, tm) * row_b + (ulong64)w * 4)
                                          : 0u;
             }
         } else {
             for (int i = tid; i < AD_TK * kbytes; i += MD_THREADS) {
                 int k = i / kbytes, c = i - k * kbytes, t = kt + k;
-                ((unsigned char *)(Ks + k * bws))[c] = t < s1 ? kc[base + kv_slot(t, a.ring) * row_b + (ulong64)c] : 0;
+                ((unsigned char *)(Ks + k * bws))[c] = t < s1 ? kc[base + kv_slot_t<TREE>(t, a.ring, tm) * row_b + (ulong64)c] : 0;
             }
         }
     };
@@ -8895,6 +8959,16 @@ k_attn_dec_mla_seq(const float *q, const ulong64 *kcp, float *part, attn_args a,
     const int tk = blockIdx.z;
     attn_dec_mla_body(q + (ulong64)tk * a.qs, (const unsigned char *)kcp[tk],
                       part + (ulong64)tk * a.n_head * AD_SPLITS * (a.head_dim + 2), a, posp[tk], vlo);
+}
+
+extern "C" __global__ void __launch_bounds__(MD_THREADS, 1)
+k_attn_dec_mla_tree(const float *q, const ulong64 *kcp, float *part, attn_args a,
+                    const int *posp, int vlo, const unsigned *tree_mask, int pos_base) {
+    const int tk = blockIdx.z;
+    tree_anc_map tm = tree_make_map(pos_base, tree_mask[tk]);
+    attn_dec_mla_body<true>(q + (ulong64)tk * a.qs, (const unsigned char *)kcp[tk],
+                            part + (ulong64)tk * a.n_head * AD_SPLITS * (a.head_dim + 2),
+                            a, posp[tk], vlo, tm);
 }
 #define G2_KERNEL(NAME, F)                                                              \
 extern "C" __global__ void __launch_bounds__(256)                                       \
@@ -14647,6 +14721,22 @@ extern "C" __global__ void k_kv_gather_rows_vbucket(const unsigned char *kc, con
     const ulong64 slot = kv_slot(*posp + r, e.ring);
     const unsigned char *src = (v ? vc + e.voff : kc + e.koff) + slot * n;
     unsigned char *dst = out + (ulong64)r * row_stride + e.stage + (v ? e.krow : 0u);
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
+// Grid: (n_layers, 2, 1), Block: 256. Compacts selected tree KV row src_pos -> dst_pos across all owner layers.
+extern "C" __global__ void k_kv_compact_tree(unsigned char *kc, unsigned char *vc,
+                                             const kvg_entry *tab, int src_pos, int dst_pos) {
+    const kvg_entry e = tab[blockIdx.x];
+    const bool v = blockIdx.y == 1;
+    const unsigned n = v ? e.vrow : e.krow;
+    if (n == 0u) return;
+    const ulong64 s_slot = kv_slot(src_pos, e.ring);
+    const ulong64 d_slot = kv_slot(dst_pos, e.ring);
+    if (s_slot == d_slot) return;
+    unsigned char *base = v ? (vc + e.voff) : (kc + e.koff);
+    const unsigned char *src = base + s_slot * n;
+    unsigned char *dst = base + d_slot * n;
     for (unsigned i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 

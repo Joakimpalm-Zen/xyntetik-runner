@@ -609,6 +609,13 @@ typedef struct {
     bool     lora_borrowed;  // lora is a per-request adapter's table (R8.6)
     uint64_t lora_id;
     float    lora_alpha;     // adapter alpha (load or train-init), for saving
+    struct {
+        struct lora_w *tab;
+        float          alpha;
+        uint64_t       id;
+        bool           borrowed;
+    } lora_stack[8];         // MODEL_MAX_LORAS: stacked multi-adapter inference
+    int      n_lora;
     // R8.25.2 full-weight training: [n_layer][LW_SLOTS] float masters with
     // AdamW state, one per dense projection, in place of an adapter; the
     // projection tensors themselves are the read copy (NULL when off)
@@ -634,6 +641,8 @@ typedef struct {
     float *all_logits;       // lazy [spec_batch][n_vocab] (speculative verify)
     int    spec_batch;       // rows all_logits can hold
     bool   spec_exact;       // this keep-forward is a verify round: rows in decode arithmetic
+    const int32_t  *spec_tree_pos;   // non-NULL during tree verify: logical RoPE pos [n]
+    const uint32_t *spec_tree_mask;  // non-NULL during tree verify: ancestor bitmask [n]
     model_head_readout_mode head_readout_mode; // default HEAD_READOUT_FULL (0)
     float                   head_readout_temp; // sampler temp for HEAD_READOUT_TOPK64
     int                     head_fast_rows;    // >0 when last forward populated fast readout for rows [0..head_fast_rows)
@@ -1448,8 +1457,13 @@ typedef struct {
     int   fit_adapter_count;
     const char *lora_sig;   // R1.2.3: explicit OMS bundle for lora_path (NULL: PATH.sig)
     float lora_scale;
+    const char *lora_extra_paths[8];
+    float       lora_extra_scales[8];
+    int         n_lora_extra;
     model_kv_tap *kv_tap;   // R6.161.1 test seam: see model_kv_tap; NULL in every real load
 } model_params;
+
+enum { MODEL_MAX_LORAS = 8 };
 
 // R4.12.6: the publisher sampling defaults the file carries (sample.h).
 // A value outside its range (temp outside [0,10], top_p outside (0,1], min_p
@@ -1463,6 +1477,11 @@ bool   model_load(model_t *m, const char *path, const model_params *p);
 // arch or a GPU-resident model refuse with a named reason. user_scale
 // multiplies the adapter's alpha/r (1.0 = as trained).
 bool   model_lora_load(model_t *m, const char *path, float user_scale);
+bool   model_lora_append(model_t *m, const char *path, float user_scale);
+int    model_lora_count(const model_t *m);
+bool   model_lora_slot_at(const model_t *m, int adapter_idx, int layer, int slot,
+                          const float **a, const float **b, int *r, float *scale,
+                          int *n_in, int *n_out);
 void   model_lora_free(model_t *m);
 // Per-request adapters (R8.6): an adapter parsed once against a model's
 // geometry by the same refusals --lora applies, then BORROWED by any model of
@@ -2478,6 +2497,12 @@ bool   model_forward_verify(model_t *m, const int32_t *tokens, int n, int pos);
 void   model_forward_refold(model_t *m, const int32_t *tokens, int n, int pos);
 // whether the batched verify path above can run at all for this model
 bool   model_spec_verify_ok(const model_t *m);
+// dense-KV multi-sibling speculative tree verification (W <= 16)
+bool   model_spec_tree_ok(const model_t *m);
+int    model_spec_tree_max_rows(const model_t *m);
+bool   model_forward_verify_tree(model_t *m, const int32_t *tokens, int n, int pos_base,
+                                 const int32_t *tree_pos, const uint32_t *tree_mask);
+bool   model_kv_compact_tree(model_t *m, int pos_base, const int *idx, int n_keep);
 // the backend the route record names: "cpu", "cuda", "metal" (or "gpu")
 const char *model_backend_name(const model_t *m);
 // R4.48.32: effective GPU use and physical/offloaded layer counts for reporting,

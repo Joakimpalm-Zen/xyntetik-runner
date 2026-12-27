@@ -29,11 +29,19 @@ void   tpool_retain(tpool *tp);
 int    tpool_shared_threads(int n_threads, int parallel, int cpus, int floor);
 int    tpool_size(const tpool *tp);  // workers incl. the calling thread
 
+#include <stdbool.h>
+#include <stdint.h>
+// Active-forward spin scope: workers spin up to RUNNER_TPOOL_SPIN relax
+// iterations only while at least one holder is inside [begin, end), parking
+// immediately on condvars outside forward passes so post-forward CPU burn is 0.
+void     tpool_forward_begin(tpool *tp);
+void     tpool_forward_end(tpool *tp);
+uint64_t tpool_park_count(const tpool *tp);
+uint64_t tpool_spin_wake_count(const tpool *tp);
+
 // RUNNER_CPU_PROF=1: a per-step breakdown of CPU decode, printed at exit
 // (quants.c). The forward brackets each one-token step; a caller tags the
 // runs it is about to issue and names its serial regions.
-#include <stdbool.h>
-#include <stdint.h>
 bool   tprof_enabled(void);
 double tprof_now(void);
 void   tprof_step_begin(void);

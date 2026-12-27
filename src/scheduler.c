@@ -309,6 +309,8 @@ bool sched_start(void) {
     // the microbatch. Decline up front so no device batch buffers are wasted
     // and the banner / capabilities / metrics state the exact reason.
     const char *spec_why = NULL;
+    if (SV.n_adapters > 0)
+        spec_why = "per-request adapters (--adapter) decode each slot independently";
     for (int i = 0; i < n && !spec_why; i++) {
         const engine *e = &SV.slots[i].e;
         if (e->mtp_on)

@@ -1314,9 +1314,42 @@ static __device__ __forceinline__ ulong64 ad16_kv_head_off(int kvh, int q8) {
                    : (ulong64)(kvh * AD16_HD) * 2ULL;
 }
 
+struct sm80_tree_anc_map {
+    int     pos_base;
+    ulong64 anc_nibbles;
+};
+
+static __device__ __forceinline__ sm80_tree_anc_map
+sm80_tree_make_map(int pos_base, uint mask) {
+    sm80_tree_anc_map m;
+    m.pos_base = pos_base;
+    ulong64 nib = 0ULL;
+    int n = 0;
+    while (mask && n < 16) {
+        ulong64 idx = (ulong64)(__ffs((int)mask) - 1) & 15ULL;
+        nib |= (idx << (n * 4));
+        mask &= mask - 1u;
+        n++;
+    }
+    m.anc_nibbles = nib;
+    return m;
+}
+
+template <bool TREE>
+static __device__ __forceinline__ ulong64
+ad16_kv_slot(int t, int ring, const sm80_tree_anc_map &tm) {
+    int phys = t;
+    if (TREE && t >= tm.pos_base) {
+        uint d = (uint)(t - tm.pos_base) & 15u;
+        phys = tm.pos_base + (int)((tm.anc_nibbles >> (d * 4u)) & 15ULL);
+    }
+    return (ulong64)(ring > 0 ? (phys % ring) : phys);
+}
+
+template <bool TREE = false>
 static __device__ __forceinline__ void ad16_stage_kv(
     const uchar *cache, ulong64 base, ulong64 row_b, int kind,
-    int kt, int s1, int ring, __half *KVs) {
+    int kt, int s1, int ring, __half *KVs, const sm80_tree_anc_map &tm = { 0, 0ULL }) {
     const int tid = (int)threadIdx.x; // 0..127
     if (kind == 0) {
         // f16: 64 rows x 16 uint4/row = 1024 uint4 -> 8 passes of 128 threads (16 threads/row, 8 rows/pass)
@@ -1327,7 +1360,7 @@ static __device__ __forceinline__ void ad16_stage_kv(
             const int t = kt + k;
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (t < s1) {
-                ulong64 slot = (ulong64)(ring > 0 ? (t % ring) : t);
+                ulong64 slot = ad16_kv_slot<TREE>(t, ring, tm);
                 v = *(const uint4 *)(cache + base + slot * row_b + (ulong64)c_sub * 16ULL);
             }
             *(uint4 *)(KVs + k * AD16_LD + c_sub * 8) = v;
@@ -1341,7 +1374,7 @@ static __device__ __forceinline__ void ad16_stage_kv(
             const int t = kt + k;
             __half *dst = KVs + k * AD16_LD + b * 32;
             if (t < s1) {
-                ulong64 slot = (ulong64)(ring > 0 ? (t % ring) : t);
+                ulong64 slot = ad16_kv_slot<TREE>(t, ring, tm);
                 const uchar *blk = cache + base + slot * row_b + (ulong64)b * 34ULL;
                 const ushort16 d_bits = *(const ushort16 *)blk;
                 const float d = __half2float(*(const __half *)&d_bits);
@@ -1371,7 +1404,7 @@ static __device__ __forceinline__ void ad16_stage_kv(
             const int t = kt + k;
             __half *dst = KVs + k * AD16_LD + b * 16;
             if (t < s1) {
-                ulong64 slot = (ulong64)(ring > 0 ? (t % ring) : t);
+                ulong64 slot = ad16_kv_slot<TREE>(t, ring, tm);
                 const uchar *blk = cache + base + slot * row_b + (ulong64)b * 9ULL;
                 const float dh = kq_ue4m3((uint)blk[0]) * 0.5f;
                 uint w0 = (uint)blk[1] | ((uint)blk[2] << 8) | ((uint)blk[3] << 16) | ((uint)blk[4] << 24);
@@ -1397,9 +1430,11 @@ static __device__ __forceinline__ void ad16_stage_kv(
     }
 }
 
+template <bool TREE = false>
 static __device__ __forceinline__ void attn_dec_gqa16_tc_body(
     const float *q, const uchar *kc, const uchar *vc,
-    float *part, const attn_args &a, const int pos, uchar *sm) {
+    float *part, const attn_args &a, const int pos, uchar *sm,
+    const sm80_tree_anc_map &tm = { 0, 0ULL }) {
     const int G_full = a.n_head / a.n_head_kv;
     const int ngh = (G_full + AD16_M - 1) / AD16_M;
     const int kvh = (int)blockIdx.x / ngh, hg = (int)blockIdx.x % ngh;
@@ -1476,7 +1511,7 @@ static __device__ __forceinline__ void attn_dec_gqa16_tc_body(
 
     for (int kt = s0; kt < s1; kt += AD16_BC) {
         __syncthreads();
-        ad16_stage_kv(kc, base_k, row_b_k, a.q8, kt, s1, a.ring, KVs);
+        ad16_stage_kv<TREE>(kc, base_k, row_b_k, a.q8, kt, s1, a.ring, KVs, tm);
         __syncthreads();
 
         float S[2][4];
@@ -1546,7 +1581,7 @@ static __device__ __forceinline__ void attn_dec_gqa16_tc_body(
         }
 
         __syncthreads();
-        ad16_stage_kv(vc, base_v, row_b_v, a.vq8, kt, s1, a.ring, KVs);
+        ad16_stage_kv<TREE>(vc, base_v, row_b_v, a.vq8, kt, s1, a.ring, KVs, tm);
         __syncthreads();
 
         #pragma unroll
@@ -1636,4 +1671,17 @@ k_attn_dec_gqa16_tc_80_seq(const float *q, const ulong64 *kcp, const ulong64 *vc
                            (const uchar *)kcp[tk], (const uchar *)vcp[tk],
                            part + (ulong64)tk * (ulong64)a.n_head * AD16_SPLITS * (AD16_HD + 2),
                            a, posp[tk], sm);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+k_attn_dec_gqa16_tc_80_tree(const float *q, const ulong64 *kcp, const ulong64 *vcp,
+                            float *part, attn_args a, const int *posp,
+                            const uint *tree_mask, int pos_base) {
+    __shared__ __align__(16) uchar sm[AD16_SMEM];
+    const int tk = (int)blockIdx.z;
+    sm80_tree_anc_map tm = sm80_tree_make_map(pos_base, tree_mask[tk]);
+    attn_dec_gqa16_tc_body<true>(q + (ulong64)tk * (ulong64)a.qs,
+                                 (const uchar *)kcp[tk], (const uchar *)vcp[tk],
+                                 part + (ulong64)tk * (ulong64)a.n_head * AD16_SPLITS * (AD16_HD + 2),
+                                 a, posp[tk], sm, tm);
 }

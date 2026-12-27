@@ -24,10 +24,14 @@
 #define KPARAMS_k_attn_dec_gqa              6
 #define KPARAMS_k_attn_dec_gqa16_tc_80      6
 #define KPARAMS_k_attn_dec_gqa16_tc_80_seq  6
+#define KPARAMS_k_attn_dec_gqa16_tc_80_tree 8
 #define KPARAMS_k_attn_dec_gqa_seq          6
+#define KPARAMS_k_attn_dec_gqa_tree         8
 #define KPARAMS_k_attn_dec_mla              6
 #define KPARAMS_k_attn_dec_mla_seq          6
+#define KPARAMS_k_attn_dec_mla_tree         8
 #define KPARAMS_k_attn_dec_seq              7
+#define KPARAMS_k_attn_dec_tree             9
 #define KPARAMS_k_attn_merge                5
 #define KPARAMS_k_attn_merge32              5
 #define KPARAMS_k_attn_merge32_seq          5
@@ -348,6 +352,7 @@
 #define KPARAMS_k_ink2_swiglu_xh_n          8
 #define KPARAMS_k_ink2_test_pexpf           3
 #define KPARAMS_k_ink2_test_ptanh           3
+#define KPARAMS_k_kv_compact_tree           5
 #define KPARAMS_k_kv_gather                 5
 #define KPARAMS_k_kv_gather_rows_vbucket    7
 #define KPARAMS_k_lora_a                    6

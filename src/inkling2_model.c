@@ -2399,6 +2399,7 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
     // Two server slots run safely without a global thread-count lock: tpool_run serializes on shared_pool, and
     // distinct pools run concurrently on their own threads with identical bit outputs.
     tpool *prev_tp = ink2_set_tpool(m->tp);
+    tpool_forward_begin(m->tp);
     r->c.mm_turn = m->mm_turn;
     ink2_lora lcb = { m, ink2_lora_slot_cb, &r->n_lora_host };
     const ink2_lora *lora = (m->lora && ink2_lora_has_nonzero_scale(m, r->s.n_block)) ? &lcb : NULL;
@@ -2424,6 +2425,7 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
         r->rows = malloc(sizeof(float) * (size_t)r->rows_cap * (size_t)m->n_vocab);
         if (!r->rows) {
             r->cur_m = NULL;
+            tpool_forward_end(m->tp);
             ink2_set_tpool(prev_tp);
             fprintf(stderr, "error: out of memory for the logits rows\n");
             return NULL;
@@ -2451,12 +2453,14 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
         }
         if (st == INK2_OK && r->gpu_err) {   // on the flag alone: it does not depend on r->gpu
             r->cur_m = NULL;
+            tpool_forward_end(m->tp);
             ink2_set_tpool(prev_tp);
             fprintf(stderr, "error: inkling2_loop: the forward at position %d failed on the device\n", pos + done);
             return NULL;
         }
         if (st != INK2_OK) {
             r->cur_m = NULL;
+            tpool_forward_end(m->tp);
             ink2_set_tpool(prev_tp);
             fprintf(stderr, "error: inkling2_loop: the forward at position %d refused (status %d%s)\n", pos + done, (int)st,
                     st == INK2_REWIND ? ": not where the sequence ends, and this model does not rewind" : "");
@@ -2489,6 +2493,7 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
         }
     }
     r->cur_m = NULL;
+    tpool_forward_end(m->tp);
     ink2_set_tpool(prev_tp);
     r->last_ok = true;
     if (!want_logits) return NULL;

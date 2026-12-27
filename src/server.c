@@ -4424,12 +4424,14 @@ static bool load_adapters(const model_t *base) {
                 "(-m model.gguf), not a name=path registry\n");
         return false;
     }
+#ifndef RUNNER_GPU_CUDA
     for (int i = 0; i < SV.n_slots; i++)
         if (SV.slots[i].m && SV.slots[i].m->gpu) {
             fprintf(stderr, "error: --adapter runs on the CPU hooks; slot %d "
                     "has a device path (serve with --gpu off)\n", i);
             return false;
         }
+#endif
     if (ADAPTER_CFG.n > RUNNER_MAX_ADAPTERS) {
         fprintf(stderr, "error: at most %d --adapter\n", RUNNER_MAX_ADAPTERS);
         return false;

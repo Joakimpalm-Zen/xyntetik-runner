@@ -1387,4 +1387,36 @@ bool    gpu_ink2_step_readout(gpu_ink2 *h, gpu_ink2_kv *kv, int p0,
                               const float *emb_row, float *logits, model_t *m);
 bool    gpu_ink2_fetch_last_logits(gpu_ink2 *h, gpu_ink2_kv *kv, float *logits, int n_vocab);
 
+// Wave C: Speculative tree verification, segmented host-MoE CUDA graphs,
+// GPU warmShare assistance, and opt-in dynamic CUDA VMM physical-page pool.
+bool          gpu_spec_tree_ok(const model_t *m);
+int           gpu_verify_max_rows(const model_t *m);
+bool          gpu_kv_compact_tree(model_t *m, int pos_base, const int *idx, int n_keep);
+
+float         gpu_moe_warm_share_frac(void);
+bool          gpu_moe_warm_share_inject_fail(void);
+void          gpu_moe_warm_share_test_reset_seq(void);
+unsigned long gpu_seg_graph_launches(const model_t *m);
+
+enum { GPU_VMM_OWNER_FREE = 0, GPU_VMM_OWNER_KV = 1, GPU_VMM_OWNER_MOE_EXTRA = 2 };
+typedef struct gpu_vmm_pool gpu_vmm_pool;
+bool          gpu_cuda_vmm_requested(void);
+bool          gpu_cuda_vmm_granularity(size_t *gran_out);
+void          gpu_cuda_vmm_test_reset_seq(void);
+bool          gpu_cuda_vmm_instance_info(const model_t *m, size_t *gran_out,
+                                         size_t *phys_bytes_out, size_t *va_bytes_out,
+                                         uint64_t *kc_va_out, uint64_t *moe_va_out);
+gpu_vmm_pool *gpu_nc_vmm_pool_create(gpu_nc *g, int n_pages, size_t *gran_out);
+void          gpu_nc_vmm_pool_destroy(gpu_nc *g, gpu_vmm_pool *vp);
+bool          gpu_nc_vmm_reserve_va(gpu_nc *g, gpu_vmm_pool *vp, size_t bytes, uint64_t *va_out);
+void          gpu_nc_vmm_free_va(gpu_nc *g, gpu_vmm_pool *vp, uint64_t va, size_t bytes);
+int           gpu_nc_vmm_free_pages(const gpu_vmm_pool *vp);
+size_t        gpu_nc_vmm_phys_bytes(const gpu_vmm_pool *vp);
+size_t        gpu_nc_vmm_va_bytes(const gpu_vmm_pool *vp);
+bool          gpu_nc_vmm_map_range(gpu_nc *g, gpu_vmm_pool *vp, uint64_t va_base, int count,
+                                   int owner_kind, int slot_tag, int base_idx, int *out_page_ids);
+bool          gpu_nc_vmm_unmap_range(gpu_nc *g, gpu_vmm_pool *vp, uint64_t va_base, int count,
+                                     int *page_ids, int expected_owner, int expected_slot);
+bool          gpu_nc_vmm_check_invariants(const gpu_vmm_pool *vp, int *out_kv_pages, int *out_moe_pages);
+
 #endif // RUNNER_GPU_H

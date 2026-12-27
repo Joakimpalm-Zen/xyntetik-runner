@@ -539,3 +539,6 @@ test-inkling2-provider-bin
 /test-vision-lora-grad-bin*
 /test-vision-lora-metal-bin*
 /test-cuda-head-epilogue-bin*
+/test-cuda-vmm-bin*
+/test-tpool-spin-bin*
+/test-tpool-spin-tsan-bin*

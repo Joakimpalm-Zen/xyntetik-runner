@@ -7,6 +7,7 @@
 //
 // Admission is the connection queue, which is the server's backpressure.
 #include "server_int.h"
+#include "scheduler.h"
 #include "json.h"
 #include "compat.h"
 #include "envelope.h"
@@ -322,6 +323,14 @@ int swap_to_expect(const char *want, const resident_expect *ex, sock_t owner) {
                                 SV.signing.required };
             sig_refused = !oms_check_artifact(SV.mp.lora_path, &apol,
                                               "adapter", &aosr);
+            for (int li = 0; !sig_refused && li < SV.mp.n_lora_extra; li++) {
+                if (!SV.mp.lora_extra_paths[li]) continue;
+                oms_result eosr;
+                memset(&eosr, 0, sizeof eosr);
+                oms_policy epol = { NULL, SV.signing.pubkey_path, SV.signing.required };
+                sig_refused = !oms_check_artifact(SV.mp.lora_extra_paths[li], &epol,
+                                                  "adapter", &eosr);
+            }
         }
         bool model_ok = m && !sig_refused && model_load(m, SV.reg[idx].path, &SV.mp);
         bool tok_ok = model_ok && tok && tokenizer_init(tok, &m->gf);
@@ -505,7 +514,13 @@ int request_adapter(jv *req) {
 bool slot_use_adapter(slot_t *s, int idx, sock_t fd) {
     if (SV.n_adapters == 0 || !s->m) return true;
     uint64_t before = s->m->lora_id;
-    if (!model_lora_use(s->m, idx >= 0 ? SV.adapters[idx].set : NULL)) {
+    const lora_set *want_set = idx >= 0 ? SV.adapters[idx].set : NULL;
+    uint64_t want_id = want_set ? model_lora_set_id(want_set) : 0;
+    bool lock_dev = s->m->gpu != NULL && want_id != before;
+    if (lock_dev) sched_prefill_begin();
+    bool ok = model_lora_use(s->m, want_set);
+    if (lock_dev) sched_prefill_end();
+    if (!ok) {
         send_error(fd, 500, "cannot install the requested adapter on this "
                             "slot (see server log)");
         return false;

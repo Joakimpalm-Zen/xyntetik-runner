@@ -1886,7 +1886,8 @@ bool model_kv_host_mapped_wanted(bool ring, bool qsa_paged, uint64_t slots,
 // headroom covering the rest; Windows uses the same form until measured.
 // Large allocations (>= 1 MiB) round up to 2 MiB physical pages and small ones
 // (< 1 MiB, 512 B aligned) pack into 2 MiB sub-allocator pages.
-uint64_t model_gpu_inst_allowance(const model_gpu_row *rows, int n_rows) {
+static uint64_t model_gpu_inst_allowance_vmm(const model_gpu_row *rows, int n_rows,
+                                             uint64_t vmm_kv_gran) {
     if (!rows || n_rows <= 0) return 0;
     const uint64_t G2M = 2ull << 20;
     const uint64_t LARGE = 1ull << 20;
@@ -1895,7 +1896,10 @@ uint64_t model_gpu_inst_allowance(const model_gpu_row *rows, int n_rows) {
     for (int i = 0; i < n_rows; i++) {
         uint64_t b = rows[i].bytes;
         raw += b;
-        if (b >= LARGE) {
+        if (vmm_kv_gran > 0 && b > 0 &&
+            (rows[i].id == MGB_KC || rows[i].id == MGB_VC)) {
+            large_rounded += ((b + vmm_kv_gran - 1) / vmm_kv_gran) * vmm_kv_gran;
+        } else if (b >= LARGE) {
             large_rounded += ((b + G2M - 1) / G2M) * G2M;
         } else if (b > 0) {
             small_sum += ((b + SMALL_ALIGN - 1) / SMALL_ALIGN) * SMALL_ALIGN;
@@ -1906,13 +1910,20 @@ uint64_t model_gpu_inst_allowance(const model_gpu_row *rows, int n_rows) {
     return total > raw ? total - raw : 0;
 }
 
+uint64_t model_gpu_inst_allowance(const model_gpu_row *rows, int n_rows) {
+    return model_gpu_inst_allowance_vmm(rows, n_rows, 0);
+}
+
 uint64_t model_gpu_inst_charge(const model_gpu_inst_shape *S, uint64_t *raw_out,
                                uint64_t *allow_out) {
     model_gpu_row r[MGB_COUNT];
     const int n = model_gpu_inst_rows(S, r);
     uint64_t raw = 0;
     for (int i = 0; i < n; i++) raw += r[i].bytes;
-    uint64_t allow = model_gpu_inst_allowance(r, n);
+    size_t vmm_gran = 0;
+    bool vmm_kv = S && !S->qsa_paged && !S->kv_host_mapped &&
+                  gpu_cuda_vmm_requested() && gpu_cuda_vmm_granularity(&vmm_gran);
+    uint64_t allow = model_gpu_inst_allowance_vmm(r, n, vmm_kv ? (uint64_t)vmm_gran : 0);
     if (raw_out) *raw_out = raw;
     if (allow_out) *allow_out = allow;
     return raw + allow;
@@ -4633,6 +4644,14 @@ bool model_load(model_t *m, const char *path, const model_params *p) {
         m->vision = NULL;
         model_free(m);
         return false;
+    }
+    for (int li = 0; li < p->n_lora_extra; li++) {
+        if (p->lora_extra_paths[li] &&
+            !model_lora_append(m, p->lora_extra_paths[li], p->lora_extra_scales[li])) {
+            m->vision = NULL;
+            model_free(m);
+            return false;
+        }
     }
     model_debug_geometry(m);
     // R3.60: this model's own route, read now (its load-time facts, the
@@ -10755,7 +10774,35 @@ typedef struct {
     // incomplete group). NULL attends the whole span, as every other row does.
     const uint8_t *gkeep;
     int          gratio, gfull;
+    // Dense speculative tree verification: positions >= tree_base map logical
+    // depth (t - tree_base) to physical KV slot (tree_base + tree_anc[d]).
+    int          tree_base;
+    int          tree_anc_n;
+    uint8_t      tree_anc[16];
 } attn_job;
+
+static inline int tree_ctz32(uint32_t v) {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, v);
+    return (int)idx;
+#else
+    return __builtin_ctz(v);
+#endif
+}
+
+static inline int tree_popcount32(uint32_t v) {
+    v = v - ((v >> 1) & 0x55555555u);
+    v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
+    return (int)((((v + (v >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
+}
+
+static inline size_t attn_kv_slot(const attn_job *j, int t) {
+    int phys = (j->tree_anc_n > 0 && t >= j->tree_base)
+             ? (j->tree_base + (int)j->tree_anc[(unsigned)(t - j->tree_base) & 15u])
+             : t;
+    return j->ring ? (size_t)(phys % j->ring) : (size_t)phys;
+}
 
 // Whether position t is in this row's selection. The publisher masks the rest
 // with the float32 minimum before a dense softmax, so their weights are 0 and
@@ -10802,7 +10849,7 @@ static __attribute__((noinline)) void attn_scores(const attn_job *j, int h,
         if (!attn_kept(j, t)) continue;
         // att[] stays indexed by ABSOLUTE position (it is n_ctx wide and
         // softmax works on the [t0, pos] span); only the cache row moves.
-        size_t slot = j->ring ? (size_t)(t % j->ring) : (size_t)t;
+        size_t slot = attn_kv_slot(j, t);
         float s;
         const uint8_t *kt = j->kc + slot * j->k_row_b + hoff_k;
         if (j->kk == 2) {
@@ -10881,7 +10928,7 @@ static __attribute__((noinline)) void attn_values(const attn_job *j, int h,
             float acc[VT] = { 0 };
             for (int t = j->t0; t <= j->pos; t++) {
                 if (!attn_kept(j, t)) continue;
-                size_t slot = j->ring ? (size_t)(t % j->ring) : (size_t)t;
+                size_t slot = attn_kv_slot(j, t);
                 const f16_t *vh = (const f16_t *)(j->vc + slot * j->v_row_b + hoff_v) + c0;
                 float a = att[t];
                 for (int k = 0; k < VT; k++) acc[k] += a * f16_load(vh + k);
@@ -10896,7 +10943,7 @@ static __attribute__((noinline)) void attn_values(const attn_job *j, int h,
 #endif
     for (int t = j->t0; t <= j->pos; t++) {
         if (!attn_kept(j, t)) continue;
-        size_t slot = j->ring ? (size_t)(t % j->ring) : (size_t)t;
+        size_t slot = attn_kv_slot(j, t);
         const uint8_t *vt = j->vc + slot * j->v_row_b + hoff_v;
         float a = att[t];
         if (j->vk == 2) {
@@ -14787,6 +14834,20 @@ void model_lora_free(model_t *m) {
 #ifdef RUNNER_GPU_METAL
     q4_lora_dev_drop(m);   // the released adapter's device copies go with it
 #endif
+    int nl = lora_n_layer(m);
+    if (m->n_lora > 0) {
+        for (int k = 0; k < m->n_lora; k++) {
+            if (!m->lora_stack[k].borrowed && m->lora_stack[k].tab)
+                lora_tab_free(m->lora_stack[k].tab, nl);
+            memset(&m->lora_stack[k], 0, sizeof(m->lora_stack[k]));
+        }
+        m->n_lora = 0;
+        m->lora = NULL;
+        m->lora_id = 0;
+        m->lora_alpha = 0.0f;
+        m->lora_borrowed = false;
+        return;
+    }
     if (m->lora_borrowed) {
         // a per-request adapter (R8.6) belongs to the server's adapter set
         m->lora = NULL;
@@ -14795,7 +14856,7 @@ void model_lora_free(model_t *m) {
         return;
     }
     if (!m->lora) return;
-    lora_tab_free(m->lora, lora_n_layer(m));
+    lora_tab_free(m->lora, nl);
     m->lora = NULL;
     m->lora_id = 0;
 }
@@ -14808,6 +14869,13 @@ static void lora_attach_owned(model_t *m, struct lora_w *tab, float alpha,
     m->lora = tab;
     m->lora_alpha = alpha;
     m->lora_id = id;
+    if (tab) {
+        m->n_lora = 1;
+        m->lora_stack[0].tab = tab;
+        m->lora_stack[0].alpha = alpha;
+        m->lora_stack[0].id = id;
+        m->lora_stack[0].borrowed = false;
+    }
 }
 
 // The low-rank delta for one projection: t = A x (r dots), y += scale * B t.
@@ -15010,6 +15078,15 @@ bool model_qwen4_lora_device(const model_t *m) { (void)m; return false; }
 // One adapted site's delta: on Metal's Qwen4 products route the device's (q4_lora_dev_delta), else the host's
 static void lora_site(model_t *m, int l, int slot, float *y, int ys, const float *xin, int xs, int nin, int nout,
                       int nb) {
+    if (m->n_lora > 1) {
+        for (int k = 0; k < m->n_lora; k++) {
+            const struct lora_w * tab = m->lora_stack[k].tab;
+            if (!tab) continue;
+            const struct lora_w *lw = &tab[(size_t)l * LW_SLOTS + slot];
+            if (lw->r) lora_apply_tp(m->tp, lw, y, ys, xin, xs, nin, nout, nb);
+        }
+        return;
+    }
     const struct lora_w *lw = &m->lora[(size_t)l * LW_SLOTS + slot];
 #ifdef RUNNER_GPU_METAL
     if (lw->r && m->metal_products && q4_lora_dev_delta(m, l, slot, lw, y, ys, xin, xs, nin, nout, nb) <= 0) return;
@@ -15104,14 +15181,21 @@ bool model_lora_apply_slot(model_t *m, int layer, int slot, float *y, int ys, co
     return true;
 }
 
-bool model_lora_slot(const model_t *m, int layer, int slot,
-                     const float **a, const float **b, int *r, float *scale,
-                     int *n_in, int *n_out) {
+int model_lora_count(const model_t *m) {
+    if (!m || !m->lora) return 0;
+    return m->n_lora > 0 ? m->n_lora : 1;
+}
+
+bool model_lora_slot_at(const model_t *m, int adapter_idx, int layer, int slot,
+                        const float **a, const float **b, int *r, float *scale,
+                        int *n_in, int *n_out) {
+    int cnt = model_lora_count(m);
+    if (adapter_idx < 0 || adapter_idx >= cnt) return false;
     int nl = lora_n_layer(m);
-    if (!m->lora || layer < 0 || layer >= nl ||
-        slot < 0 || slot >= LW_SLOTS)
-        return false;
-    const struct lora_w *lw = &m->lora[(size_t)layer * LW_SLOTS + slot];
+    if (layer < 0 || layer >= nl || slot < 0 || slot >= LW_SLOTS) return false;
+    const struct lora_w *tab = (m->n_lora > 1) ? m->lora_stack[adapter_idx].tab : m->lora;
+    if (!tab) return false;
+    const struct lora_w *lw = &tab[(size_t)layer * LW_SLOTS + slot];
     if (!lw->r || !lw->a || !lw->b) return false;
     int64_t ni = 0, no = 0;
     if (!lora_slot_dims(m, layer, slot, &ni, &no, NULL, 0)) return false;
@@ -15122,6 +15206,12 @@ bool model_lora_slot(const model_t *m, int layer, int slot,
     *n_in = (int)ni;
     *n_out = (int)no;
     return true;
+}
+
+bool model_lora_slot(const model_t *m, int layer, int slot,
+                     const float **a, const float **b, int *r, float *scale,
+                     int *n_in, int *n_out) {
+    return model_lora_slot_at(m, 0, layer, slot, a, b, r, scale, n_in, n_out);
 }
 
 // Whether an adapter can be SERVED on this model at all, as a property of the
@@ -15466,6 +15556,51 @@ bool model_lora_load(model_t *m, const char *path, float user_scale) {
     return true;
 }
 
+bool model_lora_append(model_t *m, const char *path, float user_scale) {
+    if (!m || !path) return false;
+    if (!m->lora || m->n_lora <= 0) return model_lora_load(m, path, user_scale);
+    if (m->lora_borrowed) {
+        fprintf(stderr, "error: cannot stack --lora onto a borrowed per-request --adapter slot\n");
+        return false;
+    }
+    if (m->n_lora >= MODEL_MAX_LORAS) {
+        fprintf(stderr, "error: at most %d stacked --lora adapters per model\n", MODEL_MAX_LORAS);
+        return false;
+    }
+    if (m->ink2 || m->nemochonk) {
+        fprintf(stderr, "error: multiple stacked --lora adapters are not supported on %s; merge first with --merge-lora\n",
+                m->arch);
+        return false;
+    }
+#ifdef RUNNER_GPU_METAL
+    if (m->gpu || m->metal_products) {
+        fprintf(stderr, "error: multiple stacked --lora adapters on Metal require --gpu off or --merge-lora\n");
+        return false;
+    }
+#endif
+    uint64_t id = 0;
+    float alpha = 0.0f;
+    int n_pairs = 0;
+    struct lora_w *tab = lora_parse(m, path, user_scale, false, &id, &alpha, &n_pairs, NULL);
+    if (!tab) return false;
+    int idx = m->n_lora++;
+    m->lora_stack[idx].tab = tab;
+    m->lora_stack[idx].alpha = alpha;
+    m->lora_stack[idx].id = id;
+    m->lora_stack[idx].borrowed = false;
+    m->lora_id = (m->lora_id ^ id) * 0x100000001B3ull;
+    fprintf(stderr, "lora[%d]: %s — %d adapted projections, alpha %g, scale x%g\n",
+            idx, path, n_pairs, (double)alpha, (double)user_scale);
+    if (m->gpu) {
+        gpu_lora_unbind(m);
+        if (!gpu_lora_bind(m)) {
+            model_lora_free(m);
+            return false;
+        }
+    }
+    return true;
+}
+
 // ---- per-request adapters (R8.6)
 
 struct lora_set {
@@ -15496,18 +15631,43 @@ void model_lora_set_free(lora_set *ls) {
 uint64_t model_lora_set_id(const lora_set *ls) { return ls ? ls->id : 0; }
 
 bool model_lora_use(model_t *m, const lora_set *ls) {
-    // The full device graph binds one uploaded adapter. The hybrid Qwen4 graph can swap.
+#ifndef RUNNER_GPU_CUDA
+    // The full device graph binds one uploaded adapter. The hybrid Qwen4 graph and CUDA SoloSpec can swap.
     if (m->gpu) return false;
-    if (m->lora && !m->lora_borrowed) return false;   // --lora owns the slot
+#endif
+    if ((m->lora && !m->lora_borrowed) || m->n_lora > 1) return false;   // --lora owns the slot
     if (ls && ls->n_layer != lora_n_layer(m)) return false;
+    uint64_t want_id = ls ? ls->id : 0;
+    struct lora_w *want_tab = ls ? ls->tab : NULL;
+    if (m->lora == want_tab && m->lora_id == want_id && m->lora_borrowed == (ls != NULL))
+        return true;
+#ifdef RUNNER_GPU_CUDA
+    if (m->gpu) gpu_lora_unbind(m);
+#endif
 #ifdef RUNNER_GPU_METAL
     // A switch to the bare model has no adapter hook to invalidate old pairs.
     if (m->metal_lora.attempted && (!ls || ls->id != m->metal_lora.id)) q4_lora_dev_drop(m);
 #endif
-    m->lora = ls ? ls->tab : NULL;
+    m->lora = want_tab;
     m->lora_borrowed = ls != NULL;
-    m->lora_id = ls ? ls->id : 0;
+    m->lora_id = want_id;
     m->lora_alpha = ls ? ls->alpha : 0;
+    m->n_lora = ls ? 1 : 0;
+    m->lora_stack[0].tab = want_tab;
+    m->lora_stack[0].alpha = m->lora_alpha;
+    m->lora_stack[0].id = want_id;
+    m->lora_stack[0].borrowed = ls != NULL;
+#ifdef RUNNER_GPU_CUDA
+    if (ls && m->gpu && !gpu_lora_bind(m)) {
+        m->lora = NULL;
+        m->lora_borrowed = false;
+        m->lora_id = 0;
+        m->lora_alpha = 0;
+        m->n_lora = 0;
+        memset(&m->lora_stack[0], 0, sizeof(m->lora_stack[0]));
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -16198,7 +16358,7 @@ bool model_attn_ref(int T, int n_head, int kv_mul, int hd, int swa, float scale,
         attn_job aj = { &mm, kc, vc, q + (size_t)t * q_dim, ao + (size_t)t * q_dim, t,
                         swa > 0 && t - swa + 1 > 0 ? t - swa + 1 : 0,   // attn_window_start's rule
                         hd, kv_dim, k_row_b, v_row_b, 0,
-                        kind_k, kind_v, scale, NULL, NULL, 0, 0 };
+                        kind_k, kind_v, scale, NULL, NULL, 0, 0, 0, 0, {0} };
         attn_run(&mm, &aj, n_head);
     }
     free(mm.att);
@@ -17597,7 +17757,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
             attn_job aj = { m, kc_l, vc_l, qt, ao + (size_t)t * q_dim, t,
                            attn_window_start(swa, t),
                            hd, kv_dim, k_row_b, v_row_b, 0,
-                           model_kv_kind_k(m), model_kv_kind_v(m), scale, ly->attn_sinks, NULL, 0, 0 };
+                           model_kv_kind_k(m), model_kv_kind_v(m), scale, ly->attn_sinks, NULL, 0, 0, 0, 0, {0} };
             int full = 0;
             const uint8_t *keep = train_qsa_row(qsa, t, &full);
             if (keep) {
@@ -17620,7 +17780,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
                                attn_window_start(swa, t),
                                hd, kv_dim, k_row_b, v_row_b, 0,
                                model_kv_kind_k(m), model_kv_kind_v(m), scale, ly->attn_sinks,
-                               NULL, 0, 0 };
+                               NULL, 0, 0, 0, 0, {0} };
                 attn_run(m, &aj, n_head);
             }
     }
@@ -22253,16 +22413,18 @@ NUM_STAGE void attn_rope_store(model_t *m, const fwd_layer *c) {
     const int qn_groups = m->qk_norm_full ? 1 : m->n_head, qn_width = m->qk_norm_full ? q_dim : hd;
     const int kn_groups = m->qk_norm_full ? 1 : n_kv, kn_width = m->qk_norm_full ? kv_dim : hd;
     for (int b = 0; b < n; b++) {
+        const int rpos = m->spec_tree_pos ? m->spec_tree_pos[b] : (pos + b);
+        const int phys_pos = pos + b;
         if (ly->qnorm_w)
             qk_norm(m->q + (size_t)b * q_dim, ly->qnorm_w, qn_groups,
                     qn_width, m->rms_eps);
         if (model_layer_ropes(m, l))
-            rope_apply(m, m->q + (size_t)b * q_dim, m->n_head, pos + b, l);
+            rope_apply(m, m->q + (size_t)b * q_dim, m->n_head, rpos, l);
         if (model_temp_applies(m, l)) {
             // the attention temperature: llama 4 scales Q on the layers that
             // skipped rope (and only there), mistral3 on every layer after
             // its rotation (model_temp_applies)
-            float ts = model_attn_temp(m, pos + b);
+            float ts = model_attn_temp(m, rpos);
             if (ts != 1.0f)
                 for (int i = 0; i < q_dim; i++)
                     m->q[(size_t)b * q_dim + i] *= ts;
@@ -22275,8 +22437,8 @@ NUM_STAGE void attn_rope_store(model_t *m, const fwd_layer *c) {
             qk_norm(m->k_tmp + (size_t)b * kv_dim, ly->knorm_w, kn_groups,
                     kn_width, m->rms_eps);
         if (model_layer_ropes(m, l))
-            rope_apply(m, m->k_tmp + (size_t)b * kv_dim, n_kv, pos + b, l);
-        size_t slot = (size_t)model_kv_row_at(m, l, pos + b);
+            rope_apply(m, m->k_tmp + (size_t)b * kv_dim, n_kv, rpos, l);
+        size_t slot = (size_t)model_kv_row_at(m, l, phys_pos);
         uint8_t *kc = kc_l + slot * k_row_b;
         uint8_t *vc = vc_l + slot * v_row_b;
         int kk = model_kv_kind_k(m), vk = model_kv_kind_v(m);
@@ -22562,13 +22724,23 @@ static void attn_batch_items(void *ctx, int h0, int h1) {
 
 // row b's attention job in this layer: the query, its output row, its span
 static attn_job attn_row_job(model_t *m, const fwd_layer *c, int b) {
-    const int l = c->l, p = c->pos + b;
+    const int l = c->l;
+    const int p = m->spec_tree_pos ? m->spec_tree_pos[b] : (c->pos + b);
     int t0 = c->local && p - m->swa_window + 1 > 0 ? p - m->swa_window + 1 : 0;
     attn_job aj = { m, c->kc_l, c->vc_l, m->q + (size_t)b * c->q_dim,
                     m->xb2 + (size_t)b * c->xdim, p, t0, c->hd, c->kv_dim,
                     c->k_row_b, c->v_row_b, model_kv_is_ring(m, l) ? m->kv_ring : 0,
                     model_kv_kind_k(m), model_kv_kind_v(m), c->scale, c->ly->attn_sinks,
-                    NULL, 0, 0 };
+                    NULL, 0, 0, c->pos, 0, {0} };
+    if (m->spec_tree_mask) {
+        uint32_t msk = m->spec_tree_mask[b];
+        int na = 0;
+        while (msk && na < 16) {
+            aj.tree_anc[na++] = (uint8_t)tree_ctz32(msk);
+            msk &= msk - 1u;
+        }
+        aj.tree_anc_n = na;
+    }
     // QSA: the selection attn_qsa made for this row on this layer
     if (c->ly->idx_wq && m->qsa_kraw && m->qsa_masked[b]) {
         aj.gkeep  = m->qsa_keep + (size_t)b * (size_t)m->qsa_groups;
@@ -23275,7 +23447,8 @@ static void embed_rows(model_t *m, const int32_t *tokens, int n) {
     int n_embd = m->n_embd;
     for (int b = 0; b < n; b++) {
         float *dst = m->x + (size_t)b * n_embd;
-        const float *mm_e = runner_mm_emb_at(m->mm_turn, m->fwd_pos + b);
+        int lpos = m->spec_tree_pos ? m->spec_tree_pos[b] : (m->fwd_pos + b);
+        const float *mm_e = runner_mm_emb_at(m->mm_turn, lpos);
         if (mm_e) {
             memcpy(dst, mm_e, sizeof(float) * (size_t)n_embd);
         } else {
@@ -23527,8 +23700,8 @@ static float *forward_head(model_t *m, int n, int dbg) {
     return m->logits;
 }
 
-static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int pos,
-                                bool want_logits) {
+static float *forward_batch_run_inner(model_t *m, const int32_t *tokens, int n, int pos,
+                                      bool want_logits) {
     m->head_fast_rows = 0;
     m->head_fetch_failed = false;
     m->head_fast_fetched_mask = 0;
@@ -23567,7 +23740,7 @@ static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int po
         // the device failed with the fold in the host's memory: rebuild it,
         // then this batch again from the top, on the host
         forward_refold_lost(m, pos);
-        return forward_batch_run(m, tokens, n, pos, want_logits);
+        return forward_batch_run_inner(m, tokens, n, pos, want_logits);
     }
     if (start == 0) forward_inputs(m, tokens, n, dbg);
     if (!mv_end(m)) { t_mv_prefill = false; return NULL; }
@@ -23599,6 +23772,14 @@ static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int po
     if (!want_logits) return NULL;
     lg = forward_head(m, n, dbg);
     return mv_end(m) ? lg : NULL;
+}
+
+static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int pos,
+                                bool want_logits) {
+    tpool_forward_begin(m->tp);
+    float *lg = forward_batch_run_inner(m, tokens, n, pos, want_logits);
+    tpool_forward_end(m->tp);
+    return lg;
 }
 
 // The forward, then its route record: the path is the verify walk's keep
@@ -23732,6 +23913,100 @@ bool model_forward_verify(model_t *m, const int32_t *tokens, int n, int pos) {
     t_mv_exact = false;
     m->spec_exact = false;
     return ok;
+}
+
+bool model_spec_tree_ok(const model_t *m) {
+    if (!m || !model_spec_verify_ok(m)) return false;
+    if (m->ink2 || m->nemochonk || m->qsa || m->qsa_kraw != NULL) return false;
+    if (m->hyper_conn || m->ple4_layer >= 0 || m->ple4_prev != NULL) return false;
+    if (model_has_recurrent(m)) return false;
+    for (int l = 0; l < m->n_layer; l++)
+        if (m->layers[l].recurrent) return false;
+    if (m->metal_products || m->kv_tap || m->tape || m->train_resident) return false;
+    if (m->mm_turn && m->mm_turn->mrope_active) return false;
+    if (model_moe_trace_on() || model_moe_replay_on() ||
+        g_pin.on || moe_probe_file() != NULL || act_trace_file() != NULL || dbg_act_mode() != 0)
+        return false;
+    if (m->gpu && !gpu_spec_tree_ok(m)) return false;
+    return true;
+}
+
+int model_spec_tree_max_rows(const model_t *m) {
+    if (!m) return 0;
+    int cap = 16;
+    if (m->spec_batch < cap) cap = m->spec_batch;
+    if (m->n_batch < cap)    cap = m->n_batch;
+    if (m->gpu) {
+        int gw = gpu_verify_max_rows(m);
+        if (gw < cap) cap = gw;
+    }
+    if (model_kv_ring_active(m)) {
+        int rw = m->kv_ring - m->swa_window + 1;
+        if (rw < cap) cap = rw;
+    }
+    return cap > 0 ? cap : 0;
+}
+
+bool model_forward_verify_tree(model_t *m, const int32_t *tokens, int n, int pos_base,
+                               const int32_t *tree_pos, const uint32_t *tree_mask) {
+    if (!model_spec_tree_ok(m) || !tokens || !tree_pos || !tree_mask) return false;
+    int max_w = m->gpu ? gpu_verify_max_rows(m) : 16;
+    if (n < 2 || n > 16 || n > max_w || n > m->spec_batch || n > m->n_batch) return false;
+    if (pos_base < 0 || pos_base > m->n_ctx - n) return false;
+    if (model_kv_ring_active(m) && n > m->kv_ring - m->swa_window + 1) return false;
+    for (int i = 0; i < n; i++) {
+        uint32_t msk = tree_mask[i];
+        uint32_t upper = (i >= 31) ? 0u : (msk >> (i + 1));
+        if ((msk & 1u) == 0u || upper != 0u || (msk & (1u << i)) == 0u) return false;
+        int depth = tree_popcount32(msk) - 1;
+        if (tree_pos[i] != pos_base + depth) return false;
+    }
+    m->spec_tree_pos  = tree_pos;
+    m->spec_tree_mask = tree_mask;
+    m->spec_exact     = true;
+    t_mv_exact        = true;
+    bool ok = model_forward_batch_keep(m, tokens, n, pos_base);
+    t_mv_exact        = false;
+    m->spec_exact     = false;
+    m->spec_tree_pos  = NULL;
+    m->spec_tree_mask = NULL;
+    return ok;
+}
+
+bool model_kv_compact_tree(model_t *m, int pos_base, const int *idx, int n_keep) {
+    if (!m || !idx || n_keep < 1 || n_keep > 16 || pos_base < 0 || pos_base > m->n_ctx - n_keep)
+        return false;
+    if (idx[0] != 0) return false;
+    for (int d = 1; d < n_keep; d++)
+        if (idx[d] <= idx[d - 1] || idx[d] >= 16 || pos_base + idx[d] >= m->n_ctx)
+            return false;
+    int host_l0 = 0;
+    if (m->gpu) {
+        if (!gpu_kv_compact_tree(m, pos_base, idx, n_keep)) return false;
+        int dlo = 0, dhi = 0;
+        gpu_kv_dirty_range(m, &dlo, &dhi);
+        if (dhi > pos_base) host_l0 = m->gpu_layers;
+    }
+    bool any_move = false;
+    for (int d = 1; d < n_keep; d++) if (idx[d] != d) { any_move = true; break; }
+    if (!any_move || !m->kcache) return true;
+    for (int l = host_l0; l < m->n_layer; l++) {
+        if (model_kv_owner(m, l) != l) continue;
+        size_t krow = model_k_row_bytes(m, l);
+        size_t vrow = model_v_row_bytes_own(m, l);
+        if (krow == 0 && vrow == 0) continue;
+        uint8_t *kb = (uint8_t *)m->kcache + model_k_byte_off(m, l);
+        uint8_t *vb = (vrow && m->vcache) ? ((uint8_t *)m->vcache + model_v_byte_off(m, l)) : NULL;
+        for (int d = 1; d < n_keep; d++) {
+            if (idx[d] == d) continue;
+            size_t src_slot = (size_t)model_kv_row_at(m, l, pos_base + idx[d]);
+            size_t dst_slot = (size_t)model_kv_row_at(m, l, pos_base + d);
+            if (src_slot == dst_slot) continue;
+            if (krow) memcpy(kb + dst_slot * krow, kb + src_slot * krow, krow);
+            if (vb)   memcpy(vb + dst_slot * vrow, vb + src_slot * vrow, vrow);
+        }
+    }
+    return true;
 }
 
 void model_forward_refold(model_t *m, const int32_t *tokens, int n, int pos) {

@@ -82,6 +82,14 @@ int  sample_pick_from_topk(sampler *s, const float *scaled_p, const int32_t *ids
 // x the answer is unspecified, as it was for both loops: this unit is built
 // with fast math, which lets a comparison against NaN go either way.
 int  sample_argmax(const float *x, int n);
+int  sample_second_argmax(const float *x, int n, int exclude_id);
+// SpecInfer sequential residual rejection over ordered speculative tree children
+// (returns the chosen token id and sets *matched_child to [0..n_children-1] on
+// child acceptance or -1 on bonus/rejection).
+int  sample_pick_tree_from_topk(sampler *s, const float *scaled_p, const int32_t *ids, int k,
+                                const int32_t *child_toks, int n_children, int *matched_child);
+int  sample_pick_tree(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *ud,
+                      const int32_t *child_toks, int n_children, int *matched_child);
 
 // -------------------------------------------------- per-family sampling presets
 //

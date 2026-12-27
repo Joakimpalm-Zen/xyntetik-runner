@@ -1351,7 +1351,9 @@ static void nc_m3_synth_256_nexp(const char *dir, bool two_moe, int n_exp) {
 
         float rbias[512];
         assert(E <= 512);
-        for (int e = 0; e < E; e++) rbias[e] = (E > 64) ? 0.0f : ((float)(e * 0.15f) - 0.5f);
+        const char *flat_b = getenv("RUNNER_TEST_NC_FLAT_BIAS");
+        bool flat_bias = (E > 64) || (flat_b && !strcmp(flat_b, "1"));
+        for (int e = 0; e < E; e++) rbias[e] = flat_bias ? 0.0f : ((float)(e * 0.15f) - 0.5f);
         snprintf(nm, sizeof nm, "%s.router_biases", pfx);
         sb_add(&b, nm, "F32", 1, E, 1, rbias, sizeof(float) * (size_t)E);
 
@@ -2796,6 +2798,23 @@ int main(int argc, char **argv) {
         char *dir = mkdtemp(dir_tmpl);
         assert(dir);
         nc_m3_synth(dir, argv[2]);
+        nc_m3_synth_clean(dir);
+        printf("wrote %s\n", argv[2]);
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--write-fixture-e64")) {
+        char dir_tmpl[] = "test-nemochonk-e64-XXXXXX";
+        char *dir = mkdtemp(dir_tmpl);
+        assert(dir);
+        plat_setenv("RUNNER_TEST_NC_FLAT_BIAS", "1");
+        nc_m3_synth_256_nexp(dir, true, 64);
+        plat_setenv("RUNNER_TEST_NC_FLAT_BIAS", "");
+        nemochonk_derive_opts dopts = {
+            .src_path = dir, .out_path = argv[2],
+            .dense_quant = T_Q4_K, .embd_quant = T_Q6_K, .gate_quant = T_Q8_0,
+            .warm_quant = T_IQ3_XXS, .hot_experts = 3, .n_threads = 4, .no_mtp = false,
+        };
+        assert(nemochonk_derive_ingest(&dopts) == 0);
         nc_m3_synth_clean(dir);
         printf("wrote %s\n", argv[2]);
         return 0;

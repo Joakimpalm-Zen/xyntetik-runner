@@ -372,6 +372,150 @@ int sample_argmax(const float *x, int n) {
     return fp_argmax_f32(x, n);
 }
 
+int sample_second_argmax(const float *x, int n, int exclude_id) {
+    if (!x || n <= 1) return -1;
+    int best = -1;
+    float best_v = 0.0f;
+    for (int i = 0; i < n; i++) {
+        if (i == exclude_id) continue;
+        float v = x[i];
+        if (fp_isnan(v)) continue;
+        if (best < 0 || v > best_v) {
+            best = i;
+            best_v = v;
+        }
+    }
+    return best;
+}
+
+// SpecInfer sequential residual rejection over ordered candidate children
+// q_j = delta_{child_toks[j]} against the exact post-filter target distribution.
+// Every token x in [0, V) is emitted with exact marginal probability p_target(x).
+static int pick_scaled_tree_residual(sampler *s, cand_t *c, int k, float norm_sum,
+                                     const int32_t *child_toks, int n_children,
+                                     int *matched_child) {
+    if (matched_child) *matched_child = -1;
+    if (k < 1) return -2;
+    float mx = c[0].p, sum = 0;
+    for (int i = 0; i < k; i++) { c[i].p = logit_mass(c[i].p, mx); sum += c[i].p; PM_IN_ORDER(sum); }
+    if (!(sum > 0) && fp_isnan(mx)) {
+        static _Atomic int said;
+        if (!said++) fprintf(stderr, "sampler: every candidate logit is NaN; returning token %d\n", c[0].id);
+        return c[0].id;
+    }
+    if (norm_sum > 0) sum = norm_sum;
+    for (int i = 0; i < k; i++) c[i].p /= sum;
+    if (s->min_p_before_temp && s->min_p > 0.0f) {
+        float t_eff = s->temp > 0.0f ? s->temp : 1.0f;
+        float eff_min_p = t_eff == 1.0f ? s->min_p : expf(logf(s->min_p) / t_eff);
+        float floor_p = eff_min_p * c[0].p;
+        int cut = k;
+        for (int i = 1; i < k; i++)
+            if (c[i].p < floor_p) { cut = i; break; }
+        if (cut < k) {
+            k = cut;
+            float cum = 0;
+            for (int i = 0; i < k; i++) cum += c[i].p;
+            for (int i = 0; i < k; i++) c[i].p /= cum;
+        }
+    }
+    if (s->top_p < 1.0f) {
+        float cum = 0;
+        int cut = k;
+        for (int i = 0; i < k; i++) {
+            cum += c[i].p;
+            if (cum >= s->top_p) { cut = i + 1; break; }
+        }
+        k = cut;
+        cum = 0;
+        for (int i = 0; i < k; i++) cum += c[i].p;
+        for (int i = 0; i < k; i++) c[i].p /= cum;
+    }
+    if (!s->min_p_before_temp && s->min_p > 0.0f) {
+        float floor_p = s->min_p * c[0].p;
+        int cut = k;
+        for (int i = 1; i < k; i++)
+            if (c[i].p < floor_p) { cut = i; break; }
+        if (cut < k) {
+            k = cut;
+            float cum = 0;
+            for (int i = 0; i < k; i++) cum += c[i].p;
+            for (int i = 0; i < k; i++) c[i].p /= cum;
+        }
+    }
+    if (s->reweight && k > 1) {
+        float pb[256];
+        int32_t ib[256];
+        float *pp = k <= 256 ? pb : malloc(sizeof *pp * (size_t)k);
+        int32_t *ii = k <= 256 ? ib : malloc(sizeof *ii * (size_t)k);
+        bool ok = pp && ii;
+        if (ok) {
+            for (int i = 0; i < k; i++) { pp[i] = c[i].p; ii[i] = c[i].id; }
+            ok = s->reweight(s->reweight_ud, ii, pp, k);
+            if (ok) for (int i = 0; i < k; i++) c[i].p = pp[i];
+        }
+        if (pp != pb) free(pp);
+        if (ii != ib) free(ii);
+        if (!ok) return -2;
+    }
+    double rem = 0.0;
+    for (int i = 0; i < k; i++) rem += (double)c[i].p;
+    if (!(rem > 0.0)) return c[0].id;
+    for (int j = 0; j < n_children; j++) {
+        int32_t ctok = child_toks[j];
+        int hit_idx = -1;
+        for (int i = 0; i < k; i++) {
+            if (c[i].id == ctok) { hit_idx = i; break; }
+        }
+        double p_cur = (hit_idx >= 0 && rem > 0.0) ? ((double)c[hit_idx].p / rem) : 0.0;
+        float u = rng_f32(&s->rng);
+        if (p_cur >= 1.0 || (p_cur > 0.0 && (double)u < p_cur)) {
+            if (matched_child) *matched_child = j;
+            return ctok;
+        }
+        if (hit_idx >= 0 && c[hit_idx].p > 0.0f) {
+            rem -= (double)c[hit_idx].p;
+            c[hit_idx].p = 0.0f;
+            if (!(rem > 0.0)) {
+                if (matched_child) *matched_child = j;
+                return ctok;
+            }
+        }
+    }
+    float r = rng_f32(&s->rng);
+    double cum = 0.0;
+    int last = k - 1;
+    while (last > 0 && !(c[last].p > 0.0f)) last--;
+    int pick = c[last].id;
+    for (int i = 0; i < k; i++) {
+        if (!(c[i].p > 0.0f)) continue;
+        cum += (double)c[i].p / rem;
+        if ((double)r < cum) { pick = c[i].id; break; }
+    }
+    return pick;
+}
+
+int sample_pick_tree_from_topk(sampler *s, const float *scaled_p, const int32_t *ids, int k,
+                               const int32_t *child_toks, int n_children, int *matched_child) {
+    if (matched_child) *matched_child = -1;
+    if (!s || !scaled_p || !ids || k < 1 || k > 64) return -2;
+    cand_t c[64];
+    int m = 0;
+    for (int i = 0; i < k; i++) {
+        if (ids[i] < 0) break;
+        c[m++] = (cand_t){ scaled_p[i], ids[i] };
+    }
+    if (m < 1) return -2;
+    if (n_children <= 0 || !child_toks || s->script != NULL || s->temp <= 0.0f || s->temp < 1e-6f) {
+        int tok = (s->temp <= 0.0f || s->temp < 1e-6f) ? c[0].id : pick_scaled(s, c, m, 0.0f, -1.0f, NULL);
+        if (tok >= 0 && child_toks)
+            for (int j = 0; j < n_children; j++)
+                if (child_toks[j] == tok) { if (matched_child) *matched_child = j; break; }
+        return tok;
+    }
+    return pick_scaled_tree_residual(s, c, m, 0.0f, child_toks, n_children, matched_child);
+}
+
 // RUNNER_SAMPLE_STATS=1 traces why the head fast path was or was not usable.
 // Cached: this sits in the per-token path and getenv is not free.
 static bool sample_stats(void) {
@@ -713,6 +857,67 @@ int sample_pick(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *u
              : s->temp <= 0 ? valid[0].id
              : pick_scaled(s, valid, k, 0, r_pre, NULL);
     free(valid);
+    return pick;
+}
+
+int sample_pick_tree(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *ud,
+                     const int32_t *child_toks, int n_children, int *matched_child) {
+    if (matched_child) *matched_child = -1;
+    if (n_children <= 0 || !child_toks || s->script != NULL || s->temp <= 0.0f || s->temp < 1e-6f) {
+        int tok = sample_pick(s, logits, n_vocab, ok, ud);
+        if (tok >= 0 && child_toks) {
+            for (int j = 0; j < n_children; j++)
+                if (child_toks[j] == tok) { if (matched_child) *matched_child = j; break; }
+        }
+        return tok;
+    }
+    if (s->repeat_penalty != 1.0f) {
+        int32_t win[sizeof(s->recent) / sizeof(*s->recent)];
+        int n_win = s->n_recent;
+        memcpy(win, s->recent, sizeof(*win) * (size_t)n_win);
+        qsort(win, (size_t)n_win, sizeof(*win), tok_cmp);
+        for (int i = 0; i < n_win; i++) {
+            int tok = win[i];
+            if (i > 0 && tok == win[i - 1]) continue;
+            if (tok < 0 || tok >= n_vocab) continue;
+            bool exempt = false;
+            for (int k = 0; k < s->n_no_penalty; k++)
+                if (s->no_penalty[k] == tok) { exempt = true; break; }
+            if (exempt) continue;
+            if (logits[tok] > 0) logits[tok] /= s->repeat_penalty;
+            else                 logits[tok] *= s->repeat_penalty;
+        }
+    }
+    float temp = s->temp > 0 ? s->temp : 1.0f;
+    int want_k = (s->top_k > 0 && s->top_k < n_vocab) ? s->top_k : n_vocab;
+    if (!ok && want_k < n_vocab) {
+        cand_t small[256];
+        cand_t *c = want_k <= 256 ? small : malloc(sizeof(cand_t) * (size_t)want_k);
+        if (c) {
+            top_sorted(logits, temp, n_vocab, want_k, c);
+            int pick = pick_scaled_tree_residual(s, c, want_k, 0.0f, child_toks, n_children, matched_child);
+            if (c != small) free(c);
+            return pick;
+        }
+    }
+    cand_t *c = malloc(sizeof(cand_t) * (size_t)n_vocab);
+    if (!c) return -2;
+    int k = 0;
+    if (!ok) {
+        for (int i = 0; i < n_vocab; i++) c[i] = (cand_t){ logits[i] / temp, i };
+        k = n_vocab;
+    } else {
+        for (int i = 0; i < n_vocab; i++)
+            if (ok(ud, i)) c[k++] = (cand_t){ logits[i] / temp, i };
+        if (k == 0) { free(c); return -1; }
+    }
+    if (sample_test_force_qsort || !cand_rank_all(c, k)) {
+        atomic_fetch_add_explicit(&sample_test_full_sorts, 1, memory_order_relaxed);
+        qsort(c, (size_t)k, sizeof(cand_t), cand_cmp);
+    }
+    if (k > want_k) k = want_k;
+    int pick = pick_scaled_tree_residual(s, c, k, 0.0f, child_toks, n_children, matched_child);
+    free(c);
     return pick;
 }
 
