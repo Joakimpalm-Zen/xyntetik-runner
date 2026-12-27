@@ -660,10 +660,11 @@ static void test_argmax_is_the_tracking_loop(void) {
 
     // Bit-safe NaN policy across all 16 pointer alignments mod 64 bytes (0, 4, ..., 60):
     // leading NaN returns 0; interior NaNs are ignored across SIMD lanes without lane poisoning.
-    void *raw_al = NULL;
-    assert(posix_memalign(&raw_al, 64, sizeof(float) * 288) == 0 && raw_al != NULL);
+    void *raw_al = malloc(sizeof(float) * 288 + 64u);
+    assert(raw_al != NULL);
+    float *al_base = (float *)(((uintptr_t)raw_al + 63u) & ~(uintptr_t)63u);
     for (int off = 0; off < 16; off++) {
-        float *p = (float *)raw_al + off;
+        float *p = al_base + off;
         for (int i = 0; i < 257; i++) p[i] = -50.0f - (float)(i % 19);
         p[0] = NAN;
         p[193] = 42.0f;

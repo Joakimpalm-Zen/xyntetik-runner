@@ -874,16 +874,17 @@ static void test_synthetic_m5_unit_suite(void) {
                        gpu_nc_dtoh(ga, &got_idx, dout, sizeof got_idx));
                 assert(got_idx == sample_argmax(hv, NV) && got_idx == 0);
                 {
-                    void *al_buf = NULL;
-                    assert(posix_memalign(&al_buf, 64, sizeof(float) * (size_t)(NV + 16)) == 0 && al_buf);
+                    void *al_raw = malloc(sizeof(float) * (size_t)(NV + 16) + 64u);
+                    assert(al_raw != NULL);
+                    float *al_buf = (float *)(((uintptr_t)al_raw + 63u) & ~(uintptr_t)63u);
                     for (int off = 0; off < 16; off++) {
-                        float *p = (float *)al_buf + off;
+                        float *p = al_buf + off;
                         memcpy(p, hv, sizeof(float) * (size_t)NV);
                         assert(sample_argmax(p, NV) == 0);
                         p[0] = -100.0f;
                         assert(sample_argmax(p, NV) == 81920);
                     }
-                    free(al_buf);
+                    free(al_raw);
                 }
                 gpu_nc_free_ptr(ga, dv);
                 gpu_nc_free_ptr(ga, dout);
