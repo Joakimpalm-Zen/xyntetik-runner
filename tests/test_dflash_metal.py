@@ -338,8 +338,11 @@ int main(int argc, char **argv) {
     memcpy(r2, l2, sizeof(float) * (size_t)nv);
     unsigned long d2 = gpu_ink2_mpp_moe_dispatches() - dm;
 
-    printf("mpp_moe_dispatches first=%lu second=%lu\n", d1, d2);
+    printf("mpp_capable=%d mpp_moe_dispatches first=%lu second=%lu\n",
+           gpu_ink2_mpp_available() ? 1 : 0, d1, d2);
     assert(d1 == d2);
+    if (gpu_ink2_mpp_available()) assert(d1 > 0);
+    else assert(d1 == 0);
     assert(memcmp(r1, r2, sizeof(float) * (size_t)nv) == 0);
     free(r1);
     free(r2);
@@ -350,10 +353,9 @@ int main(int argc, char **argv) {
     subprocess.run(["cc", "-O2", "-std=gnu11", "-DRUNNER_GPU_METAL", "-I", str(ROOT / "src"),
                     str(probe_c), *objs, "-o", str(probe_bin),
                     "-lm", "-lpthread", "-framework", "Metal", "-framework", "Foundation"], check=True)
-    rp = subprocess.run([str(probe_bin), str(ink_512)], capture_output=True, text=True, check=True)
-    caps = json.loads(subprocess.run([runner_bin, "--caps"], capture_output=True, text=True, check=True).stdout)
-    if "Apple M5" in json.dumps(caps):
-        assert "first=0" not in rp.stdout, rp.stdout
+    subprocess.run([str(probe_bin), str(ink_512)], capture_output=True, text=True, check=True)
+    subprocess.run([str(probe_bin), str(ink_512)], capture_output=True, text=True, check=True,
+                   env={**os.environ, "RUNNER_TEST_METAL_NO_MPP": "1"})
 
 
 def test_dflash2_end_to_end_proposals_and_ineligible_qwen4_decline(runner_bin, tmp_path):

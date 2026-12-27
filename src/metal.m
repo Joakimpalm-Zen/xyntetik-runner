@@ -8356,7 +8356,11 @@ static void ink2_mtl_step_free(gpu_ink2 *h);
 static void ink2_mtl_prompt_free(gpu_ink2 *h);
 static _Atomic unsigned long g_ink2_mtl_grows;
 static _Atomic unsigned long g_ink2_mpp_moe_dispatches;
+static _Atomic int g_ink2_last_mpp_capable;
 unsigned long gpu_ink2_mpp_moe_dispatches(void) { return g_ink2_mpp_moe_dispatches; }
+bool gpu_ink2_mpp_available(void) {
+    return atomic_load(&g_ink2_last_mpp_capable) != 0 && metal_mm_on() && metal_moe_mm_on();
+}
 
 static void ink2_rset_add(gpu_ink2 *h, id<MTLBuffer> buf) {
     if (!h || !h->rset || !buf) return;
@@ -8446,6 +8450,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
             mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_GUAG_KERNELS[i].name]);
 
     h->mpp_capable = metal_device_supports_mpp(dev);
+    atomic_store(&g_ink2_last_mpp_capable, h->mpp_capable ? 1 : 0);
 
     h->p_rms           = mk_pipeline(h->dev, h->lib, @"k_ink2_rms_rows");
     h->p_msgnorm       = mk_pipeline(h->dev, h->lib, @"k_ink2_msg_norm");
