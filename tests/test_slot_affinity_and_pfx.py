@@ -289,8 +289,8 @@ def test_cross_slot_preamble_pfx_fork_qwen4_live_qsa_and_inkling2(fam_models, fa
             # Fire q2 and q3 concurrently across BOTH slots: neither matches r1's user question q1, so BOTH slots
             # must fork the shared preamble snapshot from PFX (including the slot that never ran r1)!
             with ThreadPoolExecutor(max_workers=2) as pool:
-                f2 = pool.submit(chat_call, q2, True, 8)
-                f3 = pool.submit(chat_call, q3, True, 8)
+                f2 = pool.submit(chat_call, q2, True, 6)
+                f3 = pool.submit(chat_call, q3, True, 6)
                 r2 = f2.result()
                 r3 = f3.result()
 
@@ -302,10 +302,10 @@ def test_cross_slot_preamble_pfx_fork_qwen4_live_qsa_and_inkling2(fam_models, fa
             )
             assert st2["hits"] >= 2, f"{family} ({gpu_mode}) expected >=2 PFX hits across 2 slots: {st2}"
 
-            # Verify exact greedy output parity vs cold cache_prompt=False
-            warm_q2 = chat_call(q2, cache_on=True, max_toks=6)["choices"][0]["message"]
-            warm_q3 = chat_call(q3, cache_on=True, max_toks=6)["choices"][0]["message"]
-            assert warm_q2.get("content") == cold_q2.get("content")
-            assert warm_q2.get("reasoning_content") == cold_q2.get("reasoning_content")
-            assert warm_q3.get("content") == cold_q3.get("content")
-            assert warm_q3.get("reasoning_content") == cold_q3.get("reasoning_content")
+            # Verify exact greedy output parity directly on the initial forked responses r2 / r3
+            m2 = r2["choices"][0]["message"]
+            m3 = r3["choices"][0]["message"]
+            assert m2.get("content") == cold_q2.get("content")
+            assert m2.get("reasoning_content") == cold_q2.get("reasoning_content")
+            assert m3.get("content") == cold_q3.get("content")
+            assert m3.get("reasoning_content") == cold_q3.get("reasoning_content")

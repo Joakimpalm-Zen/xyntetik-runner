@@ -1422,15 +1422,17 @@ static void context_pin_prompt(slot_t *s, sock_t fd, const char *prompt,
     }
     if (rc == PFX_CTX_UNSUPPORTED && s->m->ink2) {
         send_error_detail(fd, 409, "this model cannot fork a pinned prefix: inkling2_loop keeps its K/V and "
-                          "convolution histories in its own cache, which the shared prefix cache does not "
-                          "serve (a request repeating a prefix re-prefills it)", NULL, "context_unsupported");
+                          "convolution histories in its own cache, which named contexts and on-disk stores do "
+                          "not carry (automatic in-memory prefix reuse across slots still applies)",
+                          NULL, "context_unsupported");
         return;
     }
     if (rc == PFX_CTX_UNSUPPORTED && model_qsa_state_live(s->m)) {
         send_error_detail(fd, 409, "this model cannot fork a pinned prefix: its sparse-attention index "
                           "(Qwen4 at a context past the indexer's budget) lives beside "
-                          "the KV rows, and a snapshot does not carry it (a request repeating a prefix "
-                          "re-prefills it)", NULL, "context_unsupported");
+                          "the KV rows, which named contexts and on-disk stores do not carry "
+                          "(automatic in-memory prefix reuse across slots still applies)",
+                          NULL, "context_unsupported");
         return;
     }
     if (rc == PFX_CTX_UNSUPPORTED) {
