@@ -663,22 +663,24 @@ static void test_argmax_is_the_tracking_loop(void) {
     void *raw_al = malloc(sizeof(float) * 288 + 64u);
     assert(raw_al != NULL);
     float *al_base = (float *)(((uintptr_t)raw_al + 63u) & ~(uintptr_t)63u);
+    // Inject the quiet NaN as bytes because fast-math forbids the NAN macro.
+    const uint32_t qnan = 0x7fc00000u;
     for (int off = 0; off < 16; off++) {
         float *p = al_base + off;
         for (int i = 0; i < 257; i++) p[i] = -50.0f - (float)(i % 19);
-        p[0] = NAN;
+        memcpy(&p[0], &qnan, sizeof qnan);
         p[193] = 42.0f;
         assert(sample_argmax(p, 257) == 0);
 
         for (int i = 0; i < 257; i++) p[i] = -50.0f - (float)(i % 19);
         p[3] = 12.5f;
-        p[19] = NAN; // same 16-lane ZMM slot (3 + 16 = 19) that poisons vmaxps under -ffast-math!
+        memcpy(&p[19], &qnan, sizeof qnan); // same 16-lane ZMM slot as p[3]
         p[35] = -5.0f;
         p[200] = 11.0f;
         assert(sample_argmax(p, 257) == 3);
 
         for (int i = 0; i < 257; i++) p[i] = -100.0f;
-        p[7] = NAN;
+        memcpy(&p[7], &qnan, sizeof qnan);
         p[180] = -2.25f;
         assert(sample_argmax(p, 257) == 180);
     }
