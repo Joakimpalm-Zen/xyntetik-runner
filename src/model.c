@@ -24279,6 +24279,42 @@ float *model_mtp_step(model_t *m, const float *h, int32_t tok, int pos) {
     return lg;
 }
 
+static int mtp_argmax_host(const float *x, int n) {
+    if (!x || n <= 0) return 0;
+    float mx = x[0];
+    for (int i = 1; i < n; i++) if (x[i] > mx) mx = x[i];
+    for (int i = 0; i < n; i++) if (x[i] == mx) return i;
+    int best = 0;
+    for (int i = 1; i < n; i++) if (x[i] > x[best]) best = i;
+    return best;
+}
+
+int model_mtp_draft_token(model_t *m) {
+    if (!m) return -1;
+    if (m->nemochonk) {
+        int tok = model_nemochonk_mtp_draft_token(m);
+        if (tok >= 0) route_ran(m, RP_MTP, 1);
+        return tok;
+    }
+    float *ml = model_mtp_draft_logits(m);
+    if (!ml) return -1;
+    int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
+    return mtp_argmax_host(ml, mv);
+}
+
+int model_mtp_step_token(model_t *m, const float *h, int32_t tok, int pos) {
+    if (!m) return -1;
+    if (m->nemochonk) {
+        int best = model_nemochonk_mtp_step_token(m, h, tok, pos);
+        if (best >= 0) route_ran(m, RP_MTP, 1);
+        return best;
+    }
+    float *ml = model_mtp_step(m, h, tok, pos);
+    if (!ml) return -1;
+    int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
+    return mtp_argmax_host(ml, mv);
+}
+
 // Where the head's work ran in this process, said once at the end of a drafting run (the engine's spec summary):
 // on the Qwen4 products route the head's products and attention, each on Metal or on the host as counted at the work;
 // else the device head's runs (gpu_mtp_bound), or the host head

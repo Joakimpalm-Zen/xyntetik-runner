@@ -1311,6 +1311,10 @@ enum {
     GPU_NC_K_MQA_SPARSE_FAST_PAGED,
     GPU_NC_K_MTP_STORE_BF16_PAGED,
     GPU_NC_K_MTP_ATTN_BF16_PAGED,
+    GPU_NC_K_MXFP4_W1Q8_FAST,
+    GPU_NC_K_IQ3XXS_W1Q8_FAST,
+    GPU_NC_K_IQ3S_W1Q8_FAST,
+    GPU_NC_K_ARGMAX_F32,
     GPU_NC_K_CUDA_COUNT
 };
 
@@ -1354,6 +1358,7 @@ bool    gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
                       int stream_id, void **args);
 bool    gpu_nc_sync_stream(gpu_nc *g, int stream_id);
 bool    gpu_nc_sync(gpu_nc *g);
+void    gpu_nc_submit(gpu_nc *g);
 bool    gpu_nc_has_async_streams(const gpu_nc *g);
 bool    gpu_nc_record_event(gpu_nc *g, int event_id, int stream_id);
 bool    gpu_nc_stream_wait_event(gpu_nc *g, int stream_id, int event_id);

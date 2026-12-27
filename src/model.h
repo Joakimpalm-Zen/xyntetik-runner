@@ -2502,6 +2502,8 @@ void         model_mtp_note_hidden(model_t *m, const float *h);
 void         model_mtp_note_row(model_t *m, int b);   // row b of the last forward, host or device
 float       *model_mtp_draft_logits(model_t *m);
 float       *model_mtp_step(model_t *m, const float *h, int32_t tok, int pos);
+int          model_mtp_draft_token(model_t *m);
+int          model_mtp_step_token(model_t *m, const float *h, int32_t tok, int pos);
 const float *model_mtp_hidden(const model_t *m);
 // mean-pooled L2-normalized embedding of toks; clobbers KV slots [0, n)
 // Pooled, L2-normalized embedding of `toks` under m->pooling_type: the mean

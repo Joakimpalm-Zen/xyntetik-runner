@@ -67,6 +67,17 @@ typedef struct {
 } moe_args;
 
 typedef struct {
+    int    n_in;
+    int    n_out;
+    ka_u64 g_off;
+    ka_u64 g_estride;
+    ka_u64 u_off;
+    ka_u64 u_estride;
+    int    xs, ys;
+    int    act, pad_;
+} moe_gu_args;
+
+typedef struct {
     int   head_dim, n_heads, half_dim, neox;
     float mscale;
 } rope_args;

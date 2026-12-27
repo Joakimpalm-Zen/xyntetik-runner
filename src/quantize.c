@@ -984,19 +984,31 @@ static uint8_t nvfp4_nearest(float x, float d, float scale, float *out_val) {
     return (uint8_t)best;
 }
 
-static void quantize_row_nvfp4_scaled(const float *x, uint8_t *dst, int n, float scale) {
+static bool nvfp4_imatrix_on(void) {
+    const char *v = getenv("RUNNER_NVFP4_IMATRIX");
+    return v && v[0] && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
+}
+
+static bool kquant_refine_on(void) {
+    const char *v = getenv("RUNNER_KQUANT_REFINE");
+    return v && v[0] && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
+}
+
+static void quantize_row_nvfp4_scaled_w(const float *x, uint8_t *dst, int n,
+                                        float scale, const float *qw) {
     ue4m3_tbl_init();
     // R4.48.8.12: 8-candidate UE4M3 block-scale scan (ue_6 + [-1..+6], which
     // contains Four Over Six's ue_4 across every UE4M3 interval), selected by
-    // plain unweighted block MSE. Ordered by distance from ue_6 with static-6
-    // first so ties keep the candidate nearest ue_6 (static-6 first). Outer
-    // scale stays amax / (6 * 448); imatrix_weighted_type(T_NVFP4) stays false.
+    // plain unweighted block MSE by default, or activation-weighted MSE when
+    // RUNNER_NVFP4_IMATRIX=1 supplies qw. Ordered by distance from ue_6 with
+    // static-6 first so ties keep the candidate nearest ue_6 (static-6 first).
     static const int k_deltas[8] = { 0, -1, 1, 2, 3, 4, 5, 6 };
     wblock_nvfp4 *b = (wblock_nvfp4 *)dst;
     const float inv_6s = 1.0f / (6.0f * scale);
     for (int i = 0; i < n / 64; i++, b++) {
         for (int s = 0; s < 4; s++) {
             const float *xb = x + i * 64 + s * 16;
+            const float *wb = qw ? (qw + i * 64 + s * 16) : NULL;
             float amax = 0.0f;
             for (int j = 0; j < 16; j++) {
                 float a = fabsf(xb[j]);
@@ -1016,7 +1028,8 @@ static void quantize_row_nvfp4_scaled(const float *x, uint8_t *dst, int n, float
                     float qv;
                     q[j] = nvfp4_nearest(xb[j], d, scale, &qv);
                     double diff = (double)xb[j] - (double)qv;
-                    mse += diff * diff;
+                    double wj = (wb && wb[j] > 0.0f) ? (double)wb[j] : 1.0;
+                    mse += wj * diff * diff;
                 }
                 if (t == 0 || mse < best_mse) {
                     best_mse = mse;
@@ -1029,6 +1042,10 @@ static void quantize_row_nvfp4_scaled(const float *x, uint8_t *dst, int n, float
                 b->qs[s * 8 + j] = (uint8_t)(best_q[j] | (best_q[j + 8] << 4));
         }
     }
+}
+
+static void quantize_row_nvfp4_scaled(const float *x, uint8_t *dst, int n, float scale) {
+    quantize_row_nvfp4_scaled_w(x, dst, n, scale, NULL);
 }
 
 static void quantize_row_nvfp4(const float *x, uint8_t *dst, int n) {
@@ -1495,6 +1512,114 @@ static float make_qp_quants_w(int n, int nmax, const float *x, uint8_t *L, const
     return suml2 > 0 ? sumlx / suml2 : 0;
 }
 
+static void pack_k4_scales(const uint8_t ls[8], const uint8_t lm[8], uint8_t packed[12]) {
+    memset(packed, 0, 12);
+    for (int j = 0; j < 8; j++) {
+        if (j < 4) { packed[j] = ls[j]; packed[j + 4] = lm[j]; }
+        else {
+            packed[j + 4] = (uint8_t)((ls[j] & 15) | ((lm[j] & 15) << 4));
+            packed[j - 4] |= (uint8_t)((ls[j] >> 4) << 6);
+            packed[j] |= (uint8_t)((lm[j] >> 4) << 6);
+        }
+    }
+}
+
+static double eval_k4_subblock_err(const float *x32, const float *w32, int nmax,
+                                   float d16, float m16, uint8_t sc, uint8_t mn,
+                                   uint8_t out_q[32]) {
+    float ds = d16 * (float)sc;
+    float ms = m16 * (float)mn;
+    double err = 0.0;
+    if (ds == 0.0f) {
+        for (int l = 0; l < 32; l++) {
+            if (out_q) out_q[l] = 0;
+            double diff = -(double)ms - (double)x32[l];
+            err += (double)w32[l] * diff * diff;
+        }
+        return err;
+    }
+    for (int l = 0; l < 32; l++) {
+        int q = nearest_int((x32[l] + ms) / ds);
+        if (q < 0) q = 0;
+        if (q > nmax) q = nmax;
+        if (out_q) out_q[l] = (uint8_t)q;
+        double diff = (double)(ds * (float)q - ms) - (double)x32[l];
+        err += (double)w32[l] * diff * diff;
+    }
+    return err;
+}
+
+static void refine_affine_k_w(const float *x, const float w_all[256], int nmax,
+                              uint8_t *L, uint8_t *packed, f16_t *dh, f16_t *mh) {
+    static const int k_step3[3] = { 0, -1, 1 };
+    static const int k_step5[5] = { 0, -1, 1, -2, 2 };
+    uint8_t ls[8], lm[8];
+    for (int j = 0; j < 8; j++) scale_min_k4(j, packed, &ls[j], &lm[j]);
+
+    for (int pass = 0; pass < 2; pass++) {
+        float d16 = f16_to_f32(*dh), m16 = f16_to_f32(*mh);
+        for (int j = 0; j < 8; j++) {
+            uint8_t sc0 = ls[j], mn0 = lm[j];
+            uint8_t best_sc = sc0, best_mn = mn0;
+            double best_e = eval_k4_subblock_err(x + 32 * j, w_all + 32 * j, nmax,
+                                                 d16, m16, sc0, mn0, NULL);
+            for (int ds_i = 0; ds_i < 3; ds_i++) {
+                int sc_c = (int)sc0 + k_step3[ds_i];
+                if (sc_c < 0 || sc_c > 63) continue;
+                for (int dm_i = 0; dm_i < 3; dm_i++) {
+                    if (ds_i == 0 && dm_i == 0) continue;
+                    int mn_c = (int)mn0 + k_step3[dm_i];
+                    if (mn_c < 0 || mn_c > 63) continue;
+                    double e = eval_k4_subblock_err(x + 32 * j, w_all + 32 * j, nmax,
+                                                    d16, m16, (uint8_t)sc_c, (uint8_t)mn_c, NULL);
+                    if (e < best_e) {
+                        best_e = e;
+                        best_sc = (uint8_t)sc_c;
+                        best_mn = (uint8_t)mn_c;
+                    }
+                }
+            }
+            ls[j] = best_sc;
+            lm[j] = best_mn;
+        }
+        if (pass == 0) {
+            f16_t dh0 = *dh, mh0 = *mh;
+            f16_t best_dh = dh0, best_mh = mh0;
+            double best_tot = 0.0;
+            for (int j = 0; j < 8; j++)
+                best_tot += eval_k4_subblock_err(x + 32 * j, w_all + 32 * j, nmax,
+                                                 d16, m16, ls[j], lm[j], NULL);
+            for (int dd_i = 0; dd_i < 5; dd_i++) {
+                int dh_c = (int)(dh0 & 0x7fffu) + k_step5[dd_i];
+                if (dh_c < 0 || dh_c >= 0x7c00) continue;
+                float dc = f16_to_f32((f16_t)dh_c);
+                for (int dm_i = 0; dm_i < 5; dm_i++) {
+                    if (dd_i == 0 && dm_i == 0) continue;
+                    int mh_c = (int)(mh0 & 0x7fffu) + k_step5[dm_i];
+                    if (mh_c < 0 || mh_c >= 0x7c00) continue;
+                    float mc = f16_to_f32((f16_t)mh_c);
+                    double tot = 0.0;
+                    for (int j = 0; j < 8; j++)
+                        tot += eval_k4_subblock_err(x + 32 * j, w_all + 32 * j, nmax,
+                                                    dc, mc, ls[j], lm[j], NULL);
+                    if (tot < best_tot) {
+                        best_tot = tot;
+                        best_dh = (f16_t)dh_c;
+                        best_mh = (f16_t)mh_c;
+                    }
+                }
+            }
+            *dh = best_dh;
+            *mh = best_mh;
+        }
+    }
+    pack_k4_scales(ls, lm, packed);
+    float d16 = f16_to_f32(*dh), m16 = f16_to_f32(*mh);
+    for (int j = 0; j < 8; j++)
+        (void)eval_k4_subblock_err(x + 32 * j, w_all + 32 * j, nmax,
+                                   d16, m16, ls[j], lm[j], L + 32 * j);
+}
+
 // Shared weighted Q4_K/Q5_K fit; only their final level packing differs.
 // The block's sum of input squares shapes each column weight, then group
 // weight sums also shape the six-bit scale/min fit (ggml c1d0e7a).
@@ -1503,9 +1628,10 @@ static void quantize_affine_k_w(const float *x, const float *qw, int nmax,
     float sum_x2 = 0;
     for (int i = 0; i < 256; i++) sum_x2 += x[i] * x[i];
     float sigma2 = 2 * sum_x2 / 256;
-    float w[32], sw[8], mins[8], scales[8];
+    float w_all[256], sw[8], mins[8], scales[8];
     uint8_t aux[32], ls[8], lm[8];
     for (int j = 0; j < 8; j++) {
+        float *w = w_all + 32 * j;
         for (int l = 0; l < 32; l++) {
             float v = x[32 * j + l];
             w[l] = qw[32 * j + l] * sqrtf(sigma2 + v * v);
@@ -1544,6 +1670,8 @@ static void quantize_affine_k_w(const float *x, const float *qw, int nmax,
             L[32 * j + l] = (uint8_t)q;
         }
     }
+    if (kquant_refine_on())
+        refine_affine_k_w(x, w_all, nmax, L, packed, dh, mh);
 }
 
 static void quantize_row_q4_K_w(const float *x, uint8_t *dst, int n, const float *qw) {
@@ -1667,7 +1795,8 @@ static bool quantize_row_writable(int type) {
 static bool imatrix_weighted_type(int type) {
     return type == T_Q3_K || type == T_Q4_0 || type == T_Q5_0 || type == T_Q5_1 ||
            type == T_Q4_K || type == T_Q5_K || type == T_Q6_K ||
-           type == T_IQ3_XXS || type == T_IQ4_XS || type == T_IQ4_NL;
+           type == T_IQ3_XXS || type == T_IQ4_XS || type == T_IQ4_NL ||
+           (type == T_NVFP4 && nvfp4_imatrix_on());
 }
 
 // One row with its importance weights (NULL: the reference writer).
@@ -1683,6 +1812,8 @@ static void quantize_row_any_w(int type, const float *rowf, uint8_t *rowq, int n
     else if (qw && type == T_IQ3_XXS) quantize_row_iq3_xxs(rowf, rowq, n, qw);
     else if (qw && type == T_IQ4_XS) quantize_row_iq4_xs(rowf, rowq, n, qw);
     else if (qw && type == T_IQ4_NL) quantize_row_iq4_nl(rowf, rowq, n, qw);
+    else if (qw && type == T_NVFP4 && nvfp4_imatrix_on())
+        quantize_row_nvfp4_scaled_w(rowf, rowq, n, 1.0f, qw);
     else quantize_row_any(type, rowf, rowq, n);
 }
 
@@ -4284,7 +4415,8 @@ static void quantize_job_write_pruned(quantize_job *J, uint64_t i,
             // the source expert's weights: the imatrix was made on the
             // unpruned model
             const float *qw = imatrix_row_checked(J, t, ie, (uint64_t)src_row);
-            if (syn) quantize_row_nvfp4_scaled(J->rowf, J->rowq, (int)row_len, f_nv);
+            if (syn) quantize_row_nvfp4_scaled_w(J->rowf, J->rowq, (int)row_len, f_nv,
+                                                 nvfp4_imatrix_on() ? qw : NULL);
             else quantize_row_any_w(J->out_type[i], J->rowf, J->rowq, (int)row_len, qw);
             wr(&J->w, J->rowq, out_rs);
         }
@@ -4342,7 +4474,8 @@ static void wrow_rows(void *ctx, int i0, int i1) {
         j->weighted[b] = w != NULL;
         if (j->syn) {
             float f_nv = j->syn->vals[j->syn->n_scales > 1 ? (dst / j->per) : 0];
-            quantize_row_nvfp4_scaled(rowf, rowq, j->n0, f_nv);
+            quantize_row_nvfp4_scaled_w(rowf, rowq, j->n0, f_nv,
+                                        nvfp4_imatrix_on() ? w : NULL);
         } else {
             quantize_row_any_w(j->out_type, rowf, rowq, j->n0, w);
         }
@@ -4457,7 +4590,8 @@ static void quantize_job_write_rows(quantize_job *J, uint64_t i, merge_set_t *ms
         }
         const float *qw = imatrix_row_checked(J, t, ie, r);
         float f_nv = syn ? syn->vals[syn->n_scales > 1 ? (r / per) : 0] : 1.0f;
-        if (syn) quantize_row_nvfp4_scaled(J->rowf, J->rowq, n0, f_nv);
+        const float *nv_qw = nvfp4_imatrix_on() ? qw : NULL;
+        if (syn) quantize_row_nvfp4_scaled_w(J->rowf, J->rowq, n0, f_nv, nv_qw);
         else quantize_row_any_w(J->out_type[i], J->rowf, J->rowq, n0, qw);
         wr(&J->w, J->rowq, out_rs);
         if (mp) {
@@ -4465,7 +4599,7 @@ static void quantize_job_write_rows(quantize_job *J, uint64_t i, merge_set_t *ms
             // the same type, is what the merge would be had the adapter
             // done nothing; the projection of (merged - that) onto the
             // intended delta is the part of the delta that survived.
-            if (syn) quantize_row_nvfp4_scaled(J->basef, J->rowqb, n0, f_nv);
+            if (syn) quantize_row_nvfp4_scaled_w(J->basef, J->rowqb, n0, f_nv, nv_qw);
             else quantize_row_any_w(J->out_type[i], J->basef, J->rowqb, n0, qw);
             merge_survival *sv = &ms->surv;
             sv->bytes += out_rs;
@@ -4897,7 +5031,8 @@ static void qerr_rows(void *ctx, int i0, int i1) {
             if (ek == T_NVFP4) {
                 if (!j->nv_ok || t->type == T_NVFP4) continue;
                 float f_nv = j->nv_fac[j->nv_n > 1 ? ((uint64_t)r / j->per) : 0];
-                quantize_row_nvfp4_scaled(rowf, rowq, n0, f_nv);
+                quantize_row_nvfp4_scaled_w(rowf, rowq, n0, f_nv,
+                                            nvfp4_imatrix_on() ? w : NULL);
                 dequant_row(T_NVFP4, rowq, deq, n0);
                 for (int c = 0; c < n0; c++) deq[c] *= f_nv;
             } else {

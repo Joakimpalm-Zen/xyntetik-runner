@@ -11176,6 +11176,19 @@ extern "C" __global__ void k_qsa_select(const float *sc, const int *cg_rows, int
     }
 }
 
+extern "C" __global__ void k_qsa_pack_hdr_keep(const int *fault, const int *masked,
+                                               const unsigned char *keep, unsigned char *dst,
+                                               int sn, int kb) {
+    int *di = (int *)dst;
+    const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < sn) {
+        di[i] = fault[i];
+        di[sn + i] = masked[i];
+    }
+    if (i < kb)
+        dst[(size_t)(2 * sn) * sizeof(int) + (size_t)i] = keep[i];
+}
+
 // QSA (R22.13 PR 3d, R22.16 PR 4): build the completed group keys for groups [g0, g0 + gridDim.x).
 // LAUNCH INVARIANT: blockDim.x must be a power of two <= 128 (red[]'s size; host uses 64).
 // kraw is a ring of kraw_cap rows (a multiple of R, so each group's R rows are contiguous).
@@ -12917,6 +12930,75 @@ k_ink2_gu_nvfp4_fast_n(const uchar *wb, const float *dx, float *y, int H, int F,
     }
 }
 
+// Shape-specialized 0-ULP T = 1 NVFP4 expert kernels for Inkling-2-Mini (K = 1152 down: 4.5 KiB smem,
+// K = 2304 gate+up: 9 KiB smem, single-pass constant unroll vs generic 16 KiB xs[4096]).
+extern "C" __global__ void __launch_bounds__(256)
+k_mvseg_nvfp4_d1_fast_1152(MVSEG_PARAMS, const float *esc, const int *jsd, const int *jed) {
+    j0 += jsd ? jsd[0] : 0;
+    if (j0 + (int)blockIdx.y >= jed[0]) return;
+    __shared__ float xs[1152];
+    const float scale = esc ? esc[ex[j0 + (int)blockIdx.y]] : 1.0f;
+    MVSEG_HEAD;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 8 + warp;
+    const uchar *rw = wb + a.w_off + (ulong64)(row < a.n_out ? row : 0) * (18u * 36u);
+    for (int i = threadIdx.x; i < 1152; i += 256) xs[i] = x[i];
+    __syncthreads();
+    if (row < a.n_out) {
+        float s = 0.0f;
+        #pragma unroll
+        for (int step = 0; step < 3; step++) {
+            const int si = step * 32 + lane;
+            if (si < 72) s += ink2_nvfp4_sub_dot(rw, xs, si >> 2, si & 3);
+        }
+        s = warp_sum(s) * scale;
+        if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+k_ink2_gu_nvfp4_fast_2304(const uchar *wb, const float *dx, float *y, int H, int F,
+                          const int *ex, ka_u64 w_es, int ycs, const float *esc,
+                          float gc, float uc, const int *jed) {
+    (void)H;
+    const int j = (int)blockIdx.y;
+    if (j >= jed[0]) return;
+    __shared__ float xs[2304];
+    const int e = ex[j];
+    const float scale = esc ? esc[e] : 1.0f;
+    const uchar *we = wb + (ulong64)e * w_es;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int f0 = (int)(blockIdx.x * 4 + warp) * 2;
+    for (int i = threadIdx.x; i < 2304; i += 128) xs[i] = dx[i];
+    __syncthreads();
+    if (f0 < F) {
+        const uchar *g0p = we + (ulong64)f0 * (36u * 36u);
+        const uchar *u0p = we + (ulong64)(F + f0) * (36u * 36u);
+        const uchar *g1p = f0 + 1 < F ? we + (ulong64)(f0 + 1) * (36u * 36u) : g0p;
+        const uchar *u1p = f0 + 1 < F ? we + (ulong64)(F + f0 + 1) * (36u * 36u) : u0p;
+        float ag0 = 0.f, ag1 = 0.f, au0 = 0.f, au1 = 0.f;
+        #pragma unroll
+        for (int step = 0; step < 5; step++) {
+            const int si = step * 32 + lane;
+            if (si < 144) {
+                const int b = si >> 2, sub = si & 3;
+                ag0 += ink2_nvfp4_sub_dot(g0p, xs, b, sub);
+                au0 += ink2_nvfp4_sub_dot(u0p, xs, b, sub);
+                if (f0 + 1 < F) {
+                    ag1 += ink2_nvfp4_sub_dot(g1p, xs, b, sub);
+                    au1 += ink2_nvfp4_sub_dot(u1p, xs, b, sub);
+                }
+            }
+        }
+        const float g0 = warp_sum(ag0) * scale, u0 = warp_sum(au0) * scale;
+        if (lane == 0) y[(ulong64)j * ycs + f0] = ink2_swiglu_eval(g0, u0, gc, uc);
+        if (f0 + 1 < F) {
+            const float g1 = warp_sum(ag1) * scale, u1 = warp_sum(au1) * scale;
+            if (lane == 0) y[(ulong64)j * ycs + f0 + 1] = ink2_swiglu_eval(g1, u1, gc, uc);
+        }
+    }
+}
+
 static __device__ __forceinline__ float ink2_iq4nl_half_dot(const uchar *rw, const float *xs, int b, int half) {
     const uchar *blk = rw + (ulong64)b * 18;
     const float d = f16f(blk);
@@ -13294,6 +13376,130 @@ k_moe_mv_iq3_s_mr4(MOE_MV_PARAMS) {
         if (row < (unsigned)a.n_out) {
             float s = warp_sum(acc[r]);
             if (lane == 0) y[(ulong64)blockIdx.y * a.ys + row] = s;
+        }
+    }
+}
+
+static __device__ __forceinline__ float moe_act_eval_f32(float xg, float xu, int act) {
+    if (act == 2) return swiglu_oai(xg, xu);
+    if (act == 1) {
+        float t = tanhf(0.7978845608f * (xg + 0.044715f * xg * xg * xg));
+        return 0.5f * xg * (1.0f + t) * xu;
+    }
+    return (xg / (1.0f + expf(-xg))) * xu;
+}
+
+// Fused 0-ULP gate + up + actmul indirect IQ3_XXS / IQ3_S MoE GEMV (grid = ((n_out + 7) / 8, nslots, 1), block = 128).
+// Bit-identical to k_moe_mv_iq3_{xxs,s}_mr4(gate) + k_moe_mv_iq3_{xxs,s}_mr4(up) + k_moe_actmul.
+extern "C" __global__ void __launch_bounds__(128)
+k_moe_gu_act_iq3_xxs_mr2(const uchar *wb_g, const uchar *wb_u, const float *x, float *y,
+                         moe_gu_args a, const int *wsel, const int *sel,
+                         const float *selw, const float *dscale) {
+    __shared__ unsigned s_grid[256];
+    for (unsigned gi = threadIdx.x; gi < 256u; gi += 128u) s_grid[gi] = kiq3xxs_grid[gi];
+    __syncthreads();
+    const unsigned row0 = (blockIdx.x * 4u + (threadIdx.x >> 5)) * 2u;
+    const unsigned lane = threadIdx.x & 31u;
+    if (row0 >= (unsigned)a.n_out) return;
+    const ulong64 widx = (ulong64)wsel[blockIdx.y];
+    const uchar *gbase = wb_g + a.g_off + widx * a.g_estride;
+    const uchar *ubase = wb_u + a.u_off + widx * a.u_estride;
+    const float *xb = x + (ulong64)blockIdx.y * a.xs;
+    const int nb = a.n_in / 256;
+    float acc_g[2] = {0.0f, 0.0f}, acc_u[2] = {0.0f, 0.0f};
+    for (int b = 0; b < nb; b++) {
+        const float *xblk = xb + (ulong64)b * 256;
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            if (row0 + (unsigned)r < (unsigned)a.n_out) {
+                const ulong64 boff = ((ulong64)(row0 + (unsigned)r) * (ulong64)nb + (ulong64)b) * 98u;
+                ink2_iq3xxs_lane_1(gbase + boff, xblk, (int)lane, s_grid, acc_g + r);
+                ink2_iq3xxs_lane_1(ubase + boff, xblk, (int)lane, s_grid, acc_u + r);
+            }
+        }
+    }
+    const float w = selw[blockIdx.y] * dscale[sel[blockIdx.y]];
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+        unsigned row = row0 + (unsigned)r;
+        if (row < (unsigned)a.n_out) {
+            float xg = warp_sum(acc_g[r]);
+            float xu = warp_sum(acc_u[r]);
+            if (lane == 0)
+                y[(ulong64)blockIdx.y * a.ys + row] = moe_act_eval_f32(xg, xu, a.act) * w;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+k_moe_gu_act_iq3_s_mr2(const uchar *wb_g, const uchar *wb_u, const float *x, float *y,
+                       moe_gu_args a, const int *wsel, const int *sel,
+                       const float *selw, const float *dscale) {
+    __shared__ unsigned s_grid[512];
+    for (unsigned gi = threadIdx.x; gi < 512u; gi += 128u) s_grid[gi] = kiq3s_grid[gi];
+    __syncthreads();
+    const unsigned row0 = (blockIdx.x * 4u + (threadIdx.x >> 5)) * 2u;
+    const unsigned lane = threadIdx.x & 31u;
+    if (row0 >= (unsigned)a.n_out) return;
+    const ulong64 widx = (ulong64)wsel[blockIdx.y];
+    const uchar *gbase = wb_g + a.g_off + widx * a.g_estride;
+    const uchar *ubase = wb_u + a.u_off + widx * a.u_estride;
+    const float *xb = x + (ulong64)blockIdx.y * a.xs;
+    const int nb = a.n_in / 256;
+    const int ib = (int)(lane >> 2), l = (int)(lane & 3u), pair = ib >> 1, h = ib & 1;
+    float acc_g[2] = {0.0f, 0.0f}, acc_u[2] = {0.0f, 0.0f};
+    for (int b = 0; b < nb; b++) {
+        const float *xp = xb + (ulong64)b * 256 + ib * 32 + l * 8;
+        const float x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+        const float x4 = xp[4], x5 = xp[5], x6 = xp[6], x7 = xp[7];
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            if (row0 + (unsigned)r < (unsigned)a.n_out) {
+                const ulong64 boff = ((ulong64)(row0 + (unsigned)r) * (ulong64)nb + (ulong64)b) * 110u;
+                {
+                    const uchar *blk = gbase + boff;
+                    const float d = f16f(blk);
+                    const uchar *qs = blk + 2 + ib * 8, *qh = blk + 66, *sg = blk + 74 + ib * 4, *sc = blk + 106;
+                    const float db = d * (float)(1 + 2 * (h ? (sc[pair] >> 4) : (sc[pair] & 0xF)));
+                    const unsigned hb = qh[ib];
+                    const unsigned g1 = s_grid[qs[2 * l + 0] | ((hb << (8 - 2 * l)) & 256u)];
+                    const unsigned g2 = s_grid[qs[2 * l + 1] | ((hb << (7 - 2 * l)) & 256u)];
+                    const unsigned signs = sg[l];
+                    float t = 0.0f;
+                    t += iq_w4(g1, 0, signs) * x0; t += iq_w4(g2, 0, signs >> 4) * x4;
+                    t += iq_w4(g1, 1, signs) * x1; t += iq_w4(g2, 1, signs >> 4) * x5;
+                    t += iq_w4(g1, 2, signs) * x2; t += iq_w4(g2, 2, signs >> 4) * x6;
+                    t += iq_w4(g1, 3, signs) * x3; t += iq_w4(g2, 3, signs >> 4) * x7;
+                    acc_g[r] += db * t;
+                }
+                {
+                    const uchar *blk = ubase + boff;
+                    const float d = f16f(blk);
+                    const uchar *qs = blk + 2 + ib * 8, *qh = blk + 66, *sg = blk + 74 + ib * 4, *sc = blk + 106;
+                    const float db = d * (float)(1 + 2 * (h ? (sc[pair] >> 4) : (sc[pair] & 0xF)));
+                    const unsigned hb = qh[ib];
+                    const unsigned g1 = s_grid[qs[2 * l + 0] | ((hb << (8 - 2 * l)) & 256u)];
+                    const unsigned g2 = s_grid[qs[2 * l + 1] | ((hb << (7 - 2 * l)) & 256u)];
+                    const unsigned signs = sg[l];
+                    float t = 0.0f;
+                    t += iq_w4(g1, 0, signs) * x0; t += iq_w4(g2, 0, signs >> 4) * x4;
+                    t += iq_w4(g1, 1, signs) * x1; t += iq_w4(g2, 1, signs >> 4) * x5;
+                    t += iq_w4(g1, 2, signs) * x2; t += iq_w4(g2, 2, signs >> 4) * x6;
+                    t += iq_w4(g1, 3, signs) * x3; t += iq_w4(g2, 3, signs >> 4) * x7;
+                    acc_u[r] += db * t;
+                }
+            }
+        }
+    }
+    const float w = selw[blockIdx.y] * dscale[sel[blockIdx.y]];
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+        unsigned row = row0 + (unsigned)r;
+        if (row < (unsigned)a.n_out) {
+            float xg = warp_sum(acc_g[r]);
+            float xu = warp_sum(acc_u[r]);
+            if (lane == 0)
+                y[(ulong64)blockIdx.y * a.ys + row] = moe_act_eval_f32(xg, xu, a.act) * w;
         }
     }
 }

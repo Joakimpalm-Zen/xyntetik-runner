@@ -968,7 +968,7 @@ prefix_reuse engine_prefix_reuse(engine *e, const int32_t *toks, int n) {
     // the slot's own KV first: it is already in place and costs nothing (below
     // any scored rows, R3.60)
     r.keep = engine_rewind_prompt(e, toks, n);
-    if (!pfx_tier_serves(e->m)) return r;   // inkling2_loop: no shared prefix tier
+    if (!pfx_tier_serves(e->m)) return r;   // models excluded from the in-memory shared prefix tier
     if (!e->hist || n < 2) return r;
 
     pthread_mutex_lock(&PFX.mu);
@@ -3507,15 +3507,13 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         if (!nd && !dm && e->mtp_on && k_cap > 0) {
             if (model_mtp_position(m) != e->pos + 1)
                 model_mtp_reset(m, e->pos + 1); // desynced: no draft this round
-            float *ml = model_mtp_draft_logits(m);
+            int best = model_mtp_draft_token(m);
             const float *h = model_mtp_hidden(m);
-            int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
-            while (ml && nd < k_cap && e->pos + nd + 1 < lim) {
-                int best = sample_argmax(ml, mv);
+            while (best >= 0 && nd < k_cap && e->pos + nd + 1 < lim) {
                 d[nd++] = best;
                 e->spec_st.drafted++;
                 if (nd >= k_cap) break;
-                ml = model_mtp_step(m, h, best, e->pos + nd);
+                best = model_mtp_step_token(m, h, best, e->pos + nd);
                 h = model_mtp_hidden(m);
             }
         }

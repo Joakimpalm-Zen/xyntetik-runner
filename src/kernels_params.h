@@ -271,6 +271,7 @@
 #define KPARAMS_k_ink2_gu_iq3_xxs_n         12
 #define KPARAMS_k_ink2_gu_iq4_nl_fast_n     12
 #define KPARAMS_k_ink2_gu_iq4_nl_n          12
+#define KPARAMS_k_ink2_gu_nvfp4_fast_2304   12
 #define KPARAMS_k_ink2_gu_nvfp4_fast_n      12
 #define KPARAMS_k_ink2_gu_nvfp4_n           12
 #define KPARAMS_k_ink2_kv_conv              12
@@ -328,6 +329,8 @@
 #define KPARAMS_k_moe_copy_cols             5
 #define KPARAMS_k_moe_gather                6
 #define KPARAMS_k_moe_gemv_q2_K_mr4         5
+#define KPARAMS_k_moe_gu_act_iq3_s_mr2      9
+#define KPARAMS_k_moe_gu_act_iq3_xxs_mr2    9
 #define KPARAMS_k_moe_limb_fix_q4_0         6
 #define KPARAMS_k_moe_limb_q4_0             9
 #define KPARAMS_k_moe_limb_quant            6
@@ -424,6 +427,7 @@
 #define KPARAMS_k_mvseg_iq4_xs_s            11
 #define KPARAMS_k_mvseg_nvfp4               11
 #define KPARAMS_k_mvseg_nvfp4_d1_fast       13
+#define KPARAMS_k_mvseg_nvfp4_d1_fast_1152  13
 #define KPARAMS_k_mvseg_nvfp4_fast_n        13
 #define KPARAMS_k_mvseg_nvfp4_n             13
 #define KPARAMS_k_mvseg_nvfp4_w             11
@@ -469,6 +473,7 @@
 #define KPARAMS_k_qsa_gather_d1             8
 #define KPARAMS_k_qsa_kgroup                10
 #define KPARAMS_k_qsa_kgroup_mrope          13
+#define KPARAMS_k_qsa_pack_hdr_keep         6
 #define KPARAMS_k_qsa_prep_d1               12
 #define KPARAMS_k_qsa_prep_d1_mrope         15
 #define KPARAMS_k_qsa_score                 8

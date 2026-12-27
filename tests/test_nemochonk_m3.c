@@ -1349,8 +1349,8 @@ static void nc_m3_synth_256_nexp(const char *dir, bool two_moe, int n_exp) {
         snprintf(nm, sizeof nm, "%s.shortcut_moe_pre_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+6, 1.0f);
         snprintf(nm, sizeof nm, "%s.gate.weight", pfx); sb_add_bf16(&b, nm, 2, E, D, sd+7, 0.4f);
 
-        float rbias[256];
-        assert(E <= 256);
+        float rbias[512];
+        assert(E <= 512);
         for (int e = 0; e < E; e++) rbias[e] = (E > 64) ? 0.0f : ((float)(e * 0.15f) - 0.5f);
         snprintf(nm, sizeof nm, "%s.router_biases", pfx);
         sb_add(&b, nm, "F32", 1, E, 1, rbias, sizeof(float) * (size_t)E);
@@ -2372,6 +2372,138 @@ static void test_kv_to_moe_elastic_lending(void) {
         snprintf(rm256, sizeof rm256, "%s.README.md", p256); unlink(rm256);
         unlink(p256);
         nc_m3_synth_clean(dir256);
+    }
+
+    // 11. Sub-wave 3: Direct PTX 0-ULP parity of fused 1-CTA W1Q8_FAST (MXFP4, IQ3_XXS, IQ3_S) vs
+    //     unfused W1_FAST + QUANT_Q8_FAST AND E=260 (>256 large-MoE) ex=4 (<16) dynamic warm-expert promotion 0-ULP:
+    {
+        gpu_tc_force(-1);
+        gpu_nc *g = gpu_nc_open();
+        assert(g && gpu_nc_fast_ok(g));
+        int lat = 256, nff = 64, nt = 3;
+        const size_t zq_b = (size_t)nt * (size_t)(lat / 32) * 40u;
+        const size_t tk_b = (size_t)nt * 16u;
+        const size_t h_b  = (size_t)nt * (size_t)nff * sizeof(float);
+        const size_t hq_b = (size_t)nt * (size_t)(nff / 32) * 40u;
+        const size_t w_max = 3u * (size_t)nff * 110u; // covers MXFP4 (17*8=136 -> wait: 256/32*17=136!), allocate 256 B/row
+        const size_t w_cap = 4u * (size_t)nff * 256u;
+        (void)w_max;
+        uint64_t d_w = 0, d_zq = 0, d_tk = 0, d_h = 0, d_hq_ref = 0, d_hq_fus = 0;
+        assert(gpu_nc_alloc(g, &d_w, w_cap) && gpu_nc_alloc(g, &d_zq, zq_b) &&
+               gpu_nc_alloc(g, &d_tk, tk_b) && gpu_nc_alloc(g, &d_h, h_b) &&
+               gpu_nc_alloc(g, &d_hq_ref, hq_b) && gpu_nc_alloc(g, &d_hq_fus, hq_b));
+
+        uint8_t *hw = malloc(w_cap), *hzq = calloc(1, zq_b), *hr = malloc(hq_b), *hf = malloc(hq_b);
+        assert(hw && hzq && hr && hf);
+        for (size_t i = 0; i < w_cap; i++) hw[i] = (uint8_t)((i * 73u + 19u) & 0x7Fu);
+        // Valid nc_q8_block rows: { float d; int32_t sum_q; int8_t qs[32]; } (40 bytes)
+        for (int r = 0; r < nt * (lat / 32); r++) {
+            uint8_t *blk = hzq + (size_t)r * 40u;
+            float d = (r == 2) ? 0.0f : (0.0125f * (float)(1 + (r % 5)));
+            memcpy(blk, &d, 4);
+            int32_t sq = 0;
+            for (int j = 0; j < 32; j++) {
+                int8_t q = (d == 0.0f) ? 0 : (int8_t)(((r * 13 + j * 7) % 41) - 20);
+                blk[8 + j] = (uint8_t)q;
+                sq += q;
+            }
+            memcpy(blk + 4, &sq, 4);
+        }
+        struct { int32_t tok_idx, pick_k, slot, pad; } htk[3] = {
+            { 0, 0, 0, 0 },
+            { 1, 1, 2, 0 },
+            { 2, 2, 1, 0 },
+        };
+        assert(gpu_nc_htod(g, d_w, hw, w_cap) && gpu_nc_htod(g, d_zq, hzq, zq_b) &&
+               gpu_nc_htod(g, d_tk, htk, sizeof htk));
+
+        static const struct { int kw1, kw1q; } kpairs[3] = {
+            { GPU_NC_K_MXFP4_W1_FAST,  GPU_NC_K_MXFP4_W1Q8_FAST  },
+            { GPU_NC_K_IQ3XXS_W1_FAST, GPU_NC_K_IQ3XXS_W1Q8_FAST },
+            { GPU_NC_K_IQ3S_W1_FAST,   GPU_NC_K_IQ3S_W1Q8_FAST   },
+        };
+        for (int ki = 0; ki < 3; ki++) {
+            assert(gpu_nc_memset_zero(g, d_hq_ref, hq_b) && gpu_nc_memset_zero(g, d_hq_fus, hq_b));
+            void *a1[]  = { &d_w, &d_zq, &d_tk, &d_h, &lat, &nff, &nt };
+            void *aq[]  = { &d_h, &d_hq_ref, &nff, &nt };
+            void *a1q[] = { &d_w, &d_zq, &d_tk, &d_hq_fus, &lat, &nff, &nt };
+            int qblks = nt * (nff >> 5);
+            assert(gpu_nc_launch(g, kpairs[ki].kw1, (unsigned)(nff >> 5), (unsigned)nt, 1, 256, 1, 1, 0, 0, a1) &&
+                   gpu_nc_launch(g, GPU_NC_K_QUANT_Q8_FAST, (unsigned)((qblks + 7) / 8), 1, 1, 256, 1, 1, 0, 0, aq) &&
+                   gpu_nc_launch(g, kpairs[ki].kw1q, (unsigned)(nff >> 5), (unsigned)nt, 1, 256, 1, 1, 0, 0, a1q) &&
+                   gpu_nc_sync_stream(g, 0) &&
+                   gpu_nc_dtoh(g, hr, d_hq_ref, hq_b) &&
+                   gpu_nc_dtoh(g, hf, d_hq_fus, hq_b));
+            assert(memcmp(hr, hf, hq_b) == 0);
+        }
+        free(hw); free(hzq); free(hr); free(hf);
+        gpu_nc_free_ptr(g, d_w); gpu_nc_free_ptr(g, d_zq); gpu_nc_free_ptr(g, d_tk);
+        gpu_nc_free_ptr(g, d_h); gpu_nc_free_ptr(g, d_hq_ref); gpu_nc_free_ptr(g, d_hq_fus);
+        gpu_nc_close(g);
+
+        // E=260 (> 256 large-MoE) with ex=4 (< 16) dynamic warm-expert promotion -> promotions > 0 and 0-ULP!
+        char dir260_tmpl[] = "/tmp/test-nemochonk-e260-XXXXXX";
+        char *dir260 = mkdtemp(dir260_tmpl);
+        assert(dir260);
+        nc_m3_synth_256_nexp(dir260, true, 260);
+        char p260[512];
+        snprintf(p260, sizeof p260, "%s/e260-mixed.gguf", dir260);
+        nemochonk_derive_opts d260 = {
+            .src_path = dir260, .out_path = p260,
+            .dense_quant = T_Q4_K, .embd_quant = T_Q6_K,
+            .gate_quant = T_Q8_0, .warm_quant = T_IQ3_XXS,
+            .hot_experts = 3, .n_threads = 4, .no_mtp = true,
+        };
+        assert(nemochonk_derive_ingest(&d260) == 0);
+
+        uint64_t rb260 = 0, cb260 = 0;
+        {
+            gguf_file gf260;
+            assert(gguf_open(&gf260, p260));
+            nemochonk_shape sh260;
+            char why260[512] = "";
+            assert(nemochonk_validate_gguf_header(&gf260, &sh260, -1, true, why260, sizeof why260) == 0);
+            nemochonk_layout L260;
+            nemochonk_layout_compute(&sh260, N_CTX, 68, true, false, false, &L260);
+            cb260 = L260.mqa_chunk_bytes;
+            for (int b = 0; b < sh260.n_trunk; b++)
+                if (sh260.block_ffn[b] == 'E')
+                    rb260 += L260.w1_warm_slice[b] + L260.w2_warm_slice[b];
+            gguf_close(&gf260);
+        }
+        plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "16");
+        char eb260[64];
+        snprintf(eb260, sizeof eb260, "%llu", (unsigned long long)(4 * rb260 + 5 * cb260));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb260);
+        float *s260_on  = calloc(total_f, sizeof(float));
+        float *s260_off = calloc(total_f, sizeof(float));
+        assert(s260_on && s260_off);
+        model_params mp260 = { .n_ctx = N_CTX, .n_batch = 68, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+        for (int prom = 0; prom < 2; prom++) {
+            plat_setenv("RUNNER_NC_WARM_PROMOTE", prom ? "1" : "0");
+            model_t m260 = { 0 };
+            assert(model_load(&m260, p260, &mp260));
+            int ex260 = model_nemochonk_extra_hot_count(&m260);
+            assert(ex260 >= 3 && ex260 < 16);
+            float *sdst = prom ? s260_on : s260_off;
+            for (int t = 0; t < N_TOKS; t++) {
+                float *lg = model_forward(&m260, toks[t], t);
+                assert(lg != NULL);
+                memcpy(sdst + (size_t)t * V, lg, sizeof(float) * V);
+            }
+            if (prom) assert(model_nemochonk_warm_promotions(&m260) > 0);
+            else      assert(model_nemochonk_warm_promotions(&m260) == 0);
+            model_free(&m260);
+        }
+        assert(memcmp(s260_on, s260_off, sizeof(float) * total_f) == 0);
+        free(s260_on); free(s260_off);
+        plat_setenv("RUNNER_NC_WARM_PROMOTE", "");
+
+        char rm260[600];
+        snprintf(rm260, sizeof rm260, "%s.derive.json", p260); unlink(rm260);
+        snprintf(rm260, sizeof rm260, "%s.README.md", p260); unlink(rm260);
+        unlink(p260);
+        nc_m3_synth_clean(dir260);
     }
 
     gpu_tc_force(-1);
