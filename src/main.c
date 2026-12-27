@@ -6187,7 +6187,8 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
     // the form that can
     o->mp.lora_requests = o->n_adapters > 0 || o->adapt_info;
     o->mp.lora_sig = o->lora_sig;
-    o->mp.lora_scale = o->n_loras > 0 ? o->lora_scales[0] : o->lora_scale;
+    // Replay can replace the primary scale after CLI parsing.
+    o->mp.lora_scale = o->lora_scale;
     o->mp.n_lora_extra = o->n_loras > 1 ? (o->n_loras - 1) : 0;
     for (int li = 0; li < o->mp.n_lora_extra; li++) {
         o->mp.lora_extra_paths[li] = o->lora_paths[li + 1];
@@ -6210,8 +6211,8 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
         int eff_n_loras = o->n_loras > 0 ? o->n_loras : (o->lora_path ? 1 : 0);
         const char *single_lpath = o->lora_path;
         float single_lscale = o->lora_scale;
-        const char *const *eff_lpaths = o->n_loras > 0 ? o->lora_paths : &single_lpath;
-        const float *eff_lscales = o->n_loras > 0 ? o->lora_scales : &single_lscale;
+        const char *const *eff_lpaths = o->n_loras > 1 ? o->lora_paths : &single_lpath;
+        const float *eff_lscales = o->n_loras > 1 ? o->lora_scales : &single_lscale;
         oms_result asigs[MODEL_MAX_LORAS];
         memset(asigs, 0, sizeof asigs);
         if (eff_n_loras > 0) {
@@ -11207,7 +11208,7 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
         cli_resolve_threads(o);
         o->mp.n_threads = o->n_threads;
         o->mp.lora_path = o->lora_path;
-        o->mp.lora_scale = o->n_loras > 0 ? o->lora_scales[0] : o->lora_scale;
+        o->mp.lora_scale = o->lora_scale;
         o->mp.n_lora_extra = o->n_loras > 1 ? (o->n_loras - 1) : 0;
         for (int li = 0; li < o->mp.n_lora_extra; li++) {
             o->mp.lora_extra_paths[li] = o->lora_paths[li + 1];
