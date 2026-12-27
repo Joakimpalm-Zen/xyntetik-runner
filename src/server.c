@@ -5011,7 +5011,7 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
                 s->e.draft_k = draft_k;
             }
             if (draft_lookup) {
-                if (!model_spec_verify_ok(s->m)) {
+                if (s->m->ink2 || !model_spec_verify_ok(s->m)) {
                     if (s->m->ink2)
                         fprintf(stderr, "error: --draft-lookup is not supported on inkling2_loop models\n");
                     else

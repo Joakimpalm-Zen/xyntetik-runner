@@ -2951,14 +2951,17 @@ kernel void k_ink2_moe_build_eoff(device const int *slot_ex [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
-        int run = 0;
+        device int *active_ex = eoff + (ne + 1);
+        int run = 0, n_act = 0;
         for (int e = 0; e < ne; e++) {
             int c = atomic_load_explicit(&hist[e], memory_order_relaxed);
             eoff[e] = run;
+            if (c > 0) active_ex[1 + n_act++] = e;
             atomic_store_explicit(&hist[e], run, memory_order_relaxed);
             run += c;
         }
         eoff[ne] = run;
+        active_ex[0] = n_act;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int i = (int)tid; i < nslots; i += 256) {

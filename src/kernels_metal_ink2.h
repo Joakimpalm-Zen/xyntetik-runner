@@ -2953,14 +2953,17 @@ static const char *k_metal_ink2_src =
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (tid == 0) {\n"
-    "        int run = 0;\n"
+    "        device int *active_ex = eoff + (ne + 1);\n"
+    "        int run = 0, n_act = 0;\n"
     "        for (int e = 0; e < ne; e++) {\n"
     "            int c = atomic_load_explicit(&hist[e], memory_order_relaxed);\n"
     "            eoff[e] = run;\n"
+    "            if (c > 0) active_ex[1 + n_act++] = e;\n"
     "            atomic_store_explicit(&hist[e], run, memory_order_relaxed);\n"
     "            run += c;\n"
     "        }\n"
     "        eoff[ne] = run;\n"
+    "        active_ex[0] = n_act;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    for (int i = (int)tid; i < nslots; i += 256) {\n"
@@ -3013,4 +3016,4 @@ static const char *k_metal_ink2_src =
     "\n"
 ;
 // SHA-256 of kernels_ink2.metal as embedded above.
-static const char *k_metal_ink2_sha = "88443940da7163369f64616f1b0e2decf02f936b0f453fbdece15a8432249b75";
+static const char *k_metal_ink2_sha = "9fb73338faa6121a8673ebb1062523293f97c1ceef9e49de36bf598e78ac1420";

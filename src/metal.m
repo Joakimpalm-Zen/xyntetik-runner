@@ -10,12 +10,17 @@
 #include "metal_admission.h"
 #include "dn_eps.h"
 #include "micro_sched.h"   // MICRO_SCHED_TILES_MIN: the tiles' floor, one value for the recorder and the replay
+#include "dflash.h"
+#include "inkling2_model.h"
 #if __has_include("vision.h")
 #include "vision.h"
 #define METAL_HAS_VISION 1
 #endif
 
 #include <mach/mach.h>   // vm_allocate: the KV cache's host allocation (R3.68)
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <time.h>
 #include <stdatomic.h>
@@ -82,6 +87,8 @@ typedef struct {
     id<MTLComputePipelineState> p_moe_gua[METAL_TYPE_SLOTS];  // fused gate+up+act
     id<MTLComputePipelineState> p_moe_mvg[METAL_TYPE_SLOTS];  // 4-row coalesced MoE decode
     id<MTLComputePipelineState> p_moe_guag[METAL_TYPE_SLOTS]; // 4+4-row coalesced fused gate+up+act
+    id<MTLComputePipelineState> p_moe_mvg_grp[METAL_TYPE_SLOTS];  // 0-ULP grouped multi-col MoE decode/verify
+    id<MTLComputePipelineState> p_moe_guag_grp[METAL_TYPE_SLOTS]; // 0-ULP grouped multi-col fused gate+up+act
     id<MTLComputePipelineState> p_moe_guag_q2k_q4k;           // mixed Q2_K gate + Q4_K up MoE decode
     id<MTLComputePipelineState> p_mvg_f32;                    // vectorized F32 decode matvec
     id<MTLComputePipelineState> p_dn_recur4, p_dn_conv_ring_l2, p_moe_sum_sh;
@@ -592,6 +599,8 @@ static void gpu_release_state(gpu_t *g, int n_layer) {
     for (int i = 0; i < METAL_TYPE_SLOTS; i++) [g->p_moe_gua[i] release];
     for (int i = 0; i < METAL_TYPE_SLOTS; i++) [g->p_moe_mvg[i] release];
     for (int i = 0; i < METAL_TYPE_SLOTS; i++) [g->p_moe_guag[i] release];
+    for (int i = 0; i < METAL_TYPE_SLOTS; i++) [g->p_moe_mvg_grp[i] release];
+    for (int i = 0; i < METAL_TYPE_SLOTS; i++) [g->p_moe_guag_grp[i] release];
     [g->p_moe_guag_q2k_q4k release];
     [g->p_mvg_f32 release];
     [g->p_dn_recur4 release];
@@ -895,23 +904,25 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
     }
     int xdim   = q_dim > m->n_embd ? q_dim : m->n_embd;
     if (m->xdim > xdim) xdim = m->xdim;
+    size_t xdim_scr = (size_t)xdim + (((xdim & 511) == 0) ? 64u : 0u);
     size_t nb = (size_t)n;
 
     id<MTLBuffer> x      = new_f32_scratch(g->dev, nb * (size_t)m->n_embd);
-    id<MTLBuffer> xb     = new_f32_scratch(g->dev, nb * (size_t)xdim);
-    id<MTLBuffer> xb2    = new_f32_scratch(g->dev, nb * (size_t)xdim);
+    id<MTLBuffer> xb     = new_f32_scratch(g->dev, nb * xdim_scr);
+    id<MTLBuffer> xb2    = new_f32_scratch(g->dev, nb * xdim_scr);
     // xdim, not q_dim: the gemma-4 MoE branch reuses q as its routed-branch
     // scratch and writes n_embd floats at offset 0 (enc_gemma_moe_ffn), and
     // gemma geometries decouple head_dim from n_embd in the direction that
     // makes q the SMALLER of the two -- gemma-3-4b is n_embd 2560 against
     // n_head 8 x head_dim 256 = 2048. At decode (nb == 1) the difference is
     // written straight past the end of the buffer.
-    id<MTLBuffer> q      = new_f32_scratch(g->dev, nb * (size_t)xdim);
+    id<MTLBuffer> q      = new_f32_scratch(g->dev, nb * xdim_scr);
     id<MTLBuffer> kt     = new_f32_scratch(g->dev, nb * (size_t)kv_dim);
     id<MTLBuffer> vt     = new_f32_scratch(g->dev, nb * (size_t)kv_dim);
     size_t nff_scr       = m->n_ff > 0 ? (size_t)m->n_ff : 1;
-    id<MTLBuffer> hb     = new_f32_scratch(g->dev, nb * nff_scr);
-    id<MTLBuffer> hb2    = new_f32_scratch(g->dev, nb * nff_scr);
+    size_t hb_scr        = nff_scr + (((nff_scr & 511u) == 0) ? 64u : 0u);
+    id<MTLBuffer> hb     = new_f32_scratch(g->dev, nb * hb_scr);
+    id<MTLBuffer> hb2    = new_f32_scratch(g->dev, nb * hb_scr);
     // the scores of as many columns as the scratch's bound allows: a wider
     // batch's attention goes out that many columns a dispatch
     // (metal_enc_attn_core, metal_admission.h)
@@ -953,7 +964,7 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
         moe_eout   = new_f32_scratch(g->dev, slots * (size_t)m->n_embd);
         moe_colmap = [g->dev newBufferWithLength:sizeof(int) * slots
                                          options:MTLResourceStorageModeShared];
-        moe_eoff   = [g->dev newBufferWithLength:sizeof(int) *
+        moe_eoff   = [g->dev newBufferWithLength:sizeof(int) * 2u *
                                                  ((size_t)m->n_expert + 1)
                                          options:MTLResourceStorageModeShared];
         if (getenv("RUNNER_MOE_TRACE"))
@@ -1883,6 +1894,18 @@ static const struct { int type; const char *name; } MOE_GUAG_KERNELS[] = {
     { T_IQ2_XXS, "k_moe_guag_iq2_xxs" }, { T_IQ2_XS, "k_moe_guag_iq2_xs" },
     { T_IQ2_S,  "k_moe_guag_iq2_s" },  { T_IQ3_XXS, "k_moe_guag_iq3_xxs" },
     { T_IQ3_S,  "k_moe_guag_iq3_s" },
+};
+
+static const struct { int type; const char *name; } MOE_MVG_GRP_KERNELS[] = {
+    { T_NVFP4,   "k_moe_mvg_grp_nvfp4" },
+    { T_IQ3_XXS, "k_moe_mvg_grp_iq3_xxs" },
+    { T_IQ3_S,   "k_moe_mvg_grp_iq3_s" },
+};
+
+static const struct { int type; const char *name; } MOE_GUAG_GRP_KERNELS[] = {
+    { T_NVFP4,   "k_moe_guag_grp_nvfp4" },
+    { T_IQ3_XXS, "k_moe_guag_grp_iq3_xxs" },
+    { T_IQ3_S,   "k_moe_guag_grp_iq3_s" },
 };
 
 static const struct { int type; const char *name; } MPP_MM128_KERNELS[] = {
@@ -3167,6 +3190,14 @@ static void metal_make_pipelines(const model_t *m, gpu_t *g, id<MTLDevice> dev, 
             if (used[MOE_GUAG_KERNELS[i].type])
                 g->p_moe_guag[MOE_GUAG_KERNELS[i].type] =
                     mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_GUAG_KERNELS[i].name]);
+        for (size_t i = 0; i < sizeof MOE_MVG_GRP_KERNELS / sizeof *MOE_MVG_GRP_KERNELS; i++)
+            if (used[MOE_MVG_GRP_KERNELS[i].type])
+                g->p_moe_mvg_grp[MOE_MVG_GRP_KERNELS[i].type] =
+                    mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_MVG_GRP_KERNELS[i].name]);
+        for (size_t i = 0; i < sizeof MOE_GUAG_GRP_KERNELS / sizeof *MOE_GUAG_GRP_KERNELS; i++)
+            if (used[MOE_GUAG_GRP_KERNELS[i].type])
+                g->p_moe_guag_grp[MOE_GUAG_GRP_KERNELS[i].type] =
+                    mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_GUAG_GRP_KERNELS[i].name]);
         if (used[T_Q2_K] && used[T_Q4_K])
             g->p_moe_guag_q2k_q4k = mk_pipeline(dev, lib, @"k_moe_guag_q2k_q4k");
     }
@@ -4289,9 +4320,9 @@ static void enc_mv_cols(gpu_t *g, id<MTLComputeCommandEncoder> e,
     } else if (decode && metal_mvg_for(g, w->type, n_in, n_out)) {
         mv = g->p_mvg[w->type];
         if (w->type == T_Q4_K || w->type == T_Q5_K || w->type == T_Q6_K) {
-            rows_sg = 2;
-            nt_mv = (n_out < 1024) ? 32 : (n_col > 1 ? 256 : 64);
             if (n_col > 1 && a.col_tile > 8) a.col_tile = col_tile = 8;
+            rows_sg = 2;
+            nt_mv = (n_out < 1024) ? 32 : 64;
         } else if (w->type == T_Q8_0 || (w->type == T_BF16 && (n_in & 3) == 0)) {
             if (n_out >= 1024) {
                 rows_sg = 4;
@@ -4603,6 +4634,35 @@ static void enc_moe_mv(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t *m,
     int tg_rows = use_mvg ? 16 : 4;
     [e dispatchThreadgroups:MTLSizeMake((n_out + tg_rows - 1) / tg_rows, nslots, 1)
       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (g->xh_src == y) g->xh_src = nil;
+}
+
+static void enc_moe_mv_grp(gpu_t *g, id<MTLComputeCommandEncoder> e,
+                           gguf_tensor *base, uint64_t estride,
+                           id<MTLBuffer> x, NSUInteger x_off,
+                           id<MTLBuffer> y, NSUInteger y_off,
+                           int n_in, int n_out, int nslots, int xs, int ys,
+                           id<MTLBuffer> bias, int bias_stride,
+                           int slots_per_token, int ne) {
+    [e setComputePipelineState:g->p_moe_mvg_grp[base->type]];
+    moe_args a = { n_in, n_out,
+                   metal_bind_weights(g, e,
+                       (uint64_t)(uintptr_t)base->data,
+                       base->nbytes),
+                   estride, xs, ys, bias != nil, bias_stride,
+                   slots_per_token, nslots };
+    NSUInteger act_off = (NSUInteger)(ne + 1) * sizeof(int);
+    int max_act = nslots < ne ? nslots : ne;
+    [e setBuffer:x offset:x_off atIndex:1];
+    [e setBuffer:y offset:y_off atIndex:2];
+    [e setBytes:&a length:sizeof(a) atIndex:3];
+    [e setBuffer:g->moe_eoff offset:0 atIndex:4];
+    [e setBuffer:g->moe_colmap offset:0 atIndex:5];
+    [e setBuffer:bias ? bias : g->dummy offset:0 atIndex:6];
+    [e setBuffer:g->moe_eoff offset:act_off atIndex:7];
+    g_disp.moe++;
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((n_out + 7) / 8), (NSUInteger)max_act, 1)
+      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     if (g->xh_src == y) g->xh_src = nil;
 }
 
@@ -5253,6 +5313,9 @@ static void metal_mtp_save_rows(gpu_t *g, const model_t *m, int at, int n) {
 
 static bool metal_nan_trace(void);
 static int  metal_nan_stage(void);
+static void dflash_enc_model_capture(model_t *m, id<MTLComputeCommandEncoder> e,
+                                     id<MTLBuffer> src, NSUInteger src_off,
+                                     int layer_id, int pos, int n_rows, int src_stride);
 
 static bool metal_verify_exact_ok(gpu_t *g, model_t *m, int n, bool partial) {
     if (!g || !m || !m->spec_exact || n <= 1) return false;
@@ -5409,6 +5472,21 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                        g->p_moe_guag_q2k_q4k && metal_mvg_on() &&
                        metal_mm_width_ok(T_Q2_K, n_embd) &&
                        (metal_mv_state() == MV_ALL || (metal_mv_state() == MV_Q4_K && n_embd >= 512));
+    bool can_grp_exact = !mm && n >= 2 && m->spec_exact && ly->n_expert <= 512 &&
+                         g->p_moe_group && g->moe_eoff && g->moe_colmap &&
+                         metal_mvg_on() &&
+                         (metal_mv_state() == MV_ALL || (metal_mv_state() == MV_Q4_K && n_embd >= 512));
+    bool grp_guag = can_grp_exact && !gateless && same_gu && metal_fuse_on() &&
+                    g->p_moe_guag_grp[ly->ffn_gate_exps->type] &&
+                    metal_mm_width_ok(ly->ffn_gate_exps->type, n_embd) &&
+                    (g->geb[l] != nil) == (g->ueb[l] != nil);
+    bool grp_down = can_grp_exact && g->p_moe_mvg_grp[ly->ffn_down_exps->type] &&
+                    metal_mm_width_ok(ly->ffn_down_exps->type, nff) &&
+                    (metal_mv_state() == MV_ALL || (metal_mv_state() == MV_Q4_K && nff >= 512));
+    if (grp_guag || grp_down) {
+        enc_moe_group(g, e, ly->n_expert, slots, sel_off);
+        enc_mem_barrier(g, e);
+    }
     bool gua = !gateless && (n == 1 || m->spec_exact) && metal_fuse_on() && !mm &&
                ((same_gu && g->p_moe_gua[ly->ffn_gate_exps->type]) || mix_q2k_q4k) &&
                (g->geb[l] != nil) == (g->ueb[l] != nil);
@@ -5422,28 +5500,46 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
             ly->ffn_up_exps->nbytes, &uw);
         if (gb && gb == ub) {
             metal_fuse_announce();
-            bool use_guag = mix_q2k_q4k ||
-                            (g->p_moe_guag[ly->ffn_gate_exps->type] && metal_mvg_on() &&
-                             metal_mm_width_ok(ly->ffn_gate_exps->type, n_embd) &&
-                             (metal_mv_state() == MV_ALL ||
-                              (metal_mv_state() == MV_Q4_K && n_embd >= 512)));
             moe_gua_args a = { n_embd, nff, gw, uw, gstride, ustride,
                                xdim, g->geb[l] != nil, m->ffn_act, used, nff };
-            id<MTLComputePipelineState> gp = mix_q2k_q4k ? g->p_moe_guag_q2k_q4k
-                                           : use_guag    ? g->p_moe_guag[ly->ffn_gate_exps->type]
-                                                         : g->p_moe_gua[ly->ffn_gate_exps->type];
-            [e setComputePipelineState:gp];
-            [e setBuffer:gb offset:0 atIndex:0];
-            [e setBuffer:xin offset:0 atIndex:1];
-            [e setBuffer:g->moe_hb offset:0 atIndex:2];
-            [e setBytes:&a length:sizeof(a) atIndex:3];
-            [e setBuffer:g->moe_sel offset:sel_off atIndex:4];
-            [e setBuffer:g->geb[l] ? g->geb[l] : g->dummy offset:0 atIndex:5];
-            [e setBuffer:g->ueb[l] ? g->ueb[l] : g->dummy offset:0 atIndex:6];
-            g_disp.moe++;
-            int tg_rows = use_guag ? 16 : 4;
-            [e dispatchThreadgroups:MTLSizeMake((nff + tg_rows - 1) / tg_rows, slots, 1)
-              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (grp_guag) {
+                NSUInteger act_off = (NSUInteger)(ly->n_expert + 1) * sizeof(int);
+                int max_act = slots < ly->n_expert ? slots : ly->n_expert;
+                [e setComputePipelineState:g->p_moe_guag_grp[ly->ffn_gate_exps->type]];
+                [e setBuffer:gb offset:0 atIndex:0];
+                [e setBuffer:xin offset:0 atIndex:1];
+                [e setBuffer:g->moe_hb offset:0 atIndex:2];
+                [e setBytes:&a length:sizeof(a) atIndex:3];
+                [e setBuffer:g->moe_eoff offset:0 atIndex:4];
+                [e setBuffer:g->moe_colmap offset:0 atIndex:5];
+                [e setBuffer:g->geb[l] ? g->geb[l] : g->dummy offset:0 atIndex:6];
+                [e setBuffer:g->ueb[l] ? g->ueb[l] : g->dummy offset:0 atIndex:7];
+                [e setBuffer:g->moe_eoff offset:act_off atIndex:8];
+                g_disp.moe++;
+                [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((nff + 3) / 4), (NSUInteger)max_act, 1)
+                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            } else {
+                bool use_guag = mix_q2k_q4k ||
+                                (g->p_moe_guag[ly->ffn_gate_exps->type] && metal_mvg_on() &&
+                                 metal_mm_width_ok(ly->ffn_gate_exps->type, n_embd) &&
+                                 (metal_mv_state() == MV_ALL ||
+                                  (metal_mv_state() == MV_Q4_K && n_embd >= 512)));
+                id<MTLComputePipelineState> gp = mix_q2k_q4k ? g->p_moe_guag_q2k_q4k
+                                               : use_guag    ? g->p_moe_guag[ly->ffn_gate_exps->type]
+                                                             : g->p_moe_gua[ly->ffn_gate_exps->type];
+                [e setComputePipelineState:gp];
+                [e setBuffer:gb offset:0 atIndex:0];
+                [e setBuffer:xin offset:0 atIndex:1];
+                [e setBuffer:g->moe_hb offset:0 atIndex:2];
+                [e setBytes:&a length:sizeof(a) atIndex:3];
+                [e setBuffer:g->moe_sel offset:sel_off atIndex:4];
+                [e setBuffer:g->geb[l] ? g->geb[l] : g->dummy offset:0 atIndex:5];
+                [e setBuffer:g->ueb[l] ? g->ueb[l] : g->dummy offset:0 atIndex:6];
+                g_disp.moe++;
+                int tg_rows = use_guag ? 16 : 4;
+                [e dispatchThreadgroups:MTLSizeMake((nff + tg_rows - 1) / tg_rows, slots, 1)
+                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             if (g->xh_src == g->moe_hb) g->xh_src = nil;
             goto gua_done;
         }
@@ -5486,6 +5582,10 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                    ly->ffn_down_exps, dstride, g->moe_hb,
                    g->moe_eout, nff, n_embd, slots, nff, n_embd,
                    g->deb[l], n_embd, 0, ly->n_expert);
+    else if (grp_down)
+        enc_moe_mv_grp(g, e, ly->ffn_down_exps, dstride, g->moe_hb, 0,
+                       g->moe_eout, 0, nff, n_embd, slots, nff, n_embd,
+                       g->deb[l], n_embd, 0, ly->n_expert);
     else
         enc_moe_mv(g, e, m, ly->ffn_down_exps, dstride, g->moe_hb, 0,
                    g->moe_eout, 0, nff, n_embd, slots, nff, n_embd,
@@ -5708,12 +5808,30 @@ static void enc_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                 enc_head_sigmul_n(g, e, g->moe_sh, g->moe_shl, n_embd, n_embd, n, n_embd, 1);
             enc_mem_barrier(g, e);
         } else {
-            // Decode (n == 1): overlap w_down_shexp with k_moe_guag, and head_sigmul with k_moe_mvg!
+            // Decode (n == 1) & 0-ULP spec_exact verify: overlap w_down_shexp with k_moe_guag(_grp), and head_sigmul with k_moe_mvg(_grp)!
             bool same_gu = ly->ffn_gate_exps->type == ly->ffn_up_exps->type;
             bool mix_q2k_q4k = ly->ffn_gate_exps->type == T_Q2_K && ly->ffn_up_exps->type == T_Q4_K &&
                                g->p_moe_guag_q2k_q4k && metal_mvg_on() &&
                                metal_mm_width_ok(T_Q2_K, n_embd) &&
                                (metal_mv_state() == MV_ALL || (metal_mv_state() == MV_Q4_K && n_embd >= 512));
+            bool can_grp_exact = n >= 2 && m->spec_exact && ne <= 512 &&
+                                 g->p_moe_group && g->moe_eoff && g->moe_colmap &&
+                                 metal_mvg_on();
+            bool grp_guag = can_grp_exact && same_gu && metal_fuse_on() &&
+                            g->p_moe_guag_grp[ly->ffn_gate_exps->type] &&
+                            metal_mm_width_ok(ly->ffn_gate_exps->type, n_embd) &&
+                            (metal_mv_state() == MV_ALL || (metal_mv_state() == MV_Q4_K && n_embd >= 512)) &&
+                            (g->geb[l] != nil) == (g->ueb[l] != nil);
+            bool grp_down = can_grp_exact && g->p_moe_mvg_grp[ly->ffn_down_exps->type] &&
+                            metal_mm_width_ok(ly->ffn_down_exps->type, nff) &&
+                            (metal_mv_state() == MV_ALL || (metal_mv_state() == MV_Q4_K && nff >= 512));
+            if (grp_guag || grp_down) {
+                // Overlap enc_moe_group with w_down_shexp before launching grouped routed experts!
+                enc_moe_group(g, e, ne, slots, sel_off);
+                enc_mv_n(g, e, m, ly->w_down_shexp, g->moe_sh, g_off, g->moe_sh, o_off,
+                         nf, n_embd, nil, n, nf, n_embd);
+                enc_mem_barrier(g, e);
+            }
             bool did_gua = false;
             if ((n == 1 || m->spec_exact) && metal_fuse_on() &&
                 ((same_gu && g->p_moe_gua[ly->ffn_gate_exps->type]) || mix_q2k_q4k) &&
@@ -5725,28 +5843,46 @@ static void enc_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                                                   ly->ffn_up_exps->nbytes, &uw);
                 if (gb && gb == ub) {
                     metal_fuse_announce();
-                    bool use_guag = mix_q2k_q4k ||
-                                    (g->p_moe_guag[ly->ffn_gate_exps->type] && metal_mvg_on() &&
-                                     metal_mm_width_ok(ly->ffn_gate_exps->type, n_embd) &&
-                                     (metal_mv_state() == MV_ALL ||
-                                      (metal_mv_state() == MV_Q4_K && n_embd >= 512)));
                     moe_gua_args a = { n_embd, nff, gw, uw, gstride, ustride,
                                        xdim, g->geb[l] != nil, m->ffn_act, used, nff };
-                    id<MTLComputePipelineState> gp = mix_q2k_q4k ? g->p_moe_guag_q2k_q4k
-                                                   : use_guag    ? g->p_moe_guag[ly->ffn_gate_exps->type]
-                                                                 : g->p_moe_gua[ly->ffn_gate_exps->type];
-                    [e setComputePipelineState:gp];
-                    [e setBuffer:gb offset:0 atIndex:0];
-                    [e setBuffer:g->xb offset:0 atIndex:1];
-                    [e setBuffer:g->moe_hb offset:0 atIndex:2];
-                    [e setBytes:&a length:sizeof(a) atIndex:3];
-                    [e setBuffer:g->moe_sel offset:sel_off atIndex:4];
-                    [e setBuffer:g->geb[l] ? g->geb[l] : g->dummy offset:0 atIndex:5];
-                    [e setBuffer:g->ueb[l] ? g->ueb[l] : g->dummy offset:0 atIndex:6];
-                    g_disp.moe++;
-                    int tg_rows = use_guag ? 16 : 4;
-                    [e dispatchThreadgroups:MTLSizeMake((nff + tg_rows - 1) / tg_rows, slots, 1)
-                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (grp_guag) {
+                        NSUInteger act_off = (NSUInteger)(ne + 1) * sizeof(int);
+                        int max_act = slots < ne ? slots : ne;
+                        [e setComputePipelineState:g->p_moe_guag_grp[ly->ffn_gate_exps->type]];
+                        [e setBuffer:gb offset:0 atIndex:0];
+                        [e setBuffer:g->xb offset:0 atIndex:1];
+                        [e setBuffer:g->moe_hb offset:0 atIndex:2];
+                        [e setBytes:&a length:sizeof(a) atIndex:3];
+                        [e setBuffer:g->moe_eoff offset:0 atIndex:4];
+                        [e setBuffer:g->moe_colmap offset:0 atIndex:5];
+                        [e setBuffer:g->geb[l] ? g->geb[l] : g->dummy offset:0 atIndex:6];
+                        [e setBuffer:g->ueb[l] ? g->ueb[l] : g->dummy offset:0 atIndex:7];
+                        [e setBuffer:g->moe_eoff offset:act_off atIndex:8];
+                        g_disp.moe++;
+                        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((nff + 3) / 4), (NSUInteger)max_act, 1)
+                          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    } else {
+                        bool use_guag = mix_q2k_q4k ||
+                                        (g->p_moe_guag[ly->ffn_gate_exps->type] && metal_mvg_on() &&
+                                         metal_mm_width_ok(ly->ffn_gate_exps->type, n_embd) &&
+                                         (metal_mv_state() == MV_ALL ||
+                                          (metal_mv_state() == MV_Q4_K && n_embd >= 512)));
+                        id<MTLComputePipelineState> gp = mix_q2k_q4k ? g->p_moe_guag_q2k_q4k
+                                                       : use_guag    ? g->p_moe_guag[ly->ffn_gate_exps->type]
+                                                                     : g->p_moe_gua[ly->ffn_gate_exps->type];
+                        [e setComputePipelineState:gp];
+                        [e setBuffer:gb offset:0 atIndex:0];
+                        [e setBuffer:g->xb offset:0 atIndex:1];
+                        [e setBuffer:g->moe_hb offset:0 atIndex:2];
+                        [e setBytes:&a length:sizeof(a) atIndex:3];
+                        [e setBuffer:g->moe_sel offset:sel_off atIndex:4];
+                        [e setBuffer:g->geb[l] ? g->geb[l] : g->dummy offset:0 atIndex:5];
+                        [e setBuffer:g->ueb[l] ? g->ueb[l] : g->dummy offset:0 atIndex:6];
+                        g_disp.moe++;
+                        int tg_rows = use_guag ? 16 : 4;
+                        [e dispatchThreadgroups:MTLSizeMake((nff + tg_rows - 1) / tg_rows, slots, 1)
+                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                     if (g->xh_src == g->moe_hb) g->xh_src = nil;
                     did_gua = true;
                 }
@@ -5756,23 +5892,35 @@ static void enc_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                            g->moe_hb, 0, n_embd, nff, slots, xdim, nff, g->geb[l], nff, sel_off, used);
                 enc_moe_mv(g, e, m, ly->ffn_up_exps, ustride, g->xb, 0,
                            g->moe_hb2, 0, n_embd, nff, slots, xdim, nff, g->ueb[l], nff, sel_off, used);
-                enc_mv_n(g, e, m, ly->w_down_shexp, g->moe_sh, g_off, g->moe_sh, o_off,
-                         nf, n_embd, nil, n, nf, n_embd);
+                if (!(grp_guag || grp_down))
+                    enc_mv_n(g, e, m, ly->w_down_shexp, g->moe_sh, g_off, g->moe_sh, o_off,
+                             nf, n_embd, nil, n, nf, n_embd);
                 enc_mem_barrier(g, e);
                 enc_moe_actmul(g, e, g->moe_hb, 0, g->moe_hb2, 0, nff, slots, nff, nff, m->ffn_act);
                 if (ly->ffn_gate_inp_shexp)
                     enc_head_sigmul_n(g, e, g->moe_sh, g->moe_shl, n_embd, n_embd, n, n_embd, 1);
                 enc_mem_barrier(g, e);
-                enc_moe_mv(g, e, m, ly->ffn_down_exps, dstride, g->moe_hb, 0,
-                           g->moe_eout, 0, nff, n_embd, slots, nff, n_embd, g->deb[l], n_embd, sel_off, 0);
+                if (grp_down)
+                    enc_moe_mv_grp(g, e, ly->ffn_down_exps, dstride, g->moe_hb, 0,
+                                   g->moe_eout, 0, nff, n_embd, slots, nff, n_embd, g->deb[l], n_embd, 0, ne);
+                else
+                    enc_moe_mv(g, e, m, ly->ffn_down_exps, dstride, g->moe_hb, 0,
+                               g->moe_eout, 0, nff, n_embd, slots, nff, n_embd, g->deb[l], n_embd, sel_off, 0);
                 enc_mem_barrier(g, e);
             } else {
-                enc_mv_n(g, e, m, ly->w_down_shexp, g->moe_sh, g_off, g->moe_sh, o_off,
-                         nf, n_embd, nil, n, nf, n_embd);
+                if (!(grp_guag || grp_down))
+                    enc_mv_n(g, e, m, ly->w_down_shexp, g->moe_sh, g_off, g->moe_sh, o_off,
+                             nf, n_embd, nil, n, nf, n_embd);
+                else if (ly->ffn_gate_inp_shexp)
+                    enc_head_sigmul_n(g, e, g->moe_sh, g->moe_shl, n_embd, n_embd, n, n_embd, 1);
                 enc_mem_barrier(g, e);
-                enc_moe_mv(g, e, m, ly->ffn_down_exps, dstride, g->moe_hb, 0,
-                           g->moe_eout, 0, nff, n_embd, slots, nff, n_embd, g->deb[l], n_embd, sel_off, 0);
-                if (ly->ffn_gate_inp_shexp)
+                if (grp_down)
+                    enc_moe_mv_grp(g, e, ly->ffn_down_exps, dstride, g->moe_hb, 0,
+                                   g->moe_eout, 0, nff, n_embd, slots, nff, n_embd, g->deb[l], n_embd, 0, ne);
+                else
+                    enc_moe_mv(g, e, m, ly->ffn_down_exps, dstride, g->moe_hb, 0,
+                               g->moe_eout, 0, nff, n_embd, slots, nff, n_embd, g->deb[l], n_embd, sel_off, 0);
+                if (!(grp_guag || grp_down) && ly->ffn_gate_inp_shexp)
                     enc_head_sigmul_n(g, e, g->moe_sh, g->moe_shl, n_embd, n_embd, n, n_embd, 1);
                 enc_mem_barrier(g, e);
             }
@@ -6203,6 +6351,8 @@ static void metal_enc_attn_in(metal_fwd *F, int l, const metal_layer_plan *P) {
                       n_embd, m->rms_eps, n, n_embd, xdim);
         enc_mem_barrier(g, F->e);
     }
+    if (l > 0 && m->dflash_tap)
+        dflash_enc_model_capture(m, F->e, g->x, 0, l - 1, pos, n, n_embd);
     id<MTLBuffer> attn_in = g->attn_norm[l] ? g->xb : g->x;
     int attn_stride = g->attn_norm[l] ? xdim : n_embd;
     if (m->deepseek2) {   // no QK norms, no gate; adapters at MLA's own sites (naive form)
@@ -6736,13 +6886,16 @@ static bool metal_enc_attn_out(metal_fwd *F, int l, const metal_layer_plan *P) {
 }
 
 static bool enc_ffn_gua_decode(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t *m,
-                               layer_t *ly, id<MTLBuffer> ffn_in, int n_embd, int nff_l) {
+                               layer_t *ly, id<MTLBuffer> ffn_in, int n_embd, int nff_l,
+                               int n_col, int x_stride, int y_stride) {
+    if (g_mm_state == 0 || n_col < 1 || n_col > 8) return false;
+    if (n_col > 1 && metal_col_tile() < n_col) return false;
     if (!ly->w_gate || !ly->w_up || ly->w_gate->scale != 1.0f || ly->w_up->scale != 1.0f) return false;
     if ((n_embd & 255) != 0) return false;
     int tg = (int)ly->w_gate->type, tu = (int)ly->w_up->type;
     if (!metal_mvg_for(g, tg, n_embd, nff_l) || !metal_mvg_for(g, tu, n_embd, nff_l)) return false;
     id<MTLComputePipelineState> p = nil;
-    int tg_rows = 4, nt = 64;
+    int tg_rows = n_col > 1 ? 2 : 4, nt = 64;
     if (tg == T_Q5_K && tu == T_Q5_K)      p = g->p_ffn_gua_q5k;
     else if (tg == T_Q6_K && tu == T_Q6_K) p = g->p_ffn_gua_q6k;
     else if (tg == T_Q5_K && tu == T_Q6_K) p = g->p_ffn_gua_q5k_q6k;
@@ -6754,7 +6907,9 @@ static bool enc_ffn_gua_decode(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t
     id<MTLBuffer> wbu = metal_wbuf_for(g, (uint64_t)(uintptr_t)ly->w_up->data, ly->w_up->nbytes, &wu_off);
     if (!wbg || !wbu) return false;
     int act = m->ffn_act == ACT_GELU ? 1 : m->ffn_act == ACT_GELU_ERF ? 2 : 0;
-    struct { int n_in, n_out; uint64_t wg_off, wu_off; int act; } a = { n_embd, nff_l, wg_off, wu_off, act };
+    struct { int n_in, n_out; uint64_t wg_off, wu_off; int act, n_col, x_stride, y_stride; } a = {
+        n_embd, nff_l, wg_off, wu_off, act, n_col, x_stride, y_stride
+    };
     metal_fuse_announce();
     [e setComputePipelineState:p];
     kd_count(g, g->p_mvg[tg]);
@@ -6853,26 +7008,33 @@ static bool metal_enc_ffn(metal_fwd *F, int l, const metal_layer_plan *P) {
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             if (g->xh_src == g->hb) g->xh_src = nil;
             enc_mem_barrier(g, F->e);
-        } else if (n == 1 && metal_fuse_on() && !g->lora_a &&
-                   enc_ffn_gua_decode(g, F->e, m, ly, ffn_in, n_embd, nff_l)) {
-            enc_mem_barrier(g, F->e);
         } else {
-            enc_mv_n(g, F->e, m, ly->w_gate, ffn_in, 0, g->hb,  0,
-                     n_embd, nff_l, nil, n, ffn_stride, nff_l);
-            enc_lora(g, F->e, l, LW_GATE, ffn_in, g->hb, n_embd, nff_l, n, ffn_stride, nff_l);
-            enc_mv_n(g, F->e, m, ly->w_up,   ffn_in, 0, g->hb2, 0,
-                     n_embd, nff_l, nil, n, ffn_stride, nff_l);
-            enc_lora(g, F->e, l, LW_UP, ffn_in, g->hb2, n_embd, nff_l, n, ffn_stride, nff_l);
+            int hb_stride = (n > 1 && (nff_l & 511) == 0 && nff_l <= m->n_ff) ? (nff_l + 64) : nff_l;
+            if ((n == 1 || (m->spec_exact && n <= 8)) && metal_fuse_on() && !g->lora_a &&
+                enc_ffn_gua_decode(g, F->e, m, ly, ffn_in, n_embd, nff_l, n, ffn_stride, hb_stride)) {
+                enc_mem_barrier(g, F->e);
+            } else {
+                enc_mv_n(g, F->e, m, ly->w_gate, ffn_in, 0, g->hb,  0,
+                         n_embd, nff_l, nil, n, ffn_stride, hb_stride);
+                enc_lora(g, F->e, l, LW_GATE, ffn_in, g->hb, n_embd, nff_l, n, ffn_stride, hb_stride);
+                enc_mv_n(g, F->e, m, ly->w_up,   ffn_in, 0, g->hb2, 0,
+                         n_embd, nff_l, nil, n, ffn_stride, hb_stride);
+                enc_lora(g, F->e, l, LW_UP, ffn_in, g->hb2, n_embd, nff_l, n, ffn_stride, hb_stride);
+                enc_mem_barrier(g, F->e);
+                enc_elem_n(g, F->e, metal_act_pipeline(g, m), g->hb, 0, g->hb2, 0, nff_l, n, hb_stride, hb_stride);
+                enc_mem_barrier(g, F->e);
+            }
+            enc_mv_n(g, F->e, m, ly->w_down, g->hb, 0, g->xb, 0,
+                     nff_l, n_embd, nil, n, hb_stride, xdim);
+            enc_lora(g, F->e, l, LW_DOWN, g->hb, g->xb, nff_l, n_embd, n, hb_stride, xdim);
             enc_mem_barrier(g, F->e);
-            // hb/hb2 are contiguous across the batch, so the activation is one
-            // dispatch over the whole batch rather than n
-            enc_elem(g, F->e, metal_act_pipeline(g, m), g->hb, 0, g->hb2, 0, n * nff_l);
-            enc_mem_barrier(g, F->e);
+            goto dense_ffn_done;
         }
         enc_mv_n(g, F->e, m, ly->w_down, g->hb, 0, g->xb, 0,
                  nff_l, n_embd, nil, n, nff_l, xdim);
         enc_lora(g, F->e, l, LW_DOWN, g->hb, g->xb, nff_l, n_embd, n, nff_l, xdim);
         enc_mem_barrier(g, F->e);
+        dense_ffn_done: ;
     }
     if (!metal_nan_probe(F, g->xb, (size_t)n * xdim, "ffn-out", l)) return false;
     if (g->pfn[l] && !P->f2b_pfn) {
@@ -6931,10 +7093,12 @@ static bool metal_enc_layer_tail(metal_fwd *F, int l) {
     // below), and the vocab matmul is the widest in the model — doing it
     // for every prompt token was pure waste.
     if (l == m->n_layer - 1 && n_gpu_layers == m->n_layer) {
+        if (m->dflash_tap)
+            dflash_enc_model_capture(m, F->e, g->x, 0, l, F->pos, n, n_embd);
         // Speculative verify (model_forward_batch_keep) needs EVERY
         // column's logits — encode all columns in one multi-column pass so
         // the LM head weights stream once across the tile.
-        if (m->spec_want_all >= n && n > 1) {
+        if (m->spec_exact && m->spec_want_all >= n && n > 1) {
             enc_xnorm_n(g, F->e, g->x, 0, g->xb, 0, g->out_norm,
                         n_embd, m->rms_eps, n, n_embd, xdim);
             enc_mem_barrier(g, F->e);
@@ -7351,6 +7515,8 @@ static float *gpu_forward_native_batch(model_t *m, const int32_t *tokens,
 
     bool nantrace = metal_nan_trace();
     int  nanstage = metal_nan_stage() >= 2;
+    if (n > 1 && !nantrace && !nanstage && (xdim & 511) == 0)
+        xdim += 64;
     // RUNNER_METAL_TIMING=1: split a forward into the CPU time spent encoding
     // dispatches and the GPU time actually executing them. Decode on Metal is
     // slower than CPU on an M1 and the two candidate explanations -- encode
@@ -8134,6 +8300,7 @@ struct gpu_ink2 {
     id<MTLComputePipelineState> mvg[T_Q2_0 + 1], mvg_f32;
     id<MTLComputePipelineState> moe_mv[T_Q2_0 + 1], moe_gua[T_Q2_0 + 1];
     id<MTLComputePipelineState> moe_mvg[T_Q2_0 + 1], moe_guag[T_Q2_0 + 1];
+    id<MTLComputePipelineState> moe_mvg_grp[T_Q2_0 + 1], moe_guag_grp[T_Q2_0 + 1];
     id<MTLComputePipelineState> mpp_pack_xh, mpp_moe_tiles, mpp_ink2_fa;
     id<MTLComputePipelineState> mpp_mm16[T_Q2_0 + 1], mpp_mm[T_Q2_0 + 1], mpp_mm128[T_Q2_0 + 1], mpp_moe[T_Q2_0 + 1];
     id<MTLComputePipelineState> p_rms, p_msgnorm, p_msgcomb, p_add, p_copy, p_softcap;
@@ -8266,6 +8433,12 @@ gpu_ink2 *gpu_ink2_bind(void) {
     for (size_t i = 0; i < sizeof(MOE_GUAG_KERNELS) / sizeof(*MOE_GUAG_KERNELS); i++)
         h->moe_guag[MOE_GUAG_KERNELS[i].type] =
             mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_GUAG_KERNELS[i].name]);
+    for (size_t i = 0; i < sizeof(MOE_MVG_GRP_KERNELS) / sizeof(*MOE_MVG_GRP_KERNELS); i++)
+        h->moe_mvg_grp[MOE_MVG_GRP_KERNELS[i].type] =
+            mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_MVG_GRP_KERNELS[i].name]);
+    for (size_t i = 0; i < sizeof(MOE_GUAG_GRP_KERNELS) / sizeof(*MOE_GUAG_GRP_KERNELS); i++)
+        h->moe_guag_grp[MOE_GUAG_GRP_KERNELS[i].type] =
+            mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_GUAG_GRP_KERNELS[i].name]);
 
     h->mpp_capable = metal_device_supports_mpp(dev);
 
@@ -8468,6 +8641,8 @@ void gpu_ink2_free(gpu_ink2 *h) {
         [h->moe_gua[i] release];
         [h->moe_mvg[i] release];
         [h->moe_guag[i] release];
+        [h->moe_mvg_grp[i] release];
+        [h->moe_guag_grp[i] release];
         [h->mpp_mm16[i] release];
         [h->mpp_mm[i] release];
         [h->mpp_mm128[i] release];
@@ -9276,25 +9451,28 @@ static id<MTLBuffer> q4_rebind_host_f32(id<MTLDevice> dev, float **host_p, size_
     return b;
 }
 
-static id<MTLBuffer> q4_bind_keep_f32(id<MTLDevice> dev, float **host_p, size_t n_floats) {
-    if (!host_p || !n_floats) return nil;
+static id<MTLBuffer> q4_alloc_keep_f32(id<MTLDevice> dev, const float *existing,
+                                       size_t n_floats, float **mem_out) {
+    *mem_out = NULL;
+    if (!n_floats) return nil;
     const size_t page = (size_t)vm_page_size;
     const size_t bytes = sizeof(float) * n_floats;
     const size_t rounded = (bytes + page - 1) / page * page;
     void *mem = NULL;
     if (posix_memalign(&mem, page, rounded) != 0 || !mem) return nil; // portability: ok (Darwin-only Metal source)
     memset(mem, 0, rounded);
-    if (*host_p) memcpy(mem, *host_p, bytes);
+    if (existing) memcpy(mem, existing, bytes);
     id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:mem length:rounded
                                             options:MTLResourceStorageModeShared deallocator:nil];
     if (!b) { free(mem); return nil; }
-    free(*host_p);
-    *host_p = (float *)mem;
+    *mem_out = (float *)mem;
     return b;
 }
 
 static bool q4_ensure_keep(struct qwen4_fast_graph *q4, model_t *m, int n) {
     if (n <= 1 || n > m->spec_batch) return false;
+    if (m->ssm.state != 128 || m->ssm.v_heads <= 0 || (m->ssm.inner / m->ssm.v_heads) % 16 != 0)
+        return false;
     if (q4->keep_cap >= m->spec_batch && q4->dn_conv_keep && q4->dn_state_keep &&
         (m->ple4_layer < 0 || q4->ple4_hist_keep_buf))
         return true;
@@ -9308,30 +9486,31 @@ static bool q4_ensure_keep(struct qwen4_fast_graph *q4, model_t *m, int n) {
     size_t hv = (size_t)(m->ssm.inner / m->ssm.v_heads);
     size_t conv_fl = sb * n_rec * (histn > 0 ? histn : 1) * convdim;
     size_t state_fl = sb * n_rec * (size_t)m->ssm.v_heads * hv * hv;
-    id<MTLBuffer> ck = q4->dn_conv_keep ? q4->dn_conv_keep : q4_bind_keep_f32(dev, &m->ssm_conv_keep, conv_fl);
-    id<MTLBuffer> sk = q4->dn_state_keep ? q4->dn_state_keep : q4_bind_keep_f32(dev, &m->ssm_state_keep, state_fl);
+    float *mc = NULL, *ms = NULL, *mp = NULL;
+    id<MTLBuffer> ck = q4->dn_conv_keep ? q4->dn_conv_keep : q4_alloc_keep_f32(dev, m->ssm_conv_keep, conv_fl, &mc);
+    id<MTLBuffer> sk = q4->dn_state_keep ? q4->dn_state_keep : q4_alloc_keep_f32(dev, m->ssm_state_keep, state_fl, &ms);
     id<MTLBuffer> pk = q4->ple4_hist_keep_buf;
     if (m->ple4_layer >= 0 && !pk) {
         size_t hist = (size_t)(m->ple4_conv_kernel - 1) * (size_t)m->ple4_ngram;
         size_t hcd = (size_t)m->hc_count * (size_t)m->n_embd;
-        pk = q4_bind_keep_f32(dev, &m->ple4_hist_keep, (hist + sb) * hcd);
+        pk = q4_alloc_keep_f32(dev, m->ple4_hist_keep, (hist + sb) * hcd, &mp);
     }
     if (!ck || !sk || (m->ple4_layer >= 0 && !pk)) {
-        if (ck != q4->dn_conv_keep) release_buf(ck);
-        if (sk != q4->dn_state_keep) release_buf(sk);
-        if (pk != q4->ple4_hist_keep_buf) release_buf(pk);
+        if (mc) { release_buf(ck); free(mc); }
+        if (ms) { release_buf(sk); free(ms); }
+        if (mp) { release_buf(pk); free(mp); }
         return false;
     }
-    q4->dn_conv_keep = ck;
-    q4->dn_state_keep = sk;
-    q4->ple4_hist_keep_buf = pk;
+    if (mc) { free(m->ssm_conv_keep); m->ssm_conv_keep = mc; q4->dn_conv_keep = ck; }
+    if (ms) { free(m->ssm_state_keep); m->ssm_state_keep = ms; q4->dn_state_keep = sk; }
+    if (mp) { free(m->ple4_hist_keep); m->ple4_hist_keep = mp; q4->ple4_hist_keep_buf = pk; }
     q4->keep_cap = m->spec_batch;
     if (@available(macOS 15.0, *)) {
         id<MTLResidencySet> rs = (id<MTLResidencySet>)q4->g->rset;
         if (rs) {
-            [rs addAllocation:ck];
-            [rs addAllocation:sk];
-            if (pk) [rs addAllocation:pk];
+            [rs addAllocation:q4->dn_conv_keep];
+            [rs addAllocation:q4->dn_state_keep];
+            if (q4->ple4_hist_keep_buf) [rs addAllocation:q4->ple4_hist_keep_buf];
             [rs commit];
             [rs requestResidency];
         }
@@ -10298,6 +10477,8 @@ static void q4_enc_trunk_step(struct qwen4_fast_graph *q4, id<MTLComputeCommandE
             q4_enc_hc_mix(q4, e, m, q4->x_hc, xhc_off, q4->hc_anorm[l], xn_ready,
                           ly->hc_attn_down, ly->hc_attn_up, ly->hc_attn_inject,
                           g->xb, 0, xdim, n, n_proj);
+            if (l > 0 && m->dflash_tap)
+                dflash_enc_model_capture(m, e, g->xb, 0, l - 1, pos, n, xdim);
             if (ly->recurrent)
                 q4_enc_dn(q4, e, m, ly, l, n, xdim, keep_rows, n_proj, n_dn);
             else
@@ -10350,8 +10531,9 @@ int gpu_qwen4_metal_forward_batch(model_t *m, const int32_t *tokens, int n, int 
     m->ssm_keep_n = 0;
     m->ple4_keep_n = 0;
 
-    bool keep_rows = (m->spec_want_all >= n && n > 1 && n <= m->spec_batch) && q4_ensure_keep(q4, m, n);
-    bool want_all_head = (m->spec_want_all >= n && n > 1);
+    bool keep_rows = (m->spec_exact && m->spec_want_all >= n && n > 1 && n <= m->spec_batch) &&
+                     q4_ensure_keep(q4, m, n);
+    bool want_all_head = (m->spec_exact && m->spec_want_all >= n && n > 1);
     if (want_all_head) {
         size_t need = (size_t)n * (size_t)m->n_vocab;
         if (!q4->head_out || q4->head_out_cap < need) {
@@ -10437,6 +10619,7 @@ int gpu_qwen4_metal_forward_batch(model_t *m, const int32_t *tokens, int n, int 
         enc_mv_n(g, e, m, m->output, g->xb, 0, q4->head_out, 0, E, m->n_vocab, nil, n, xdim, m->n_vocab);
         n_proj++;
         if (want_logits) {
+            enc_mem_barrier(g, e);
             int copy_v = m->n_vocab;
             [e setComputePipelineState:g->p_trace_copy];
             [e setBuffer:q4->head_out offset:foff((size_t)(n - 1) * (size_t)m->n_vocab) atIndex:0];
@@ -11901,8 +12084,19 @@ struct gpu_ink2_kv {
     id<MTLBuffer> post;
     int post_H, post_rows;
     size_t post_bytes;
+    id<MTLBuffer> verify_lin;
+    size_t *vlin_k_off, *vlin_v_off, *vlin_p0_off, *vlin_p1_off;
+    int vlin_pos, vlin_n;
+    bool vlin_recording;
+    struct dflash_rt *dflash_tap;
     ink2_metal_ring ring[];
 };
+
+static bool dflash_ink2_wants_final(const gpu_ink2_kv *kv);
+static void dflash_ink2_detach(gpu_ink2_kv *kv);
+static void dflash_enc_ink2_capture(const gpu_ink2_kv *kv, id<MTLComputeCommandEncoder> ce,
+                                    id<MTLBuffer> src, NSUInteger src_off,
+                                    int H, int app_id, int pos, int n_rows);
 
 static void ink2_mtl_step_free(gpu_ink2 *h) {
     struct ink2_mtl_step_prog *S = h ? h->step : NULL;
@@ -12114,22 +12308,26 @@ static bool ink2_mtl_lin(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce, int dev_i
 fallback_mv:
     if (fast_mode && scale == 1.0f && ink2_mtl_mvg_ok(h, type, n_in)) {
         id<MTLComputePipelineState> ps = (type == T_F32) ? h->mvg_f32 : h->mvg[type];
-        int nt_mv = 128, tg_rows = 16;
+        int nt_mv = 128, tg_rows = 16, col_tile = 1;
         if (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K) {
-            nt_mv = (n_out < 1024) ? 32 : 64;
-            tg_rows = (n_out < 1024) ? 2 : 4;
+            col_tile = T < 8 ? T : 8;
+            nt_mv   = (n_out < 1024) ? 32 : 64;
+            tg_rows = (n_out < 1024) ? 2  : 4;
         } else if (type == T_F32 || type == T_Q8_0 || type == T_BF16) {
             nt_mv = 128;
             tg_rows = (n_out >= 1024) ? 16 : 2;
+            if ((type == T_BF16 || (type == T_Q8_0 && n_out >= 1024)) && T > 1)
+                col_tile = T < 8 ? T : 8;
         }
-        const mv_args a = { n_in, n_out, wt->off, 0, T, x_stride, y_stride, 1 };
+        const mv_args a = { n_in, n_out, wt->off, 0, T, x_stride, y_stride, col_tile };
         [ce setComputePipelineState:ps];
         [ce setBuffer:wt->rows offset:0 atIndex:0];
         [ce setBuffer:xbuf offset:xoff atIndex:1];
         [ce setBuffer:ybuf offset:yoff atIndex:2];
         [ce setBytes:&a length:sizeof a atIndex:3];
         [ce setBuffer:h->dummy offset:0 atIndex:4];
-        [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)((n_out + tg_rows - 1) / tg_rows), (NSUInteger)T, 1)
+        [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)((n_out + tg_rows - 1) / tg_rows),
+                                             (NSUInteger)((T + col_tile - 1) / col_tile), 1)
           threadsPerThreadgroup:MTLSizeMake((NSUInteger)nt_mv, 1, 1)];
         return true;
     }
@@ -12585,6 +12783,10 @@ static bool ink2_mtl_block_core(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
         [ce setBytes:&ca length:sizeof ca atIndex:2];
         [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)((C + 127) / 128), (NSUInteger)ns, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (kv->vlin_recording && kv->verify_lin) {
+            ink2_mtl_enc_copy(h, ce, kv->verify_lin, kv->vlin_k_off[app], h->blin_k, 0, T * C);
+            ink2_mtl_enc_copy(h, ce, kv->verify_lin, kv->vlin_v_off[app], h->blin_v, 0, T * C);
+        }
     }
     [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -12731,7 +12933,7 @@ static bool ink2_mtl_experts_slots(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
         return true;
     }
 
-    // Regime 1: Fast Decode & Speculative Verify (1 <= T < 16) via 4+4-row coalesced fused k_moe_guag_* + k_moe_mvg_*
+    // Regime 1: Fast Decode & Speculative Verify (1 <= T < 16) via 4+4-row coalesced fused k_moe_guag(_grp)_* + k_moe_mvg(_grp)_*
     if (fast_mode && h->cap_buf && (h->moe_guag[type13] || h->moe_gua[type13]) && (h->moe_mvg[type2] || h->moe_mv[type2])) {
         float *caps = (float *)h->cap_buf.contents;
         caps[0] = gate_cap;
@@ -12742,35 +12944,80 @@ static bool ink2_mtl_experts_slots(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
             .estride_g = est13, .estride_u = est13,
             .xs = H, .has_bias = s13_buf != nil ? 2 : 0, .act = 3, .slots_per_token = K, .ys = F
         };
-        const bool guag = h->moe_guag[type13] != nil && (type13 != T_BF16 || (H & 3) == 0);
-        id<MTLComputePipelineState> p13 = guag ? h->moe_guag[type13] : h->moe_gua[type13];
-        const int rpb13 = guag ? 16 : 4;
-        [ce setComputePipelineState:p13];
-        [ce setBuffer:w13->rows offset:0 atIndex:0];
-        [ce setBuffer:dx offset:dx_off atIndex:1];
-        [ce setBuffer:h->eswiglu offset:0 atIndex:2];
-        [ce setBytes:&ga length:sizeof ga atIndex:3];
-        [ce setBuffer:h->slot_ex offset:0 atIndex:4];
-        [ce setBuffer:s13_buf ? s13_buf : h->dummy offset:s13_buf ? s13_off : 0 atIndex:5];
-        [ce setBuffer:h->cap_buf offset:0 atIndex:6];
-        [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)((F + rpb13 - 1) / rpb13), (NSUInteger)nslots, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        const bool can_grp = T >= 2 && E <= 512 && h->p_moe_eoff &&
+                             h->moe_colmap.length >= sizeof(int) * (size_t)nslots &&
+                             h->moe_eoff.length >= sizeof(int) * 2u * (size_t)(E + 1) &&
+                             h->moe_guag_grp[type13] != nil && h->moe_mvg_grp[type2] != nil;
+        if (can_grp) {
+            NSUInteger act_off = (NSUInteger)(E + 1) * sizeof(int);
+            int max_act = nslots < E ? nslots : E;
+            [ce setComputePipelineState:h->p_moe_eoff];
+            [ce setBuffer:h->slot_ex offset:0 atIndex:0];
+            [ce setBuffer:h->moe_colmap offset:0 atIndex:1];
+            [ce setBuffer:h->moe_eoff offset:0 atIndex:2];
+            [ce setBytes:&E length:sizeof E atIndex:3];
+            [ce setBytes:&nslots length:sizeof nslots atIndex:4];
+            [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        const moe_args da = { F, H, (uint64_t)w2->off, est2, F, H, s2_buf != nil ? 2 : 0, 0, 0, nslots };
-        const bool mvg2 = h->moe_mvg[type2] != nil && (type2 != T_BF16 || (F & 3) == 0);
-        id<MTLComputePipelineState> p2 = mvg2 ? h->moe_mvg[type2] : h->moe_mv[type2];
-        const int rpb2 = mvg2 ? 16 : 4;
-        [ce setComputePipelineState:p2];
-        [ce setBuffer:w2->rows offset:0 atIndex:0];
-        [ce setBuffer:h->eswiglu offset:0 atIndex:1];
-        [ce setBuffer:h->edn offset:0 atIndex:2];
-        [ce setBytes:&da length:sizeof da atIndex:3];
-        [ce setBuffer:h->slot_ex offset:0 atIndex:4];
-        [ce setBuffer:s2_buf ? s2_buf : h->dummy offset:s2_buf ? s2_off : 0 atIndex:5];
-        [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + rpb2 - 1) / rpb2), (NSUInteger)nslots, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [ce setComputePipelineState:h->moe_guag_grp[type13]];
+            [ce setBuffer:w13->rows offset:0 atIndex:0];
+            [ce setBuffer:dx offset:dx_off atIndex:1];
+            [ce setBuffer:h->eswiglu offset:0 atIndex:2];
+            [ce setBytes:&ga length:sizeof ga atIndex:3];
+            [ce setBuffer:h->moe_eoff offset:0 atIndex:4];
+            [ce setBuffer:h->moe_colmap offset:0 atIndex:5];
+            [ce setBuffer:s13_buf ? s13_buf : h->dummy offset:s13_buf ? s13_off : 0 atIndex:6];
+            [ce setBuffer:h->cap_buf offset:0 atIndex:7];
+            [ce setBuffer:h->moe_eoff offset:act_off atIndex:8];
+            [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)((F + 3) / 4), (NSUInteger)max_act, 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            const moe_args da = { F, H, (uint64_t)w2->off, est2, F, H, s2_buf != nil ? 2 : 0, 0, 0, nslots };
+            [ce setComputePipelineState:h->moe_mvg_grp[type2]];
+            [ce setBuffer:w2->rows offset:0 atIndex:0];
+            [ce setBuffer:h->eswiglu offset:0 atIndex:1];
+            [ce setBuffer:h->edn offset:0 atIndex:2];
+            [ce setBytes:&da length:sizeof da atIndex:3];
+            [ce setBuffer:h->moe_eoff offset:0 atIndex:4];
+            [ce setBuffer:h->moe_colmap offset:0 atIndex:5];
+            [ce setBuffer:s2_buf ? s2_buf : h->dummy offset:s2_buf ? s2_off : 0 atIndex:6];
+            [ce setBuffer:h->moe_eoff offset:act_off atIndex:7];
+            [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 7) / 8), (NSUInteger)max_act, 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        } else {
+            const bool guag = h->moe_guag[type13] != nil && (type13 != T_BF16 || (H & 3) == 0);
+            id<MTLComputePipelineState> p13 = guag ? h->moe_guag[type13] : h->moe_gua[type13];
+            const int rpb13 = guag ? 16 : 4;
+            [ce setComputePipelineState:p13];
+            [ce setBuffer:w13->rows offset:0 atIndex:0];
+            [ce setBuffer:dx offset:dx_off atIndex:1];
+            [ce setBuffer:h->eswiglu offset:0 atIndex:2];
+            [ce setBytes:&ga length:sizeof ga atIndex:3];
+            [ce setBuffer:h->slot_ex offset:0 atIndex:4];
+            [ce setBuffer:s13_buf ? s13_buf : h->dummy offset:s13_buf ? s13_off : 0 atIndex:5];
+            [ce setBuffer:h->cap_buf offset:0 atIndex:6];
+            [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)((F + rpb13 - 1) / rpb13), (NSUInteger)nslots, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            const moe_args da = { F, H, (uint64_t)w2->off, est2, F, H, s2_buf != nil ? 2 : 0, 0, 0, nslots };
+            const bool mvg2 = h->moe_mvg[type2] != nil && (type2 != T_BF16 || (F & 3) == 0);
+            id<MTLComputePipelineState> p2 = mvg2 ? h->moe_mvg[type2] : h->moe_mv[type2];
+            const int rpb2 = mvg2 ? 16 : 4;
+            [ce setComputePipelineState:p2];
+            [ce setBuffer:w2->rows offset:0 atIndex:0];
+            [ce setBuffer:h->eswiglu offset:0 atIndex:1];
+            [ce setBuffer:h->edn offset:0 atIndex:2];
+            [ce setBytes:&da length:sizeof da atIndex:3];
+            [ce setBuffer:h->slot_ex offset:0 atIndex:4];
+            [ce setBuffer:s2_buf ? s2_buf : h->dummy offset:s2_buf ? s2_off : 0 atIndex:5];
+            [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + rpb2 - 1) / rpb2), (NSUInteger)nslots, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
 
         const ink2_msum_kargs msa = { H, K, T };
         [ce setComputePipelineState:h->p_msum_slots];
@@ -12927,7 +13174,7 @@ bool gpu_ink2_reserve_experts(gpu_ink2 *h, int T, int H, int F, int E, int U) {
               metal_ink2_attn_buffer(h, &h->slot_ex, sizeof(int) * nslots) &&
               metal_ink2_attn_buffer(h, &h->slot_wt, fb * nslots) &&
               metal_ink2_attn_buffer(h, &h->moe_colmap, sizeof(int) * nslots) &&
-              metal_ink2_attn_buffer(h, &h->moe_eoff, sizeof(int) * (size_t)(E + 1)) &&
+              metal_ink2_attn_buffer(h, &h->moe_eoff, sizeof(int) * 2u * (size_t)(E + 1)) &&
               metal_ink2_attn_buffer(h, &h->esc_buf, fb * 2 * (size_t)E) &&
               metal_ink2_attn_buffer(h, &h->cap_buf, fb * 4);
     if (ok && h->mpp_capable && T >= 16 && (H % 64 == 0)) {
@@ -13660,8 +13907,126 @@ void gpu_ink2_kv_free(gpu_ink2_kv *kv) {
     }
     ink2_rset_remove(h, kv->post);
     [kv->post release];
+    if (kv->dflash_tap) dflash_ink2_detach(kv);
+    if (kv->verify_lin) {
+        ink2_rset_remove(h, kv->verify_lin);
+        [kv->verify_lin release];
+    }
+    free(kv->vlin_k_off);
+    free(kv->vlin_v_off);
+    free(kv->vlin_p0_off);
+    free(kv->vlin_p1_off);
     free(kv);
     }
+}
+
+bool gpu_ink2_kv_verify_enable(gpu_ink2_kv *kv, int H) {
+    @autoreleasepool {
+    if (!kv || !kv->owner || H <= 0 || kv->apps <= 0) return false;
+    if (kv->verify_lin) return true;
+    enum { VLIN_MAX_W = 8 };
+    const size_t n_app = (size_t)kv->apps;
+    size_t *ko = calloc(n_app, sizeof(size_t));
+    size_t *vo = calloc(n_app, sizeof(size_t));
+    size_t *p0 = calloc(n_app, sizeof(size_t));
+    size_t *p1 = calloc(n_app, sizeof(size_t));
+    if (!ko || !vo || !p0 || !p1) {
+        free(ko); free(vo); free(p0); free(p1);
+        return false;
+    }
+    size_t cur = 0;
+    for (int a = 0; a < kv->apps; a++) {
+        const size_t cb = sizeof(float) * VLIN_MAX_W * (size_t)kv->ring[a].width;
+        const size_t hb = sizeof(float) * VLIN_MAX_W * (size_t)H;
+        ko[a] = cur; cur += cb;
+        vo[a] = cur; cur += cb;
+        p0[a] = cur; cur += hb;
+        p1[a] = cur; cur += hb;
+    }
+    pthread_mutex_lock(&kv->owner->lock);
+    id<MTLBuffer> buf = [kv->owner->dev newBufferWithLength:cur options:MTLResourceStorageModeShared];
+    if (!buf) {
+        pthread_mutex_unlock(&kv->owner->lock);
+        free(ko); free(vo); free(p0); free(p1);
+        return false;
+    }
+    ink2_rset_add(kv->owner, buf);
+    kv->verify_lin  = buf;
+    kv->vlin_k_off  = ko;
+    kv->vlin_v_off  = vo;
+    kv->vlin_p0_off = p0;
+    kv->vlin_p1_off = p1;
+    kv->vlin_pos    = -1;
+    kv->vlin_n      = 0;
+    pthread_mutex_unlock(&kv->owner->lock);
+    return true;
+    }
+}
+
+static size_t ink2_mtl_kv_post_off(const gpu_ink2_kv *kv, int app, int k);
+
+bool gpu_ink2_kv_verify_commit(gpu_ink2_kv *kv, int pos, int n, int accepted, const void *journal_buf) {
+    if (!kv || !journal_buf || !kv->verify_lin || !kv->post || kv->hist_rows <= 0 ||
+        kv->post_rows != kv->hist_rows || pos < 0 || n < 2 || n > 8 ||
+        accepted < 1 || accepted >= n)
+        return false;
+    pthread_mutex_lock(&kv->owner->lock);
+    if (kv->vlin_pos != pos || kv->vlin_n != n) {
+        pthread_mutex_unlock(&kv->owner->lock);
+        return false;
+    }
+    for (int a = 0; a < kv->apps; a++) {
+        if (n > kv->ring[a].rows) {
+            pthread_mutex_unlock(&kv->owner->lock);
+            return false;
+        }
+    }
+    const unsigned char *src = (const unsigned char *)journal_buf;
+    const unsigned char *vl  = (const unsigned char *)kv->verify_lin.contents;
+    const int K1 = kv->hist_rows;
+    const int u0 = accepted > K1 ? (accepted - K1) : 0;
+    for (int a = 0; a < kv->apps; a++) {
+        const ink2_metal_ring *r = &kv->ring[a];
+        const int first = pos % r->rows;
+        for (int side = 0; side < 2; side++) {
+            unsigned char *base = (unsigned char *)r->stores[side].contents + r->off;
+            for (int j = 0; j < n; j++) {
+                if (j >= accepted) {
+                    unsigned char *row = base + (size_t)((first + j) % r->rows) * r->rb;
+                    memcpy(row, src, r->rb);
+                }
+                src += r->rb;
+            }
+        }
+        const size_t hb = sizeof(float) * (size_t)K1 * (size_t)r->width;
+        memcpy(r->hk.contents, src, hb); src += hb;
+        memcpy(r->hv.contents, src, hb); src += hb;
+        const float *lk = (const float *)(vl + kv->vlin_k_off[a]);
+        const float *lv = (const float *)(vl + kv->vlin_v_off[a]);
+        float *hk = (float *)r->hk.contents;
+        float *hv = (float *)r->hv.contents;
+        for (int u = u0; u < accepted; u++) {
+            const size_t slot = (size_t)((pos + u) % K1) * (size_t)r->width;
+            memcpy(hk + slot, lk + (size_t)u * (size_t)r->width, sizeof(float) * (size_t)r->width);
+            memcpy(hv + slot, lv + (size_t)u * (size_t)r->width, sizeof(float) * (size_t)r->width);
+        }
+    }
+    memcpy(kv->post.contents, src, kv->post_bytes);
+    const int H = kv->post_H;
+    for (int a = 0; a < kv->apps; a++) {
+        const float *lp0 = (const float *)(vl + kv->vlin_p0_off[a]);
+        const float *lp1 = (const float *)(vl + kv->vlin_p1_off[a]);
+        float *hp0 = (float *)((unsigned char *)kv->post.contents + ink2_mtl_kv_post_off(kv, a, 0));
+        float *hp1 = (float *)((unsigned char *)kv->post.contents + ink2_mtl_kv_post_off(kv, a, 1));
+        for (int u = u0; u < accepted; u++) {
+            const size_t slot = (size_t)((pos + u) % K1) * (size_t)H;
+            memcpy(hp0 + slot, lp0 + (size_t)u * (size_t)H, sizeof(float) * (size_t)H);
+            memcpy(hp1 + slot, lp1 + (size_t)u * (size_t)H, sizeof(float) * (size_t)H);
+        }
+    }
+    kv->vlin_n = 0;
+    pthread_mutex_unlock(&kv->owner->lock);
+    return true;
 }
 
 static int ink2_journal_rows(const ink2_metal_ring *r, int n) {
@@ -14024,6 +14389,7 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
                                Q->msg_off, Q->msg_n, S->msgs, 0, fast_mode);
         }
         const size_t x_off = ST_RAW_OFF(Q->x), y_off = ST_RAW_OFF(Q->y);
+        if (kv->dflash_tap) dflash_enc_ink2_capture(kv, ce, S->raw, x_off, H, a, p0, 1);
         if (A->block > 0) {
             ink2_mtl_step_read(h, ce, S, ST_TB(A->i_read_q), ST_TO(A->i_read_q), A->n_read, S->raw, x_off,
                                Q->attn_off, Q->attn_n, S->rd, 0, fast_mode);
@@ -14137,6 +14503,7 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
                            S->final_off, S->final_n, S->fin, 0, fast_mode);
         ink2_mtl_enc_rms(h, ce, S->fin, 0, ST_TB(P->i_norm), ST_TO(P->i_norm), S->hn, 0, 1, H, P->eps, fast_mode);
         [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (kv->dflash_tap) dflash_enc_ink2_capture(kv, ce, S->hn, 0, H, n, p0, 1);
         ok = ink2_mtl_lin(h, ce, P->i_head, P->t_head, H, P->V, 1, S->hn, 0, H, S->logits, 0, P->V, 1.0f, fast_mode, -1);
         [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
         ink2_mtl_enc_softcap(h, ce, S->logits, 0, P->V, P->final_cap, fast_mode);
@@ -14335,6 +14702,9 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
                          S->raw, PR_RAW_OFF(INK2_ST_H1), T, H, P->eps, fast_mode);
         [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
+    const bool rec_vlin = (kv->verify_lin != nil && T > 1 && T <= 8 && logits != NULL && !last_only);
+    kv->vlin_recording = rec_vlin;
+    if (!rec_vlin) kv->vlin_n = 0;
 
     for (int a = 0; ok && a < n; a++) {
         const gpu_ink2_step_app *A = &S->app[a];
@@ -14357,6 +14727,7 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
                                  Q->msg_off, Q->msg_n, S->rdp_buf, 0, (int)TH, false, fast_mode);
         }
         const size_t x_off = PR_RAW_OFF(Q->x), y_off = PR_RAW_OFF(Q->y);
+        if (kv->dflash_tap) dflash_enc_ink2_capture(kv, ce, S->raw, x_off, H, a, p0, T);
         if (A->block > 0) {
             ink2_mtl_prompt_read(h, ce, S, T, PR_TB(A->i_read_q), PR_TO(A->i_read_q), A->n_read, S->raw, x_off,
                                  Q->attn_off, Q->attn_n, h->mx, 0, (int)TH, true, fast_mode);
@@ -14396,6 +14767,7 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
         if (ok) {
             ink2_mtl_enc_sconv(h, ce, PR_TB(A->i_conv[0]), PR_TO(A->i_conv[0]), h->bout, 0, S->act_buf, res_off,
                                kv->post, ink2_mtl_kv_post_off(kv, a, 0), H, P->conv_k, T, p0);
+            if (rec_vlin) ink2_mtl_enc_copy(h, ce, kv->verify_lin, kv->vlin_p0_off[a], h->bout, 0, (int)TH);
             if (Q->append >= 0) {
                 ink2_mtl_enc_rms(h, ce, S->raw, x_off, nil, 0, S->normed, fb * slab * (size_t)Q->append, T, H, 1e-6f, fast_mode);
                 [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -14432,11 +14804,13 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
         if (ok) {
             ink2_mtl_enc_sconv(h, ce, PR_TB(A->i_conv[1]), PR_TO(A->i_conv[1]), S->act_buf, mo_off, S->act_buf, g3_off,
                                kv->post, ink2_mtl_kv_post_off(kv, a, 1), H, P->conv_k, T, p0);
+            if (rec_vlin) ink2_mtl_enc_copy(h, ce, kv->verify_lin, kv->vlin_p1_off[a], S->act_buf, mo_off, (int)TH);
             [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
             ink2_mtl_enc_add(h, ce, S->act_buf, res_off, S->act_buf, g3_off, S->raw, y_off, (int)TH);
             [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
     }
+    kv->vlin_recording = false;
 
     const size_t fin_off = 0, hn_off = fb * slab, lg_off = fb * (2 * slab + xp * (size_t)H);
     if (ok) {
@@ -14445,17 +14819,21 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
     }
 
     const int rows = logits ? (last_only ? 1 : T) : 0;
-    if (ok && rows > 0) {
-        const size_t src_off = last_only ? (fin_off + fb * (TH - (size_t)H)) : fin_off;
+    const bool df_cap_end = dflash_ink2_wants_final(kv);
+    const int norm_rows = df_cap_end ? T : rows;
+    if (ok && norm_rows > 0) {
+        const size_t src_off = (!df_cap_end && last_only) ? (fin_off + fb * (TH - (size_t)H)) : fin_off;
         ink2_mtl_enc_rms(h, ce, S->act_buf, src_off, PR_TB(P->i_norm), PR_TO(P->i_norm),
-                         S->act_buf, hn_off, rows, H, P->eps, fast_mode);
+                         S->act_buf, hn_off, norm_rows, H, P->eps, fast_mode);
         [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (df_cap_end) dflash_enc_ink2_capture(kv, ce, S->act_buf, hn_off, H, n, p0, T);
     }
+    const size_t head_in_off = (df_cap_end && rows == 1 && T > 1) ? (hn_off + fb * (TH - (size_t)H)) : hn_off;
 
     // Fast path: 1 single command buffer when !logits or rows <= head_cols (all --serve / CLI / verify forwards!)
     if (ok && rows > 0 && rows <= S->L.head_cols) {
         ok = ink2_mtl_lin(h, ce, P->i_head, P->t_head, H, P->V, rows,
-                          S->act_buf, hn_off, H, S->act_buf, lg_off, P->V, 1.0f, fast_mode, -1);
+                          S->act_buf, head_in_off, H, S->act_buf, lg_off, P->V, 1.0f, fast_mode, -1);
         [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
         ink2_mtl_enc_softcap(h, ce, S->act_buf, lg_off, rows * P->V, P->final_cap, fast_mode);
     }
@@ -14467,6 +14845,10 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
         [cb waitUntilCompleted];
         ok = cb.status == MTLCommandBufferStatusCompleted && !metal_command_failed(cb);
     }
+    if (ok && rec_vlin) {
+        kv->vlin_pos = p0;
+        kv->vlin_n   = T;
+    }
 
     if (ok && rows > 0 && rows <= S->L.head_cols) {
         memcpy(logits, (const char *)S->act_buf.contents + lg_off, fb * (size_t)rows * (size_t)P->V);
@@ -14477,7 +14859,7 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
             id<MTLComputeCommandEncoder> hce = [hcb computeCommandEncoder];
             ok = hce != nil &&
                  ink2_mtl_lin(h, hce, P->i_head, P->t_head, H, P->V, nc,
-                              S->act_buf, hn_off + fb * (size_t)c0 * (size_t)H, H,
+                              S->act_buf, head_in_off + fb * (size_t)c0 * (size_t)H, H,
                               S->act_buf, lg_off, P->V, 1.0f, fast_mode, -1);
             if (ok) {
                 [hce memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -16729,4 +17111,1379 @@ bool gpu_nc_vmm_check_invariants(const gpu_vmm_pool *vp, int *out_kv_pages, int 
     if (out_kv_pages) *out_kv_pages = 0;
     if (out_moe_pages) *out_moe_pages = 0;
     return false;
+}
+
+// ---- DFlash2 parallel block-diffusion speculative drafting on Metal ---------
+
+enum {
+    DFLASH_MAX_LAYERS  = 8,
+    DFLASH_MAX_TARGETS = 8,
+    DFLASH_MAX_BLOCK   = 16,
+    DFLASH_RING_CAP    = 2048,
+    DFLASH_TOP_SHARDS  = 16,
+    DFLASH_SEL_RANK    = 256
+};
+
+typedef struct {
+    uint64_t in_norm, post_norm;
+    uint64_t aconv_base, aconv_proj;
+    uint64_t mconv_base, mconv_proj;
+    uint64_t q_proj, k_proj, v_proj, o_proj;
+    uint64_t q_norm, k_norm;
+    uint64_t gate_proj, up_proj, down_proj;
+} dflash_layer_offs;
+
+typedef struct dflash_shared_weights {
+    struct dflash_shared_weights *next;
+    int      refs;
+    dev_t    file_dev;
+    ino_t    file_ino;
+    uint64_t file_size;
+    int64_t  file_mtime;
+    id<MTLDevice> dev;
+    id<MTLBuffer> wbuf;
+    size_t   payload_bytes;
+    int      hidden_size, intermediate_size, n_layers;
+    int      n_head, n_kv, head_dim, vocab_size;
+    int      block_size, mask_token_id, n_targets;
+    int      target_ids[DFLASH_MAX_TARGETS];
+    bool     is_causal, softcap_after;
+    float    rms_eps, rope_theta, softcap;
+    uint64_t fc_w, hidden_norm_w, final_norm_w;
+    uint64_t sel_proj_w, pred_cb_w, succ_cb_w;
+    bool     has_mask_emb;
+    uint64_t mask_emb_w;
+    dflash_layer_offs ly[DFLASH_MAX_LAYERS];
+} dflash_shared_weights;
+
+struct dflash_rt {
+    dflash_shared_weights *sw;
+    model_t               *target;
+    gpu_t                 *g;
+    bool                   owns_g;
+    gpu_ink2              *ink_h;
+    gpu_ink2_kv           *ink_kv;
+    int                    valid_vocab;
+    int                    logit_stride;
+    int                    kv_pos;
+    int                    ring_lo;
+    int                    feat_hi;
+    int                    commit_cap;
+    id<MTLComputePipelineState> p_cap, p_gather, p_rms, p_conv;
+    id<MTLComputePipelineState> p_ctx_kv, p_qkv_prep, p_attn;
+    id<MTLComputePipelineState> p_top16, p_select;
+    id<MTLBuffer> feat_ring;     // [2048, n_targets * H] float
+    id<MTLBuffer> k_ring;        // [n_layers, 2048, n_kv * 128] half
+    id<MTLBuffer> v_ring;        // [n_layers, 2048, n_kv * 128] half
+    id<MTLBuffer> ctx_feat;      // [commit_cap, n_targets * H] float
+    id<MTLBuffer> ctx_proj;      // [commit_cap, H] float
+    id<MTLBuffer> ctx_h;         // [commit_cap, H] float
+    id<MTLBuffer> ctx_k;         // [commit_cap, n_kv * 128] float
+    id<MTLBuffer> ctx_v;         // [commit_cap, n_kv * 128] float
+    id<MTLBuffer> blk_h[2];      // [block_size, H] float
+    id<MTLBuffer> blk_norm;      // [block_size, H] float
+    id<MTLBuffer> blk_conv;      // [block_size, H] float
+    id<MTLBuffer> blk_res;       // [block_size, H] float
+    id<MTLBuffer> blk_dyn;       // [block_size, 4 * (H / 16)] float
+    id<MTLBuffer> blk_q;         // [block_size, n_head * 128] float
+    id<MTLBuffer> blk_k;         // [block_size, n_kv * 128] float
+    id<MTLBuffer> blk_v;         // [block_size, n_kv * 128] float
+    id<MTLBuffer> blk_attn;      // [block_size, n_head * 128] float
+    id<MTLBuffer> blk_gate;      // [block_size, intermediate_size] float
+    id<MTLBuffer> blk_up;        // [block_size, intermediate_size] float
+    id<MTLBuffer> final_h;       // [block_size - 1, H] float
+    id<MTLBuffer> sel_h;         // [block_size - 1, 256] float
+    id<MTLBuffer> unary_logits;  // [block_size - 1, logit_stride] float
+    id<MTLBuffer> part_val;      // [block_size - 1, 16 * 16] float
+    id<MTLBuffer> part_id;       // [block_size - 1, 16 * 16] int32
+    id<MTLBuffer> out_toks;      // [block_size] int32
+    float        *mask_emb_host; // [H] cached mask token embedding
+    bool          mask_emb_ready;
+};
+
+static pthread_mutex_t g_dflash_mu = PTHREAD_MUTEX_INITIALIZER;
+static dflash_shared_weights *g_dflash_cache = NULL;
+
+static bool dflash_resolve_files(const char *path, char *cfg_out, size_t cfg_cap,
+                                 char *st_out, size_t st_cap) {
+    if (!path || !*path) return false;
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    if (S_ISDIR(st.st_mode)) {
+        size_t n = strlen(path);
+        while (n > 1 && path[n - 1] == '/') n--;
+        if ((size_t)snprintf(cfg_out, cfg_cap, "%.*s/config.json", (int)n, path) >= cfg_cap) return false;
+        if ((size_t)snprintf(st_out, st_cap, "%.*s/model.safetensors", (int)n, path) >= st_cap) return false;
+        return access(cfg_out, R_OK) == 0 && access(st_out, R_OK) == 0;
+    }
+    const char *slash = strrchr(path, '/');
+    const char *ext   = strrchr(path, '.');
+    if (!ext || strcmp(ext, ".safetensors") != 0) return false;
+    if (slash) {
+        int dn = (int)(slash - path);
+        if (dn == 0) dn = 1;
+        if ((size_t)snprintf(cfg_out, cfg_cap, "%.*s/config.json", dn, path) >= cfg_cap) return false;
+    } else {
+        if ((size_t)snprintf(cfg_out, cfg_cap, "config.json") >= cfg_cap) return false;
+    }
+    if ((size_t)snprintf(st_out, st_cap, "%s", path) >= st_cap) return false;
+    return access(cfg_out, R_OK) == 0 && access(st_out, R_OK) == 0;
+}
+
+static char *dflash_slurp_small(const char *path, size_t max_bytes, size_t *len_out) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || (size_t)st.st_size > max_bytes) {
+        close(fd);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    char *buf = malloc(sz + 1);
+    if (!buf) { close(fd); return NULL; }
+    size_t got = 0;
+    while (got < sz) {
+        ssize_t r = read(fd, buf + got, sz - got);
+        if (r <= 0) { free(buf); close(fd); return NULL; }
+        got += (size_t)r;
+    }
+    close(fd);
+    buf[sz] = '\0';
+    if (len_out) *len_out = sz;
+    return buf;
+}
+
+bool dflash_is_checkpoint_path(const char *path) {
+    char cfg[4096], stf[4096];
+    if (!dflash_resolve_files(path, cfg, sizeof cfg, stf, sizeof stf)) return false;
+    char *txt = dflash_slurp_small(cfg, 1024 * 1024, NULL);
+    if (!txt) return false;
+    bool ok = strstr(txt, "DFlash2DraftModel") != NULL;
+    free(txt);
+    return ok;
+}
+
+static const char *df_skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char *df_skip_str(const char *p, const char *end) {
+    if (p >= end || *p != '"') return end;
+    p++;
+    while (p < end) {
+        if (*p == '\\') { p += 2; continue; }
+        if (*p == '"') return p + 1;
+        p++;
+    }
+    return end;
+}
+
+static const char *df_skip_val(const char *p, const char *end) {
+    p = df_skip_ws(p, end);
+    if (p >= end) return end;
+    if (*p == '"') return df_skip_str(p, end);
+    if (*p == '{' || *p == '[') {
+        char open_c = *p, close_c = (*p == '{') ? '}' : ']';
+        int depth = 1;
+        p++;
+        while (p < end && depth > 0) {
+            if (*p == '"') { p = df_skip_str(p, end); continue; }
+            if (*p == open_c) depth++;
+            else if (*p == close_c) depth--;
+            p++;
+        }
+        return p;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+        p++;
+    return p;
+}
+
+// Find a direct member `key` inside a JSON object starting at `obj` ('{').
+static const char *df_obj_get(const char *obj, const char *end, const char *key) {
+    const char *p = df_skip_ws(obj, end);
+    if (p >= end || *p != '{') return NULL;
+    p++;
+    size_t klen = strlen(key);
+    for (;;) {
+        p = df_skip_ws(p, end);
+        if (p >= end || *p == '}') return NULL;
+        if (*p != '"') return NULL;
+        const char *ks = p + 1;
+        const char *ke = df_skip_str(p, end);
+        if (ke >= end) return NULL;
+        size_t slen = (size_t)(ke - 1 - ks);
+        p = df_skip_ws(ke, end);
+        if (p >= end || *p != ':') return NULL;
+        p = df_skip_ws(p + 1, end);
+        if (slen == klen && memcmp(ks, key, klen) == 0) return p;
+        p = df_skip_val(p, end);
+        p = df_skip_ws(p, end);
+        if (p < end && *p == ',') p++;
+    }
+}
+
+static bool df_read_int(const char *obj, const char *end, const char *key, int *out) {
+    const char *v = df_obj_get(obj, end, key);
+    if (!v || v >= end || (*v != '-' && (*v < '0' || *v > '9'))) return false;
+    char *ep = NULL;
+    long x = strtol(v, &ep, 10);
+    if (ep == v || x < -2147483647L || x > 2147483647L) return false;
+    *out = (int)x;
+    return true;
+}
+
+static bool df_read_float(const char *obj, const char *end, const char *key, float *out) {
+    const char *v = df_obj_get(obj, end, key);
+    if (!v || v >= end || (*v != '-' && *v != '+' && (*v < '0' || *v > '9'))) return false;
+    char *ep = NULL;
+    double x = strtod(v, &ep);
+    if (ep == v || !fp_finite_f64(x)) return false;
+    *out = (float)x;
+    return true;
+}
+
+static bool df_read_bool(const char *obj, const char *end, const char *key, bool *out) {
+    const char *v = df_obj_get(obj, end, key);
+    if (!v) return false;
+    if ((size_t)(end - v) >= 4 && memcmp(v, "true", 4) == 0) { *out = true; return true; }
+    if ((size_t)(end - v) >= 5 && memcmp(v, "false", 5) == 0) { *out = false; return true; }
+    return false;
+}
+
+static bool df_parse_config(const char *cfg_path, dflash_shared_weights *sw) {
+    size_t len = 0;
+    char *txt = dflash_slurp_small(cfg_path, 1024 * 1024, &len);
+    if (!txt) return false;
+    const char *end = txt + len;
+    bool ok = false;
+    if (!df_read_int(txt, end, "hidden_size", &sw->hidden_size) ||
+        !df_read_int(txt, end, "intermediate_size", &sw->intermediate_size) ||
+        !df_read_int(txt, end, "num_hidden_layers", &sw->n_layers) ||
+        !df_read_int(txt, end, "num_attention_heads", &sw->n_head) ||
+        !df_read_int(txt, end, "num_key_value_heads", &sw->n_kv) ||
+        !df_read_int(txt, end, "vocab_size", &sw->vocab_size) ||
+        !df_read_float(txt, end, "rms_norm_eps", &sw->rms_eps))
+        goto done;
+    if (!df_read_int(txt, end, "head_dim", &sw->head_dim))
+        sw->head_dim = sw->n_head > 0 ? sw->hidden_size / sw->n_head : 0;
+    sw->is_causal = true;
+    (void)df_read_bool(txt, end, "is_causal", &sw->is_causal);
+    if (!df_read_float(txt, end, "rope_theta", &sw->rope_theta)) {
+        const char *rp = df_obj_get(txt, end, "rope_parameters");
+        if (!rp) rp = df_obj_get(txt, end, "rope_scaling");
+        if (!rp || !df_read_float(rp, end, "rope_theta", &sw->rope_theta))
+            goto done;
+    }
+    const char *dfc = df_obj_get(txt, end, "dflash_config");
+    if (!dfc) goto done;
+    if (!df_read_int(dfc, end, "block_size", &sw->block_size))
+        if (!df_read_int(txt, end, "block_size", &sw->block_size))
+            goto done;
+    if (!df_read_int(dfc, end, "mask_token_id", &sw->mask_token_id)) goto done;
+    int conv_k = 2, conv_g = 16, sel_r = 256, sel_k = 16;
+    (void)df_read_int(dfc, end, "conv_kernel_size", &conv_k);
+    (void)df_read_int(dfc, end, "conv_group_size", &conv_g);
+    (void)df_read_int(dfc, end, "selector_rank", &sel_r);
+    (void)df_read_int(dfc, end, "selector_top_k", &sel_k);
+    if (conv_k != 2 || conv_g != 16 || sel_r != 256 || sel_k != 16) goto done;
+
+    sw->softcap = 0.0f;
+    (void)df_read_float(dfc, end, "final_logit_softcapping", &sw->softcap);
+    sw->softcap_after = false;
+    const char *scm = df_obj_get(dfc, end, "selector_softcap_mode");
+    if (scm && *scm == '"') {
+        const char *se = df_skip_str(scm, end);
+        size_t sl = se > scm + 1 ? (size_t)(se - 1 - (scm + 1)) : 0;
+        if (sl == 16 && memcmp(scm + 1, "after_correction", 16) == 0)
+            sw->softcap_after = true;
+    }
+
+    const char *arr = df_obj_get(dfc, end, "target_layer_ids");
+    if (!arr || *arr != '[') goto done;
+    const char *p = arr + 1;
+    sw->n_targets = 0;
+    for (;;) {
+        p = df_skip_ws(p, end);
+        if (p >= end) goto done;
+        if (*p == ']') break;
+        if (sw->n_targets >= DFLASH_MAX_TARGETS) goto done;
+        char *ep = NULL;
+        long tid = strtol(p, &ep, 10);
+        if (ep == p || tid < 0 || tid > 4096) goto done;
+        if (sw->n_targets > 0 && (int)tid <= sw->target_ids[sw->n_targets - 1]) goto done;
+        sw->target_ids[sw->n_targets++] = (int)tid;
+        p = df_skip_ws(ep, end);
+        if (p < end && *p == ',') p++;
+    }
+    ok = (sw->hidden_size >= 256 && (sw->hidden_size % 64) == 0 &&
+          sw->intermediate_size >= 64 && (sw->intermediate_size % 64) == 0 &&
+          sw->n_layers >= 1 && sw->n_layers <= DFLASH_MAX_LAYERS &&
+          sw->head_dim == 128 && sw->n_head >= sw->n_kv && sw->n_kv >= 1 &&
+          (sw->n_head % sw->n_kv) == 0 &&
+          sw->block_size >= 2 && sw->block_size <= DFLASH_MAX_BLOCK &&
+          sw->n_targets >= 1 && sw->vocab_size > 0 &&
+          sw->rope_theta > 0.0f && sw->rms_eps > 0.0f);
+done:
+    free(txt);
+    return ok;
+}
+
+static bool df_st_require_bf16(const char *hdr, const char *end, const char *name,
+                               int ndims, const uint64_t dims[3],
+                               uint64_t payload_bytes, uint64_t *off_out) {
+    const char *obj = df_obj_get(hdr, end, name);
+    if (!obj || *obj != '{') return false;
+    const char *dt = df_obj_get(obj, end, "dtype");
+    if (!dt || (size_t)(end - dt) < 6 || memcmp(dt, "\"BF16\"", 6) != 0) return false;
+    const char *sh = df_obj_get(obj, end, "shape");
+    if (!sh || *sh != '[') return false;
+    const char *p = sh + 1;
+    uint64_t elems = 1;
+    for (int d = 0; d < ndims; d++) {
+        p = df_skip_ws(p, end);
+        char *ep = NULL;
+        unsigned long long v = strtoull(p, &ep, 10);
+        if (ep == p || (uint64_t)v != dims[d]) return false;
+        elems *= dims[d];
+        p = df_skip_ws(ep, end);
+        if (d + 1 < ndims) {
+            if (p >= end || *p != ',') return false;
+            p++;
+        }
+    }
+    p = df_skip_ws(p, end);
+    if (p >= end || *p != ']') return false;
+    const char *doff = df_obj_get(obj, end, "data_offsets");
+    if (!doff || *doff != '[') return false;
+    p = df_skip_ws(doff + 1, end);
+    char *ep = NULL;
+    uint64_t o0 = (uint64_t)strtoull(p, &ep, 10);
+    if (ep == p) return false;
+    p = df_skip_ws(ep, end);
+    if (p >= end || *p != ',') return false;
+    p = df_skip_ws(p + 1, end);
+    uint64_t o1 = (uint64_t)strtoull(p, &ep, 10);
+    if (ep == p) return false;
+    if (o1 < o0 || (o1 - o0) != elems * 2ull || o1 > payload_bytes || (o0 & 15ull) != 0)
+        return false;
+    *off_out = o0;
+    return true;
+}
+
+static dflash_shared_weights *dflash_weights_acquire(id<MTLDevice> dev,
+                                                     const char *cfg_path,
+                                                     const char *st_path) {
+    struct stat st;
+    if (stat(st_path, &st) != 0 || st.st_size <= 16) return NULL;
+    pthread_mutex_lock(&g_dflash_mu);
+    for (dflash_shared_weights *it = g_dflash_cache; it; it = it->next) {
+        if (it->dev == dev && it->file_dev == st.st_dev && it->file_ino == st.st_ino &&
+            it->file_size == (uint64_t)st.st_size && it->file_mtime == (int64_t)st.st_mtime) {
+            it->refs++;
+            pthread_mutex_unlock(&g_dflash_mu);
+            return it;
+        }
+    }
+    pthread_mutex_unlock(&g_dflash_mu);
+
+    dflash_shared_weights *sw = calloc(1, sizeof(*sw));
+    if (!sw) return NULL;
+    if (!df_parse_config(cfg_path, sw)) {
+        fprintf(stderr, "draft: unsupported or malformed DFlash2 config %s\n", cfg_path);
+        free(sw);
+        return NULL;
+    }
+
+    int fd = open(st_path, O_RDONLY);
+    if (fd < 0) { free(sw); return NULL; }
+    uint8_t h8[8];
+    if (pread(fd, h8, 8, 0) != 8) { close(fd); free(sw); return NULL; }
+    uint64_t hdr_len = (uint64_t)h8[0] | ((uint64_t)h8[1] << 8) | ((uint64_t)h8[2] << 16) |
+                       ((uint64_t)h8[3] << 24) | ((uint64_t)h8[4] << 32) | ((uint64_t)h8[5] << 40) |
+                       ((uint64_t)h8[6] << 48) | ((uint64_t)h8[7] << 56);
+    uint64_t fsize = (uint64_t)st.st_size;
+    if (hdr_len == 0 || hdr_len > (16ull << 20) || 8ull + hdr_len >= fsize) {
+        close(fd); free(sw); return NULL;
+    }
+    uint64_t payload = fsize - (8ull + hdr_len);
+    if (payload > (uint64_t)[dev maxBufferLength]) {
+        fprintf(stderr, "draft: DFlash2 weights (%.2f GB) exceed Metal buffer limit\n",
+                (double)payload / 1e9);
+        close(fd); free(sw); return NULL;
+    }
+    uint64_t ram_avail = plat_ram_available_bytes();
+    if (ram_avail > 0 && payload + (256ull << 20) > ram_avail) {
+        fprintf(stderr, "draft: DFlash2 weights (%.2f GB) do not fit available memory (%.2f GB)\n",
+                (double)payload / 1e9, (double)ram_avail / 1e9);
+        close(fd); free(sw); return NULL;
+    }
+
+    char *hdr = malloc((size_t)hdr_len + 1);
+    if (!hdr) { close(fd); free(sw); return NULL; }
+    if (pread(fd, hdr, (size_t)hdr_len, 8) != (ssize_t)hdr_len) {
+        free(hdr); close(fd); free(sw); return NULL;
+    }
+    hdr[hdr_len] = '\0';
+    const char *hend = hdr + hdr_len;
+
+    const uint64_t H   = (uint64_t)sw->hidden_size;
+    const uint64_t F   = (uint64_t)sw->intermediate_size;
+    const uint64_t Q   = (uint64_t)sw->n_head * 128ull;
+    const uint64_t KV  = (uint64_t)sw->n_kv * 128ull;
+    const uint64_t DYN = 4ull * (H / 16ull);
+    const uint64_t V   = (uint64_t)sw->vocab_size;
+
+    uint64_t d_fc[3]   = { H, (uint64_t)sw->n_targets * H, 0 };
+    uint64_t d_h1[3]   = { H, 0, 0 };
+    uint64_t d_sel[3]  = { DFLASH_SEL_RANK, H, 0 };
+    uint64_t d_cb[3]   = { V, DFLASH_SEL_RANK, 0 };
+    uint64_t d_conv[3] = { 2, 2, H };
+    uint64_t d_cprj[3] = { DYN, H, 0 };
+    uint64_t d_qp[3]   = { Q, H, 0 };
+    uint64_t d_kvp[3]  = { KV, H, 0 };
+    uint64_t d_op[3]   = { H, Q, 0 };
+    uint64_t d_hd[3]   = { 128, 0, 0 };
+    uint64_t d_gu[3]   = { F, H, 0 };
+    uint64_t d_dn[3]   = { H, F, 0 };
+
+    bool tok = df_st_require_bf16(hdr, hend, "fc.weight", 2, d_fc, payload, &sw->fc_w) &&
+               df_st_require_bf16(hdr, hend, "hidden_norm.weight", 1, d_h1, payload, &sw->hidden_norm_w) &&
+               df_st_require_bf16(hdr, hend, "norm.weight", 1, d_h1, payload, &sw->final_norm_w) &&
+               df_st_require_bf16(hdr, hend, "candidate_selector.hidden_projection.weight", 2, d_sel, payload, &sw->sel_proj_w) &&
+               df_st_require_bf16(hdr, hend, "candidate_selector.predecessor_codebook", 2, d_cb, payload, &sw->pred_cb_w) &&
+               df_st_require_bf16(hdr, hend, "candidate_selector.successor_codebook", 2, d_cb, payload, &sw->succ_cb_w);
+    sw->has_mask_emb = df_st_require_bf16(hdr, hend, "mask_embedding", 1, d_h1, payload, &sw->mask_emb_w) ||
+                       df_st_require_bf16(hdr, hend, "mask_embedding.weight", 1, d_h1, payload, &sw->mask_emb_w);
+
+    for (int l = 0; tok && l < sw->n_layers; l++) {
+        char nm[128];
+        dflash_layer_offs *lo = &sw->ly[l];
+        snprintf(nm, sizeof nm, "layers.%d.input_layernorm.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 1, d_h1, payload, &lo->in_norm);
+        snprintf(nm, sizeof nm, "layers.%d.attention_conv.base_kernel", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 3, d_conv, payload, &lo->aconv_base);
+        snprintf(nm, sizeof nm, "layers.%d.attention_conv.kernel_projection.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 2, d_cprj, payload, &lo->aconv_proj);
+        snprintf(nm, sizeof nm, "layers.%d.self_attn.q_proj.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 2, d_qp, payload, &lo->q_proj);
+        snprintf(nm, sizeof nm, "layers.%d.self_attn.k_proj.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 2, d_kvp, payload, &lo->k_proj);
+        snprintf(nm, sizeof nm, "layers.%d.self_attn.v_proj.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 2, d_kvp, payload, &lo->v_proj);
+        snprintf(nm, sizeof nm, "layers.%d.self_attn.q_norm.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 1, d_hd, payload, &lo->q_norm);
+        snprintf(nm, sizeof nm, "layers.%d.self_attn.k_norm.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 1, d_hd, payload, &lo->k_norm);
+        snprintf(nm, sizeof nm, "layers.%d.self_attn.o_proj.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 2, d_op, payload, &lo->o_proj);
+        snprintf(nm, sizeof nm, "layers.%d.post_attention_layernorm.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 1, d_h1, payload, &lo->post_norm);
+        snprintf(nm, sizeof nm, "layers.%d.mlp_conv.base_kernel", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 3, d_conv, payload, &lo->mconv_base);
+        snprintf(nm, sizeof nm, "layers.%d.mlp_conv.kernel_projection.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 2, d_cprj, payload, &lo->mconv_proj);
+        snprintf(nm, sizeof nm, "layers.%d.mlp.gate_proj.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 2, d_gu, payload, &lo->gate_proj);
+        snprintf(nm, sizeof nm, "layers.%d.mlp.up_proj.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 2, d_gu, payload, &lo->up_proj);
+        snprintf(nm, sizeof nm, "layers.%d.mlp.down_proj.weight", l);
+        tok = tok && df_st_require_bf16(hdr, hend, nm, 2, d_dn, payload, &lo->down_proj);
+    }
+    free(hdr);
+    if (!tok) {
+        fprintf(stderr, "draft: DFlash2 safetensors schema mismatch in %s\n", st_path);
+        close(fd); free(sw); return NULL;
+    }
+
+    id<MTLBuffer> wbuf = [dev newBufferWithLength:(NSUInteger)payload options:MTLResourceStorageModeShared];
+    if (!metal_buffer_ok(wbuf)) {
+        release_buf(wbuf);
+        close(fd); free(sw); return NULL;
+    }
+    uint8_t *dst = (uint8_t *)wbuf.contents;
+    uint64_t done = 0, file_off = 8ull + hdr_len;
+    while (done < payload) {
+        size_t chunk = (payload - done) > (64ull << 20) ? (size_t)(64ull << 20) : (size_t)(payload - done);
+        ssize_t r = pread(fd, dst + done, chunk, (off_t)(file_off + done));
+        if (r <= 0) {
+            release_buf(wbuf);
+            close(fd); free(sw); return NULL;
+        }
+        done += (uint64_t)r;
+    }
+    close(fd);
+
+    sw->refs          = 1;
+    sw->file_dev      = st.st_dev;
+    sw->file_ino      = st.st_ino;
+    sw->file_size     = (uint64_t)st.st_size;
+    sw->file_mtime    = (int64_t)st.st_mtime;
+    sw->dev           = [dev retain];
+    sw->wbuf          = wbuf;
+    sw->payload_bytes = (size_t)payload;
+
+    pthread_mutex_lock(&g_dflash_mu);
+    sw->next = g_dflash_cache;
+    g_dflash_cache = sw;
+    pthread_mutex_unlock(&g_dflash_mu);
+    return sw;
+}
+
+static void dflash_weights_release(dflash_shared_weights *sw) {
+    if (!sw) return;
+    pthread_mutex_lock(&g_dflash_mu);
+    if (--sw->refs > 0) {
+        pthread_mutex_unlock(&g_dflash_mu);
+        return;
+    }
+    dflash_shared_weights **pp = &g_dflash_cache;
+    while (*pp) {
+        if (*pp == sw) { *pp = sw->next; break; }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_dflash_mu);
+    release_buf(sw->wbuf);
+    if (sw->dev) [sw->dev release];
+    free(sw);
+}
+
+static void dflash_enc_capture_raw(dflash_rt *df, id<MTLComputeCommandEncoder> e,
+                                   id<MTLBuffer> src, NSUInteger src_off,
+                                   int target_id, int pos, int n_rows, int src_stride) {
+    if (!df || !df->sw || !df->p_cap || !df->feat_ring || !e || !src || n_rows <= 0) return;
+    const dflash_shared_weights *sw = df->sw;
+    int slot = -1;
+    for (int s = 0; s < sw->n_targets; s++) {
+        if (sw->target_ids[s] == target_id) { slot = s; break; }
+    }
+    if (slot < 0) return;
+    bool is_first = true, is_last = true;
+    for (int s = 0; s < sw->n_targets; s++) {
+        if (sw->target_ids[s] < target_id) is_first = false;
+        if (sw->target_ids[s] > target_id) is_last = false;
+    }
+    if (is_first) {
+        if (pos <= 0) {
+            dflash_reset(df);
+        } else if (pos < df->feat_hi || pos < df->kv_pos) {
+            dflash_rewind(df, pos);
+        } else if (pos > df->feat_hi) {
+            df->ring_lo = pos;
+            df->kv_pos  = pos;
+            df->feat_hi = pos;
+        }
+    }
+    int r_skip = n_rows > DFLASH_RING_CAP ? (n_rows - DFLASH_RING_CAP) : 0;
+    int n_keep = n_rows - r_skip;
+    struct { int H, n_slots, slot, pos, n_rows, src_stride, r_skip; } ca = {
+        sw->hidden_size, sw->n_targets, slot, pos, n_rows, src_stride, r_skip
+    };
+    [e setComputePipelineState:df->p_cap];
+    [e setBuffer:src offset:src_off atIndex:0];
+    [e setBuffer:df->feat_ring offset:0 atIndex:1];
+    [e setBytes:&ca length:sizeof ca atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((sw->hidden_size + 255) / 256), (NSUInteger)n_keep, 1)
+      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (is_last && pos + n_rows > df->feat_hi) df->feat_hi = pos + n_rows;
+}
+
+static void dflash_enc_model_capture(model_t *m, id<MTLComputeCommandEncoder> e,
+                                     id<MTLBuffer> src, NSUInteger src_off,
+                                     int layer_id, int pos, int n_rows, int src_stride) {
+    if (!m || !m->dflash_tap) return;
+    dflash_enc_capture_raw(m->dflash_tap, e, src, src_off, layer_id, pos, n_rows, src_stride);
+}
+
+static void dflash_ink2_detach(gpu_ink2_kv *kv) {
+    if (!kv || !kv->dflash_tap) return;
+    kv->dflash_tap->ink_kv = NULL;
+    kv->dflash_tap->ink_h  = NULL;
+    kv->dflash_tap = NULL;
+}
+
+static bool dflash_ink2_wants_final(const gpu_ink2_kv *kv) {
+    if (!kv || !kv->dflash_tap || !kv->dflash_tap->sw) return false;
+    const dflash_shared_weights *sw = kv->dflash_tap->sw;
+    return sw->n_targets > 0 && sw->target_ids[sw->n_targets - 1] == kv->apps;
+}
+
+static void dflash_enc_ink2_capture(const gpu_ink2_kv *kv, id<MTLComputeCommandEncoder> ce,
+                                    id<MTLBuffer> src, NSUInteger src_off,
+                                    int H, int app_id, int pos, int n_rows) {
+    if (!kv || !kv->dflash_tap) return;
+    dflash_enc_capture_raw(kv->dflash_tap, ce, src, src_off, app_id, pos, n_rows, H);
+}
+
+static void dflash_free_rt(dflash_rt *df) {
+    if (!df) return;
+    @autoreleasepool {
+    if (df->target && df->target->dflash_tap == df) df->target->dflash_tap = NULL;
+    if (df->ink_kv && df->ink_kv->dflash_tap == df) df->ink_kv->dflash_tap = NULL;
+    if (df->p_cap)      [df->p_cap release];
+    if (df->p_gather)   [df->p_gather release];
+    if (df->p_rms)      [df->p_rms release];
+    if (df->p_conv)     [df->p_conv release];
+    if (df->p_ctx_kv)   [df->p_ctx_kv release];
+    if (df->p_qkv_prep) [df->p_qkv_prep release];
+    if (df->p_attn)     [df->p_attn release];
+    if (df->p_top16)    [df->p_top16 release];
+    if (df->p_select)   [df->p_select release];
+    release_buf(df->feat_ring);
+    release_buf(df->k_ring);
+    release_buf(df->v_ring);
+    release_buf(df->ctx_feat);
+    release_buf(df->ctx_proj);
+    release_buf(df->ctx_h);
+    release_buf(df->ctx_k);
+    release_buf(df->ctx_v);
+    release_buf(df->blk_h[0]);
+    release_buf(df->blk_h[1]);
+    release_buf(df->blk_norm);
+    release_buf(df->blk_conv);
+    release_buf(df->blk_res);
+    release_buf(df->blk_dyn);
+    release_buf(df->blk_q);
+    release_buf(df->blk_k);
+    release_buf(df->blk_v);
+    release_buf(df->blk_attn);
+    release_buf(df->blk_gate);
+    release_buf(df->blk_up);
+    release_buf(df->final_h);
+    release_buf(df->sel_h);
+    release_buf(df->unary_logits);
+    release_buf(df->part_val);
+    release_buf(df->part_id);
+    release_buf(df->out_toks);
+    free(df->mask_emb_host);
+    if (df->owns_g && df->g) {
+        gpu_release_state(df->g, 0); // gpu_release_state frees df->g
+        df->g = NULL;
+    }
+    dflash_weights_release(df->sw);
+    free(df);
+    }
+}
+
+void dflash_model_free(model_t *m) {
+    if (!m) return;
+    if (m->dflash) {
+        dflash_rt *df = m->dflash;
+        m->dflash = NULL;
+        dflash_free_rt(df);
+    }
+    if (m->dflash_tap) {
+        dflash_rt *df = m->dflash_tap;
+        m->dflash_tap = NULL;
+        df->target = NULL;
+        if (df->ink_kv && df->ink_kv->dflash_tap == df) df->ink_kv->dflash_tap = NULL;
+        df->ink_kv = NULL;
+        df->ink_h  = NULL;
+    }
+}
+
+int dflash_default_k(const dflash_rt *df) {
+    if (!df || !df->sw) return 4;
+    const int max_k = df->sw->block_size - 1;
+    // Calibrated for 0-ULP spec_exact verify: Qwen4 (256 experts, top-8) peaks
+    // at k=5; Inkling-2 (32 experts, top-4, 4-column grouped verify pass) and
+    // dense 30B targets peak at k=3 (4 verify rows). --draft-k overrides.
+    if (df->target && df->target->qwen4_text_export)
+        return max_k < 5 ? max_k : 5;
+    if ((df->target && df->target->ink2) || df->sw->block_size > 8 ||
+        (df->target && df->target->n_expert == 0 && df->sw->hidden_size >= 4096))
+        return max_k < 3 ? max_k : 3;
+    return max_k < 5 ? max_k : 5;
+}
+
+void dflash_reset(dflash_rt *df) {
+    if (!df) return;
+    df->kv_pos  = 0;
+    df->ring_lo = 0;
+    df->feat_hi = 0;
+}
+
+void dflash_rewind(dflash_rt *df, int target_pos) {
+    if (!df) return;
+    if (target_pos <= 0) {
+        dflash_reset(df);
+        return;
+    }
+    if (target_pos < df->kv_pos) {
+        if (df->kv_pos - target_pos >= DFLASH_RING_CAP || target_pos < df->ring_lo)
+            df->ring_lo = target_pos;
+        df->kv_pos = target_pos;
+    }
+    if (target_pos < df->feat_hi) df->feat_hi = target_pos;
+}
+
+static bool dflash_ensure_commit_cap(dflash_rt *df, int need) {
+    if (need <= df->commit_cap) return true;
+    int cap = df->commit_cap > 0 ? df->commit_cap : 64;
+    while (cap < need) cap *= 2;
+    if (cap > DFLASH_RING_CAP) cap = DFLASH_RING_CAP;
+    const dflash_shared_weights *sw = df->sw;
+    id<MTLDevice> dev = df->g->dev;
+    const size_t H  = (size_t)sw->hidden_size;
+    const size_t KV = (size_t)sw->n_kv * 128u;
+    id<MTLBuffer> cf = new_f32_scratch(dev, (size_t)cap * (size_t)sw->n_targets * H);
+    id<MTLBuffer> cp = new_f32_scratch(dev, (size_t)cap * H);
+    id<MTLBuffer> ch = new_f32_scratch(dev, (size_t)cap * H);
+    id<MTLBuffer> ck = new_f32_scratch(dev, (size_t)cap * KV);
+    id<MTLBuffer> cv = new_f32_scratch(dev, (size_t)cap * KV);
+    if (!metal_buffer_ok(cf) || !metal_buffer_ok(cp) || !metal_buffer_ok(ch) ||
+        !metal_buffer_ok(ck) || !metal_buffer_ok(cv)) {
+        release_buf(cf); release_buf(cp); release_buf(ch); release_buf(ck); release_buf(cv);
+        return false;
+    }
+    release_buf(df->ctx_feat); release_buf(df->ctx_proj); release_buf(df->ctx_h);
+    release_buf(df->ctx_k); release_buf(df->ctx_v);
+    df->ctx_feat   = cf;
+    df->ctx_proj   = cp;
+    df->ctx_h      = ch;
+    df->ctx_k      = ck;
+    df->ctx_v      = cv;
+    df->commit_cap = cap;
+    return true;
+}
+
+static bool dflash_enc_bf16_proj(dflash_rt *df, id<MTLComputeCommandEncoder> e,
+                                 uint64_t w_off, int n_in, int n_out,
+                                 id<MTLBuffer> x, NSUInteger x_off, int x_stride,
+                                 id<MTLBuffer> y, NSUInteger y_off, int y_stride,
+                                 int n_col) {
+    gpu_t *g = df->g;
+    id<MTLBuffer> wb = df->sw->wbuf;
+    if (n_col >= 2 && metal_mm_on() && metal_mm_width_ok(T_BF16, n_in)) {
+        bool small_n = n_col < 24;
+        bool wide_n  = n_col >= 64;
+        id<MTLComputePipelineState> mp = small_n ? g->p_mpp_mm16[T_BF16]
+                                       : wide_n  ? g->p_mpp_mm128[T_BF16]
+                                                 : g->p_mpp_mm[T_BF16];
+        if (mp && enc_mpp_pack_xh(g, e, x, x_off, n_in, n_col, x_stride)) {
+            mpp_mm_args ma = { n_in, n_out, n_col, w_off, 0, y_stride, 1.0f, 0 };
+            [e setComputePipelineState:mp];
+            [e setBuffer:wb offset:0 atIndex:0];
+            [e setBuffer:g->xh offset:0 atIndex:1];
+            [e setBuffer:y offset:y_off atIndex:2];
+            [e setBytes:&ma length:sizeof ma atIndex:3];
+            [e setBuffer:g->dummy offset:0 atIndex:4];
+            [e setBuffer:g->xsc offset:0 atIndex:5];
+            int tm = (small_n || wide_n) ? 32 : 64;
+            int tn = small_n ? 16 : (wide_n ? 128 : 32);
+            int nt = small_n ? 64 : 128;
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((n_out + tm - 1) / tm),
+                                                (NSUInteger)((n_col + tn - 1) / tn), 1)
+              threadsPerThreadgroup:MTLSizeMake((NSUInteger)nt, 1, 1)];
+            if (g->xh_src == y) g->xh_src = nil;
+            return true;
+        }
+    }
+    if (n_col >= 2 && !g->conc_enc && metal_mm_on() && g->p_mm[T_BF16] &&
+        metal_mm_width_ok(T_BF16, n_in) && metal_ensure_xsc(g, n_col)) {
+        [e setComputePipelineState:g->p_colabsmax];
+        [e setBuffer:x offset:x_off atIndex:0];
+        [e setBuffer:g->xsc offset:0 atIndex:1];
+        [e setBytes:&n_in length:sizeof n_in atIndex:2];
+        [e setBytes:&x_stride length:sizeof x_stride atIndex:3];
+        [e setBytes:&n_col length:sizeof n_col atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)n_col, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        mm_args ma = { n_in, n_out, n_col, w_off, 0, x_stride, y_stride };
+        [e setComputePipelineState:g->p_mm[T_BF16]];
+        [e setBuffer:wb offset:0 atIndex:0];
+        [e setBuffer:x offset:x_off atIndex:1];
+        [e setBuffer:y offset:y_off atIndex:2];
+        [e setBytes:&ma length:sizeof ma atIndex:3];
+        [e setBuffer:g->dummy offset:0 atIndex:4];
+        [e setBuffer:g->xsc offset:0 atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((n_out + 63) / 64),
+                                            (NSUInteger)((n_col + 31) / 32), 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (g->xh_src == y) g->xh_src = nil;
+        return true;
+    }
+    id<MTLComputePipelineState> mv = g->p_mvg[T_BF16] && (n_in & 3) == 0
+                                   ? g->p_mvg[T_BF16] : g->p_mv[T_BF16];
+    if (!mv) return false;
+    int col_tile = n_col < 8 ? n_col : 8;
+    mv_args ma = { n_in, n_out, w_off, 0, n_col, x_stride, y_stride, col_tile };
+    [e setComputePipelineState:mv];
+    [e setBuffer:wb offset:0 atIndex:0];
+    [e setBuffer:x offset:x_off atIndex:1];
+    [e setBuffer:y offset:y_off atIndex:2];
+    [e setBytes:&ma length:sizeof ma atIndex:3];
+    [e setBuffer:g->dummy offset:0 atIndex:4];
+    int tg_rows = (mv == g->p_mvg[T_BF16]) ? (n_out >= 1024 ? 16 : 2) : 4;
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((n_out + tg_rows - 1) / tg_rows),
+                                        (NSUInteger)((n_col + col_tile - 1) / col_tile), 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (g->xh_src == y) g->xh_src = nil;
+    return true;
+}
+
+static void dflash_enc_rms(dflash_rt *df, id<MTLComputeCommandEncoder> e,
+                           uint64_t w_off, id<MTLBuffer> x, int x_stride,
+                           id<MTLBuffer> y, int y_stride, int H, int n_rows, float eps) {
+    struct { int H, n_rows, x_stride, y_stride; float eps; uint64_t w_off; } ra = {
+        H, n_rows, x_stride, y_stride, eps, w_off
+    };
+    [e setComputePipelineState:df->p_rms];
+    [e setBuffer:df->sw->wbuf offset:0 atIndex:0];
+    [e setBuffer:x offset:0 atIndex:1];
+    [e setBuffer:y offset:0 atIndex:2];
+    [e setBytes:&ra length:sizeof ra atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)n_rows, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (df->g->xh_src == y) df->g->xh_src = nil;
+}
+
+static void dflash_enc_conv(dflash_rt *df, id<MTLComputeCommandEncoder> e,
+                            uint64_t base_off, id<MTLBuffer> input, id<MTLBuffer> dynamic,
+                            id<MTLBuffer> residual, id<MTLBuffer> output,
+                            int H, int n_rows, bool finish) {
+    struct { int H, n_rows, finish, pad0; uint64_t base_off; } ca = {
+        H, n_rows, finish ? 1 : 0, 0, base_off
+    };
+    [e setComputePipelineState:df->p_conv];
+    [e setBuffer:df->sw->wbuf offset:0 atIndex:0];
+    [e setBuffer:input offset:0 atIndex:1];
+    [e setBuffer:dynamic offset:0 atIndex:2];
+    [e setBuffer:residual ? residual : df->g->dummy offset:0 atIndex:3];
+    [e setBuffer:output offset:0 atIndex:4];
+    [e setBytes:&ca length:sizeof ca atIndex:5];
+    NSUInteger tot = (NSUInteger)n_rows * (NSUInteger)H;
+    [e dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (df->g->xh_src == output) df->g->xh_src = nil;
+}
+
+static bool dflash_embed_token(dflash_rt *df, const model_t *target, int32_t id, float *dst) {
+    const int H = df->sw->hidden_size;
+    if (target->ink2) return model_inkling2_dflash_embed(target, id, dst);
+    if (!target->tok_embd) return false;
+    int64_t max_rows = target->tok_embd->ne[1];
+    if (id < 0 || (int64_t)id >= max_rows) return false;
+    size_t ers = ggml_row_size(target->tok_embd->type, H);
+    dequant_row(target->tok_embd->type,
+                (const uint8_t *)target->tok_embd->data + (size_t)id * ers, dst, H);
+    return true;
+}
+
+dflash_rt *dflash_load(const char *path, model_t *target, const model_params *mp) {
+    @autoreleasepool {
+    if (!path || !target || (mp && mp->gpu_mode == GPU_OFF)) return NULL;
+    char cfg_path[4096], st_path[4096];
+    if (!dflash_resolve_files(path, cfg_path, sizeof cfg_path, st_path, sizeof st_path))
+        return NULL;
+    if (target->dflash_tap) {
+        fprintf(stderr, "draft: target already has a DFlash2 draft attached\n");
+        return NULL;
+    }
+
+    gpu_t       *g      = NULL;
+    bool         owns_g = false;
+    gpu_ink2    *ink_h  = NULL;
+    gpu_ink2_kv *ink_kv = NULL;
+    int          target_max_id = 0;
+    int          target_embed_rows = 0;
+    int          valid_vocab = target->n_vocab;
+    int          logit_stride = target->n_vocab;
+
+    if (target->ink2) {
+        void *gp = NULL, *kp = NULL;
+        int n_app = 0, vfull = 0;
+        float ieps = 0.0f;
+        if (!model_inkling2_dflash_bind(target, &gp, &kp, &n_app, &vfull, &ieps)) {
+            fprintf(stderr, "draft: Inkling-2 target must run resident on Metal for DFlash2 drafting\n");
+            return NULL;
+        }
+        if (!model_inkling2_verify_enabled(target) && !model_inkling2_verify_enable(target)) {
+            fprintf(stderr, "draft: Inkling-2 verify transaction could not be armed — ignoring --draft\n");
+            return NULL;
+        }
+        ink_h  = (gpu_ink2 *)gp;
+        ink_kv = (gpu_ink2_kv *)kp;
+        target_max_id = n_app; // Inkling-2 allows post-final-norm slot == n_app (48)
+        target_embed_rows = vfull;
+        g = calloc(1, sizeof(*g));
+        if (!g) return NULL;
+        owns_g = true;
+        g->dev   = [ink_h->dev retain];
+        g->queue = [ink_h->q retain];
+        g->dummy = [ink_h->dummy retain];
+        if (metal_device_supports_mpp(g->dev)) {
+            char mwhy[256] = "";
+            g->mpp_lib = mpp_library(g->dev, mwhy, sizeof mwhy);
+        }
+    } else if (target->qwen4_text_export && target->metal_products) {
+        struct qwen4_fast_graph *q4 = q4_fast_get(target);
+        if (!q4 || !q4->g || !model_spec_verify_ok(target)) {
+            fprintf(stderr, "draft: Qwen4 target Metal graph is not active — ignoring --draft\n");
+            return NULL;
+        }
+        g = q4->g;
+        target_max_id = target->hyper_conn ? (target->n_layer - 2) : (target->n_layer - 1);
+        target_embed_rows = target->tok_embd ? (int)target->tok_embd->ne[1] : target->n_vocab;
+    } else if (target->gpu && target->gpu_layers >= target->n_layer && model_spec_verify_ok(target)) {
+        g = (gpu_t *)target->gpu;
+        target_max_id = target->n_layer - 1;
+        target_embed_rows = target->tok_embd ? (int)target->tok_embd->ne[1] : target->n_vocab;
+    } else {
+        fprintf(stderr, "draft: DFlash2 requires full Metal offload on the target model — ignoring --draft\n");
+        return NULL;
+    }
+
+    dflash_shared_weights *sw = dflash_weights_acquire(g->dev, cfg_path, st_path);
+    if (!sw) {
+        if (owns_g) gpu_release_state(g, 0);
+        return NULL;
+    }
+    if (sw->hidden_size != target->n_embd) {
+        fprintf(stderr, "draft: DFlash2 hidden_size %d does not match target %d — ignoring --draft\n",
+                sw->hidden_size, target->n_embd);
+        dflash_weights_release(sw);
+        if (owns_g) gpu_release_state(g, 0);
+        return NULL;
+    }
+    if (abs(sw->vocab_size - target->n_vocab) > 2048) {
+        fprintf(stderr, "draft: DFlash2 vocab_size %d does not match target %d — ignoring --draft\n",
+                sw->vocab_size, target->n_vocab);
+        dflash_weights_release(sw);
+        if (owns_g) gpu_release_state(g, 0);
+        return NULL;
+    }
+    if (!sw->has_mask_emb && (sw->mask_token_id < 0 || sw->mask_token_id >= target_embed_rows)) {
+        fprintf(stderr, "draft: DFlash2 mask_token_id %d out of range [0, %d) — ignoring --draft\n",
+                sw->mask_token_id, target_embed_rows);
+        dflash_weights_release(sw);
+        if (owns_g) gpu_release_state(g, 0);
+        return NULL;
+    }
+    for (int s = 0; s < sw->n_targets; s++) {
+        if (sw->target_ids[s] < 0 || sw->target_ids[s] > target_max_id) {
+            fprintf(stderr, "draft: DFlash2 target_layer_id %d out of range [0, %d] — ignoring --draft\n",
+                    sw->target_ids[s], target_max_id);
+            dflash_weights_release(sw);
+            if (owns_g) gpu_release_state(g, 0);
+            return NULL;
+        }
+    }
+
+    NSError *err = nil;
+    id<MTLLibrary> lib = [g->dev newLibraryWithSource:[NSString stringWithUTF8String:k_metal_src]
+                                              options:nil error:&err];
+    if (!lib) {
+        dflash_weights_release(sw);
+        if (owns_g) gpu_release_state(g, 0);
+        return NULL;
+    }
+    if (owns_g) {
+        metal_make_pipelines(NULL, g, g->dev, lib);
+    }
+
+    dflash_rt *df = calloc(1, sizeof(*df));
+    if (!df) {
+        [lib release];
+        dflash_weights_release(sw);
+        if (owns_g) gpu_release_state(g, 0);
+        return NULL;
+    }
+    df->sw           = sw;
+    df->target       = target;
+    df->g            = g;
+    df->owns_g       = owns_g;
+    df->ink_h        = ink_h;
+    df->ink_kv       = ink_kv;
+    df->valid_vocab  = valid_vocab < sw->vocab_size ? valid_vocab : sw->vocab_size;
+    df->logit_stride = logit_stride;
+
+    df->p_cap      = mk_pipeline(g->dev, lib, @"k_dflash_capture_slot");
+    df->p_gather   = mk_pipeline(g->dev, lib, @"k_dflash_gather_feat");
+    df->p_rms      = mk_pipeline(g->dev, lib, @"k_dflash_rmsnorm_bf16w");
+    df->p_conv     = mk_pipeline(g->dev, lib, @"k_dflash_conv_phase");
+    df->p_ctx_kv   = mk_pipeline(g->dev, lib, @"k_dflash_ctx_kv_store");
+    df->p_qkv_prep = mk_pipeline(g->dev, lib, @"k_dflash_qkv_prep");
+    df->p_attn     = mk_pipeline(g->dev, lib, @"k_dflash_attn");
+    df->p_top16    = mk_pipeline(g->dev, lib, @"k_dflash_top16_part");
+    df->p_select   = mk_pipeline(g->dev, lib, @"k_dflash_select_chain");
+    [lib release];
+
+    const size_t H   = (size_t)sw->hidden_size;
+    const size_t F   = (size_t)sw->intermediate_size;
+    const size_t B   = (size_t)sw->block_size;
+    const size_t P   = B - 1u;
+    const size_t Q   = (size_t)sw->n_head * 128u;
+    const size_t KV  = (size_t)sw->n_kv * 128u;
+    const size_t DYN = 4u * (H / 16u);
+    const size_t kv_ring_bytes = (size_t)sw->n_layers * DFLASH_RING_CAP * KV * sizeof(uint16_t);
+
+    df->feat_ring    = new_f32_scratch(g->dev, (size_t)DFLASH_RING_CAP * (size_t)sw->n_targets * H);
+    df->k_ring       = [g->dev newBufferWithLength:kv_ring_bytes options:MTLResourceStorageModeShared];
+    df->v_ring       = [g->dev newBufferWithLength:kv_ring_bytes options:MTLResourceStorageModeShared];
+    df->blk_h[0]     = new_shared_buf(g->dev, B * H * sizeof(float));
+    df->blk_h[1]     = new_f32_scratch(g->dev, B * H);
+    df->blk_norm     = new_f32_scratch(g->dev, B * H);
+    df->blk_conv     = new_f32_scratch(g->dev, B * H);
+    df->blk_res      = new_f32_scratch(g->dev, B * H);
+    df->blk_dyn      = new_f32_scratch(g->dev, B * DYN);
+    df->blk_q        = new_f32_scratch(g->dev, B * Q);
+    df->blk_k        = new_f32_scratch(g->dev, B * KV);
+    df->blk_v        = new_f32_scratch(g->dev, B * KV);
+    df->blk_attn     = new_f32_scratch(g->dev, B * Q);
+    df->blk_gate     = new_f32_scratch(g->dev, B * F);
+    df->blk_up       = new_f32_scratch(g->dev, B * F);
+    df->final_h      = new_f32_scratch(g->dev, P * H);
+    df->sel_h        = new_f32_scratch(g->dev, P * DFLASH_SEL_RANK);
+    df->unary_logits = new_f32_scratch(g->dev, P * (size_t)df->logit_stride);
+    df->part_val     = new_f32_scratch(g->dev, P * DFLASH_TOP_SHARDS * 16u);
+    df->part_id      = new_shared_buf(g->dev, P * DFLASH_TOP_SHARDS * 16u * sizeof(int32_t));
+    df->out_toks     = new_shared_buf(g->dev, B * sizeof(int32_t));
+    df->mask_emb_host = malloc(sizeof(float) * H);
+
+    bool ok = df->p_cap && df->p_gather && df->p_rms && df->p_conv &&
+              df->p_ctx_kv && df->p_qkv_prep && df->p_attn &&
+              df->p_top16 && df->p_select && df->mask_emb_host &&
+              metal_buffer_ok(df->feat_ring) && metal_buffer_ok(df->k_ring) &&
+              metal_buffer_ok(df->v_ring) && metal_buffer_ok(df->blk_h[0]) &&
+              metal_buffer_ok(df->blk_h[1]) && metal_buffer_ok(df->blk_norm) &&
+              metal_buffer_ok(df->blk_conv) && metal_buffer_ok(df->blk_res) &&
+              metal_buffer_ok(df->blk_dyn) && metal_buffer_ok(df->blk_q) &&
+              metal_buffer_ok(df->blk_k) && metal_buffer_ok(df->blk_v) &&
+              metal_buffer_ok(df->blk_attn) && metal_buffer_ok(df->blk_gate) &&
+              metal_buffer_ok(df->blk_up) && metal_buffer_ok(df->final_h) &&
+              metal_buffer_ok(df->sel_h) && metal_buffer_ok(df->unary_logits) &&
+              metal_buffer_ok(df->part_val) && metal_buffer_ok(df->part_id) &&
+              metal_buffer_ok(df->out_toks) && dflash_ensure_commit_cap(df, 256);
+    if (ok) {
+        if (sw->has_mask_emb) {
+            const uint16_t *mw = (const uint16_t *)((const uint8_t *)sw->wbuf.contents + sw->mask_emb_w);
+            for (size_t i = 0; i < H; i++) {
+                uint32_t bits = (uint32_t)mw[i] << 16;
+                memcpy(&df->mask_emb_host[i], &bits, sizeof(float));
+            }
+            df->mask_emb_ready = true;
+        } else {
+            df->mask_emb_ready = dflash_embed_token(df, target, sw->mask_token_id, df->mask_emb_host);
+            ok = df->mask_emb_ready;
+        }
+    }
+    if (!ok) {
+        dflash_free_rt(df);
+        return NULL;
+    }
+
+    target->dflash_tap = df;
+    if (ink_kv) ink_kv->dflash_tap = df;
+    return df;
+    }
+}
+
+static bool dflash_is_stop_tok(int tok, const int *s0, int n0, const int *s1, int n1) {
+    for (int i = 0; i < n0; i++) if (s0[i] == tok) return true;
+    for (int i = 0; i < n1; i++) if (s1[i] == tok) return true;
+    return false;
+}
+
+int dflash_propose(dflash_rt *df, model_t *target, int32_t cur_tok, int cur_pos,
+                   int k_cap, int lim, const int *stop_ids, int n_stop,
+                   const int *req_stop_ids, int n_req_stop, bool ignore_eos,
+                   int32_t *out_drafts) {
+    @autoreleasepool {
+    if (!df || !df->sw || !target || !out_drafts || k_cap <= 0 || cur_pos <= 0) return 0;
+    const dflash_shared_weights *sw = df->sw;
+    int max_p = sw->block_size - 1;
+    if (target->ink2 && max_p > 7) max_p = 7; // Inkling-2 verify max width is 8 (1 + 7 drafts)
+    if (max_p > k_cap) max_p = k_cap;
+    if (cur_pos + 1 >= lim) return 0;
+    if (max_p > lim - cur_pos - 1) max_p = lim - cur_pos - 1;
+    if (max_p <= 0) return 0;
+
+    // Require target features covering the uncommitted accepted span.
+    if (df->feat_hi < cur_pos) return 0;
+
+    gpu_ink2 *lock_owner = df->ink_h ? df->ink_h : (gpu_ink2 *)target->metal_products;
+    if (lock_owner) pthread_mutex_lock(&lock_owner->lock);
+
+    const int H   = sw->hidden_size;
+    const int F   = sw->intermediate_size;
+    const int B   = max_p + 1;
+    const int P   = max_p;
+    const int Q   = sw->n_head * 128;
+    const int KV  = sw->n_kv * 128;
+    const int DYN = 4 * (H / 16);
+
+    int commit_start = df->kv_pos;
+    int min_window   = cur_pos > DFLASH_RING_CAP ? (cur_pos - DFLASH_RING_CAP) : 0;
+    if (commit_start < min_window) {
+        commit_start = min_window;
+        if (df->ring_lo < commit_start) df->ring_lo = commit_start;
+    }
+    int commit_rows = cur_pos - commit_start;
+    if (commit_rows > 0 && !dflash_ensure_commit_cap(df, commit_rows)) {
+        if (lock_owner) pthread_mutex_unlock(&lock_owner->lock);
+        return 0;
+    }
+
+    // Prepare input block [B, H]: row 0 = embed(cur_tok), rows 1..B-1 = embed(mask_token_id).
+    float *hin = (float *)df->blk_h[0].contents;
+    if (!dflash_embed_token(df, target, cur_tok, hin) || !df->mask_emb_ready) {
+        if (lock_owner) pthread_mutex_unlock(&lock_owner->lock);
+        return 0;
+    }
+    for (int r = 1; r < B; r++)
+        memcpy(hin + (size_t)r * (size_t)H, df->mask_emb_host, sizeof(float) * (size_t)H);
+
+    gpu_t *g = df->g;
+    g->xh_src   = nil;
+    g->conc_enc = true;
+
+    id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    if (!cb || !e) {
+        g->conc_enc = false;
+        if (e) [e endEncoding];
+        if (lock_owner) pthread_mutex_unlock(&lock_owner->lock);
+        return 0;
+    }
+
+    bool ok = true;
+
+    // 1. Commit uncommitted accepted target positions [commit_start .. cur_pos - 1] into draft KV ring.
+    if (commit_rows > 0) {
+        int feat_w = sw->n_targets * H;
+        struct { int width, start_pos, n_rows, pad0; } ga = { feat_w, commit_start, commit_rows, 0 };
+        [e setComputePipelineState:df->p_gather];
+        [e setBuffer:df->feat_ring offset:0 atIndex:0];
+        [e setBuffer:df->ctx_feat offset:0 atIndex:1];
+        [e setBytes:&ga length:sizeof ga atIndex:2];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((feat_w + 255) / 256), (NSUInteger)commit_rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_mem_barrier(g, e);
+
+        ok = dflash_enc_bf16_proj(df, e, sw->fc_w, feat_w, H,
+                                  df->ctx_feat, 0, feat_w, df->ctx_proj, 0, H, commit_rows);
+        if (ok) {
+            enc_mem_barrier(g, e);
+            dflash_enc_rms(df, e, sw->hidden_norm_w, df->ctx_proj, H, df->ctx_h, H, H, commit_rows, sw->rms_eps);
+            enc_mem_barrier(g, e);
+        }
+        for (int l = 0; ok && l < sw->n_layers; l++) {
+            const dflash_layer_offs *lo = &sw->ly[l];
+            ok = dflash_enc_bf16_proj(df, e, lo->k_proj, H, KV, df->ctx_h, 0, H, df->ctx_k, 0, KV, commit_rows) &&
+                 dflash_enc_bf16_proj(df, e, lo->v_proj, H, KV, df->ctx_h, 0, H, df->ctx_v, 0, KV, commit_rows);
+            if (!ok) break;
+            enc_mem_barrier(g, e);
+            struct { int n_kv, n_rows, start_pos, layer; float eps, rope_theta; uint64_t knorm_off; } ka = {
+                sw->n_kv, commit_rows, commit_start, l, sw->rms_eps, sw->rope_theta, lo->k_norm
+            };
+            [e setComputePipelineState:df->p_ctx_kv];
+            [e setBuffer:sw->wbuf offset:0 atIndex:0];
+            [e setBuffer:df->ctx_k offset:0 atIndex:1];
+            [e setBuffer:df->ctx_v offset:0 atIndex:2];
+            [e setBuffer:df->k_ring offset:0 atIndex:3];
+            [e setBuffer:df->v_ring offset:0 atIndex:4];
+            [e setBytes:&ka length:sizeof ka atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)sw->n_kv, (NSUInteger)commit_rows, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            enc_mem_barrier(g, e);
+        }
+    }
+
+    // 2. Run 5-layer parallel block-diffusion transformer over B = 1 + P rows.
+    for (int l = 0; ok && l < sw->n_layers; l++) {
+        const dflash_layer_offs *lo = &sw->ly[l];
+        id<MTLBuffer> h_cur  = df->blk_h[l & 1];
+        id<MTLBuffer> h_next = df->blk_h[(l & 1) ^ 1];
+
+        dflash_enc_rms(df, e, lo->in_norm, h_cur, H, df->blk_norm, H, H, B, sw->rms_eps);
+        enc_mem_barrier(g, e);
+        ok = dflash_enc_bf16_proj(df, e, lo->aconv_proj, H, DYN, df->blk_norm, 0, H, df->blk_dyn, 0, DYN, B);
+        if (!ok) break;
+        enc_mem_barrier(g, e);
+        dflash_enc_conv(df, e, lo->aconv_base, df->blk_norm, df->blk_dyn, nil, df->blk_conv, H, B, false);
+        enc_mem_barrier(g, e);
+
+        ok = dflash_enc_bf16_proj(df, e, lo->q_proj, H, Q,  df->blk_conv, 0, H, df->blk_q, 0, Q,  B) &&
+             dflash_enc_bf16_proj(df, e, lo->k_proj, H, KV, df->blk_conv, 0, H, df->blk_k, 0, KV, B) &&
+             dflash_enc_bf16_proj(df, e, lo->v_proj, H, KV, df->blk_conv, 0, H, df->blk_v, 0, KV, B);
+        if (!ok) break;
+        enc_mem_barrier(g, e);
+
+        struct { int n_head, n_kv, n_rows, cur_pos; float eps, rope_theta; uint64_t qnorm_off, knorm_off; } qa = {
+            sw->n_head, sw->n_kv, B, cur_pos, sw->rms_eps, sw->rope_theta, lo->q_norm, lo->k_norm
+        };
+        [e setComputePipelineState:df->p_qkv_prep];
+        [e setBuffer:sw->wbuf offset:0 atIndex:0];
+        [e setBuffer:df->blk_q offset:0 atIndex:1];
+        [e setBuffer:df->blk_k offset:0 atIndex:2];
+        [e setBytes:&qa length:sizeof qa atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(sw->n_head + sw->n_kv), (NSUInteger)B, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc_mem_barrier(g, e);
+
+        struct { int n_head, n_kv, n_rows, cur_pos, ring_lo, layer, is_causal, pad0; } aa = {
+            sw->n_head, sw->n_kv, B, cur_pos, df->ring_lo, l, sw->is_causal ? 1 : 0, 0
+        };
+        [e setComputePipelineState:df->p_attn];
+        [e setBuffer:df->blk_q offset:0 atIndex:0];
+        [e setBuffer:df->blk_k offset:0 atIndex:1];
+        [e setBuffer:df->blk_v offset:0 atIndex:2];
+        [e setBuffer:df->k_ring offset:0 atIndex:3];
+        [e setBuffer:df->v_ring offset:0 atIndex:4];
+        [e setBuffer:df->blk_attn offset:0 atIndex:5];
+        [e setBytes:&aa length:sizeof aa atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)sw->n_head, (NSUInteger)B, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (g->xh_src == df->blk_attn) g->xh_src = nil;
+        enc_mem_barrier(g, e);
+
+        ok = dflash_enc_bf16_proj(df, e, lo->o_proj, Q, H, df->blk_attn, 0, Q, df->blk_norm, 0, H, B);
+        if (!ok) break;
+        enc_mem_barrier(g, e);
+        dflash_enc_conv(df, e, lo->aconv_base, df->blk_norm, df->blk_dyn, h_cur, df->blk_res, H, B, true);
+        enc_mem_barrier(g, e);
+
+        dflash_enc_rms(df, e, lo->post_norm, df->blk_res, H, df->blk_norm, H, H, B, sw->rms_eps);
+        enc_mem_barrier(g, e);
+        ok = dflash_enc_bf16_proj(df, e, lo->mconv_proj, H, DYN, df->blk_norm, 0, H, df->blk_dyn, 0, DYN, B);
+        if (!ok) break;
+        enc_mem_barrier(g, e);
+        dflash_enc_conv(df, e, lo->mconv_base, df->blk_norm, df->blk_dyn, nil, df->blk_conv, H, B, false);
+        enc_mem_barrier(g, e);
+
+        ok = dflash_enc_bf16_proj(df, e, lo->gate_proj, H, F, df->blk_conv, 0, H, df->blk_gate, 0, F, B) &&
+             dflash_enc_bf16_proj(df, e, lo->up_proj,   H, F, df->blk_conv, 0, H, df->blk_up,   0, F, B);
+        if (!ok) break;
+        enc_mem_barrier(g, e);
+        enc_elem(g, e, g->p_silu, df->blk_gate, 0, df->blk_up, 0, B * F);
+        enc_mem_barrier(g, e);
+        ok = dflash_enc_bf16_proj(df, e, lo->down_proj, F, H, df->blk_gate, 0, F, df->blk_norm, 0, H, B);
+        if (!ok) break;
+        enc_mem_barrier(g, e);
+        dflash_enc_conv(df, e, lo->mconv_base, df->blk_norm, df->blk_dyn, df->blk_res, h_next, H, B, true);
+        enc_mem_barrier(g, e);
+    }
+
+    // 3. Final norm over proposal rows 1..B-1 -> target LM head + selector projection -> top-16 + codebook chain.
+    if (ok) {
+        id<MTLBuffer> h_out = df->blk_h[sw->n_layers & 1];
+        struct { int H, n_rows, x_stride, y_stride; float eps; uint64_t w_off; } fra = {
+            H, P, H, H, sw->rms_eps, sw->final_norm_w
+        };
+        [e setComputePipelineState:df->p_rms];
+        [e setBuffer:sw->wbuf offset:0 atIndex:0];
+        [e setBuffer:h_out offset:(NSUInteger)H * sizeof(float) atIndex:1];
+        [e setBuffer:df->final_h offset:0 atIndex:2];
+        [e setBytes:&fra length:sizeof fra atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)P, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (g->xh_src == df->final_h) g->xh_src = nil;
+        enc_mem_barrier(g, e);
+
+        // Pre-pack final_h once into g->xh so target->output and sel_proj_w overlap concurrently!
+        if (P >= 2 && metal_mm_on() && g->p_mpp_pack_xh)
+            (void)enc_mpp_pack_xh(g, e, df->final_h, 0, H, P, H);
+
+        if (target->ink2) {
+            if (!df->ink_h || !df->ink_h->step) {
+                ok = false;
+            } else {
+                const gpu_ink2_step_plan *IP = &df->ink_h->step->P;
+                gpu_ink2 *ih = df->ink_h;
+                int bs = ggml_block_size(IP->t_head);
+                if (P >= 2 && P <= 16 && metal_mm_on() && ih->mpp_lib && ih->mpp_mm16[IP->t_head] &&
+                    bs > 0 && (H % 64 == 0) && (H % bs == 0) &&
+                    g->xh_src == df->final_h && g->xh && g->xsc) {
+                    const ink2_mtl_tensor *wt = &ih->t[IP->i_head];
+                    const ink2_mpp_mm_args ma = { H, IP->V, P, (uint64_t)wt->off, 0, df->logit_stride, 1.0f, 0 };
+                    [e setComputePipelineState:ih->mpp_mm16[IP->t_head]];
+                    [e setBuffer:wt->rows offset:0 atIndex:0];
+                    [e setBuffer:g->xh offset:0 atIndex:1];
+                    [e setBuffer:df->unary_logits offset:0 atIndex:2];
+                    [e setBytes:&ma length:sizeof ma atIndex:3];
+                    [e setBuffer:ih->dummy offset:0 atIndex:4];
+                    [e setBuffer:g->xsc offset:0 atIndex:5];
+                    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((IP->V + 31) / 32), 1, 1)
+                      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else {
+                    ok = ink2_mtl_lin(ih, e, IP->i_head, IP->t_head, H, IP->V, P,
+                                      df->final_h, 0, H, df->unary_logits, 0, df->logit_stride, 1.0f, true, -1);
+                }
+            }
+        } else {
+            if (!(P >= 2 && enc_mm_tiles(g, e, target->output, df->final_h, 0, df->unary_logits, 0,
+                                         H, target->n_vocab, nil, P, H, df->logit_stride))) {
+                enc_mv_cols(g, e, target->output, df->final_h, 0, df->unary_logits, 0,
+                            H, target->n_vocab, nil, P, H, df->logit_stride, true);
+            }
+            if (target->output->scale != 1.0f) {
+                enc_mem_barrier(g, e);
+                enc_scale_n(g, e, df->unary_logits, 0, target->n_vocab, target->output->scale, P, df->logit_stride);
+            }
+        }
+    }
+
+    if (ok) {
+        ok = dflash_enc_bf16_proj(df, e, sw->sel_proj_w, H, DFLASH_SEL_RANK,
+                                  df->final_h, 0, H, df->sel_h, 0, DFLASH_SEL_RANK, P);
+    }
+    if (ok) {
+        enc_mem_barrier(g, e);
+        struct {
+            int n_prop, valid_vocab, logit_stride, n_shards;
+            int anchor_tok, softcap_after, draft_vocab, pad0;
+            float softcap, pad1;
+            uint64_t pred_cb_off, succ_cb_off;
+        } sa = {
+            P, df->valid_vocab, df->logit_stride, DFLASH_TOP_SHARDS,
+            (int)cur_tok, sw->softcap_after ? 1 : 0, sw->vocab_size, 0,
+            sw->softcap, 0.0f,
+            sw->pred_cb_w, sw->succ_cb_w
+        };
+        [e setComputePipelineState:df->p_top16];
+        [e setBuffer:df->unary_logits offset:0 atIndex:0];
+        [e setBuffer:df->part_val offset:0 atIndex:1];
+        [e setBuffer:df->part_id offset:0 atIndex:2];
+        [e setBytes:&sa length:sizeof sa atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)DFLASH_TOP_SHARDS, (NSUInteger)P, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_mem_barrier(g, e);
+
+        [e setComputePipelineState:df->p_select];
+        [e setBuffer:sw->wbuf offset:0 atIndex:0];
+        [e setBuffer:df->part_val offset:0 atIndex:1];
+        [e setBuffer:df->part_id offset:0 atIndex:2];
+        [e setBuffer:df->sel_h offset:0 atIndex:3];
+        [e setBuffer:df->out_toks offset:0 atIndex:4];
+        [e setBytes:&sa length:sizeof sa atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    g->conc_enc = false;
+    [e endEncoding];
+    if (ok) {
+        if (df->ink_h) ink2_rset_commit(df->ink_h);
+        [cb commit];
+        [cb waitUntilCompleted];
+        ok = (cb.status == MTLCommandBufferStatusCompleted && !metal_command_failed(cb));
+    }
+    if (ok && commit_rows > 0) df->kv_pos = cur_pos;
+    if (lock_owner) pthread_mutex_unlock(&lock_owner->lock);
+    if (!ok) return 0;
+
+    const int32_t *raw_out = (const int32_t *)df->out_toks.contents;
+    int nd = 0;
+    for (int p = 0; p < P; p++) {
+        int32_t tok = raw_out[p];
+        if (tok < 0 || tok >= target->n_vocab) break;
+        if (!ignore_eos && dflash_is_stop_tok(tok, stop_ids, n_stop, req_stop_ids, n_req_stop))
+            break;
+        out_drafts[nd++] = tok;
+    }
+    return nd;
+    }
 }

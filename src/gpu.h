@@ -1094,6 +1094,16 @@ void       gpu_ink2_kv_free(gpu_ink2_kv *kv);
 enum { GPU_INK2_HISTORY_ONLY = -1 };
 size_t     gpu_ink2_kv_journal_bytes(const gpu_ink2_kv *kv, int n);
 bool       gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool restore);
+#ifdef RUNNER_GPU_METAL
+bool       gpu_ink2_kv_verify_enable(gpu_ink2_kv *kv, int H);
+bool       gpu_ink2_kv_verify_commit(gpu_ink2_kv *kv, int pos, int n, int accepted, const void *journal_buf);
+#else
+static inline bool gpu_ink2_kv_verify_enable(gpu_ink2_kv *kv, int H) { (void)kv; (void)H; return false; }
+static inline bool gpu_ink2_kv_verify_commit(gpu_ink2_kv *kv, int pos, int n, int accepted, const void *journal_buf) {
+    (void)kv; (void)pos; (void)n; (void)accepted; (void)journal_buf;
+    return false;
+}
+#endif
 
 // R4.48.9 D1d.3b: the post convolutions' device copies of one instance, [n_app][2][hist_rows][H] floats in the host's
 // order (ink2_cache_post_hist: k 0 post_attention, 1 post_mlp), zeroed at init; sync moves all of them at once, up

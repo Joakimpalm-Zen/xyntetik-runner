@@ -59,7 +59,8 @@ static int scan_pipelines(const char *path, char names[][NAME_CAP], enum library
         } else if (strstr(line, "MV_KERNELS[] = {") || strstr(line, "MM_KERNELS[] = {") ||
                    strstr(line, "MVG_KERNELS[] = {") || strstr(line, "MOE_MV_KERNELS[] = {") ||
                    strstr(line, "MOE_GUA_KERNELS[] = {") || strstr(line, "MOE_MVG_KERNELS[] = {") ||
-                   strstr(line, "MOE_GUAG_KERNELS[] = {")) {
+                   strstr(line, "MOE_GUAG_KERNELS[] = {") || strstr(line, "MOE_MVG_GRP_KERNELS[] = {") ||
+                   strstr(line, "MOE_GUAG_GRP_KERNELS[] = {")) {
             table = true;
             kind = GENERAL;
         } else if (strstr(line, "NC_MTL_K[GPU_NC_K_COUNT] = {")) {

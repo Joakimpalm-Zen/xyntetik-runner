@@ -3,6 +3,7 @@
 #include "inkling2_model.h"
 #include "nemochonk_model.h"
 #include "vision.h"
+#include "dflash.h"
 #include "lora_internal.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 
@@ -9789,6 +9790,7 @@ void model_mm_set_turn(model_t *m, struct runner_mm_turn *mm) {
 
 void model_free(model_t *m) {
     if (m) { free(m->micro_steps); m->micro_steps = NULL; }   // R3.72
+    if (m && (m->dflash || m->dflash_tap)) dflash_model_free(m);
     model_mm_clear(m);
     gpu_free(m); // nulls kcache/vcache if the GPU owned them
     gpu_train_free(m);

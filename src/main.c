@@ -6428,7 +6428,7 @@ static bool cli_engine_setup(cli_opts *o, cli_run *rt, bool wm_on, wm_state *cli
                 o->mtp_default ? "; the record's default source (JSON output)" : "");
     }
     if (o->draft_lookup) {
-        if (!model_spec_verify_ok(&rt->m)) {
+        if (rt->m.ink2 || !model_spec_verify_ok(&rt->m)) {
             if (rt->m.ink2)
                 fprintf(stderr, "error: --draft-lookup is not supported on inkling2_loop models\n");
             else

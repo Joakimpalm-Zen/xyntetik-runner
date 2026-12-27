@@ -39,6 +39,7 @@ void context_store(int value) {
 void unload_resident(void) {
     int res = resident_load();
     if (res < 0) return;
+    if (SV.draft && SV.draft->dflash) unload_draft();
     slot_t *s = &SV.slots[0];
     // not on a start that was refused: that is a release, not a swap event,
     // and it would follow the refusal's own error line

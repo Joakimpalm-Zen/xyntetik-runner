@@ -198,6 +198,14 @@ int main(int argc, char **argv) {
 
     // seq[0, pos): the sequence both instances hold, which R names when it
     // reloads its fold (qwen4exp's PLE hashes each token with its predecessors)
+    const char *qb_env = getenv("RUNNER_TEST_QSA_BUDGET");
+    if (qb_env && *qb_env && V.qsa_budget > 0 && V.qsa_ratio > 0) {
+        int qb = atoi(qb_env);
+        if (qb >= V.qsa_ratio && qb < V.qsa_budget) {
+            V.qsa_budget = qb;
+            R.qsa_budget = qb;
+        }
+    }
     int32_t *seq = malloc(sizeof(int32_t) * (size_t)V.n_ctx);
     if (!seq) return 1;
     int32_t *prompt = seq;
