@@ -779,6 +779,7 @@ c | darwin:metal | ./test-cuda-kvfp4 | cuda kv fp4 store: skipped (no CUDA drive
 c | darwin:metal | ./test-cuda-qknorm-full-bin | cuda qknorm_full: skipped (no CUDA driver) | platform: the case is a CUDA host's; this host runs Metal
 c | darwin:metal | ./test-cuda-kv-lazy-bin .build/*/test-kv-lazy-h32.gguf | cuda kv lazy: skipped (no full-offload CUDA device) | platform: the case is a CUDA host's; this host runs Metal
 c | darwin:metal | ./test-cuda-head-epilogue-bin .build/*/test-kv-lazy-h32.gguf | cuda head epilogue: skipped (no full-offload CUDA device) | platform: the case is a CUDA host's; this host runs Metal
+c | darwin:metal | ./test-cuda-vmm-bin .build/*/test-vmm-moe256-q8.gguf | skip: test-cuda-vmm (no CUDA VMM device available) | platform: CUDA virtual memory management requires a CUDA device
 c | darwin:metal | ./test-metal-admission | skip: test-split-guard (guard is CUDA-only; this build has no CUDA backend) | platform: the case is a CUDA host's; this host runs Metal
 c | darwin:metal | ./test-moe-tol test-moe-fixture.moe4.gguf | moe-tol: ok (skipped) | platform: the fused router is CUDA's and never engages on Metal; a CUDA host runs the case
 c | darwin:metal | ./test-metal-ownership | f32-gpu skipped (asked kv_q8=0 kv_fp4=0 k8v4=0 f32=1 gpu=1, got kv_q8=0 kv_fp4=0 k8v4=0 f32=0 gpu=30/30 layers) | platform: Metal has no f32 KV kernels (--kv f32 is the CPU's and CUDA's)

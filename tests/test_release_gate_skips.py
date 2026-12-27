@@ -153,6 +153,16 @@ def test_vision_lora_and_dflash_metal_skips_are_cuda_only():
         assert not gate.match(metal, target, message)
 
 
+def test_cuda_vmm_device_skip_is_metal_only():
+    entries = gate.load()
+    command = "./test-cuda-vmm-bin .build/2666039867/test-vmm-moe256-q8.gguf"
+    message = "skip: test-cuda-vmm (no CUDA VMM device available)"
+    subject, reason = gate.c_skips(command + "\n" + message)[0]
+    assert gate.match(gate.for_platform(entries, "c", "darwin", "metal"), subject, reason)
+    for system in ("linux", "win32"):
+        assert not gate.match(gate.for_platform(entries, "c", system, "cuda"), subject, reason)
+
+
 def test_the_c_check_fails_an_unlisted_line_and_an_unmatched_entry():
     entries = gate.parse(textwrap.dedent("""\
         c | darwin | ./test-kv-tol test.gguf | q8* | design: test.gguf's heads are 16 wide
