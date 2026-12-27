@@ -8346,6 +8346,103 @@ kernel void k_hc_gate_mean(device const float *xn    [[buffer(0)]],
     mixed[(ulong)b * a.ms + i] = acc * (1.0f / (float)a.hc);
 }
 
+struct hc_up_args {
+    int   E;
+    ulong w_off;
+    float inv_hc;
+    int   pad;
+};
+
+// Fused n==1 Hyper-Connection tail (lr==256, hc==4, 4*E>=1024): stages act_silu(hc_lo * inv_hc)
+// in threadgroup SRAM (leaving global hc_lo[0..lr+hc-1] untouched), runs the exact 0-ULP
+// k_mvg_{q6_K,q8_0} per-lane dot across the 4 stream rows (e, E+e, 2E+e, 3E+e), and accumulates
+// the ordered c=0..3 sigmoid-gated mean directly into mixed[e].
+kernel void k_hc_up_gate_mean_q6_K(device const uchar *wb    [[buffer(0)]],
+                                   device const float *hc_lo [[buffer(1)]],
+                                   device const float *xn    [[buffer(2)]],
+                                   device float       *mixed [[buffer(3)]],
+                                   constant hc_up_args &a    [[buffer(4)]],
+                                   uint3 tgpig [[threadgroup_position_in_grid]],
+                                   uint  tid   [[thread_index_in_threadgroup]],
+                                   uint  tiisg [[thread_index_in_simdgroup]],
+                                   uint  sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float tg_lo[256];
+    for (uint i = tid; i < 256u; i += 64u)
+        tg_lo[i] = act_silu(hc_lo[i] * a.inv_hc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint e = tgpig.x * 2u + sgitg;
+    if (e >= (uint)a.E) return;
+
+    int tid16 = (int)(tiisg >> 1);
+    int ip = tid16 >> 3, il = tid16 & 7, l0 = il * 4 + (int)(tiisg & 1u) * 2;
+    int is = ip * 8 + (l0 >> 4);
+    threadgroup const float *xp = tg_lo + ip * 128 + l0;
+    float2 x0 = float2(xp[0],  xp[1]);
+    float2 x1 = float2(xp[32], xp[33]);
+    float2 x2 = float2(xp[64], xp[65]);
+    float2 x3 = float2(xp[96], xp[97]);
+
+    float acc = 0.0f;
+    for (int c = 0; c < 4; c++) {
+        uint row = (uint)c * (uint)a.E + e;
+        device const uchar *blk = wb + a.w_off + (ulong)row * 210ul;
+        uchar2 lo = *(device const packed_uchar2 *)(blk + ip * 64 + l0);
+        uchar2 hi = *(device const packed_uchar2 *)(blk + ip * 64 + 32 + l0);
+        uchar2 h  = *(device const packed_uchar2 *)(blk + 128 + ip * 32 + l0);
+        device const char *sc = (device const char *)(blk + 192) + is;
+        float d = (float)*(device const half *)(blk + 208);
+        float2 a0 = (float2(lo & 0xF) + float2((h >> 0) & 3) * 16.0f - 32.0f) * x0;
+        float2 a1 = (float2(hi & 0xF) + float2((h >> 2) & 3) * 16.0f - 32.0f) * x1;
+        float2 a2 = (float2(lo >> 4)  + float2((h >> 4) & 3) * 16.0f - 32.0f) * x2;
+        float2 a3 = (float2(hi >> 4)  + float2((h >> 6) & 3) * 16.0f - 32.0f) * x3;
+        float sr = d * (sc[0] * (a0.x + a0.y) + sc[2] * (a1.x + a1.y) +
+                        sc[4] * (a2.x + a2.y) + sc[6] * (a3.x + a3.y));
+        float gc = simd_sum(sr);
+        if (tiisg == 0u)
+            acc += xn[(ulong)c * (ulong)a.E + (ulong)e] * act_sigmoid(gc);
+    }
+    if (tiisg == 0u)
+        mixed[e] = acc * a.inv_hc;
+}
+
+kernel void k_hc_up_gate_mean_q8_0(device const uchar *wb    [[buffer(0)]],
+                                   device const float *hc_lo [[buffer(1)]],
+                                   device const float *xn    [[buffer(2)]],
+                                   device float       *mixed [[buffer(3)]],
+                                   constant hc_up_args &a    [[buffer(4)]],
+                                   uint3 tgpig [[threadgroup_position_in_grid]],
+                                   uint  tid   [[thread_index_in_threadgroup]],
+                                   uint  tiisg [[thread_index_in_simdgroup]],
+                                   uint  sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float tg_lo[256];
+    for (uint i = tid; i < 256u; i += 64u)
+        tg_lo[i] = act_silu(hc_lo[i] * a.inv_hc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint e = tgpig.x * 2u + sgitg;
+    if (e >= (uint)a.E) return;
+
+    int b = (int)(tiisg >> 2), il = (int)(tiisg & 3u);
+    threadgroup const float4 *xp = (threadgroup const float4 *)(tg_lo + b * 32 + il * 8);
+    float4 x0 = xp[0], x1 = xp[1];
+
+    float acc = 0.0f;
+    for (int c = 0; c < 4; c++) {
+        uint row = (uint)c * (uint)a.E + e;
+        device const uchar *blk = wb + a.w_off + ((ulong)row * 8ul + (ulong)b) * 34ul;
+        float d = (float)*(device const half *)blk;
+        device const packed_char4 *q4 = (device const packed_char4 *)(blk + 2 + il * 8);
+        float4 t = fma(float4(q4[1]), x1, float4(q4[0]) * x0);
+        float sr = d * (t.x + t.y + t.z + t.w);
+        float gc = simd_sum(sr);
+        if (tiisg == 0u)
+            acc += xn[(ulong)c * (ulong)a.E + (ulong)e] * act_sigmoid(gc);
+    }
+    if (tiisg == 0u)
+        mixed[e] = acc * a.inv_hc;
+}
+
 kernel void k_hc_combine(device float       *x_hc   [[buffer(0)]],
                          device const float *out    [[buffer(1)]],
                          device const float *inject [[buffer(2)]],

@@ -2013,6 +2013,168 @@ kernel void k_ink2_depth_attn_ix_t(device const float *q      [[buffer(0)]],
     }
 }
 
+struct ink2_step_read_args {
+    int nq, n_kv, H, part_idx, ix_off, fast;
+    float scale;
+};
+
+// Fused T == 1 rms(pbuf) + indexed depth_attn_ix_t (0-ULP identical to k_ink2_rms_rows + k_ink2_depth_attn_ix_t).
+kernel void k_ink2_step_read_t1(device const float *q      [[buffer(0)]],
+                                device const float *pbuf   [[buffer(1)]],
+                                device float       *normed [[buffer(2)]],
+                                device const int   *ix     [[buffer(3)]],
+                                device float       *out    [[buffer(4)]],
+                                constant ink2_step_read_args &a [[buffer(5)]],
+                                uint  tgpig [[threadgroup_position_in_grid]],
+                                uint  tid   [[thread_index_in_threadgroup]],
+                                uint  lane  [[thread_index_in_simdgroup]],
+                                uint  sg    [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float qs[1024];
+    threadgroup float sc[260];
+    threadgroup float red[8];
+    int i = (int)tgpig;
+    if (i >= a.nq) return;
+
+    const float p_r = ink2_norm_factor(pbuf, a.H, 1e-6f, a.fast, qs, red, tid, lane, sg);
+    if (i == 0) {
+        device float *pdst = normed + (ulong)a.part_idx * (ulong)a.H;
+        for (int h = (int)tid; h < a.H; h += 256) pdst[h] = pbuf[h] * p_r;
+    }
+
+    device const float *qi = q + (ulong)i * (ulong)a.H;
+    device const int *lst = ix + a.ix_off;
+    for (int j = (int)tid; j < a.n_kv; j += 256) sc[j] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!a.fast) {
+        for (int b0 = 0; b0 < a.H; b0 += 1024) {
+            int n = min(1024, a.H - b0);
+            for (int k = (int)tid; k < n; k += 256) qs[k] = qi[b0 + k];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = (int)tid; j < a.n_kv; j += 256) {
+                int idx = lst[j];
+                float d = sc[j];
+                if (idx == a.part_idx) {
+                    device const float *pj = pbuf + b0;
+                    for (int k = 0; k < n; k++) d += qs[k] * (pj[k] * p_r);
+                } else {
+                    device const float *nj = normed + (ulong)idx * (ulong)a.H + b0;
+                    for (int k = 0; k < n; k++) d += qs[k] * nj[k];
+                }
+                sc[j] = d;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (int j = (int)tid; j < a.n_kv; j += 256) sc[j] *= a.scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float mx = -INFINITY;
+            for (int j = 0; j < a.n_kv; j++) if (sc[j] > mx) mx = sc[j];
+            float sum = 0.0f;
+            for (int j = 0; j < a.n_kv; j++) {
+                sc[j] = ink2_p_expf_exact(sc[j] - mx);
+                sum += sc[j];
+            }
+            for (int j = 0; j < a.n_kv; j++) sc[j] /= sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device float *oi = out + (ulong)i * (ulong)a.H;
+        for (int h = (int)tid; h < a.H; h += 256) {
+            float acc = 0.0f;
+            for (int j = 0; j < a.n_kv; j++) {
+                int idx = lst[j];
+                float nv = (idx == a.part_idx) ? (pbuf[h] * p_r) : normed[(ulong)idx * (ulong)a.H + h];
+                acc += sc[j] * nv;
+            }
+            oi[h] = acc;
+        }
+        return;
+    }
+
+    const bool vec4 = ((a.H & 3) == 0);
+    for (int b0 = 0; b0 < a.H; b0 += 1024) {
+        int n = min(1024, a.H - b0);
+        for (int k = (int)tid; k < n; k += 256) qs[k] = qi[b0 + k];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int j = (int)sg; j < a.n_kv; j += 8) {
+            int idx = lst[j];
+            float d = 0.0f;
+            if (vec4 && (n & 3) == 0) {
+                int n4 = n >> 2;
+                threadgroup const float4 *q4p = (threadgroup const float4 *)qs;
+                if (idx == a.part_idx) {
+                    device const packed_float4 *p4p = (device const packed_float4 *)(pbuf + b0);
+                    for (int k = (int)lane; k < n4; k += 32) {
+                        float4 sv = float4(p4p[k]) * p_r, qv = q4p[k];
+                        d += (qv.x * sv.x + qv.y * sv.y) + (qv.z * sv.z + qv.w * sv.w);
+                    }
+                } else {
+                    device const packed_float4 *n4p = (device const packed_float4 *)(normed + (ulong)idx * (ulong)a.H + b0);
+                    for (int k = (int)lane; k < n4; k += 32) {
+                        float4 sv = n4p[k], qv = q4p[k];
+                        d += (qv.x * sv.x + qv.y * sv.y) + (qv.z * sv.z + qv.w * sv.w);
+                    }
+                }
+            } else if (idx == a.part_idx) {
+                device const float *pj = pbuf + b0;
+                for (int k = (int)lane; k < n; k += 32) d += qs[k] * (pj[k] * p_r);
+            } else {
+                device const float *nj = normed + (ulong)idx * (ulong)a.H + b0;
+                for (int k = (int)lane; k < n; k += 32) d += qs[k] * nj[k];
+            }
+            d = simd_sum(d);
+            if (lane == 0) sc[j] += d;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        float mx = -INFINITY;
+        for (int j = 0; j < a.n_kv; j++) {
+            float v = sc[j] * a.scale;
+            sc[j] = v;
+            if (v > mx) mx = v;
+        }
+        float sum = 0.0f;
+        for (int j = 0; j < a.n_kv; j++) {
+            float e = exp(sc[j] - mx);
+            sc[j] = e;
+            sum += e;
+        }
+        float inv = 1.0f / sum;
+        for (int j = 0; j < a.n_kv; j++) sc[j] *= inv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float *oi = out + (ulong)i * (ulong)a.H;
+    if (vec4) {
+        int n4 = a.H >> 2;
+        device packed_float4 *o4 = (device packed_float4 *)oi;
+        device const packed_float4 *p4all = (device const packed_float4 *)pbuf;
+        for (int k = (int)tid; k < n4; k += 256) {
+            float4 acc = float4(0.0f);
+            float4 pv = float4(p4all[k]) * p_r;
+            for (int j = 0; j < a.n_kv; j++) {
+                int idx = lst[j];
+                float4 sv = (idx == a.part_idx)
+                    ? pv
+                    : float4(((device const packed_float4 *)(normed + (ulong)idx * (ulong)a.H))[k]);
+                acc += sc[j] * sv;
+            }
+            o4[k] = acc;
+        }
+    } else {
+        for (int h = (int)tid; h < a.H; h += 256) {
+            float acc = 0.0f;
+            float pv = pbuf[h] * p_r;
+            for (int j = 0; j < a.n_kv; j++) {
+                int idx = lst[j];
+                float sv = (idx == a.part_idx) ? pv : normed[(ulong)idx * (ulong)a.H + h];
+                acc += sc[j] * sv;
+            }
+            oi[h] = acc;
+        }
+    }
+}
+
 kernel void k_ink2_depth_attn(device const float *q      [[buffer(0)]],
                               device const float *normed [[buffer(1)]],
                               device float       *out    [[buffer(2)]],
@@ -2273,6 +2435,36 @@ kernel void k_ink2_conv_store(device float       *hist [[buffer(0)]],
     hist[(ulong)((a.p0 + u) % K1) * (ulong)a.C + ch] = lin[(ulong)u * (ulong)a.C + ch];
 }
 
+struct ink2_sconv_t1_args {
+    int C, K, p0, has_add;
+    float div;
+};
+
+// Fused T == 1 short_conv + conv_store + optional residual add (0-ULP identical to 3 separate dispatches).
+kernel void k_ink2_sconv_store_add_t1(device const float *cw     [[buffer(0)]],
+                                      device const float *lin    [[buffer(1)]],
+                                      device float       *hist   [[buffer(2)]],
+                                      device const float *add_in [[buffer(3)]],
+                                      device float       *out    [[buffer(4)]],
+                                      constant ink2_sconv_t1_args &a [[buffer(5)]],
+                                      uint gid [[thread_position_in_grid]]) {
+    int ch = (int)gid;
+    int K1 = a.K - 1;
+    if (K1 <= 0 || ch >= a.C) return;
+    const float x_val = lin[ch];
+    float acc = 0.0f;
+    for (int j = 0; j < K1; j++) {
+        int u = j - K1;
+        if (a.p0 + u >= 0)
+            acc += cw[(ulong)ch * (ulong)a.K + j] * hist[(ulong)((a.p0 + u) % K1) * (ulong)a.C + ch];
+    }
+    if (a.p0 >= 0)
+        acc += cw[(ulong)ch * (ulong)a.K + K1] * x_val;
+    hist[(ulong)(a.p0 % K1) * (ulong)a.C + ch] = x_val;
+    float y = (acc + x_val) / a.div;
+    out[ch] = a.has_add ? (add_in[ch] + y) : y;
+}
+
 struct ink2_bank_args {
     int total_rows, dr, ext;
 };
@@ -2471,6 +2663,46 @@ kernel void k_ink2_gqa_reduce(device const float2 *part_ml [[buffer(0)]],
     out[row * 32ul + lane] = acc;
 }
 
+// Fused GQA 8-chunk reduction + sigmoid output gate (0-ULP identical to k_ink2_gqa_reduce + k_ink2_gate).
+kernel void k_ink2_gqa_reduce_gate(device const float2 *part_ml [[buffer(0)]],
+                                   device const float4 *part_o  [[buffer(1)]],
+                                   device const float  *sink    [[buffer(2)]],
+                                   device const float4 *bga4    [[buffer(3)]],
+                                   device float4       *out     [[buffer(4)]],
+                                   constant ink2_attn_args &a   [[buffer(5)]],
+                                   constant int        &fast    [[buffer(6)]],
+                                   uint2 tgpig [[threadgroup_position_in_grid]],
+                                   uint  lane  [[thread_index_in_simdgroup]]) {
+    uint h = tgpig.x, tok = tgpig.y;
+    if (h >= a.heads) return;
+    ulong row = (ulong)tok * a.heads + h;
+    float sk = sink[row];
+    float mx = sk;
+    float2 ml[8];
+    for (uint c = 0; c < 8u; c++) {
+        ml[c] = part_ml[row * 8ul + c];
+        if (ml[c].y > 0.0f) mx = max(mx, ml[c].x);
+    }
+    float denom = exp(sk - mx);
+    for (uint c = 0; c < 8u; c++) {
+        if (ml[c].y > 0.0f) denom += ml[c].y * exp(ml[c].x - mx);
+    }
+    float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint c = 0; c < 8u; c++) {
+        if (ml[c].y > 0.0f) {
+            float w = exp(ml[c].x - mx) * inv_d;
+            acc += w * part_o[(row * 8ul + c) * 32ul + lane];
+        }
+    }
+    float4 g = bga4[row * 32ul + lane];
+    acc.x *= 1.0f / (1.0f + ink2_expf_eval(-g.x, fast));
+    acc.y *= 1.0f / (1.0f + ink2_expf_eval(-g.y, fast));
+    acc.z *= 1.0f / (1.0f + ink2_expf_eval(-g.z, fast));
+    acc.w *= 1.0f / (1.0f + ink2_expf_eval(-g.w, fast));
+    out[row * 32ul + lane] = acc;
+}
+
 // ---- Device Router & MoE Table Kernels ----
 struct ink2_route_args {
     int E, H, K, T, want_mg, fast;
@@ -2508,6 +2740,39 @@ kernel void k_ink2_route_scores_exact(device const float *wr [[buffer(0)]],
     }
     if (e < a.E && t < a.T) {
         sc[(ulong)t * (ulong)a.E + e] = 1.0f / (1.0f + ink2_p_expf_exact(-l));
+    }
+}
+
+// Fast T == 1 router scores (0 threadgroup SRAM, 0 barriers, 2 SGs x 2 expert rows/SG = 4 rows/TG, 0-ULP).
+kernel void k_ink2_route_scores_fast_t1(device const float *wr [[buffer(0)]],
+                                        device const float *x  [[buffer(1)]],
+                                        device float       *sc [[buffer(2)]],
+                                        constant ink2_route_args &a [[buffer(3)]],
+                                        uint tgpig [[threadgroup_position_in_grid]],
+                                        uint lane  [[thread_index_in_simdgroup]],
+                                        uint sg    [[simdgroup_index_in_threadgroup]]) {
+    int e0 = (int)tgpig * 4 + (int)sg * 2;
+    if (e0 >= a.E) return;
+    const bool has1 = (e0 + 1 < a.E);
+    int n4 = a.H >> 2;
+    device const packed_float4 *x4  = (device const packed_float4 *)x;
+    device const packed_float4 *w40 = (device const packed_float4 *)(wr + (ulong)e0 * (ulong)a.H);
+    device const packed_float4 *w41 = has1 ? (device const packed_float4 *)(wr + (ulong)(e0 + 1) * (ulong)a.H) : w40;
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int k = (int)lane; k < n4; k += 32) {
+        float4 xv = x4[k];
+        float4 w0 = w40[k];
+        s0 += (w0.x * xv.x + w0.y * xv.y) + (w0.z * xv.z + w0.w * xv.w);
+        if (has1) {
+            float4 w1 = w41[k];
+            s1 += (w1.x * xv.x + w1.y * xv.y) + (w1.z * xv.z + w1.w * xv.w);
+        }
+    }
+    s0 = simd_sum(s0);
+    if (lane == 0) sc[e0] = 1.0f / (1.0f + exp(-s0));
+    if (has1) {
+        s1 = simd_sum(s1);
+        if (lane == 0) sc[e0 + 1] = 1.0f / (1.0f + exp(-s1));
     }
 }
 
