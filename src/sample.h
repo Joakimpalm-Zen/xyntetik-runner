@@ -72,6 +72,9 @@ void sampler_accept(sampler *s, int tok);
 // or -2 on an allocation failure (the caller must treat this as an error, not
 // a stop).
 int  sample_pick(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *ud);
+// Sample from a pre-sorted descending Top-K (k <= 64) device readout where
+// scaled_p[i] = logit[ids[i]] / temp in cand_cmp order.
+int  sample_pick_from_topk(sampler *s, const float *scaled_p, const int32_t *ids, int k);
 // The first index holding the greatest value: what the loop
 // `best = 0; for (i = 1..n) if (x[i] > x[best]) best = i;` returns on finite
 // input, in two passes a compiler vectorises (that loop is not: it carries
@@ -79,6 +82,14 @@ int  sample_pick(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *
 // x the answer is unspecified, as it was for both loops: this unit is built
 // with fast math, which lets a comparison against NaN go either way.
 int  sample_argmax(const float *x, int n);
+int  sample_second_argmax(const float *x, int n, int exclude_id);
+// SpecInfer sequential residual rejection over ordered speculative tree children
+// (returns the chosen token id and sets *matched_child to [0..n_children-1] on
+// child acceptance or -1 on bonus/rejection).
+int  sample_pick_tree_from_topk(sampler *s, const float *scaled_p, const int32_t *ids, int k,
+                                const int32_t *child_toks, int n_children, int *matched_child);
+int  sample_pick_tree(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *ud,
+                      const int32_t *child_toks, int n_children, int *matched_child);
 
 // -------------------------------------------------- per-family sampling presets
 //

@@ -136,4 +136,8 @@ int          model_nemochonk_mtp_draft_token(model_t *m);
 int          model_nemochonk_mtp_step_token(model_t *m, const float *h, int32_t tok, int pos);
 const float *model_nemochonk_mtp_hidden(const model_t *m);
 
+bool         nc_test_vmm_info(const model_t *m, size_t *gran_out, size_t *phys_out, size_t *va_out,
+                              uint64_t *moe_va_out, uint64_t *kv_va_out,
+                              int *kv_pages_out, int *moe_pages_out, int *free_pages_out);
+
 #endif

@@ -293,6 +293,17 @@ typedef struct model_kv_tap {
     void  *ctx;
 } model_kv_tap;
 
+typedef enum {
+    HEAD_READOUT_FULL   = 0,
+    HEAD_READOUT_ARGMAX = 1,
+    HEAD_READOUT_TOPK64 = 2,
+} model_head_readout_mode;
+
+typedef struct {
+    float   p;
+    int32_t id;
+} model_head_cand;
+
 typedef struct {
     // ---- immutable: file and geometry ----
     gguf_file gf;
@@ -598,6 +609,13 @@ typedef struct {
     bool     lora_borrowed;  // lora is a per-request adapter's table (R8.6)
     uint64_t lora_id;
     float    lora_alpha;     // adapter alpha (load or train-init), for saving
+    struct {
+        struct lora_w *tab;
+        float          alpha;
+        uint64_t       id;
+        bool           borrowed;
+    } lora_stack[8];         // MODEL_MAX_LORAS: stacked multi-adapter inference
+    int      n_lora;
     // R8.25.2 full-weight training: [n_layer][LW_SLOTS] float masters with
     // AdamW state, one per dense projection, in place of an adapter; the
     // projection tensors themselves are the read copy (NULL when off)
@@ -623,6 +641,18 @@ typedef struct {
     float *all_logits;       // lazy [spec_batch][n_vocab] (speculative verify)
     int    spec_batch;       // rows all_logits can hold
     bool   spec_exact;       // this keep-forward is a verify round: rows in decode arithmetic
+    const int32_t  *spec_tree_pos;   // non-NULL during tree verify: logical RoPE pos [n]
+    const uint32_t *spec_tree_mask;  // non-NULL during tree verify: ancestor bitmask [n]
+    model_head_readout_mode head_readout_mode; // default HEAD_READOUT_FULL (0)
+    float                   head_readout_temp; // sampler temp for HEAD_READOUT_TOPK64
+    int                     head_fast_rows;    // >0 when last forward populated fast readout for rows [0..head_fast_rows)
+    bool                    head_fetch_failed; // lazy device full-row readback failed
+    uint32_t                head_fast_fetched_mask; // bitmask of rows already fetched for current forward
+    float                  *head_fast_fetched_ptr[16];
+    int32_t                 head_fast_argmax[16];
+    model_head_cand         head_fast_topk[16][64];
+    uint64_t                head_bytes_avoided; // net logit DtoH bytes saved by GPU head readout
+    unsigned long           vgraph_launches;    // fixed-bucket verify CUDA graph replays this turn
     int    xdim;             // row stride for xb and xb2, including DeltaNet output
     int    reserve_vram_pct; // VRAM cap for the GPU backend (0 = free VRAM)
     int    gpu_layers_override; // forced leading GPU layer count (0 = auto)
@@ -1427,8 +1457,13 @@ typedef struct {
     int   fit_adapter_count;
     const char *lora_sig;   // R1.2.3: explicit OMS bundle for lora_path (NULL: PATH.sig)
     float lora_scale;
+    const char *lora_extra_paths[8];
+    float       lora_extra_scales[8];
+    int         n_lora_extra;
     model_kv_tap *kv_tap;   // R6.161.1 test seam: see model_kv_tap; NULL in every real load
 } model_params;
+
+enum { MODEL_MAX_LORAS = 8 };
 
 // R4.12.6: the publisher sampling defaults the file carries (sample.h).
 // A value outside its range (temp outside [0,10], top_p outside (0,1], min_p
@@ -1442,6 +1477,11 @@ bool   model_load(model_t *m, const char *path, const model_params *p);
 // arch or a GPU-resident model refuse with a named reason. user_scale
 // multiplies the adapter's alpha/r (1.0 = as trained).
 bool   model_lora_load(model_t *m, const char *path, float user_scale);
+bool   model_lora_append(model_t *m, const char *path, float user_scale);
+int    model_lora_count(const model_t *m);
+bool   model_lora_slot_at(const model_t *m, int adapter_idx, int layer, int slot,
+                          const float **a, const float **b, int *r, float *scale,
+                          int *n_in, int *n_out);
 void   model_lora_free(model_t *m);
 // Per-request adapters (R8.6): an adapter parsed once against a model's
 // geometry by the same refusals --lora applies, then BORROWED by any model of
@@ -2040,6 +2080,13 @@ typedef struct {
     uint64_t gpu_inst_raw;
     uint64_t gpu_inst_allow;
     uint64_t gpu_batch_charge;
+    bool     has_lora;
+    bool     cpu_moe_req;
+    int      cpu_moe_layers_req;
+    uint64_t vmm_gran;
+    bool     vmm_on[4];
+    uint64_t vmm_phys[4];
+    uint64_t vmm_va[4];
 } model_fit;
 
 enum { FIT_KV_F16 = 0, FIT_KV_Q8, FIT_KV_K8V4, FIT_KV_FP4 };
@@ -2220,6 +2267,7 @@ typedef enum {
     MGB_QSA_ROW_MAP, MGB_QSA_ROW_POS, MGB_QSA_ROW_LEN, MGB_QSA_POS0,
     // the gate batch (gpu_batch_create), once per batch of slots
     MGB_PLE4_WORK, MGB_PLE4_HIST,
+    MGB_QSA_HOT_K, MGB_QSA_HOT_V, MGB_QSA_HOT_PLACE, MGB_QSA_HOT_TAGS,
     MGB_BATCH_LOGITS, MGB_BATCH_POS, MGB_BATCH_KCP, MGB_BATCH_VCP,
     MGB_COUNT
 } model_gpu_buf;
@@ -2262,11 +2310,15 @@ typedef struct {
     uint64_t qsa_dev_att_bytes, qsa_stage_rows, qsa_stage_k_row, qsa_stage_v_row, qsa_max_attend;
     bool     att_unused, kv_host_mapped;
     uint64_t ple4_work, ple4_hist;
+    uint64_t qsa_hot_slots, qsa_hot_groups, qsa_hot_rows;
 } model_gpu_inst_shape;
 // Price the option after the full trunk has fit. Only a successful plan
 // updates the instance allocation table and reports its shared weight charge.
 uint64_t model_gpu_ple4_fit(const model_t *m, model_gpu_inst_shape *shape,
                             uint64_t slots, uint64_t spare, uint64_t *shared);
+// Admit the per-layer zero-sync QSA VRAM hot-slot cache after full placement.
+uint64_t model_gpu_qsa_hot_fit(const model_t *m, model_gpu_inst_shape *shape,
+                               uint64_t slots, uint64_t spare);
 // Admit the measured Qwen4 default after full placement. Charge all slots
 // from the remaining budget and update the instance shape only on admission.
 uint64_t model_gpu_qwen4_twin_fit(const model_t *m, model_gpu_inst_shape *shape,
@@ -2452,6 +2504,14 @@ bool   model_forward_verify(model_t *m, const int32_t *tokens, int n, int pos);
 void   model_forward_refold(model_t *m, const int32_t *tokens, int n, int pos);
 // whether the batched verify path above can run at all for this model
 bool   model_spec_verify_ok(const model_t *m);
+// widest speculative verify batch (1 pending + drafts) that preserves O(1) rollback without position-0 re-prefill
+int    model_spec_rollback_max_rows(const model_t *m);
+// dense-KV multi-sibling speculative tree verification (W <= 16)
+bool   model_spec_tree_ok(const model_t *m);
+int    model_spec_tree_max_rows(const model_t *m);
+bool   model_forward_verify_tree(model_t *m, const int32_t *tokens, int n, int pos_base,
+                                 const int32_t *tree_pos, const uint32_t *tree_mask);
+bool   model_kv_compact_tree(model_t *m, int pos_base, const int *idx, int n_keep);
 // the backend the route record names: "cpu", "cuda", "metal" (or "gpu")
 const char *model_backend_name(const model_t *m);
 // R4.48.32: effective GPU use and physical/offloaded layer counts for reporting,
@@ -2694,5 +2754,13 @@ void     model_route_transition(model_t *m);
 // the source the binary was built from, as the receipt prints it (once, at
 // start; a library that names none hashes "")
 void     model_route_set_build(const char *revision, bool dirty, const char *binary_sha256);
+
+// Non-mutating GPU head readout (exact Argmax / Bitonic Top-64) and lazy full-row fallback.
+bool   model_head_readout_ok(const model_t *m, model_head_readout_mode mode);
+float *model_head_fetch_full_row(model_t *m, int row);
+bool   model_inkling2_head_readout_ok(const model_t *m, model_head_readout_mode mode);
+float *model_inkling2_fetch_full_row(model_t *m, int row);
+bool   model_nemochonk_head_readout_ok(const model_t *m, model_head_readout_mode mode);
+float *model_nemochonk_fetch_full_row(model_t *m, int row);
 
 #endif // RUNNER_MODEL_H

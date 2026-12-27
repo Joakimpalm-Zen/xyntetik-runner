@@ -583,7 +583,8 @@ def test_cuda_moe_family_routes_are_recorded_and_replayed(runner_bin, base, tmp_
     assert json.loads(v.stdout)["verdict"] == "VERIFIED"
 
 
-def test_recorded_adapter_scale_drives_replay(runner_bin, base, tmp_path):
+@pytest.mark.parametrize("replay_scale", [(), ("--lora-scale", "0.75")])
+def test_recorded_adapter_scale_drives_replay(runner_bin, base, tmp_path, replay_scale):
     prefix = tmp_path / "fx"
     subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py",
                     str(base), str(prefix)], check=True, cwd=ROOT,
@@ -595,7 +596,7 @@ def test_recorded_adapter_scale_drives_replay(runner_bin, base, tmp_path):
 
     p = subprocess.run(
         [runner_bin, "-m", str(base), "--verify", str(rec), "--gpu", "off",
-         "-t", "2", "--lora", str(adapter)],
+         "-t", "2", "--lora", str(adapter), *replay_scale],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     assert "scale x0.25" in p.stderr.decode(errors="replace")

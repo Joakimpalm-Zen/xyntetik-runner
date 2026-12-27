@@ -273,6 +273,7 @@ typedef struct {
     int      loop_max_closes;
     int      loop_hits;    // how many times it fired this request
     bool     loop_stop;    // ended the turn (outside a reasoning turn)
+    bool     spec_governor_off; // true during --record / --verify / --receipts replay
     int      gen_start;    // hist index where this generation began
     // JC-R1 "choice_logprobs": constrained-choice posteriors. When cl_cap>0
     // and a schema/JSON constraint is active, each payload sampling step
@@ -820,5 +821,9 @@ int  prefix_context_import(const engine *e, const char *name, const char *path,
 bool prefix_context_origin(const char *name, char *out, size_t cap);
 // Test-only synchronization seam invoked during unlocked pfx_save staging.
 void engine_test_pfx_stage_hook(void (*fn)(void));
+int  engine_lookup_draft_min(const int32_t *hist, int len, int min_n, int max_n,
+                             int k, int32_t *out);
+int  engine_pick_with_head_readout(engine *e, float *logits, int row,
+                                   sample_ok_fn ok, int pos);
 
 #endif // RUNNER_ENGINE_H

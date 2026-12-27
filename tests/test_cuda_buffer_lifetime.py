@@ -27,6 +27,9 @@ OWN_RELEASE = {
     "lora_b": ("static void lora_dev_release(gpu_t *g) {", "lora_dev_release"),
     "lora_t": ("static void lora_dev_release(gpu_t *g) {", "lora_dev_release"),
     "mrope_dev": ("static void gpu_ctx_free(model_t *m, gpu_t *g) {", "gpu_ctx_free (lazy Qwen4 3D multimodal M-RoPE position table)"),
+    "head_fast_dev": ("static void gpu_ctx_free(model_t *m, gpu_t *g) {", "gpu_ctx_free (compact head readout)"),
+    "suppress_dev": ("static void gpu_ctx_free(model_t *m, gpu_t *g) {", "gpu_ctx_free (suppressed token IDs)"),
+    "ws_dev": ("static void gpu_ctx_free(model_t *m, gpu_t *g) {", "gpu_ctx_free (warm expert staging)"),
     "stream_w": ("static void cuda_stream_free(gpu_t *g) {", "cuda_stream_free (partial-split prefill staging buffers)"),
 }
 
@@ -84,7 +87,8 @@ def test_every_instance_buffer_is_freed_with_the_instance():
                          % ", ".join(missing))
     for name, (fn_head, fn_label) in OWN_RELEASE.items():
         release = _body(src, fn_head)
-        assert "g->" + name in release, name + " is no longer released by " + fn_label
+        free_call = rf"cu\.MemFree\(\s*g->{re.escape(name)}(?:\[[^]]+\])?\s*\)"
+        assert re.search(free_call, release), name + " is no longer released by " + fn_label
 
 
 def test_every_shared_buffer_is_freed_with_the_upload():

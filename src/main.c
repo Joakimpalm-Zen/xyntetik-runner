@@ -2345,6 +2345,16 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
         fj_u64(w, "budget_bytes", f->gpu_budget);
         fj_u64(w, "scratch_and_headroom_bytes", f->gpu_fixed);
         fj_u64(w, "headroom_bytes", v->headroom);
+        {
+            int vfmt = (f->requested_kv >= FIT_KV_F16 && f->requested_kv <= FIT_KV_FP4)
+                     ? f->requested_kv : -1;
+            if (vfmt >= 0 && f->vmm_on[vfmt] && f->vmm_gran > 0) {
+                fj_bool(w, "vmm_enabled", true);
+                fj_u64(w, "vmm_granularity_bytes", f->vmm_gran);
+                fj_u64(w, "vmm_physical_bytes", f->vmm_phys[vfmt]);
+                fj_u64(w, "vmm_va_reserved_bytes", f->vmm_va[vfmt]);
+            }
+        }
         fj_obj(w, "per_kv_format");
         for (int k = 0; k < 4; k++) {
             if (f->gpu_layers[k] < 0) { fj_null(w, fit_kv_code[k]); continue; }
@@ -2509,6 +2519,9 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     // R3.50: the KV ring the load would turn on (f.n_batch was set in
     // model_fit_report by the load's own batch rule)
     f.kv_ring_mode = mp->kv_ring;
+    f.has_lora = mp->lora_path != NULL || mp->fit_adapter_count > 0;
+    f.cpu_moe_req = mp->cpu_moe;
+    f.cpu_moe_layers_req = mp->cpu_moe_layers;
     // R3.58: a load that keeps every expert bank on the host (--cpu-moe, or
     // nemotron_h_moe's CUDA default, model.c model_default_placement) is
     // charged as that load charges it. --cpu-moe N and auto keep only some
@@ -3194,6 +3207,10 @@ typedef struct {
     const char *lora_path;
     const char *lora_sig;   // R1.2.3: the adapter's OMS bundle
     float lora_scale;
+    const char *lora_paths[MODEL_MAX_LORAS];
+    float lora_scales[MODEL_MAX_LORAS];
+    float raw_lora_scales[MODEL_MAX_LORAS];
+    int n_loras, n_lora_scales;
     const char *train_path, *train_out, *dpo_path, *train_lp_path, *train_teacher;
     int train_steps, train_ctx, lora_rank, save_every;
     bool train_eot;
@@ -3485,9 +3502,7 @@ static const cli_opt CLI_OPTS[] = {
     { "--score-ids", NULL, OPT_STR, false, OPT_AT(const char *, score_ids), OPT_NONE, 0, 0 },
     { "--decide", NULL, OPT_STR, false, OPT_AT(const char *, decide_path), OPT_NONE, 0, 0 },
     { "--systemone", NULL, OPT_STR, false, OPT_AT(const char *, systemone_path), OPT_NONE, 0, 0 },
-    { "--lora", NULL, OPT_STR, false, OPT_AT(const char *, lora_path), OPT_NONE, 0, 0 },
     { "--lora-sig", NULL, OPT_STR, false, OPT_AT(const char *, lora_sig), OPT_NONE, 0, 0 },
-    { "--lora-scale", NULL, OPT_FLOAT, false, OPT_AT(float, lora_scale), OPT_NONE, 0, FLT_MAX },
     { "--train", NULL, OPT_STR, false, OPT_AT(const char *, train_path), OPT_NONE, 0, 0 },
     { "--train-dpo", NULL, OPT_STR, false, OPT_AT(const char *, dpo_path), OPT_NONE, 0, 0 },
     { "--dpo-beta", NULL, OPT_FLOAT, false, OPT_AT(float, dpo_beta), OPT_NONE, 0, FLT_MAX },
@@ -3767,6 +3782,27 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
             const char *v = opt_operand(argc, argv, &i);
             if (v) o->score_top = (int)int_arg(a, v, 1, 256);
         }
+        else if (!strcmp(a, "--lora")) {
+            const char *v = cli_next(a, argc, argv, &i);
+            if (o->n_loras >= MODEL_MAX_LORAS) {
+                fprintf(stderr, "error: at most %d --lora adapters\n", MODEL_MAX_LORAS);
+                *rc = 1;
+                return false;
+            }
+            o->lora_paths[o->n_loras] = v;
+            o->lora_scales[o->n_loras] = 1.0f;
+            o->n_loras++;
+            o->lora_path = o->lora_paths[0];
+        }
+        else if (!strcmp(a, "--lora-scale")) {
+            float sc = (float)float_arg(a, cli_next(a, argc, argv, &i), 0, FLT_MAX);
+            if (o->n_lora_scales >= MODEL_MAX_LORAS) {
+                fprintf(stderr, "error: at most %d --lora-scale values\n", MODEL_MAX_LORAS);
+                *rc = 1;
+                return false;
+            }
+            o->raw_lora_scales[o->n_lora_scales++] = sc;
+        }
         else if (!strcmp(a, "--adapter")) {
             char *spec = strdup(cli_next(a, argc, argv, &i));
             char *eq = spec ? strchr(spec, '=') : NULL;
@@ -4040,6 +4076,32 @@ static bool cli_resolve_shape(cli_opts *o) {
         } else {
             o->fit_path = o->model_path;
         }
+    }
+    if (o->n_loras == 0) {
+        if (o->n_lora_scales > 1) {
+            fprintf(stderr, "error: multiple --lora-scale values require matching --lora adapters\n");
+            return false;
+        }
+        if (o->n_lora_scales == 1) o->lora_scale = o->raw_lora_scales[0];
+    } else if (o->n_lora_scales == 0) {
+        for (int li = 0; li < o->n_loras; li++) o->lora_scales[li] = 1.0f;
+        o->lora_scale = 1.0f;
+    } else if (o->n_lora_scales == 1) {
+        for (int li = 0; li < o->n_loras; li++) o->lora_scales[li] = o->raw_lora_scales[0];
+        o->lora_scale = o->raw_lora_scales[0];
+    } else if (o->n_lora_scales == o->n_loras) {
+        for (int li = 0; li < o->n_loras; li++) o->lora_scales[li] = o->raw_lora_scales[li];
+        o->lora_scale = o->lora_scales[0];
+    } else {
+        fprintf(stderr, "error: got %d --lora-scale value(s) for %d --lora adapter(s); "
+                        "pass one scale to broadcast or one per adapter\n",
+                o->n_lora_scales, o->n_loras);
+        return false;
+    }
+    if (o->n_loras > 1 && o->lora_sig) {
+        fprintf(stderr, "error: --lora-sig cannot be combined with multiple --lora adapters; "
+                        "place each bundle at <adapter>.sig\n");
+        return false;
     }
     // recommend's knobs, refused elsewhere rather than ignored
     if ((o->roster_path || o->memory_gib > 0 || o->ram_share > 0) && !o->recommend) {
@@ -6125,7 +6187,13 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
     // the form that can
     o->mp.lora_requests = o->n_adapters > 0 || o->adapt_info;
     o->mp.lora_sig = o->lora_sig;
+    // Replay can replace the primary scale after CLI parsing.
     o->mp.lora_scale = o->lora_scale;
+    o->mp.n_lora_extra = o->n_loras > 1 ? (o->n_loras - 1) : 0;
+    for (int li = 0; li < o->mp.n_lora_extra; li++) {
+        o->mp.lora_extra_paths[li] = o->lora_paths[li + 1];
+        o->mp.lora_extra_scales[li] = o->lora_scales[li + 1];
+    }
     if (!registry) {
         double t1 = now_s();
         // The signatures first (R6.68.79): they decide whether a file is read
@@ -6138,17 +6206,26 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
         if (osr.status[0])
             oms_result_json(&osr, rt->model_sig_json, sizeof rt->model_sig_json);
         // R1.2.3: an adapter changes what is served, so the same trusted key
-        // and the same "required" apply to it, with its own bundle
-        oms_result aosr;
-        memset(&aosr, 0, sizeof aosr);
-        if (o->lora_path) {
-            oms_policy apol = { o->lora_sig, o->model_pubkey, o->require_signed_model };
-            if (!oms_check_artifact(o->lora_path, &apol, "adapter", &aosr)) {
-                *rc = 1;
-                return true;
+        // and the same "required" apply to it, with its own bundle (including
+        // post-parse single-adapter assignments from --train-resume / replay).
+        int eff_n_loras = o->n_loras > 0 ? o->n_loras : (o->lora_path ? 1 : 0);
+        const char *single_lpath = o->lora_path;
+        float single_lscale = o->lora_scale;
+        const char *const *eff_lpaths = o->n_loras > 1 ? o->lora_paths : &single_lpath;
+        const float *eff_lscales = o->n_loras > 1 ? o->lora_scales : &single_lscale;
+        oms_result asigs[MODEL_MAX_LORAS];
+        memset(asigs, 0, sizeof asigs);
+        if (eff_n_loras > 0) {
+            for (int li = 0; li < eff_n_loras; li++) {
+                oms_policy apol = { li == 0 ? o->lora_sig : NULL,
+                                    o->model_pubkey, o->require_signed_model };
+                if (!oms_check_artifact(eff_lpaths[li], &apol, "adapter", &asigs[li])) {
+                    *rc = 1;
+                    return true;
+                }
             }
-            if (aosr.status[0])
-                oms_result_json(&aosr, rt->adapter_sig_json, sizeof rt->adapter_sig_json);
+            if (asigs[0].status[0])
+                oms_result_json(&asigs[0], rt->adapter_sig_json, sizeof rt->adapter_sig_json);
         }
         if (!model_load(&rt->m, load_path, &o->mp)) { *rc = 1; return true; }
         if (!tokenizer_init(&rt->tok, &rt->m.gf)) return cli_load_refused(rt, rc);
@@ -6223,8 +6300,11 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
             if (o->serve)
                 provenance_note_load(&(provenance_load){
                     .model_path = load_path,
-                    .adapter_path = o->lora_path, .adapter_scale = o->lora_scale,
-                    .signature = &osr, .adapter_signature = &aosr,
+                    .signature = &osr,
+                    .n_adapters = eff_n_loras,
+                    .adapter_paths = eff_lpaths,
+                    .adapter_scales = eff_lscales,
+                    .adapter_signatures = asigs,
                     .envelope_state = env_state, .envelope_detail = env_line });
         }
         if (rt->m.mtp_layers)
@@ -9132,6 +9212,7 @@ static int run_verify_replay(cli_opts *o, cli_run *rt, cli_verify *vr, const cha
         }
     }
     bool stop_on = rs.n_strs > 0 || n_stop_ids > 0;
+    rt->e.spec_governor_off = true;
     engine_set_request_stops(&rt->e, stop_ids, n_stop_ids);
     int n_gen = stop_on
               ? engine_generate(&rt->e, logits, o->n_predict, replay_stop_cb, &rs, &gt)
@@ -10538,11 +10619,13 @@ static int run_oneshot(cli_opts *o, cli_run *rt, const char *load_path, bool wm_
             engine_set_request_stops(&rt->e, hdr_stops, nh);
         }
         think_trim_newlines(&co.ts, rt->m.think_trim_nl);
+        rt->e.spec_governor_off = (o->transcript_path != NULL);
         n_gen = engine_generate(&rt->e, logits, o->n_predict, chat_cb, &co, &gtime);
         think_finish(&co.ts, chat_emit, &co);
         if (co.in_think) fputs("\n[/thinking]", stdout);
         think_free(&co.ts);
     } else {
+        rt->e.spec_governor_off = (o->transcript_path != NULL);
         n_gen = engine_generate(&rt->e, logits, o->n_predict,
                                 o->transcript_path ? outcap_cb : stdout_cb,
                                 o->transcript_path ? &ocap : NULL, &gtime);
@@ -10803,6 +10886,7 @@ static int run_chat(cli_opts *o, cli_run *rt, int tmpl_override) {
             engine_set_request_stops(&rt->e, NULL, 0);
         }
         think_trim_newlines(&co.ts, rt->m.think_trim_nl);
+        rt->e.spec_governor_off = (o->transcript_path != NULL);
         n_gen = engine_generate(&rt->e, logits, o->n_predict, chat_cb, &co, &gtime);
         const char *hdr = (tmpl == TMPL_INKLING2 && rt->e.hit_stop && rt->e.stop_id >= 0)
                         ? tok_raw(&rt->tok, rt->e.stop_id) : NULL;
@@ -11049,6 +11133,16 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
         return run_cached(o);
     }
     if (!cli_resolve_shape(o)) return 1;
+    if (o->n_loras > 1 &&
+        (o->train_path || o->dpo_path || o->train_resume || o->unlearn_parent ||
+         o->merge_out || o->rewrite_merge || o->transcript_path || o->receipts_dir ||
+         o->verify_path || o->replay_train || o->sign_record || o->check_record ||
+         o->export_bundle || o->check_bundle || o->export_pack || o->check_pack ||
+         o->sessions_path || o->session_out)) {
+        fprintf(stderr, "error: multiple --lora adapters are supported for inference and --score only; "
+                "merge first with --merge-lora\n");
+        return 1;
+    }
     if (!cli_resolve_trust_key(o)) return 1;
 
     if (!cli_chat_flags_ok(o)) return 1;
@@ -11114,6 +11208,12 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
         cli_resolve_threads(o);
         o->mp.n_threads = o->n_threads;
         o->mp.lora_path = o->lora_path;
+        o->mp.lora_scale = o->lora_scale;
+        o->mp.n_lora_extra = o->n_loras > 1 ? (o->n_loras - 1) : 0;
+        for (int li = 0; li < o->mp.n_lora_extra; li++) {
+            o->mp.lora_extra_paths[li] = o->lora_paths[li + 1];
+            o->mp.lora_extra_scales[li] = o->lora_scales[li + 1];
+        }
         o->mp.fit_adapter_paths = o->adapter_paths;
         o->mp.fit_adapter_count = o->n_adapters;
         return run_fit_check(o->fit_path, o->mp.n_ctx, &o->mp, o->parallel,

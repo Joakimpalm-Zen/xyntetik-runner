@@ -263,15 +263,20 @@ def _cuda_or_skip(runner_bin):
 
 
 def test_cuda_kv_gather_off_keeps_the_per_layer_copies(runner_bin, fx):
-    """A decoded token's KV rows come back to the host cache in one gather (X3); RUNNER_CUDA_KV_GATHER=0
-    keeps the per-layer copies. The same bytes land in the same host slots, so the tokens match."""
+    """Full CUDA offload defers host KV copyback during decode (0 per-token gathers), while a partial
+    split (--gpu 1) gathers offloaded KV rows back to host in one gather (X3) unless RUNNER_CUDA_KV_GATHER=0
+    keeps the per-layer copies. All configurations produce identical tokens."""
     _cuda_or_skip(runner_bin)
-    assert _counter(_bench(runner_bin, fx["f32"], "--gpu", "auto"), "cuda_kv_gather") > 0
-    assert _counter(_bench(runner_bin, fx["f32"], "--gpu", "auto", RUNNER_CUDA_KV_GATHER="0"),
+    assert _counter(_bench(runner_bin, fx["f32"], "--gpu", "auto"), "cuda_kv_gather") == 0
+    assert _counter(_bench(runner_bin, fx["f32"], "--gpu", "1"), "cuda_kv_gather") > 0
+    assert _counter(_bench(runner_bin, fx["f32"], "--gpu", "1", RUNNER_CUDA_KV_GATHER="0"),
                     "cuda_kv_gather") == 0
     base, _ = _gen(runner_bin, fx["f32"], "--gpu", "auto")
     off, _ = _gen(runner_bin, fx["f32"], "--gpu", "auto", RUNNER_CUDA_KV_GATHER="0")
+    part_on, _ = _gen(runner_bin, fx["f32"], "--gpu", "1")
+    part_off, _ = _gen(runner_bin, fx["f32"], "--gpu", "1", RUNNER_CUDA_KV_GATHER="0")
     assert off == base
+    assert part_off == part_on
 
 
 @pytest.fixture(scope="module")

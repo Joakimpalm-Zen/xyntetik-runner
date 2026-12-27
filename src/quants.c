@@ -6500,7 +6500,10 @@ struct tpool {
     _Atomic int n_sleeping;   // workers parked on cv_work
     _Atomic int caller_parked;
     _Atomic int stop;
-    int spin;                 // relax iterations before parking
+    _Atomic int fwd_active;       // active tpool_forward_begin/end scopes
+    _Atomic uint64_t parks;       // worker condvar park transitions
+    _Atomic uint64_t spin_wakes;  // worker wakeups served from intra-forward spin
+    int spin;                     // relax iterations inside active forward scope
     pthread_mutex_t run_mu;   // one run at a time: shared pools serialize their holders
     fpenv_t fpenv;            // the creator's FP control state, for the workers (fpenv.h)
     _Atomic int refs;         // holders (tpool_retain / tpool_destroy)
@@ -6589,13 +6592,23 @@ static void *tp_worker(void *argp) {
         // sleeping count is what lets tpool_run skip the broadcast entirely
         // while the pool is hot.
         uint64_t g;
+        const int spin_cap = tp->spin;
         for (int spins = 0;; spins++) {
             g = atomic_load_explicit(&tp->gen, memory_order_acquire);
-            if (g != seen) break;
+            if (g != seen) {
+                if (spins > 0)
+                    atomic_fetch_add_explicit(&tp->spin_wakes, 1, memory_order_relaxed);
+                break;
+            }
             if (atomic_load_explicit(&tp->stop, memory_order_acquire)) return NULL;
-            if (spins < tp->spin) { tp_relax(); continue; }
+            if (spins < spin_cap &&
+                atomic_load_explicit(&tp->fwd_active, memory_order_acquire) > 0) {
+                tp_relax();
+                continue;
+            }
             pthread_mutex_lock(&tp->mu);
             atomic_fetch_add(&tp->n_sleeping, 1);
+            atomic_fetch_add_explicit(&tp->parks, 1, memory_order_relaxed);
             // The increment is published BEFORE this re-read of gen, and
             // tpool_run publishes gen before reading n_sleeping — so a
             // publisher that misses the sleeper is one this thread has
@@ -6630,6 +6643,27 @@ static void *tp_worker(void *argp) {
 }
 
 int tpool_size(const tpool *tp) { return tp ? tp->n_threads : 0; }
+
+void tpool_forward_begin(tpool *tp) {
+    if (!tp || tp->n_threads <= 1 || tp->spin <= 0) return;
+    atomic_fetch_add_explicit(&tp->fwd_active, 1, memory_order_release);
+}
+
+void tpool_forward_end(tpool *tp) {
+    if (!tp || tp->n_threads <= 1 || tp->spin <= 0) return;
+    int cur = atomic_load_explicit(&tp->fwd_active, memory_order_relaxed);
+    while (cur > 0 && !atomic_compare_exchange_weak_explicit(
+               &tp->fwd_active, &cur, cur - 1,
+               memory_order_release, memory_order_relaxed)) {}
+}
+
+uint64_t tpool_park_count(const tpool *tp) {
+    return tp ? atomic_load_explicit(&tp->parks, memory_order_relaxed) : 0;
+}
+
+uint64_t tpool_spin_wake_count(const tpool *tp) {
+    return tp ? atomic_load_explicit(&tp->spin_wakes, memory_order_relaxed) : 0;
+}
 
 tpool *tpool_create(int n_threads) {
     if (n_threads < 1) n_threads = 1;
@@ -6683,6 +6717,7 @@ tpool *tpool_create(int n_threads) {
 
 fail:
     pthread_mutex_lock(&tp->mu);
+    atomic_store_explicit(&tp->fwd_active, 0, memory_order_release);
     atomic_store(&tp->stop, 1);
     pthread_cond_broadcast(&tp->cv_work);
     pthread_mutex_unlock(&tp->mu);
@@ -6710,6 +6745,7 @@ void tpool_destroy(tpool *tp) {
     if (!tp) return;
     if (atomic_fetch_sub(&tp->refs, 1) > 1) return;   // another holder keeps it
     pthread_mutex_lock(&tp->mu);
+    atomic_store_explicit(&tp->fwd_active, 0, memory_order_release);
     atomic_store(&tp->stop, 1);
     pthread_cond_broadcast(&tp->cv_work);
     pthread_mutex_unlock(&tp->mu);
@@ -6774,10 +6810,12 @@ static void tpool_run_locked(tpool *tp, tp_fn fn, void *ctx, int n_items) {
     } else if (i0 < i1) tp_call(tp, 0, fn, ctx, i0, i1);
 
     int target = tp->n_threads - 1;
+    const int caller_spin_cap =
+        atomic_load_explicit(&tp->fwd_active, memory_order_acquire) > 0 ? tp->spin : 0;
     for (int spins = 0;; spins++) {
         if (atomic_load_explicit(&tp->n_done, memory_order_acquire) >= target)
             return;
-        if (spins < tp->spin) { tp_relax(); continue; }
+        if (spins < caller_spin_cap) { tp_relax(); continue; }
         pthread_mutex_lock(&tp->mu);
         atomic_store(&tp->caller_parked, 1);
         // same handshake as the worker side, mirrored: the flag is published

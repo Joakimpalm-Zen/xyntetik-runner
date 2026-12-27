@@ -863,3 +863,98 @@ void gpu_train_ink2_expert_stats(model_t *m, long *uploads, long *evictions, siz
     *peak = *cap = 0;
     *off = false;
 }
+
+bool gpu_head_readout_ok(const model_t *m) { (void)m; return false; }
+float *gpu_head_fetch_full_row(model_t *m, int row) { (void)m; (void)row; return NULL; }
+bool gpu_mtp_run_argmax(model_t *m, bool use_hid, int q0, const int32_t *tok,
+                        int n, int pos, int vocab_cap, int *out_tok) {
+    (void)m; (void)use_hid; (void)q0; (void)tok; (void)n; (void)pos; (void)vocab_cap; (void)out_tok;
+    return false;
+}
+bool gpu_ink2_step_readout(gpu_ink2 *h, gpu_ink2_kv *kv, int p0,
+                           const float *emb_row, float *logits, model_t *m) {
+    (void)h; (void)kv; (void)p0; (void)emb_row; (void)logits; (void)m;
+    return false;
+}
+bool gpu_ink2_fetch_last_logits(gpu_ink2 *h, gpu_ink2_kv *kv, float *logits, int n_vocab) {
+    (void)h; (void)kv; (void)logits; (void)n_vocab;
+    return false;
+}
+
+bool gpu_spec_tree_ok(const model_t *m) { (void)m; return false; }
+int  gpu_verify_max_rows(const model_t *m) { (void)m; return 16; }
+bool gpu_kv_compact_tree(model_t *m, int pos_base, const int *idx, int n_keep) {
+    (void)m; (void)pos_base; (void)idx; (void)n_keep;
+    return true;
+}
+
+float gpu_moe_warm_share_frac(void) { return 0.0f; }
+bool  gpu_moe_warm_share_inject_fail(void) { return false; }
+void  gpu_moe_warm_share_test_reset_seq(void) {}
+unsigned long gpu_seg_graph_launches(const model_t *m) { (void)m; return 0; }
+
+bool gpu_cuda_vmm_requested(void) { return false; }
+bool gpu_cuda_vmm_granularity(size_t *gran_out) { if (gran_out) *gran_out = 0; return false; }
+void gpu_cuda_vmm_test_reset_seq(void) {}
+bool gpu_cuda_vmm_instance_info(const model_t *m, size_t *gran_out,
+                                size_t *phys_bytes_out, size_t *va_bytes_out,
+                                uint64_t *kc_va_out, uint64_t *moe_va_out) {
+    (void)m;
+    if (gran_out) *gran_out = 0;
+    if (phys_bytes_out) *phys_bytes_out = 0;
+    if (va_bytes_out) *va_bytes_out = 0;
+    if (kc_va_out) *kc_va_out = 0;
+    if (moe_va_out) *moe_va_out = 0;
+    return false;
+}
+bool gpu_cuda_vmm_fit_estimate(const model_t *pm, int n_ctx, int gpu_layers,
+                               bool mtp_bound, bool ring, int ring_rows,
+                               const bool *is_swa, bool qsa_paged, bool kv_mapped,
+                               bool v_shared, bool host_experts, bool has_lora,
+                               const uint64_t *k_row_b, const uint64_t *v_row_b,
+                               size_t *gran_out, uint64_t *phys_one_out,
+                               uint64_t *va_one_out) {
+    (void)pm; (void)n_ctx; (void)gpu_layers; (void)mtp_bound; (void)ring;
+    (void)ring_rows; (void)is_swa; (void)qsa_paged; (void)kv_mapped;
+    (void)v_shared; (void)host_experts; (void)has_lora;
+    (void)k_row_b; (void)v_row_b;
+    if (gran_out) *gran_out = 0;
+    if (phys_one_out) *phys_one_out = 0;
+    if (va_one_out) *va_one_out = 0;
+    return false;
+}
+gpu_vmm_pool *gpu_nc_vmm_pool_create(gpu_nc *g, int n_pages, size_t *gran_out) {
+    (void)g; (void)n_pages;
+    if (gran_out) *gran_out = 0;
+    return NULL;
+}
+void gpu_nc_vmm_pool_destroy(gpu_nc *g, gpu_vmm_pool *vp) { (void)g; (void)vp; }
+bool gpu_nc_vmm_reserve_va(gpu_nc *g, gpu_vmm_pool *vp, size_t bytes, uint64_t *va_out) {
+    (void)g; (void)vp; (void)bytes;
+    if (va_out) *va_out = 0;
+    return false;
+}
+void gpu_nc_vmm_free_va(gpu_nc *g, gpu_vmm_pool *vp, uint64_t va, size_t bytes) {
+    (void)g; (void)vp; (void)va; (void)bytes;
+}
+int    gpu_nc_vmm_free_pages(const gpu_vmm_pool *vp) { (void)vp; return 0; }
+size_t gpu_nc_vmm_phys_bytes(const gpu_vmm_pool *vp) { (void)vp; return 0; }
+size_t gpu_nc_vmm_va_bytes(const gpu_vmm_pool *vp) { (void)vp; return 0; }
+bool gpu_nc_vmm_map_range(gpu_nc *g, gpu_vmm_pool *vp, uint64_t va_base, int count,
+                          int owner_kind, int slot_tag, int base_idx, int *out_page_ids) {
+    (void)g; (void)vp; (void)va_base; (void)count; (void)owner_kind;
+    (void)slot_tag; (void)base_idx; (void)out_page_ids;
+    return false;
+}
+bool gpu_nc_vmm_unmap_range(gpu_nc *g, gpu_vmm_pool *vp, uint64_t va_base, int count,
+                            int *page_ids, int expected_owner, int expected_slot) {
+    (void)g; (void)vp; (void)va_base; (void)count; (void)page_ids;
+    (void)expected_owner; (void)expected_slot;
+    return false;
+}
+bool gpu_nc_vmm_check_invariants(const gpu_vmm_pool *vp, int *out_kv_pages, int *out_moe_pages) {
+    (void)vp;
+    if (out_kv_pages) *out_kv_pages = 0;
+    if (out_moe_pages) *out_moe_pages = 0;
+    return false;
+}

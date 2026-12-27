@@ -164,24 +164,24 @@ static void test_lazy_and_asan_poison(const char *path, bool kv_f32) {
        kv_f32 ? "f32 clean row 48 unpoisoned" : "f16 clean row 48 unpoisoned");
 #endif
 
-    // Single-token decode stays eager: row 48 lands on host while [0, 48) stays dirty.
+    // Single-token decode is ALSO lazy: row 48 extends dirty span to [0, 49) and stays ASan-poisoned.
     int tok0 = lg ? argmax_f32(lg, s.m.n_vocab) : 3;
     float *lg1 = engine_feed_solo(&s.e, tok0);
     ck(lg1 != NULL, kv_f32 ? "f32 decode step after lazy prefill" : "f16 decode step after lazy prefill");
     gpu_kv_dirty_range(&s.m, &lo, &hi);
-    ck(lo == 0 && hi == 48, kv_f32 ? "f32 decode preserves dirty [0, 48)" : "f16 decode preserves dirty [0, 48)");
+    ck(lo == 0 && hi == 49, kv_f32 ? "f32 decode extends dirty [0, 49)" : "f16 decode extends dirty [0, 49)");
 #ifdef TEST_ASAN
-    ck(kv_row_is_poisoned(&s.m, 0, 0) && kv_row_is_unpoisoned(&s.m, 0, 48),
-       kv_f32 ? "f32 row 48 unpoisoned after decode" : "f16 row 48 unpoisoned after decode");
+    ck(kv_row_is_poisoned(&s.m, 0, 0) && kv_row_is_poisoned(&s.m, 0, 48),
+       kv_f32 ? "f32 row 48 ASan-poisoned after lazy decode" : "f16 row 48 ASan-poisoned after lazy decode");
 #endif
 
-    // Explicit sync pulls [0, 48) and clears dirty span + ASan poison.
-    ck(model_kv_sync_host(&s.m, 48), kv_f32 ? "f32 model_kv_sync_host succeeds" : "f16 model_kv_sync_host succeeds");
+    // Explicit sync pulls [0, 49) and clears dirty span + ASan poison.
+    ck(model_kv_sync_host(&s.m, 49), kv_f32 ? "f32 model_kv_sync_host succeeds" : "f16 model_kv_sync_host succeeds");
     gpu_kv_dirty_range(&s.m, &lo, &hi);
     ck(lo == 0 && hi == 0, kv_f32 ? "f32 dirty span empty after sync" : "f16 dirty span empty after sync");
 #ifdef TEST_ASAN
-    ck(kv_row_is_unpoisoned(&s.m, 0, 0) && kv_row_is_unpoisoned(&s.m, 0, 47),
-       kv_f32 ? "f32 rows [0, 48) unpoisoned after sync" : "f16 rows [0, 48) unpoisoned after sync");
+    ck(kv_row_is_unpoisoned(&s.m, 0, 0) && kv_row_is_unpoisoned(&s.m, 0, 48),
+       kv_f32 ? "f32 rows [0, 49) unpoisoned after sync" : "f16 rows [0, 49) unpoisoned after sync");
 #endif
 
     slot_close(&s);
@@ -397,7 +397,8 @@ static void test_sync_failure_and_fallback(const char *path) {
 static void test_scope_guards_stay_eager(const char *path) {
     int32_t toks[32];
 
-    // 1. Quantized K/V: q8, fp4, k8v4 split
+    // 1. Quantized K/V (q8, fp4, k8v4 split): full offload now defers KV copyback
+    // across prefill AND decode, syncs cleanly on demand, and restores exact logits.
     for (int mode = 0; mode < 3; mode++) {
         model_params p = dense_gpu_params(128, 32);
         const char *name = mode == 0 ? "kv_q8" : mode == 1 ? "kv_fp4" : "kv_split";
@@ -408,15 +409,22 @@ static void test_scope_guards_stay_eager(const char *path) {
         if (!slot_open(&s, path, &p)) continue;
         bool active = mode == 0 ? s.m.kv_q8 : mode == 1 ? s.m.kv_fp4 : s.m.kv_split;
         char amsg[128];
-        snprintf(amsg, sizeof amsg, "scope guard fixture activates %s", name);
+        snprintf(amsg, sizeof amsg, "quantized lazy fixture activates %s", name);
         ck(active, amsg);
         fill_tokens(&s.m, toks, 32, 0x12345678u + (uint32_t)mode);
-        float *lg = engine_feed(&s.e, toks, 32);
+        float *lg = engine_feed(&s.e, toks, 31);
         int lo = -1, hi = -1;
         gpu_kv_dirty_range(&s.m, &lo, &hi);
         char msg[128];
-        snprintf(msg, sizeof msg, "scope guard: %s stays eager (got [%d, %d))", name, lo, hi);
-        ck(lg != NULL && lo == 0 && hi == 0, msg);
+        snprintf(msg, sizeof msg, "%s prefill defers dirty [0, 31) (got [%d, %d))", name, lo, hi);
+        ck(lg != NULL && lo == 0 && hi == 31, msg);
+        float *lg1 = engine_feed_solo(&s.e, toks[31]);
+        gpu_kv_dirty_range(&s.m, &lo, &hi);
+        snprintf(msg, sizeof msg, "%s decode extends dirty [0, 32) (got [%d, %d))", name, lo, hi);
+        ck(lg1 != NULL && lo == 0 && hi == 32, msg);
+        ck(model_kv_sync_host(&s.m, 32), "quantized model_kv_sync_host succeeds");
+        gpu_kv_dirty_range(&s.m, &lo, &hi);
+        ck(lo == 0 && hi == 0, "quantized dirty span cleared after sync");
         slot_close(&s);
     }
 

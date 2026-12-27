@@ -1288,6 +1288,39 @@ static void test_gpu_qsa_inst_rows(void) {
        Spg.qsa_score_sub == (uint64_t)qp.score_sub && Spg.qsa_max_attend == (uint64_t)qp.max_attend &&
        Spg.qsa_kraw_cap == (uint64_t)qp.kraw_cap,
        "qsa base shape: paged qsa_kv_plan populates staging and compacted-att fields");
+
+    // Verify model_gpu_qsa_hot_fit geometry guards:
+    // - Published ratio=4, budget=2048 -> gb=512 -> 2*gb=1024 <= 1024 and ratio+1=5 <= mvb(64): admitted.
+    // - Oversized 2-query union: ratio=4, budget=2052 -> gb=513 -> 2*gb=1026 > 1024: declined.
+    // - Boundary tail: ratio=63, budget=126 -> ratio+1=64 == mvb(64): admitted.
+    // - Oversized tail: ratio=64, budget=128 -> ratio+1=65 > mvb(64): declined.
+    {
+        model_gpu_inst_shape Sh = Spg;
+        uint64_t c_ok = model_gpu_qsa_hot_fit(m, &Sh, 1, 1024ull * 1024ull * 1024ull);
+        ck(c_ok > 0 && Sh.qsa_hot_slots == 2 && Sh.qsa_hot_groups == 1024 &&
+           Sh.qsa_hot_rows == 1024ull * 4ull + Sh.mvb,
+           "qsa hot fit: published ratio=4 budget=2048 (2*gb=1024) admitted");
+
+        m->qsa_budget = 2052;
+        model_gpu_inst_shape S_big_gb = Spg;
+        uint64_t c_big_gb = model_gpu_qsa_hot_fit(m, &S_big_gb, 1, 1024ull * 1024ull * 1024ull);
+        ck(c_big_gb == 0 && S_big_gb.qsa_hot_slots == 0 && S_big_gb.qsa_hot_groups == 0,
+           "qsa hot fit: 2*gb=1026 > 1024 declined cleanly");
+
+        int r_edge = (int)Spg.mvb - 1;
+        m->qsa_ratio = r_edge; m->qsa_budget = 2 * r_edge;
+        model_gpu_inst_shape S_rok = Spg;
+        (void)model_gpu_qsa_hot_fit(m, &S_rok, 1, 1024ull * 1024ull * 1024ull);
+        ck(S_rok.qsa_hot_slots == 2 && S_rok.qsa_hot_groups == 4 &&
+           S_rok.qsa_hot_rows == 4ull * (uint64_t)r_edge + S_rok.mvb,
+           "qsa hot fit: ratio == mvb-1 (ratio+1 == mvb) admitted");
+
+        m->qsa_ratio = r_edge + 1; m->qsa_budget = 2 * (r_edge + 1);
+        model_gpu_inst_shape S_rhi = Spg;
+        uint64_t c_rhi = model_gpu_qsa_hot_fit(m, &S_rhi, 1, 1024ull * 1024ull * 1024ull);
+        ck(c_rhi == 0 && S_rhi.qsa_hot_slots == 0,
+           "qsa hot fit: ratio == mvb (ratio+1 > mvb) declined cleanly");
+    }
     free(m);
 }
 

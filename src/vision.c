@@ -25,6 +25,120 @@
 #include <stdlib.h>
 #include <string.h>
 
+static _Atomic uint64_t g_vis_load_id = 1;
+
+typedef struct vis_embed_cache_entry {
+    uint8_t                       key[32];
+    runner_vision_embed           emb;
+    size_t                        bytes;
+    struct vis_embed_cache_entry *prev;
+    struct vis_embed_cache_entry *next;
+} vis_embed_cache_entry;
+
+typedef struct {
+    uint32_t h[8];
+    uint8_t  buf[64];
+    size_t   buf_len;
+    uint64_t total_len;
+} vis_sha256_ctx;
+
+static inline uint32_t vis_rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void vis_sha256_block(uint32_t h[8], const uint8_t blk[64]) {
+    static const uint32_t K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)blk[4 * i + 0] << 24) |
+               ((uint32_t)blk[4 * i + 1] << 16) |
+               ((uint32_t)blk[4 * i + 2] <<  8) |
+               ((uint32_t)blk[4 * i + 3]);
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = vis_rotr32(w[i - 15], 7) ^ vis_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = vis_rotr32(w[i - 2], 17) ^ vis_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = vis_rotr32(e, 6) ^ vis_rotr32(e, 11) ^ vis_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = hh + S1 + ch + K[i] + w[i];
+        uint32_t S0 = vis_rotr32(a, 2) ^ vis_rotr32(a, 13) ^ vis_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+        hh = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+static void vis_sha256_init(vis_sha256_ctx *ctx) {
+    ctx->h[0] = 0x6a09e667u; ctx->h[1] = 0xbb67ae85u;
+    ctx->h[2] = 0x3c6ef372u; ctx->h[3] = 0xa54ff53au;
+    ctx->h[4] = 0x510e527fu; ctx->h[5] = 0x9b05688cu;
+    ctx->h[6] = 0x1f83d9abu; ctx->h[7] = 0x5be0cd19u;
+    ctx->buf_len = 0;
+    ctx->total_len = 0;
+}
+
+static void vis_sha256_update(vis_sha256_ctx *ctx, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    ctx->total_len += (uint64_t)len;
+    if (ctx->buf_len > 0) {
+        size_t take = 64u - ctx->buf_len;
+        if (take > len) take = len;
+        memcpy(ctx->buf + ctx->buf_len, p, take);
+        ctx->buf_len += take;
+        p += take;
+        len -= take;
+        if (ctx->buf_len == 64u) {
+            vis_sha256_block(ctx->h, ctx->buf);
+            ctx->buf_len = 0;
+        }
+    }
+    while (len >= 64u) {
+        vis_sha256_block(ctx->h, p);
+        p += 64u;
+        len -= 64u;
+    }
+    if (len > 0) {
+        memcpy(ctx->buf, p, len);
+        ctx->buf_len = len;
+    }
+}
+
+static void vis_sha256_final(vis_sha256_ctx *ctx, uint8_t out[32]) {
+    uint64_t bits = ctx->total_len * 8u;
+    ctx->buf[ctx->buf_len++] = 0x80u;
+    if (ctx->buf_len > 56u) {
+        memset(ctx->buf + ctx->buf_len, 0, 64u - ctx->buf_len);
+        vis_sha256_block(ctx->h, ctx->buf);
+        ctx->buf_len = 0;
+    }
+    memset(ctx->buf + ctx->buf_len, 0, 56u - ctx->buf_len);
+    for (int i = 0; i < 8; i++)
+        ctx->buf[56 + i] = (uint8_t)(bits >> (56 - 8 * i));
+    vis_sha256_block(ctx->h, ctx->buf);
+    for (int i = 0; i < 8; i++) {
+        out[4 * i + 0] = (uint8_t)(ctx->h[i] >> 24);
+        out[4 * i + 1] = (uint8_t)(ctx->h[i] >> 16);
+        out[4 * i + 2] = (uint8_t)(ctx->h[i] >>  8);
+        out[4 * i + 3] = (uint8_t)(ctx->h[i]);
+    }
+}
+
 static void vis_set_err(char *err, size_t cap, const char *fmt, ...) {
     if (!err || cap == 0) return;
     va_list ap;
@@ -1058,10 +1172,12 @@ runner_vision_model *runner_vision_load(const char *mmproj_path, int n_threads,
         vis_set_err(err, err_cap, "out of memory allocating vision model");
         return NULL;
     }
+    vm->load_id = atomic_fetch_add_explicit(&g_vis_load_id, 1, memory_order_relaxed);
     if (pthread_mutex_init(&vm->gpu_mu, NULL) == 0) vm->gpu_mu_init = true;
+    if (pthread_mutex_init(&vm->cache_mu, NULL) == 0) vm->cache_mu_init = true;
     if (!gguf_open(&vm->gf, mmproj_path)) {
         vis_set_err(err, err_cap, "cannot open mmproj GGUF '%s'", mmproj_path);
-        free(vm);
+        runner_vision_free(vm);
         return NULL;
     }
 
@@ -1218,8 +1334,39 @@ bool runner_vision_arch_compatible(const char *model_arch, const runner_vision_m
     }
 }
 
+void runner_vision_cache_clear(runner_vision_model *vm) {
+    if (!vm) return;
+    if (vm->cache_mu_init) pthread_mutex_lock(&vm->cache_mu);
+    vis_embed_cache_entry *cur = vm->cache_head;
+    while (cur) {
+        vis_embed_cache_entry *nxt = cur->next;
+        runner_vision_embed_free(&cur->emb);
+        free(cur);
+        cur = nxt;
+    }
+    vm->cache_head = vm->cache_tail = NULL;
+    vm->cache_bytes = 0;
+    if (vm->cache_mu_init) pthread_mutex_unlock(&vm->cache_mu);
+}
+
+void runner_vision_cache_stats(runner_vision_model *vm, uint64_t *hits,
+                               uint64_t *misses, size_t *bytes) {
+    if (!vm) {
+        if (hits) *hits = 0;
+        if (misses) *misses = 0;
+        if (bytes) *bytes = 0;
+        return;
+    }
+    if (vm->cache_mu_init) pthread_mutex_lock(&vm->cache_mu);
+    if (hits) *hits = vm->cache_hits;
+    if (misses) *misses = vm->cache_misses;
+    if (bytes) *bytes = vm->cache_bytes;
+    if (vm->cache_mu_init) pthread_mutex_unlock(&vm->cache_mu);
+}
+
 void runner_vision_free(runner_vision_model *vm) {
     if (!vm) return;
+    runner_vision_cache_clear(vm);
     runner_vision_lora_clear(vm);
     free(vm->lora);
     vm->lora = NULL;
@@ -1227,6 +1374,10 @@ void runner_vision_free(runner_vision_model *vm) {
     if (vm->gpu_mu_init) {
         pthread_mutex_destroy(&vm->gpu_mu);
         vm->gpu_mu_init = false;
+    }
+    if (vm->cache_mu_init) {
+        pthread_mutex_destroy(&vm->cache_mu);
+        vm->cache_mu_init = false;
     }
     gguf_close(&vm->gf);
     free(vm);
@@ -1380,6 +1531,47 @@ static void vis_muse_smart_resize(int h, int w, int unit, int max_tokens, int *o
     }
     *out_h = best_ph * unit;
     *out_w = best_pw * unit;
+}
+
+bool runner_vision_image_geometry(const runner_vision_model *vm, int img_h, int img_w,
+                                  int *out_h, int *out_w, int *merged_h,
+                                  int *merged_w, int *n_tokens) {
+    if (!vm || img_h <= 0 || img_w <= 0 || vm->patch_size <= 0 || vm->spatial_merge <= 0)
+        return false;
+    int unit = vm->patch_size * vm->spatial_merge;
+    int th = img_h, tw = img_w;
+    if (vm->kind == RUNNER_VIS_INKLING2V) {
+        int pad_h = (unit - (img_h % unit)) % unit;
+        int pad_w = (unit - (img_w % unit)) % unit;
+        th = img_h + pad_h;
+        tw = img_w + pad_w;
+    } else if (vm->kind == RUNNER_VIS_QWEN3VL) {
+        vis_qwen_smart_resize(img_h, img_w, unit, 65536, 16777216, &th, &tw);
+    } else if (vm->kind == RUNNER_VIS_PIXTRAL) {
+        int max_edge = vm->image_size > 0 ? vm->image_size : 1540;
+        double ratio = fmax((double)img_h / (double)max_edge, (double)img_w / (double)max_edge);
+        int rh = (ratio > 1.0) ? (int)floor((double)img_h / ratio) : img_h;
+        int rw = (ratio > 1.0) ? (int)floor((double)img_w / ratio) : img_w;
+        if (rh < 1) rh = 1;
+        if (rw < 1) rw = 1;
+        th = ((rh + unit - 1) / unit) * unit;
+        tw = ((rw + unit - 1) / unit) * unit;
+    } else if (vm->kind == RUNNER_VIS_MUSE15) {
+        vis_muse_smart_resize(img_h, img_w, unit, 4096, &th, &tw);
+    } else {
+        return false;
+    }
+    int ph = th / vm->patch_size;
+    int pw = tw / vm->patch_size;
+    int mh = ph / vm->spatial_merge;
+    int mw = pw / vm->spatial_merge;
+    if (mh <= 0 || mw <= 0) return false;
+    if (out_h) *out_h = th;
+    if (out_w) *out_w = tw;
+    if (merged_h) *merged_h = mh;
+    if (merged_w) *merged_w = mw;
+    if (n_tokens) *n_tokens = mh * mw;
+    return true;
 }
 
 bool runner_vision_preprocess(const runner_vision_model *vm, const runner_vision_image *img,
@@ -2267,6 +2459,98 @@ bool runner_vision_lora_forward_frozen(runner_vision_model *vm, const float *chw
     return true;
 }
 
+static size_t vis_cache_budget_bytes(void) {
+    const char *e = getenv("RUNNER_VISION_CACHE_MB");
+    if (!e || !*e) return (size_t)128u << 20;
+    char *end = NULL;
+    long mb = strtol(e, &end, 10);
+    if (end == e || mb <= 0) return 0;
+    if (mb > 16384) mb = 16384;
+    return (size_t)mb << 20;
+}
+
+static bool vis_lora_is_trainable(const runner_vision_model *vm) {
+    if (!vm || !vm->lora) return false;
+    const runner_vision_lora *vl = vm->lora;
+    for (int i = 0; i < vl->n_sites; i++) {
+        if (vl->sites[i].trainable || vl->sites[i].ga || vl->sites[i].gb)
+            return true;
+    }
+    return false;
+}
+
+static void vis_cache_key_compute(const runner_vision_model *vm,
+                                  const runner_vision_image *img,
+                                  uint8_t out_key[32]) {
+    vis_sha256_ctx ctx;
+    vis_sha256_init(&ctx);
+    struct {
+        uint64_t load_id;
+        uint64_t lora_epoch;
+        uint32_t kind;
+        int32_t  n_layers, n_embd, proj_dim, patch_size, image_size, spatial_merge;
+        uint32_t ln_eps_bits, rope_theta_bits;
+        uint32_t mean_bits[3], std_bits[3];
+        uint32_t flags; // bit0=use_rms_norm, bit1=has_cls, bit2=gpu_active, bit3=had_alpha
+        int32_t  img_w, img_h;
+        uint32_t lora_user_scale_bits;
+        int32_t  lora_n_active;
+    } hdr;
+    memset(&hdr, 0, sizeof hdr);
+    hdr.load_id       = vm->load_id;
+    hdr.lora_epoch    = vm->lora_epoch;
+    hdr.kind          = (uint32_t)vm->kind;
+    hdr.n_layers      = vm->n_layers;
+    hdr.n_embd        = vm->n_embd;
+    hdr.proj_dim      = vm->proj_dim;
+    hdr.patch_size    = vm->patch_size;
+    hdr.image_size    = vm->image_size;
+    hdr.spatial_merge = vm->spatial_merge;
+    hdr.ln_eps_bits     = fp_bits_f32(vm->ln_eps);
+    hdr.rope_theta_bits = fp_bits_f32(vm->rope_theta);
+    for (int c = 0; c < 3; c++) {
+        hdr.mean_bits[c] = fp_bits_f32(vm->image_mean[c]);
+        hdr.std_bits[c]  = fp_bits_f32(vm->image_std[c]);
+    }
+    hdr.flags = (vm->use_rms_norm ? 1u : 0u) |
+                (vm->has_cls      ? 2u : 0u) |
+                (vm->gpu != NULL  ? 4u : 0u) |
+                (img->had_alpha   ? 8u : 0u);
+    hdr.img_w = img->width;
+    hdr.img_h = img->height;
+    hdr.lora_user_scale_bits = vm->lora ? fp_bits_f32(vm->lora->user_scale) : 0u;
+    hdr.lora_n_active        = vm->lora ? vm->lora->n_active : 0;
+    vis_sha256_update(&ctx, &hdr, sizeof hdr);
+    if (vm->lora && vm->lora->n_active > 0) {
+        for (int i = 0; i < vm->lora->n_sites; i++) {
+            const runner_vision_lora_w *s = &vm->lora->sites[i];
+            if (s->r > 0) {
+                uint32_t sb[3] = { (uint32_t)i, (uint32_t)s->r, fp_bits_f32(s->scale) };
+                vis_sha256_update(&ctx, sb, sizeof sb);
+            }
+        }
+    }
+    size_t rgba_bytes = (size_t)img->width * (size_t)img->height * 4u;
+    vis_sha256_update(&ctx, img->rgba, rgba_bytes);
+    vis_sha256_final(&ctx, out_key);
+}
+
+static void vis_cache_detach_locked(runner_vision_model *vm, vis_embed_cache_entry *e) {
+    if (e->prev) e->prev->next = e->next;
+    else vm->cache_head = e->next;
+    if (e->next) e->next->prev = e->prev;
+    else vm->cache_tail = e->prev;
+    e->prev = e->next = NULL;
+}
+
+static void vis_cache_push_front_locked(runner_vision_model *vm, vis_embed_cache_entry *e) {
+    e->prev = NULL;
+    e->next = vm->cache_head;
+    if (vm->cache_head) vm->cache_head->prev = e;
+    else vm->cache_tail = e;
+    vm->cache_head = e;
+}
+
 bool runner_vision_encode_image(runner_vision_model *vm, const runner_vision_image *img,
                                 runner_vision_embed *out, char *err, size_t err_cap) {
     float *chw = NULL;
@@ -2276,6 +2560,83 @@ bool runner_vision_encode_image(runner_vision_model *vm, const runner_vision_ima
     bool ok = runner_vision_encode_chw(vm, chw, h, w, false, out, err, err_cap);
     free(chw);
     return ok;
+}
+
+bool runner_vision_encode_image_cached(runner_vision_model *vm, const runner_vision_image *img,
+                                       bool allow_cache, runner_vision_embed *out,
+                                       char *err, size_t err_cap) {
+    if (!vm || !img || !img->rgba || img->width <= 0 || img->height <= 0 || !out)
+        return runner_vision_encode_image(vm, img, out, err, err_cap);
+    size_t budget = allow_cache ? vis_cache_budget_bytes() : 0;
+    if (budget == 0 || !vm->cache_mu_init || vis_lora_is_trainable(vm))
+        return runner_vision_encode_image(vm, img, out, err, err_cap);
+
+    uint8_t key[32];
+    vis_cache_key_compute(vm, img, key);
+
+    pthread_mutex_lock(&vm->cache_mu);
+    for (vis_embed_cache_entry *e = vm->cache_head; e; e = e->next) {
+        if (memcmp(e->key, key, 32) == 0) {
+            float *copy = malloc(e->bytes);
+            if (!copy) {
+                pthread_mutex_unlock(&vm->cache_mu);
+                vis_set_err(err, err_cap, "out of memory copying cached vision embedding");
+                return false;
+            }
+            memcpy(copy, e->emb.data, e->bytes);
+            vis_cache_detach_locked(vm, e);
+            vis_cache_push_front_locked(vm, e);
+            vm->cache_hits++;
+            *out = e->emb;
+            out->data = copy;
+            pthread_mutex_unlock(&vm->cache_mu);
+            return true;
+        }
+    }
+    vm->cache_misses++;
+    pthread_mutex_unlock(&vm->cache_mu);
+
+    if (!runner_vision_encode_image(vm, img, out, err, err_cap))
+        return false;
+
+    size_t eb = (size_t)out->n_tokens * (size_t)out->proj_dim * sizeof(float);
+    if (eb == 0 || eb > budget || !out->data || vis_lora_is_trainable(vm))
+        return true;
+
+    pthread_mutex_lock(&vm->cache_mu);
+    for (vis_embed_cache_entry *e = vm->cache_head; e; e = e->next) {
+        if (memcmp(e->key, key, 32) == 0) {
+            vis_cache_detach_locked(vm, e);
+            vis_cache_push_front_locked(vm, e);
+            pthread_mutex_unlock(&vm->cache_mu);
+            return true;
+        }
+    }
+    vis_embed_cache_entry *ne = calloc(1, sizeof *ne);
+    float *ecopy = ne ? malloc(eb) : NULL;
+    if (!ne || !ecopy) {
+        free(ecopy);
+        free(ne);
+        pthread_mutex_unlock(&vm->cache_mu);
+        return true;
+    }
+    while (vm->cache_tail && vm->cache_bytes + eb > budget) {
+        vis_embed_cache_entry *victim = vm->cache_tail;
+        vis_cache_detach_locked(vm, victim);
+        if (vm->cache_bytes >= victim->bytes) vm->cache_bytes -= victim->bytes;
+        else vm->cache_bytes = 0;
+        runner_vision_embed_free(&victim->emb);
+        free(victim);
+    }
+    memcpy(ne->key, key, 32);
+    memcpy(ecopy, out->data, eb);
+    ne->emb = *out;
+    ne->emb.data = ecopy;
+    ne->bytes = eb;
+    vis_cache_push_front_locked(vm, ne);
+    vm->cache_bytes += eb;
+    pthread_mutex_unlock(&vm->cache_mu);
+    return true;
 }
 
 // ============================================================================
@@ -2571,10 +2932,10 @@ bool runner_vision_json_has_images(const struct jv *arr) {
     return false;
 }
 
-bool runner_vision_extract_json_images(runner_vision_model *vm, const struct jv *arr,
-                                       const char *surface,
-                                       runner_vision_embed **out_embs, int *out_n,
-                                       char *err, size_t err_cap) {
+bool runner_vision_extract_json_images_cached(runner_vision_model *vm, const struct jv *arr,
+                                              const char *surface, bool allow_cache,
+                                              runner_vision_embed **out_embs, int *out_n,
+                                              char *err, size_t err_cap) {
     (void)surface;
     *out_embs = NULL;
     *out_n = 0;
@@ -2618,7 +2979,7 @@ bool runner_vision_extract_json_images(runner_vision_model *vm, const struct jv 
                 cap = nc;
             }
             memset(&embs[n], 0, sizeof embs[n]);
-            bool ok = runner_vision_encode_image(vm, &img, &embs[n], err, err_cap);
+            bool ok = runner_vision_encode_image_cached(vm, &img, allow_cache, &embs[n], err, err_cap);
             runner_vision_image_free(&img);
             if (!ok) goto fail;
             n++;
@@ -2633,6 +2994,131 @@ fail:
     for (int j = 0; j < n; j++) runner_vision_embed_free(&embs[j]);
     free(embs);
     return false;
+}
+
+bool runner_vision_extract_json_images(runner_vision_model *vm, const struct jv *arr,
+                                       const char *surface,
+                                       runner_vision_embed **out_embs, int *out_n,
+                                       char *err, size_t err_cap) {
+    return runner_vision_extract_json_images_cached(vm, arr, surface, true, out_embs, out_n, err, err_cap);
+}
+
+bool runner_vision_count_json_tokens(const runner_vision_model *vm, tokenizer *tok,
+                                     const struct jv *arr,
+                                     const int32_t *in_toks, int n_in, int *out_n,
+                                     char *err, size_t err_cap) {
+    if (!in_toks || n_in <= 0 || !out_n) return false;
+    *out_n = n_in;
+    if (!arr || arr->type != J_ARR) return true;
+
+    typedef struct { int mh, mw, n_tok; } img_geom;
+    img_geom *geoms = NULL;
+    int cap = 0, n_images = 0;
+
+    for (int i = 0; i < arr->n; i++) {
+        const jv *msg = arr->items[i];
+        if (!msg || msg->type != J_OBJ) continue;
+        const jv *content = vis_jv_get(msg, "content");
+        if (!content || content->type != J_ARR) continue;
+        const char *role = vis_jv_str(vis_jv_get(msg, "role"), "user");
+        for (int k = 0; k < content->n; k++) {
+            const jv *part = content->items[k];
+            if (!part || part->type != J_OBJ) continue;
+            const char *t = vis_jv_str(vis_jv_get(part, "type"), "");
+            if (strcmp(t, "image_url") && strcmp(t, "input_image") && strcmp(t, "image"))
+                continue;
+            if (!vm) {
+                free(geoms);
+                vis_set_err(err, err_cap, "request contains an image part, but no --mmproj vision encoder is loaded");
+                return false;
+            }
+            if (strcmp(role, "user") && strcmp(role, "tool")) {
+                free(geoms);
+                vis_set_err(err, err_cap, "image content parts are only supported in user or tool messages");
+                return false;
+            }
+            runner_vision_image img = {0};
+            if (!vis_decode_json_image_part(part, &img, err, err_cap)) {
+                free(geoms);
+                return false;
+            }
+            int mh = 0, mw = 0, nt = 0;
+            bool gok = runner_vision_image_geometry(vm, img.height, img.width, NULL, NULL, &mh, &mw, &nt);
+            runner_vision_image_free(&img);
+            if (!gok) {
+                free(geoms);
+                vis_set_err(err, err_cap, "invalid image geometry for vision encoder");
+                return false;
+            }
+            if (n_images == cap) {
+                int nc = cap ? cap * 2 : 4;
+                img_geom *ng = realloc(geoms, (size_t)nc * sizeof *ng);
+                if (!ng) {
+                    free(geoms);
+                    vis_set_err(err, err_cap, "out of memory counting vision tokens");
+                    return false;
+                }
+                geoms = ng;
+                cap = nc;
+            }
+            geoms[n_images++] = (img_geom){ mh, mw, nt };
+        }
+    }
+    if (n_images == 0) {
+        free(geoms);
+        return true;
+    }
+
+    int32_t marker_id = -1, start_id = -1, end_id = -1, brk_id = -1;
+    if (vm->kind == RUNNER_VIS_INKLING2V) {
+        marker_id = vis_find_special_id(tok, "<|unused_200054|>", 200054);
+    } else if (vm->kind == RUNNER_VIS_QWEN3VL) {
+        marker_id = vis_find_special_id(tok, "<|image_pad|>", 248056);
+    } else if (vm->kind == RUNNER_VIS_PIXTRAL) {
+        marker_id = vis_find_special_id(tok, "[IMG]", 10);
+        brk_id    = vis_find_special_id(tok, "[IMG_BREAK]", 12);
+        end_id    = vis_find_special_id(tok, "[IMG_END]", 13);
+        if (brk_id < 0 || end_id < 0) {
+            free(geoms);
+            vis_set_err(err, err_cap, "tokenizer lacks Pixtral [IMG_BREAK] / [IMG_END] tokens");
+            return false;
+        }
+    } else if (vm->kind == RUNNER_VIS_MUSE15) {
+        marker_id = vis_find_special_id(tok, "<|patch|>", 200092);
+        start_id  = vis_find_special_id(tok, "<|image_start|>", 200080);
+        end_id    = vis_find_special_id(tok, "<|image_end|>", 200081);
+    }
+
+    int n_found = 0, w = 0;
+    for (int i = 0; i < n_in; i++) {
+        if (in_toks[i] != marker_id) {
+            w++;
+            continue;
+        }
+        if (n_found < n_images) {
+            img_geom g = geoms[n_found];
+            if (vm->kind == RUNNER_VIS_PIXTRAL) {
+                w += g.mh * (g.mw + 1);
+            } else if (vm->kind == RUNNER_VIS_MUSE15) {
+                bool can_wrap = (start_id >= 0 && end_id >= 0);
+                bool has_wrap = can_wrap && (i > 0 && in_toks[i - 1] == start_id &&
+                                             i + 1 < n_in && in_toks[i + 1] == end_id);
+                w += g.n_tok + (can_wrap && !has_wrap ? 2 : 0);
+            } else {
+                w += g.n_tok;
+            }
+        }
+        n_found++;
+    }
+    free(geoms);
+    if (n_found != n_images) {
+        vis_set_err(err, err_cap,
+                    "prompt carries %d vision placeholder token(s) (id %d), but %d image(s) were supplied",
+                    n_found, (int)marker_id, n_images);
+        return false;
+    }
+    *out_n = w;
+    return true;
 }
 
 // ============================================================================

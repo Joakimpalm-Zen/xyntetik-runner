@@ -1158,35 +1158,16 @@ void handle_count_tokens(slot_t *s, sock_t fd, jv *req) {
     tool_envelope_free(&env);
     if (n < 0) { free(toks); send_error(fd, 500, "out of memory tokenizing prompt"); return; }
     if (n == 0) { free(toks); send_error(fd, 400, "empty prompt"); return; }
-    if (s->m && s->m->vision) {
-        runner_vision_embed *mm_embs = NULL;
-        int n_mm = 0;
+    if (s->m) {
+        int exp_n = n;
         char mm_err[256] = "";
-        if (!runner_vision_extract_json_images(s->m->vision, jv_get(req, "messages"), "http",
-                                               &mm_embs, &n_mm, mm_err, sizeof mm_err)) {
+        if (!runner_vision_count_json_tokens(s->m->vision, s->tok, jv_get(req, "messages"),
+                                             toks, n, &exp_n, mm_err, sizeof mm_err)) {
             free(toks);
             send_error(fd, 400, mm_err[0] ? mm_err : "invalid image content part");
             return;
         }
-        if (n_mm > 0) {
-            int32_t *exp_toks = NULL;
-            int exp_n = 0;
-            runner_mm_turn *mm_t = NULL;
-            bool eok = runner_vision_expand_tokens(s->m->vision, s->tok, toks, n,
-                                                   mm_embs, n_mm, &exp_toks, &exp_n, &mm_t,
-                                                   mm_err, sizeof mm_err);
-            for (int k = 0; k < n_mm; k++) runner_vision_embed_free(&mm_embs[k]);
-            free(mm_embs);
-            runner_mm_turn_free(mm_t);
-            free(exp_toks);
-            free(toks);
-            toks = NULL;
-            if (!eok) {
-                send_error(fd, 400, mm_err[0] ? mm_err : "failed to expand vision tokens");
-                return;
-            }
-            n = exp_n;
-        }
+        n = exp_n;
     }
     free(toks);
     sbuf r = {0};

@@ -37,17 +37,20 @@ static pthread_cond_t  hashed = PTHREAD_COND_INITIALIZER;   // hstate left H_HAS
 #ifndef RUNNER_BUILD_DIRTY
 #define RUNNER_BUILD_DIRTY 0
 #endif
+#define PROV_MAX_ADAPTERS 8
 static char     binary_sha[65];
 static bool     binary_ok;
 static bool     resident;
 static uint64_t gen;
 static uint64_t load_gen;   // loads since start; never moved by an unload
-static char    *model_path, *adapter_path;
-static float    adapter_scale;
-static char     adapter_sha[65];
-static bool     adapter_ok;
+static char    *model_path;
+static int      n_adapters;
+static char    *adapter_paths[PROV_MAX_ADAPTERS];
+static float    adapter_scales[PROV_MAX_ADAPTERS];
+static char     adapter_shas[PROV_MAX_ADAPTERS][65];
+static bool     adapter_oks[PROV_MAX_ADAPTERS];
 static char     sig_json[OMS_RESULT_JSON_CAP];      // oms_result_json, "" = no bundle
-static char     asig_json[OMS_RESULT_JSON_CAP];     // the adapter's, likewise
+static char     asig_jsons[PROV_MAX_ADAPTERS][OMS_RESULT_JSON_CAP];
 static int      env_state;
 static char     env_detail[256];
 static char     loaded_utc[32];
@@ -174,11 +177,36 @@ static void start_hash_locked(void) {
 
 void provenance_note_load(const provenance_load *l) {
     char *mp = strdup(l->model_path);
-    char *ap = l->adapter_path ? strdup(l->adapter_path) : NULL;
-    // An adapter is small (megabytes); hash it here, so the record never
-    // names an adapter it has no digest for.
-    char asha[65] = "";
-    bool aok = ap && envelope_file_sha256(ap, asha);
+    const char *single_path = l->adapter_path;
+    float single_scale = l->adapter_scale;
+    const oms_result *single_sig = l->adapter_signature;
+    int na = l->n_adapters;
+    const char *const *in_paths = l->adapter_paths;
+    const float *in_scales = l->adapter_scales;
+    const oms_result *in_sigs = l->adapter_signatures;
+    if (na <= 0 && single_path) {
+        na = 1;
+        in_paths = &single_path;
+        in_scales = &single_scale;
+        in_sigs = single_sig;
+    }
+    if (na < 0) na = 0;
+    if (na > PROV_MAX_ADAPTERS) na = PROV_MAX_ADAPTERS;
+
+    char *aps[PROV_MAX_ADAPTERS] = {0};
+    char ashas[PROV_MAX_ADAPTERS][65];
+    bool aoks[PROV_MAX_ADAPTERS] = {0};
+    float ascales[PROV_MAX_ADAPTERS] = {0};
+    // Adapters are small (megabytes); hash each here, so the record never
+    // names an adapter in the stack without its digest and effective scale.
+    for (int i = 0; i < na; i++) {
+        memset(ashas[i], 0, sizeof ashas[i]);
+        const char *p = (in_paths && in_paths[i]) ? in_paths[i] : NULL;
+        aps[i] = p ? strdup(p) : NULL;
+        aoks[i] = aps[i] && envelope_file_sha256(aps[i], ashas[i]);
+        ascales[i] = in_scales ? in_scales[i] : 1.0f;
+    }
+
     file_id id;
     bool id_ok = identify(l->model_path, &id);
     char utc[32] = "";
@@ -193,18 +221,27 @@ void provenance_note_load(const provenance_load *l) {
 
     pthread_mutex_lock(&mu);
     free(model_path);
-    free(adapter_path);
+    for (int i = 0; i < PROV_MAX_ADAPTERS; i++) {
+        free(adapter_paths[i]);
+        adapter_paths[i] = NULL;
+        adapter_scales[i] = 0.0f;
+        adapter_oks[i] = false;
+        adapter_shas[i][0] = 0;
+        asig_jsons[i][0] = 0;
+    }
     model_path = mp;
-    adapter_path = ap;
-    adapter_scale = l->adapter_scale;
-    adapter_ok = aok;
-    memcpy(adapter_sha, asha, sizeof asha);
+    n_adapters = na;
+    for (int i = 0; i < na; i++) {
+        adapter_paths[i] = aps[i];
+        adapter_scales[i] = ascales[i];
+        adapter_oks[i] = aoks[i];
+        memcpy(adapter_shas[i], ashas[i], sizeof ashas[i]);
+        if (in_sigs && in_sigs[i].status[0])
+            oms_result_json(&in_sigs[i], asig_jsons[i], sizeof asig_jsons[i]);
+    }
     sig_json[0] = 0;
     if (l->signature && l->signature->status[0])
         oms_result_json(l->signature, sig_json, sizeof sig_json);
-    asig_json[0] = 0;
-    if (l->adapter_signature && l->adapter_signature->status[0])
-        oms_result_json(l->adapter_signature, asig_json, sizeof asig_json);
     env_state = l->envelope_state;
     snprintf(env_detail, sizeof env_detail, "%s",
              l->envelope_detail ? l->envelope_detail : "");
@@ -293,8 +330,15 @@ void provenance_note_unload(void) {
     pthread_cond_broadcast(&hashed);
     gen++;   // an in-flight digest belongs to a model that is gone
     free(model_path);
-    free(adapter_path);
-    model_path = adapter_path = NULL;
+    model_path = NULL;
+    for (int i = 0; i < PROV_MAX_ADAPTERS; i++) {
+        free(adapter_paths[i]);
+        adapter_paths[i] = NULL;
+        adapter_oks[i] = false;
+        adapter_shas[i][0] = 0;
+        asig_jsons[i][0] = 0;
+    }
+    n_adapters = 0;
     pthread_mutex_unlock(&mu);
 }
 
@@ -369,18 +413,33 @@ void provenance_render(sbuf *b, const char *model_id) {
            envelope_state_name(env_state));
     sb_str(b, env_detail);
     sb_lit(b, "}},\"adapter\":");
-    if (!adapter_path) {
+    if (n_adapters <= 0) {
         sb_lit(b, "null");
-    } else {
+    } else if (n_adapters == 1) {
         sb_lit(b, "{\"path\":");
-        sb_str(b, adapter_path);
+        sb_str(b, adapter_paths[0] ? adapter_paths[0] : "");
         sb_lit(b, ",\"sha256\":");
-        if (adapter_ok) sb_str(b, adapter_sha);
-        else            sb_lit(b, "null");
-        sb_fmt(b, ",\"scale\":%g,\"signature\":", (double)adapter_scale);
-        if (asig_json[0]) sb_put(b, asig_json, strlen(asig_json));
-        else              sb_lit(b, "null");
+        if (adapter_oks[0]) sb_str(b, adapter_shas[0]);
+        else                sb_lit(b, "null");
+        sb_fmt(b, ",\"scale\":%.9g,\"signature\":", (double)adapter_scales[0]);
+        if (asig_jsons[0][0]) sb_put(b, asig_jsons[0], strlen(asig_jsons[0]));
+        else                  sb_lit(b, "null");
         sb_lit(b, "}");
+    } else {
+        sb_lit(b, "[");
+        for (int i = 0; i < n_adapters; i++) {
+            if (i) sb_lit(b, ",");
+            sb_lit(b, "{\"path\":");
+            sb_str(b, adapter_paths[i] ? adapter_paths[i] : "");
+            sb_lit(b, ",\"sha256\":");
+            if (adapter_oks[i]) sb_str(b, adapter_shas[i]);
+            else                sb_lit(b, "null");
+            sb_fmt(b, ",\"scale\":%.9g,\"signature\":", (double)adapter_scales[i]);
+            if (asig_jsons[i][0]) sb_put(b, asig_jsons[i], strlen(asig_jsons[i]));
+            else                  sb_lit(b, "null");
+            sb_lit(b, "}");
+        }
+        sb_lit(b, "]");
     }
     pthread_mutex_unlock(&mu);
 }

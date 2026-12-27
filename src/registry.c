@@ -7,6 +7,7 @@
 //
 // Admission is the connection queue, which is the server's backpressure.
 #include "server_int.h"
+#include "scheduler.h"
 #include "json.h"
 #include "compat.h"
 #include "envelope.h"
@@ -313,15 +314,31 @@ int swap_to_expect(const char *want, const resident_expect *ex, sock_t owner) {
         oms_result osr;
         memset(&osr, 0, sizeof osr);
         bool sig_refused = !oms_check_model(SV.reg[idx].path, &SV.signing, &osr);
-        // the --lora adapter comes back with every reload, under the same
+        // the --lora adapter stack comes back with every reload, under the same
         // trusted key (R1.2.3)
-        oms_result aosr;
-        memset(&aosr, 0, sizeof aosr);
-        if (!sig_refused && SV.mp.lora_path) {
-            oms_policy apol = { SV.mp.lora_sig, SV.signing.pubkey_path,
-                                SV.signing.required };
-            sig_refused = !oms_check_artifact(SV.mp.lora_path, &apol,
-                                              "adapter", &aosr);
+        int n_prov_loras = 0;
+        const char *prov_paths[MODEL_MAX_LORAS] = {0};
+        float prov_scales[MODEL_MAX_LORAS] = {0};
+        oms_result prov_asigs[MODEL_MAX_LORAS];
+        memset(prov_asigs, 0, sizeof prov_asigs);
+        if (SV.mp.lora_path) {
+            prov_paths[n_prov_loras] = SV.mp.lora_path;
+            prov_scales[n_prov_loras] = SV.mp.lora_scale;
+            n_prov_loras++;
+            for (int li = 0; li < SV.mp.n_lora_extra && n_prov_loras < MODEL_MAX_LORAS; li++) {
+                if (!SV.mp.lora_extra_paths[li]) continue;
+                prov_paths[n_prov_loras] = SV.mp.lora_extra_paths[li];
+                prov_scales[n_prov_loras] = SV.mp.lora_extra_scales[li];
+                n_prov_loras++;
+            }
+        }
+        if (!sig_refused && n_prov_loras > 0) {
+            for (int li = 0; !sig_refused && li < n_prov_loras; li++) {
+                oms_policy apol = { li == 0 ? SV.mp.lora_sig : NULL,
+                                    SV.signing.pubkey_path, SV.signing.required };
+                sig_refused = !oms_check_artifact(prov_paths[li], &apol,
+                                                  "adapter", &prov_asigs[li]);
+            }
         }
         bool model_ok = m && !sig_refused && model_load(m, SV.reg[idx].path, &SV.mp);
         bool tok_ok = model_ok && tok && tokenizer_init(tok, &m->gf);
@@ -476,8 +493,11 @@ int swap_to_expect(const char *want, const resident_expect *ex, sock_t owner) {
         }
         provenance_note_load(&(provenance_load){
             .model_path = SV.reg[idx].path,
-            .adapter_path = SV.mp.lora_path, .adapter_scale = SV.mp.lora_scale,
-            .signature = &osr, .adapter_signature = &aosr,
+            .signature = &osr,
+            .n_adapters = n_prov_loras,
+            .adapter_paths = prov_paths,
+            .adapter_scales = prov_scales,
+            .adapter_signatures = prov_asigs,
             .envelope_state = env_state, .envelope_detail = env_line });
         resident_store(idx);
     }
@@ -505,21 +525,37 @@ int request_adapter(jv *req) {
 bool slot_use_adapter(slot_t *s, int idx, sock_t fd) {
     if (SV.n_adapters == 0 || !s->m) return true;
     uint64_t before = s->m->lora_id;
-    if (!model_lora_use(s->m, idx >= 0 ? SV.adapters[idx].set : NULL)) {
+    const lora_set *want_set = idx >= 0 ? SV.adapters[idx].set : NULL;
+    uint64_t want_id = want_set ? model_lora_set_id(want_set) : 0;
+    bool lock_dev = s->m->gpu != NULL && want_id != before;
+    if (lock_dev) sched_prefill_begin();
+    bool ok = model_lora_use(s->m, want_set);
+    if (lock_dev) sched_prefill_end();
+    if (s->m->lora_id != before) {
+        // Reconcile slot tag and drop any KV rows computed under the prior
+        // adapter even if a non-transactional backend dropped to bare on !ok.
+        if (ok) {
+            s->adapter = idx;
+        } else if (s->m->lora_id == 0) {
+            s->adapter = -1;
+        } else {
+            s->adapter = -1;
+            for (int i = 0; i < SV.n_adapters; i++) {
+                if (SV.adapters[i].set && model_lora_set_id(SV.adapters[i].set) == s->m->lora_id) {
+                    s->adapter = i;
+                    break;
+                }
+            }
+        }
+        engine_refresh_identity(&s->e);
+        engine_reset(&s->e);
+    } else if (ok) {
+        s->adapter = idx;
+    }
+    if (!ok) {
         send_error(fd, 500, "cannot install the requested adapter on this "
                             "slot (see server log)");
         return false;
-    }
-    s->adapter = idx;
-    if (s->m->lora_id != before) {
-        // The shared prefix cache keys on the identity, which folds in the
-        // adapter id; the slot's OWN KV is matched by tokens alone
-        // (engine_rewind), so rows computed under the previous adapter are
-        // dropped here or the next request reuses them. Measured: a bare
-        // request after an adapted one with the same prompt answered with
-        // logprobs ~0.07 off the bare reference before this reset.
-        engine_refresh_identity(&s->e);
-        engine_reset(&s->e);
     }
     return true;
 }
@@ -624,6 +660,27 @@ bool init_swap_runtime(const model_params *mp, int n_threads, int ttl) {
 // is told it was shed rather than having its connection dropped silently,
 // because "503, retry" is something an agent runtime can act on and an
 // unexplained EOF is not.
+// Prefer waking an empty parked slot (e.pos == 0) before evicting a warm slot's
+// in-memory KV/recurrent state, rotating round-robin across SV.n_slots so
+// sequential multi-user chats populate idle --parallel N slots first.
+static void wake_next_parked_slot_locked(void) {
+    if (!SV.slots || SV.n_slots <= 0) return;
+    int start = SV.q.wake_rr;
+    if (start < 0 || start >= SV.n_slots) start = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int k = 0; k < SV.n_slots; k++) {
+            int i = (start + k) % SV.n_slots;
+            slot_t *sl = &SV.slots[i];
+            if (!sl->parked || sl->has_handoff) continue;
+            if (pass == 0 && sl->e.pos != 0) continue;
+            sl->parked = false;
+            SV.q.wake_rr = (i + 1) % SV.n_slots;
+            pthread_cond_signal(&sl->wake_cv);
+            return;
+        }
+    }
+}
+
 void q_push(sock_t fd) {
     bool room = false;
     // A worker awakened for the previous connection may not have run before
@@ -643,15 +700,7 @@ void q_push(sock_t fd) {
         SV.q.at[SV.q.tail] = now_s();
         SV.q.tail = (SV.q.tail + 1) % (int)(sizeof(SV.q.fds) / sizeof(sock_t));
         SV.q.count++;
-        if (SV.slots) {
-            for (int i = 0; i < SV.n_slots; i++) {
-                if (SV.slots[i].parked && !SV.slots[i].has_handoff) {
-                    SV.slots[i].parked = false;
-                    pthread_cond_signal(&SV.slots[i].wake_cv);
-                    break;
-                }
-            }
-        }
+        wake_next_parked_slot_locked();
         pthread_cond_signal(&SV.q.cv);
     }
     pthread_mutex_unlock(&SV.q.mu);
@@ -691,15 +740,7 @@ sock_t q_pop_slot(slot_t *s, double *waited, slot_handoff *hout, bool *got_hando
             s->handoff.fd = SOCK_INVALID;
             s->has_handoff = false;
             s->parked = false;
-            if (SV.q.count > 0 && SV.slots) {
-                for (int i = 0; i < SV.n_slots; i++) {
-                    if (SV.slots[i].parked && !SV.slots[i].has_handoff) {
-                        SV.slots[i].parked = false;
-                        pthread_cond_signal(&SV.slots[i].wake_cv);
-                        break;
-                    }
-                }
-            }
+            if (SV.q.count > 0) wake_next_parked_slot_locked();
             pthread_mutex_unlock(&SV.q.mu);
             if (got_handoff) *got_handoff = true;
             return hout ? hout->fd : SOCK_INVALID;
@@ -710,15 +751,7 @@ sock_t q_pop_slot(slot_t *s, double *waited, slot_handoff *hout, bool *got_hando
             SV.q.head = (SV.q.head + 1) % (int)(sizeof(SV.q.fds) / sizeof(sock_t));
             SV.q.count--;
             s->parked = false;
-            if (SV.q.count > 0 && SV.slots) {
-                for (int i = 0; i < SV.n_slots; i++) {
-                    if (SV.slots[i].parked && !SV.slots[i].has_handoff) {
-                        SV.slots[i].parked = false;
-                        pthread_cond_signal(&SV.slots[i].wake_cv);
-                        break;
-                    }
-                }
-            }
+            if (SV.q.count > 0) wake_next_parked_slot_locked();
             pthread_mutex_unlock(&SV.q.mu);
             return fd;
         }

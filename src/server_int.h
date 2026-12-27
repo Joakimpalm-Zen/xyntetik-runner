@@ -109,7 +109,7 @@ typedef struct {
 typedef struct {
     sock_t fds[512];
     double at[512];   // when each fd was queued (now_s), for the queue wait
-    int  head, tail, count, limit;
+    int  head, tail, count, limit, wake_rr;
     bool shutdown;
     pthread_mutex_t mu;
     pthread_cond_t cv;
