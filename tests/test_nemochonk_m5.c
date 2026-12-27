@@ -951,6 +951,93 @@ static void test_synthetic_m5_unit_suite(void) {
     }
 #endif
 
+    // Regression: speculative draft widths (MTP, hybrid >=6-gram lookup burst,
+    // --draft lookup, hint drafts, and explicit --draft-k > 3) must stay within
+    // NemoChonk's 5-slot GDP rollback ring (W <= 4, keep.rows_max <= 4) and
+    // never trigger a position-0 batch re-prefill on draft rejection.
+    {
+        const int np_r = 20, mn_r = 16;
+        const int32_t pr_r[20] = {
+            7, 14, 21, 28, 35, 42, 49, 56, 63, 70,
+            7, 14, 21, 28, 35, 42, 49, 56, 63, 70
+        };
+        int32_t ref_r[16];
+        run_engine_mtp_arm(gguf_path, false, false, true, 0, 0.0f, 0, false,
+                           pr_r, np_r, mn_r, ref_r, NULL);
+        for (int dev_pass = 0; dev_pass < 2; dev_pass++) {
+#if !defined(RUNNER_GPU_CUDA) && !defined(RUNNER_GPU_METAL)
+            if (dev_pass == 1) continue;
+#endif
+            for (int arm = 0; arm < 3; arm++) {
+                model_t mr;
+                memset(&mr, 0, sizeof mr);
+                model_params mpr;
+                memset(&mpr, 0, sizeof mpr);
+                mpr.n_ctx = 64;
+                mpr.n_batch = 16;
+                mpr.n_threads = 4;
+                mpr.mtp = (arm != 1);
+                mpr.no_mtp = (arm == 1);
+                mpr.gpu_mode = (dev_pass == 0) ? GPU_OFF : GPU_AUTO;
+                assert(model_load(&mr, gguf_path, &mpr));
+                if (dev_pass == 1 && !model_uses_gpu(&mr)) {
+                    nc_free_checked(&mr);
+                    continue;
+                }
+                assert(model_spec_rollback_max_rows(&mr) == 4);
+                tokenizer tkr;
+                memset(&tkr, 0, sizeof tkr);
+                assert(tokenizer_init(&tkr, &mr.gf));
+                sampler smr;
+                memset(&smr, 0, sizeof smr);
+                smr.temp = 0.0f;
+                smr.top_p = 1.0f;
+                smr.repeat_penalty = 1.0f;
+                smr.rng = sampler_seed_state(424242u);
+                engine er;
+                memset(&er, 0, sizeof er);
+                assert(engine_init(&er, &mr, &tkr, &smr));
+                er.ignore_eos = true;
+                // arm 0: default draft_k=0 MTP (h_cap clamp); arm 1: lookup+hint draft_k=8; arm 2: MTP draft_k=8
+                er.draft_k = (arm == 0) ? 0 : 8;
+                if (arm != 1) {
+                    er.mtp_on = model_mtp_ready(&mr);
+                } else {
+                    er.lookup_on = true;
+                }
+                assert(engine_draft_k(&er) == 3);
+                float *lgr = engine_feed(&er, pr_r, np_r);
+                assert(lgr != NULL);
+                uint32_t prefill_batches = mr.route_runs[1];
+                assert(prefill_batches >= 2);
+                int tok0 = sample_argmax(lgr, mr.n_vocab);
+                // Force an immediate round-1 multi-token match whose tail mismatches
+                // ref_r[1], testing partial-accept rollback without re-prefill.
+                int32_t bad_tok = (ref_r[1] + 17) % mr.n_vocab;
+                int32_t hint_seq[13] = {
+                    pr_r[np_r - 4], pr_r[np_r - 3], pr_r[np_r - 2], pr_r[np_r - 1], tok0,
+                    bad_tok, bad_tok, bad_tok, bad_tok, bad_tok, bad_tok, bad_tok, bad_tok
+                };
+                if (arm == 1) {
+                    er.hint = hint_seq;
+                    er.hint_len = 13;
+                }
+                double dtr = 0.0;
+                int ngr = engine_generate(&er, lgr, mn_r, sink_cb, NULL, &dtr);
+                assert(ngr == mn_r && !er.fwd_failed && !er.oom);
+                assert(er.spec_st.drafted >= 3);             // multi-token draft attempted & rejected
+                assert(mr.route_runs[1] == prefill_batches); // zero position-0 re-prefills!
+                assert(mr.route_rows[2] == 4);               // verify width capped at W=4 (5-slot GDP ring)!
+                for (int k = 0; k < mn_r; k++)
+                    assert(er.hist[np_r + k] == ref_r[k]);
+                engine_release(&er);
+                tokenizer_free(&tkr);
+                nc_free_checked(&mr);
+            }
+        }
+        printf("ok: NemoChonk 5-slot GDP rollback cap (W<=4 across MTP, hybrid lookup, hint, and --draft-k>3; 0 re-prefills)\n");
+    }
+
     char p1[560], p2[560];
     snprintf(p1, sizeof p1, "%s/params.json", dir); unlink(p1);
     snprintf(p1, sizeof p1, "%s/consolidated.safetensors", dir); unlink(p1);

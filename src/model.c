@@ -23973,6 +23973,14 @@ bool model_forward_verify(model_t *m, const int32_t *tokens, int n, int pos) {
     return ok;
 }
 
+int model_spec_rollback_max_rows(const model_t *m) {
+    if (!m) return 1;
+    // NemoChonk's 5-slot GDP recurrent ring holds 1 committed + 4 verify slots;
+    // n > 4 overwrites the round-start snapshot and forces an O(pos) re-prefill.
+    if (m->nemochonk) return m->spec_batch < 4 ? m->spec_batch : 4;
+    return m->spec_batch > 0 ? m->spec_batch : 1;
+}
+
 bool model_spec_tree_ok(const model_t *m) {
     if (!m || !model_spec_verify_ok(m)) return false;
     if (m->ink2 || m->nemochonk || m->qsa || m->qsa_kraw != NULL) return false;

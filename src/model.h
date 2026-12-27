@@ -2504,6 +2504,8 @@ bool   model_forward_verify(model_t *m, const int32_t *tokens, int n, int pos);
 void   model_forward_refold(model_t *m, const int32_t *tokens, int n, int pos);
 // whether the batched verify path above can run at all for this model
 bool   model_spec_verify_ok(const model_t *m);
+// widest speculative verify batch (1 pending + drafts) that preserves O(1) rollback without position-0 re-prefill
+int    model_spec_rollback_max_rows(const model_t *m);
 // dense-KV multi-sibling speculative tree verification (W <= 16)
 bool   model_spec_tree_ok(const model_t *m);
 int    model_spec_tree_max_rows(const model_t *m);

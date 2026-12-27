@@ -3806,9 +3806,11 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
                                    // window inside it (RUNNER_SPEC_BATCH can raise
                                    // spec_batch to 64 for a chunked --score,
                                    // RUNNER_SCORE_CHUNKED=1)
+    int rb_cap = model_spec_rollback_max_rows(m) - 1;
+    if (rb_cap < 1) rb_cap = 1;
     int K = engine_draft_k(e);
     if (K < 1) K = 1;
-    if (K > m->spec_batch - 1) K = m->spec_batch - 1;
+    if (K > rb_cap) K = rb_cap;
     if (K > SPEC_DRAFT_MAX - 1) K = SPEC_DRAFT_MAX - 1;
     if (K > m->n_batch - 1) K = m->n_batch - 1; // activation buffers hold n_batch rows
     if (K < 1) K = 1;
@@ -3819,9 +3821,9 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
     // the draft proposes, but only target-sampled tokens feed the validator.
     sample_ok_fn ok = engine_sample_filter(e);
     bool constrained = e->schema || e->json_mode;
-    // grammar drafts fill the whole verify window; they cost no forwards and
-    // a pinned token is a near-certain accept, so draft_k does not cap them
-    int GK = m->spec_batch - 1;
+    // grammar drafts fill the rollback-safe verify window; they cost no forwards
+    // and a pinned token is a near-certain accept, so draft_k does not cap them
+    int GK = rb_cap;
     if (GK > SPEC_DRAFT_MAX - 1) GK = SPEC_DRAFT_MAX - 1;
     if (GK > m->n_batch - 1) GK = m->n_batch - 1; // same activation-buffer bound
     spec_prof pf = { .on = getenv("RUNNER_SPEC_PROF") != NULL, .t0 = t0 };
@@ -4649,8 +4651,13 @@ bool engine_wants_spec(const engine *e) {
 // verify row costs 0.45 to 0.78 of a step, and a partial offload keeps CPU
 // layers that pay that per row. An adaptive width was measured and lost.
 int engine_draft_k(const engine *e) {
+    if (e->m && e->m->nemochonk) {
+        int cap = model_spec_rollback_max_rows(e->m) - 1;
+        if (cap < 1) cap = 1;
+        if (e->draft_k > 0) return e->draft_k < cap ? e->draft_k : cap;
+        return cap; // Depth-3 MTP / 5-slot GDP ring -> W <= 4 (1 + 3) verify
+    }
     if (e->draft_k > 0) return e->draft_k;
-    if (e->m && e->m->nemochonk && e->mtp_on) return 3; // Depth-3 MTP -> W = 4 (1 + 3) verify
     if (engine_cuda_full(e) && !e->dm) {
         if (e->mtp_on) return 2;
         if (e->lookup_on) return 7;
