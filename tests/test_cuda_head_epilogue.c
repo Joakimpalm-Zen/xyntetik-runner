@@ -14,7 +14,7 @@
 //       and advancing the sampler RNG at most once.
 //     - Partial GPU split (host owns LM head) and logit_softcap > 0 decline fast
 //       GPU readout cleanly.
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "runner.h"

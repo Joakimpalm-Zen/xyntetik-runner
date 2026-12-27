@@ -14,7 +14,7 @@
 //  5. NemoChonk (sm_120+): RUNNER_CUDA_VMM=1 + RUNNER_NC_KV_LEND=1 +
 //     RUNNER_MOE_WARM_SHARE=0.25 + MTP high-water protection + 2-slot sibling
 //     sharing match CPU/VMM=0 at 0-ULP bit-identity across 72 tokens.
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "runner.h"
