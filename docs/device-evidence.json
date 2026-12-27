@@ -75,19 +75,19 @@
         "gpu_backend": "metal"
       },
       "last_verified": {
-        "date": "2026-12-25",
-        "commit": "ebdf759a4cd2d9050d2560460e30aa0cf3d05209",
-        "ran": "Strict builds at ebdf759a (after fixing Metal MXFP4 scalar prefill parity on preliminary pin 69ac5e49). Gate 1 with OpenSSL 3.6.2 on PATH passed 5281 root cases plus 44 subtests, 248 listed skips, C skips 50/50 listed, client 56 passed. Conformance 576 passed. Gemma E4B CPU compatibility complete. Release check negative and pre-cut controls verified. Metal soak zero findings (--cancel-delay 0), tolerance 5/5 with zero twin refusals, gold logits 25/25, canonical T3 Metal suite plus 12 compact-cache identity runs passed, Tier 1 Metal smoke 6/6 passed (1 matched, 5 MoE rows re-pinned for Metal 4 TensorOps and device-graph reduction orders).",
+        "date": "2026-12-27",
+        "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+        "ran": "Strict default, debug and T3 builds. All eight release gates including the release-gated suite, C skip audit, SDK conformance, Gemma CPU compatibility, release check, server soak, five tolerance runs, CPU gold and T3 Metal. All six Tier 1 Metal answers verified after the two Qwen4 scale-buffer corrections.",
         "result": "pass",
         "caps": {
-          "version": "1.29.0",
+          "version": "1.30.0",
           "os": "macos",
           "arch": "arm64",
           "cpu_cores": null,
           "gpu_backend": "metal",
           "gpu_name": null
         },
-        "evidence": "docs/device-runs-2026-12-25/macos-arm64-metal/macos-gates.md"
+        "evidence": "docs/device-runs-2026-12-28/macos-arm64-metal/macos-gates.md"
       }
     }
   ]
