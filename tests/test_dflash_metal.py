@@ -30,6 +30,9 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from _nested_make import nested_make_env  # noqa: E402
+
 sys.path.insert(0, str(ROOT / "tests" / "conformance"))
 from harness import find_runner  # noqa: E402
 
@@ -52,7 +55,7 @@ def spec_id_bin(runner_bin):
     p = ROOT / "test-spec-identity"
     if not p.exists():
         subprocess.run(["make", f"PYTHON={sys.executable}", "test-spec-identity"],
-                       cwd=ROOT, check=True)
+                       cwd=ROOT, env=nested_make_env(), check=True)
     return str(p)
 
 
@@ -61,7 +64,7 @@ def ink2_verify_bin(runner_bin):
     p = ROOT / "test-inkling2-verify"
     if not p.exists():
         subprocess.run(["make", f"PYTHON={sys.executable}", "test-inkling2-verify"],
-                       cwd=ROOT, check=True)
+                       cwd=ROOT, env=nested_make_env(), check=True)
     return str(p)
 
 
