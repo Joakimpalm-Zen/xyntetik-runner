@@ -293,6 +293,17 @@ typedef struct model_kv_tap {
     void  *ctx;
 } model_kv_tap;
 
+typedef enum {
+    HEAD_READOUT_FULL   = 0,
+    HEAD_READOUT_ARGMAX = 1,
+    HEAD_READOUT_TOPK64 = 2,
+} model_head_readout_mode;
+
+typedef struct {
+    float   p;
+    int32_t id;
+} model_head_cand;
+
 typedef struct {
     // ---- immutable: file and geometry ----
     gguf_file gf;
@@ -623,6 +634,12 @@ typedef struct {
     float *all_logits;       // lazy [spec_batch][n_vocab] (speculative verify)
     int    spec_batch;       // rows all_logits can hold
     bool   spec_exact;       // this keep-forward is a verify round: rows in decode arithmetic
+    model_head_readout_mode head_readout_mode; // default HEAD_READOUT_FULL (0)
+    float                   head_readout_temp; // sampler temp for HEAD_READOUT_TOPK64
+    int                     head_fast_rows;    // >0 when last forward populated fast readout for rows [0..head_fast_rows)
+    int32_t                 head_fast_argmax[16];
+    model_head_cand         head_fast_topk[16][64];
+    uint64_t                head_bytes_avoided; // net logit DtoH bytes saved by GPU head readout
     int    xdim;             // row stride for xb and xb2, including DeltaNet output
     int    reserve_vram_pct; // VRAM cap for the GPU backend (0 = free VRAM)
     int    gpu_layers_override; // forced leading GPU layer count (0 = auto)
@@ -2694,5 +2711,13 @@ void     model_route_transition(model_t *m);
 // the source the binary was built from, as the receipt prints it (once, at
 // start; a library that names none hashes "")
 void     model_route_set_build(const char *revision, bool dirty, const char *binary_sha256);
+
+// Non-mutating GPU head readout (exact Argmax / Bitonic Top-64) and lazy full-row fallback.
+bool   model_head_readout_ok(const model_t *m, model_head_readout_mode mode);
+float *model_head_fetch_full_row(model_t *m, int row);
+bool   model_inkling2_head_readout_ok(const model_t *m, model_head_readout_mode mode);
+float *model_inkling2_fetch_full_row(model_t *m, int row);
+bool   model_nemochonk_head_readout_ok(const model_t *m, model_head_readout_mode mode);
+float *model_nemochonk_fetch_full_row(model_t *m, int row);
 
 #endif // RUNNER_MODEL_H

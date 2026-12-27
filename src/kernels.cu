@@ -14354,3 +14354,252 @@ extern "C" __global__ void k_qsa_prep_d1_mrope(const float *qsa_k, float *kraw, 
         kg[i1] = x0 * s + x1 * c;
     }
 }
+
+// ============================================================================
+// Exact Non-Mutating GPU Head Readout (Argmax + Bitonic Top-64)
+// ============================================================================
+// Mirrors fp_argmax_f32 (src/fpclass.h) and cand_key / top_sorted (src/sample.c)
+// without modifying g->logits in place, preserving the raw row on device for
+// lazy host fallback whenever a token filter or diagnostic asks for full logits.
+
+__device__ __forceinline__ bool dev_head_is_suppressed(const int *sup, int n_sup, int id) {
+    int lo = 0, hi = n_sup;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        int v = sup[mid];
+        if (v == id) return true;
+        if (v < id) lo = mid + 1;
+        else hi = mid;
+    }
+    return false;
+}
+
+__device__ __forceinline__ unsigned int dev_head_ord_key(unsigned int u) {
+    unsigned int mag = u & 0x7fffffffu;
+    if (mag > 0x7f800000u) return 0u;           // NaN: ignored unless at index 0
+    if (mag == 0u) return 0x80000000u;          // -0.0f == +0.0f
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ unsigned int dev_head_cand_key(float p) {
+    unsigned int b = __float_as_uint(p);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return 0xffffffffu; // NaN sorts last
+    if ((b & 0x7fffffffu) == 0u) b = 0u;                     // +-0.0f tie
+    unsigned int asc = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    return ~asc;                                             // ascending key = descending logit
+}
+
+// Grid = (64, n_rows, 1), Block = 256
+extern "C" __global__ void k_head_argmax_part_f32(
+    const float *logits, int n_vocab, float scale,
+    const int *suppress, int n_suppress,
+    unsigned long long *part_out)
+{
+    __shared__ unsigned long long sm[256];
+    const int tid = (int)threadIdx.x;
+    const int cta = (int)blockIdx.x;
+    const int row = (int)blockIdx.y;
+    const int stride = (int)(gridDim.x * blockDim.x);
+    const float *x = logits + (ulong64)row * (ulong64)n_vocab;
+    const bool do_scale = (scale != 1.0f && scale != 0.0f);
+
+    unsigned long long best = 0ULL;
+    for (int i = cta * 256 + tid; i < n_vocab; i += stride) {
+        float v;
+        if (n_suppress > 0 && dev_head_is_suppressed(suppress, n_suppress, i)) {
+            v = -1e30f;
+        } else {
+            v = x[i];
+            if (do_scale) v *= scale;
+        }
+        unsigned int k = dev_head_ord_key(__float_as_uint(v));
+        if (k != 0u) {
+            unsigned long long cand = ((unsigned long long)k << 32) |
+                                      (0x7fffffffULL - (unsigned long long)i);
+            if (cand > best) best = cand;
+        }
+    }
+    sm[tid] = best;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off && sm[tid + off] > sm[tid]) sm[tid] = sm[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0) part_out[(ulong64)row * (ulong64)gridDim.x + (ulong64)cta] = sm[0];
+}
+
+// Grid = (n_rows, 1, 1), Block = 64
+extern "C" __global__ void k_head_argmax_final_f32(
+    const float *logits, int n_vocab,
+    const int *suppress, int n_suppress,
+    const unsigned long long *part_in, int n_parts,
+    int *out_id)
+{
+    __shared__ unsigned long long sm[64];
+    const int tid = (int)threadIdx.x;
+    const int row = (int)blockIdx.x;
+    unsigned long long best = 0ULL;
+    for (int p = tid; p < n_parts; p += 64) {
+        unsigned long long v = part_in[(ulong64)row * (ulong64)n_parts + (ulong64)p];
+        if (v > best) best = v;
+    }
+    sm[tid] = best;
+    __syncthreads();
+    for (int off = 32; off > 0; off >>= 1) {
+        if (tid < off && sm[tid + off] > sm[tid]) sm[tid] = sm[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if (n_vocab <= 0) {
+            out_id[row] = 0;
+            return;
+        }
+        bool sup0 = (n_suppress > 0 && dev_head_is_suppressed(suppress, n_suppress, 0));
+        if (!sup0) {
+            unsigned int u0 = __float_as_uint(logits[(ulong64)row * (ulong64)n_vocab]);
+            if ((u0 & 0x7fffffffu) > 0x7f800000u) {
+                out_id[row] = 0; // fp_argmax_f32 contract: leading NaN returns index 0
+                return;
+            }
+        }
+        unsigned long long w = sm[0];
+        out_id[row] = (w == 0ULL) ? 0 : (int)(0x7fffffffu - (unsigned int)(w & 0xffffffffULL));
+    }
+}
+
+// Grid = (32, n_rows, 1), Block = 256
+// Produces exact sorted Top-64 per CTA partition (0 drops even if all 64 global
+// winners sit inside one CTA's slice).
+extern "C" __global__ void k_head_topk64_part_f32(
+    const float *logits, int n_vocab, float scale,
+    const int *suppress, int n_suppress, const float *d_temp,
+    unsigned long long *part_key, float *part_val)
+{
+    __shared__ unsigned long long sk[256];
+    __shared__ float              sv[256];
+    const int tid = (int)threadIdx.x;
+    const int cta = (int)blockIdx.x;
+    const int n_ctas = (int)gridDim.x;
+    const int row = (int)blockIdx.y;
+    const float *x = logits + (ulong64)row * (ulong64)n_vocab;
+    const bool do_scale = (scale != 1.0f && scale != 0.0f);
+    const float temp = (*d_temp > 0.0f) ? *d_temp : 1.0f;
+
+    sk[tid] = 0xffffffffffffffffULL;
+    sv[tid] = 0.0f;
+    __syncthreads();
+
+    const int per_cta = (n_vocab + n_ctas - 1) / n_ctas;
+    const int lo = cta * per_cta;
+    int hi = lo + per_cta;
+    if (hi > n_vocab) hi = n_vocab;
+
+    for (int base = lo; base < hi; base += 192) {
+        unsigned long long ck = 0xffffffffffffffffULL;
+        float cv = 0.0f;
+        if (tid >= 64) {
+            int i = base + (tid - 64);
+            if (i < hi) {
+                float v;
+                if (n_suppress > 0 && dev_head_is_suppressed(suppress, n_suppress, i)) {
+                    v = -1e30f;
+                } else {
+                    v = x[i];
+                    if (do_scale) v *= scale;
+                }
+                cv = (temp == 1.0f) ? v : (v / temp);
+                ck = ((unsigned long long)dev_head_cand_key(cv) << 32) | (unsigned int)i;
+            }
+        }
+        unsigned long long thresh = sk[63];
+        if (!__syncthreads_or(ck < thresh)) continue;
+        if (tid >= 64) {
+            sk[tid] = ck;
+            sv[tid] = cv;
+        }
+        __syncthreads();
+        for (int k = 2; k <= 256; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                int ixj = tid ^ j;
+                if (ixj > tid) {
+                    bool asc = ((tid & k) == 0);
+                    unsigned long long ka = sk[tid], kb = sk[ixj];
+                    if (asc ? (ka > kb) : (ka < kb)) {
+                        float va = sv[tid], vb = sv[ixj];
+                        sk[tid] = kb; sv[tid] = vb;
+                        sk[ixj] = ka; sv[ixj] = va;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (tid < 64) {
+        ulong64 dst = ((ulong64)row * (ulong64)n_ctas + (ulong64)cta) * 64ULL + (ulong64)tid;
+        part_key[dst] = sk[tid];
+        part_val[dst] = sv[tid];
+    }
+}
+
+// Grid = (n_rows, 1, 1), Block = 256
+// Merges n_parts * 64 partial candidates into exact sorted Top-64 (float p, int id) pairs.
+extern "C" __global__ void k_head_topk64_final_f32(
+    const unsigned long long *part_key, const float *part_val,
+    int n_parts,
+    float *out_pairs) // layout: [n_rows][64] of { float p; int id; } (8 bytes each)
+{
+    __shared__ unsigned long long sk[256];
+    __shared__ float              sv[256];
+    const int tid = (int)threadIdx.x;
+    const int row = (int)blockIdx.x;
+    const int total = n_parts * 64;
+    const ulong64 row_off = (ulong64)row * (ulong64)total;
+
+    sk[tid] = 0xffffffffffffffffULL;
+    sv[tid] = 0.0f;
+    __syncthreads();
+
+    for (int base = 0; base < total; base += 192) {
+        unsigned long long ck = 0xffffffffffffffffULL;
+        float cv = 0.0f;
+        if (tid >= 64) {
+            int idx = base + (tid - 64);
+            if (idx < total) {
+                ck = part_key[row_off + (ulong64)idx];
+                cv = part_val[row_off + (ulong64)idx];
+            }
+        }
+        unsigned long long thresh = sk[63];
+        if (!__syncthreads_or(ck < thresh)) continue;
+        if (tid >= 64) {
+            sk[tid] = ck;
+            sv[tid] = cv;
+        }
+        __syncthreads();
+        for (int k = 2; k <= 256; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                int ixj = tid ^ j;
+                if (ixj > tid) {
+                    bool asc = ((tid & k) == 0);
+                    unsigned long long ka = sk[tid], kb = sk[ixj];
+                    if (asc ? (ka > kb) : (ka < kb)) {
+                        float va = sv[tid], vb = sv[ixj];
+                        sk[tid] = kb; sv[tid] = vb;
+                        sk[ixj] = ka; sv[ixj] = va;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (tid < 64) {
+        ulong64 o = ((ulong64)row * 64ULL + (ulong64)tid) * 2ULL;
+        unsigned long long w = sk[tid];
+        out_pairs[o + 0] = sv[tid];
+        out_pairs[o + 1] = __uint_as_float((w == 0xffffffffffffffffULL)
+                                           ? 0xffffffffu
+                                           : (unsigned int)(w & 0xffffffffULL));
+    }
+}

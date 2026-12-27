@@ -624,6 +624,27 @@ bool init_swap_runtime(const model_params *mp, int n_threads, int ttl) {
 // is told it was shed rather than having its connection dropped silently,
 // because "503, retry" is something an agent runtime can act on and an
 // unexplained EOF is not.
+// Prefer waking an empty parked slot (e.pos == 0) before evicting a warm slot's
+// in-memory KV/recurrent state, rotating round-robin across SV.n_slots so
+// sequential multi-user chats populate idle --parallel N slots first.
+static void wake_next_parked_slot_locked(void) {
+    if (!SV.slots || SV.n_slots <= 0) return;
+    int start = SV.q.wake_rr;
+    if (start < 0 || start >= SV.n_slots) start = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int k = 0; k < SV.n_slots; k++) {
+            int i = (start + k) % SV.n_slots;
+            slot_t *sl = &SV.slots[i];
+            if (!sl->parked || sl->has_handoff) continue;
+            if (pass == 0 && sl->e.pos != 0) continue;
+            sl->parked = false;
+            SV.q.wake_rr = (i + 1) % SV.n_slots;
+            pthread_cond_signal(&sl->wake_cv);
+            return;
+        }
+    }
+}
+
 void q_push(sock_t fd) {
     bool room = false;
     // A worker awakened for the previous connection may not have run before
@@ -643,15 +664,7 @@ void q_push(sock_t fd) {
         SV.q.at[SV.q.tail] = now_s();
         SV.q.tail = (SV.q.tail + 1) % (int)(sizeof(SV.q.fds) / sizeof(sock_t));
         SV.q.count++;
-        if (SV.slots) {
-            for (int i = 0; i < SV.n_slots; i++) {
-                if (SV.slots[i].parked && !SV.slots[i].has_handoff) {
-                    SV.slots[i].parked = false;
-                    pthread_cond_signal(&SV.slots[i].wake_cv);
-                    break;
-                }
-            }
-        }
+        wake_next_parked_slot_locked();
         pthread_cond_signal(&SV.q.cv);
     }
     pthread_mutex_unlock(&SV.q.mu);
@@ -691,15 +704,7 @@ sock_t q_pop_slot(slot_t *s, double *waited, slot_handoff *hout, bool *got_hando
             s->handoff.fd = SOCK_INVALID;
             s->has_handoff = false;
             s->parked = false;
-            if (SV.q.count > 0 && SV.slots) {
-                for (int i = 0; i < SV.n_slots; i++) {
-                    if (SV.slots[i].parked && !SV.slots[i].has_handoff) {
-                        SV.slots[i].parked = false;
-                        pthread_cond_signal(&SV.slots[i].wake_cv);
-                        break;
-                    }
-                }
-            }
+            if (SV.q.count > 0) wake_next_parked_slot_locked();
             pthread_mutex_unlock(&SV.q.mu);
             if (got_handoff) *got_handoff = true;
             return hout ? hout->fd : SOCK_INVALID;
@@ -710,15 +715,7 @@ sock_t q_pop_slot(slot_t *s, double *waited, slot_handoff *hout, bool *got_hando
             SV.q.head = (SV.q.head + 1) % (int)(sizeof(SV.q.fds) / sizeof(sock_t));
             SV.q.count--;
             s->parked = false;
-            if (SV.q.count > 0 && SV.slots) {
-                for (int i = 0; i < SV.n_slots; i++) {
-                    if (SV.slots[i].parked && !SV.slots[i].has_handoff) {
-                        SV.slots[i].parked = false;
-                        pthread_cond_signal(&SV.slots[i].wake_cv);
-                        break;
-                    }
-                }
-            }
+            if (SV.q.count > 0) wake_next_parked_slot_locked();
             pthread_mutex_unlock(&SV.q.mu);
             return fd;
         }

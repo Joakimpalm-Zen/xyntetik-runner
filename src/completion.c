@@ -4515,7 +4515,8 @@ static bool completion_prepare(slot_t *s, sock_t fd, const char *prompt, int api
         runner_vision_embed *mm_embs = NULL;
         int n_mm = 0;
         char mm_err[256] = "";
-        if (!runner_vision_extract_json_images(m->vision, marr, "http", &mm_embs, &n_mm, mm_err, sizeof mm_err)) {
+        if (!runner_vision_extract_json_images_cached(m->vision, marr, "http", q->cache_prompt,
+                                                      &mm_embs, &n_mm, mm_err, sizeof mm_err)) {
             free(toks);
             completion_cleanup(e, q->schema, NULL);
             send_error(fd, 400, mm_err[0] ? mm_err : "invalid image content part");
@@ -5674,6 +5675,7 @@ static void turn_generate(turn_result *t, float *logits) {
     // R1.2.2: the sampler's state as generation starts is the receipt's seed
     t->gen_rng = s->smp.rng;
     g->raw_on = receipts_enabled();
+    e->spec_governor_off = g->raw_on;
     // only a streamed chat-shaped turn with a history can repeat a call
     g->calls_on = q->stream && (api == API_CHAT || api == API_MESSAGES);
     g->close_at = -1;

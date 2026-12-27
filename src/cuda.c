@@ -559,6 +559,8 @@ typedef struct gpu_weights {
     CUfunction  f_qsa_prep_d1, f_qsa_score_d1, f_qsa_select_d1, f_qsa_gather_d1;
     CUfunction  f_rope_mrope, f_qsa_kgroup_mrope, f_qsa_prep_d1_mrope;
     CUfunction  f_kv_gather;                // one-copy decode KV write-back (X3)
+    CUfunction  f_head_argmax_part, f_head_argmax_final;
+    CUfunction  f_head_topk64_part, f_head_topk64_final;
     // Kernel tables indexed by ggml type id, sized past the highest type the
     // loader admits: a CPU-only type must land on a NULL slot and decline,
     // never index past the table.
@@ -907,11 +909,16 @@ typedef struct {
     // holds, and its forwards refuse), and the set each graph was captured on
     int          rope_set;
     int          graph_set[2];
+    int          graph_readout[2];
     uint64_t     graph_mrope_epoch[2];
     CUdeviceptr  mrope_dev;
     size_t       mrope_dev_cap;
     uint64_t     mrope_epoch;
     int          mrope_n, mrope_delta;
+    CUdeviceptr  head_fast_dev, suppress_dev;
+    void        *h_head_fast;
+    bool         h_head_fast_pinned, suppress_ready;
+    int          n_suppress_dev, last_logits_rows, tile_fast_rows, tile_fast_mode;
     // the window's first position, then one per later ATT_COLS-column
     // attention sub-tile (set_pos): k_attn finds its sub-tile's start
     // through the pointer it is handed
@@ -3319,6 +3326,10 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_rope_mrope, "k_rope_mrope" },
         { &w->f_qsa_kgroup_mrope, "k_qsa_kgroup_mrope" },
         { &w->f_qsa_prep_d1_mrope, "k_qsa_prep_d1_mrope" },
+        { &w->f_head_argmax_part,   "k_head_argmax_part_f32" },
+        { &w->f_head_argmax_final,  "k_head_argmax_final_f32" },
+        { &w->f_head_topk64_part,   "k_head_topk64_part_f32" },
+        { &w->f_head_topk64_final,  "k_head_topk64_final_f32" },
         { &w->f_attn_dec,   "k_attn_dec" },  { &w->f_attn_merge, "k_attn_merge" },
         { &w->f_gelu,       "k_gelu_mul" },  { &w->f_add,    "k_add" },
         { &w->f_gelu_erf,   "k_gelu_erf_mul" },
@@ -6947,6 +6958,12 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
     }
     free(g->dev_koff); free(g->dev_voff);
     if (g->mrope_dev) cu.MemFree(g->mrope_dev);
+    if (g->head_fast_dev) cu.MemFree(g->head_fast_dev);
+    if (g->suppress_dev) cu.MemFree(g->suppress_dev);
+    if (g->h_head_fast) {
+        if (g->h_head_fast_pinned && cu.MemFreeHost) cu.MemFreeHost(g->h_head_fast);
+        else free(g->h_head_fast);
+    }
     if (g->qsa_delta_quota) cu.MemFreeHost(g->h_qsa_stage_k);
     else free(g->h_qsa_stage_k);
     if (g->h_qsa_rb) {
@@ -7104,21 +7121,189 @@ static void kv_dirty_clamp_below(gpu_t *g, const model_t *m, int bound) {
     }
 }
 
-// S2 (R18.12.2) named scope guard: defer host KV copy-back only on prefill
-// (n > 1) of f32/f16 K/V on a fully device-resident dense model. Quantized K/V,
-// rings, recurrent state, MoE, partial splits sharing the cache,
-// speculative verify/keep snapshots, and training all stay eager.
-static bool kv_lazy_prefill_ok(const gpu_t *g, const model_t *m, int n, bool partial) {
-    if (!g || !m || n <= 1) return false;
-    if (partial || m->gpu_layers < m->n_layer) return false;       // partial split stays eager
-    if (m->kv_q8 || m->kv_fp4 || m->kv_split) return false;        // quantized K/V stays eager
-    if (model_kv_ring_active(m)) return false;                     // KV rings stay eager
-    if (model_has_recurrent(m)) return false;                      // recurrent state stays eager
-    if (m->n_expert > 0) return false;                             // dense models only
-    if (model_has_training_state(m)) return false;                 // training stays eager
-    if (m->want_hidden || m->spec_exact || m->spec_want_all > 0) return false;
-    if (g->snap_on) return false;
+// Defer host KV copy-back across decode, prefill, microbatch, and speculative
+// verify whenever the whole model is device-resident on non-paged, non-ring KV.
+// Every host reader (pfx_save_core, kvsnap, session, moe_kv_lend_step, gpu_disable)
+// explicitly calls model_kv_sync_host / gpu_kv_sync_host before reading m->kcache.
+static bool kv_lazy_ok(const gpu_t *g, const model_t *m, bool partial, bool stream_all) {
+    if (!g || !m || partial || stream_all || m->gpu_layers < m->n_layer) return false;
+    if (g->qsa_paged || g->kv_host_mapped || g->tapdev != 0) return false;
+    if (model_kv_ring_active(m)) return false;
+    if (model_has_training_state(m)) return false;
     return true;
+}
+
+static inline void kv_dirty_record(gpu_t *g, const model_t *m, int pos, int n) {
+    int nlo = (g->kv_dirty_lo < g->kv_dirty_hi && g->kv_dirty_lo < pos) ? g->kv_dirty_lo : pos;
+    kv_dirty_set(g, m, nlo, pos + n);
+}
+
+#define HEAD_ARGMAX_CTAS 64
+#define HEAD_TOPK_CTAS   32
+#define HEAD_FAST_ROWS_MAX 16
+#define HEAD_OFF_TEMP      0u
+#define HEAD_OFF_ARGMAX    16u
+#define HEAD_OFF_TOPK_OUT  128u
+#define HEAD_OFF_PART_KEY  8448u
+#define HEAD_OFF_PART_VAL  270592u
+#define HEAD_FAST_DEV_BYTES 401664u
+#define HEAD_FAST_HOST_BYTES (HEAD_FAST_ROWS_MAX * 64u * 8u)
+
+static bool cuda_head_fast_on(void) {
+    const char *v = getenv("RUNNER_CUDA_HEAD_FAST");
+    return !(v && (!strcmp(v, "0") || !strcmp(v, "off") || !strcmp(v, "false")));
+}
+
+static int head_int_cmp_asc(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+static bool head_fast_ensure(gpu_t *g, const model_t *m) {
+    if (!g || !g->sw || !m) return false;
+    if (!g->head_fast_dev) {
+        if (cu.MemAlloc(&g->head_fast_dev, HEAD_FAST_DEV_BYTES) != 0) {
+            g->head_fast_dev = 0;
+            return false;
+        }
+    }
+    if (!g->h_head_fast) {
+        if (cu.MemAllocHost && cu.MemAllocHost(&g->h_head_fast, HEAD_FAST_HOST_BYTES) == 0) {
+            g->h_head_fast_pinned = true;
+        } else {
+            g->h_head_fast = malloc(HEAD_FAST_HOST_BYTES);
+            g->h_head_fast_pinned = false;
+            if (!g->h_head_fast) return false;
+        }
+    }
+    if (!g->suppress_ready) {
+        g->n_suppress_dev = 0;
+        if (m->n_suppress > 0 && m->suppress) {
+            int *tmp = malloc(sizeof(int) * (size_t)m->n_suppress);
+            if (!tmp) return false;
+            int nv = 0;
+            for (int i = 0; i < m->n_suppress; i++) {
+                int id = m->suppress[i];
+                if (id >= 0 && id < m->n_vocab) tmp[nv++] = id;
+            }
+            if (nv > 0) {
+                qsort(tmp, (size_t)nv, sizeof(int), head_int_cmp_asc);
+                int u = 0;
+                for (int i = 0; i < nv; i++)
+                    if (i == 0 || tmp[i] != tmp[i - 1]) tmp[u++] = tmp[i];
+                if (cu.MemAlloc(&g->suppress_dev, sizeof(int) * (size_t)u) != 0 ||
+                    cu.MemcpyHtoD(g->suppress_dev, tmp, sizeof(int) * (size_t)u) != 0) {
+                    if (g->suppress_dev) { cu.MemFree(g->suppress_dev); g->suppress_dev = 0; }
+                    free(tmp);
+                    return false;
+                }
+                g->n_suppress_dev = u;
+            }
+            free(tmp);
+        }
+        g->suppress_ready = true;
+    }
+    return true;
+}
+
+static bool enc_head_readout(gpu_t *g, const model_t *m, CUdeviceptr d_logits,
+                             int n_rows, int n_vocab, int rmode) {
+    if (!g || !g->sw || !g->head_fast_dev || n_rows < 1 || n_rows > HEAD_FAST_ROWS_MAX)
+        return false;
+    float scale = (m->logit_scale != 0.0f) ? m->logit_scale : 1.0f;
+    CUdeviceptr d_sup = g->n_suppress_dev > 0 ? g->suppress_dev : 0;
+    int n_sup = g->n_suppress_dev;
+    if (rmode == HEAD_READOUT_ARGMAX) {
+        if (!g->sw->f_head_argmax_part || !g->sw->f_head_argmax_final) return false;
+        CUdeviceptr d_part = g->head_fast_dev + HEAD_OFF_PART_KEY;
+        CUdeviceptr d_out  = g->head_fast_dev + HEAD_OFF_ARGMAX;
+        int n_parts = HEAD_ARGMAX_CTAS;
+        void *p1[] = { &d_logits, &n_vocab, &scale, &d_sup, &n_sup, &d_part };
+        KPARAMS_CHECK(k_head_argmax_part_f32, p1);
+        void *p2[] = { &d_logits, &n_vocab, &d_sup, &n_sup, &d_part, &n_parts, &d_out };
+        KPARAMS_CHECK(k_head_argmax_final_f32, p2);
+        return launch(g, g->sw->f_head_argmax_part, HEAD_ARGMAX_CTAS, n_rows, 1, 256, p1) &&
+               launch(g, g->sw->f_head_argmax_final, n_rows, 1, 1, 64, p2);
+    }
+    if (rmode == HEAD_READOUT_TOPK64) {
+        if (!g->sw->f_head_topk64_part || !g->sw->f_head_topk64_final) return false;
+        CUdeviceptr d_temp = g->head_fast_dev + HEAD_OFF_TEMP;
+        CUdeviceptr d_pkey = g->head_fast_dev + HEAD_OFF_PART_KEY;
+        CUdeviceptr d_pval = g->head_fast_dev + HEAD_OFF_PART_VAL;
+        CUdeviceptr d_out  = g->head_fast_dev + HEAD_OFF_TOPK_OUT;
+        int n_parts = HEAD_TOPK_CTAS;
+        void *p1[] = { &d_logits, &n_vocab, &scale, &d_sup, &n_sup, &d_temp, &d_pkey, &d_pval };
+        KPARAMS_CHECK(k_head_topk64_part_f32, p1);
+        void *p2[] = { &d_pkey, &d_pval, &n_parts, &d_out };
+        KPARAMS_CHECK(k_head_topk64_final_f32, p2);
+        return launch(g, g->sw->f_head_topk64_part, HEAD_TOPK_CTAS, n_rows, 1, 256, p1) &&
+               launch(g, g->sw->f_head_topk64_final, n_rows, 1, 1, 256, p2);
+    }
+    return false;
+}
+
+static bool head_fast_stage_temp(gpu_t *g, float temp) {
+    float t = temp > 0.0f ? temp : 1.0f;
+    CUdeviceptr dst = g->head_fast_dev + HEAD_OFF_TEMP;
+    if (g->stream && cu.MemcpyHtoDAsync)
+        return cu.MemcpyHtoDAsync(dst, &t, sizeof(float), g->stream) == 0;
+    return cu.MemcpyHtoD(dst, &t, sizeof(float)) == 0;
+}
+
+static void head_fast_unpack_host(gpu_t *g, model_t *m, int n_rows, int rmode) {
+    size_t sent_b = 0;
+    if (rmode == HEAD_READOUT_ARGMAX) {
+        sent_b = sizeof(int32_t) * (size_t)n_rows;
+        memcpy(m->head_fast_argmax, g->h_head_fast, sent_b);
+    } else if (rmode == HEAD_READOUT_TOPK64) {
+        sent_b = (size_t)n_rows * 64u * 8u;
+        const uint32_t *raw = (const uint32_t *)g->h_head_fast;
+        for (int r = 0; r < n_rows; r++) {
+            for (int k = 0; k < 64; k++) {
+                size_t idx = ((size_t)r * 64u + (size_t)k) * 2u;
+                float pv;
+                uint32_t idu = raw[idx + 1];
+                memcpy(&pv, &raw[idx + 0], sizeof(float));
+                m->head_fast_topk[r][k].p  = pv;
+                m->head_fast_topk[r][k].id = (idu == 0xffffffffu) ? -1 : (int32_t)idu;
+            }
+        }
+    }
+    m->head_fast_rows = n_rows;
+    g->last_logits_rows = n_rows;
+    size_t full_b = sizeof(float) * (size_t)n_rows * (size_t)m->n_vocab;
+    if (full_b > sent_b) m->head_bytes_avoided += (uint64_t)(full_b - sent_b);
+}
+
+bool gpu_head_readout_ok(const model_t *m) {
+    if (!m || !cuda_head_fast_on()) return false;
+    if (getenv("RUNNER_ACT_TRACE") || getenv("RUNNER_DEBUG_ACT")) return false;
+    if (m->ink2) {
+        const char *rd = getenv("RUNNER_INKLING2_ROWS");
+        return !(rd && *rd);
+    }
+    if (m->nemochonk) return true;
+    const gpu_t *g = m->gpu;
+    if (!g || !g->sw || m->gpu_layers < m->n_layer) return false;
+    if (m->logit_softcap > 0.0f) return false; // preserve host scalar tanh arithmetic
+    return g->sw->f_head_argmax_part != NULL && g->sw->f_head_argmax_final != NULL;
+}
+
+float *gpu_head_fetch_full_row(model_t *m, int row) {
+    gpu_t *g = m ? m->gpu : NULL;
+    if (!g || !g->sw || !g->sw->ctx || !g->h_logits || !g->logits) return NULL;
+    if (row < 0 || row >= g->last_logits_rows || row >= m->spec_batch) return NULL;
+    if (cu.CtxSetCurrent(g->sw->ctx) != 0) return NULL;
+    if (g->stream && cu.StreamSynchronize(g->stream) != 0) return NULL;
+    size_t row_b = sizeof(float) * (size_t)m->n_vocab;
+    float *dst = g->h_logits + (size_t)row * (size_t)m->n_vocab;
+    if (cu.MemcpyDtoH(dst, g->logits + (CUdeviceptr)((size_t)row * row_b), row_b) != 0)
+        return NULL;
+    size_t sent_b = (m->head_readout_mode == HEAD_READOUT_TOPK64) ? (64u * 8u) : sizeof(int32_t);
+    uint64_t delta = row_b > sent_b ? (uint64_t)(row_b - sent_b) : 0;
+    if (m->head_bytes_avoided >= delta) m->head_bytes_avoided -= delta;
+    else m->head_bytes_avoided = 0;
+    return dst;
 }
 
 void gpu_free(model_t *m) {
@@ -7279,11 +7464,16 @@ bool gpu_mtp_reset(model_t *m, int pos) {
 // positions pos..pos+n-1; want_logits leaves the last row's head logits in
 // m->mtp_logits (host) and the last wide residual in mtp_hid.
 static bool set_pos(gpu_t *g, int pos, int tn);
-bool gpu_mtp_run(model_t *m, bool chained, int slot0, const int32_t *tok, int n, int pos,
-                 bool want_logits) {
+static bool gpu_mtp_run_core(model_t *m, bool chained, int slot0, const int32_t *tok,
+                             int n, int pos, bool want_logits,
+                             int vocab_cap, int *argmax_out) {
     gpu_t *g = m->gpu;
     if (!gpu_mtp_bound(m) || n < 1 || n > g->win || (chained && n != 1) ||
         pos < 0 || pos > m->n_ctx - n || slot0 < 0 || slot0 + n > m->n_batch) return false;
+    if (argmax_out && (!cuda_head_fast_on() || !g->sw ||
+                       !g->sw->f_head_argmax_part || !g->sw->f_head_argmax_final ||
+                       !head_fast_ensure(g, m)))
+        return false;
     int E = m->n_embd, hc = mtp_streams(m), hcd = hc * E, l = m->n_layer;
     // the block's residual: the wide x_hc, or the narrow x of a plain model
     CUdeviceptr res = m->hyper_conn ? g->x_hc : g->x;
@@ -7326,35 +7516,70 @@ bool gpu_mtp_run(model_t *m, bool chained, int slot0, const int32_t *tok, int n,
     }
     if (!fwd_tile(g, m, tok, n, pos, false, l, l + 1)) return false;
     CUdeviceptr last = res + (size_t)(n - 1) * hcd * sizeof(float);
+    int vcap = (vocab_cap > 0 && vocab_cap < m->n_vocab) ? vocab_cap : m->n_vocab;
+    float one_scale = 1.0f;
+    CUdeviceptr zero_sup = 0;
+    int zero_nsup = 0, n_parts = HEAD_ARGMAX_CTAS;
+    CUdeviceptr d_part = argmax_out ? (g->head_fast_dev + HEAD_OFF_PART_KEY) : 0;
+    CUdeviceptr d_out  = argmax_out ? (g->head_fast_dev + HEAD_OFF_ARGMAX) : 0;
+    void *p1[] = { &g->logits, &vcap, &one_scale, &zero_sup, &zero_nsup, &d_part };
+    KPARAMS_CHECK(k_head_argmax_part_f32, p1);
+    void *p2[] = { &g->logits, &vcap, &zero_sup, &zero_nsup, &d_part, &n_parts, &d_out };
+    KPARAMS_CHECK(k_head_argmax_final_f32, p2);
     if (!m->hyper_conn) {
         // one stream (model.c mtp_run): the head norm writes the hidden the
         // next chained step pairs with, and the LM head reads it
-        if (!want_logits) return cu.StreamSynchronize(g->stream) == 0;
+        if (!want_logits && !argmax_out) return cu.StreamSynchronize(g->stream) == 0;
         if (!enc_rmsnorm(g, last, g->mtp_hid, g->sw->mtp_head_norm, E, m->rms_eps, 1, E, E) ||
-            !enc_mv(g, m, m->mtp_head, g->mtp_hid, g->logits, E, m->n_vocab, 0, 1, 0, 0) ||
-            cu.StreamSynchronize(g->stream) != 0 ||
-            cu.MemcpyDtoH(m->mtp_logits, g->logits, sizeof(float) * (size_t)m->n_vocab) != 0)
+            !enc_mv(g, m, m->mtp_head, g->mtp_hid, g->logits, E, m->n_vocab, 0, 1, 0, 0))
             return false;
-        return true;
+        if (argmax_out) {
+            if (!launch(g, g->sw->f_head_argmax_part, HEAD_ARGMAX_CTAS, 1, 1, 256, p1) ||
+                !launch(g, g->sw->f_head_argmax_final, 1, 1, 1, 64, p2) ||
+                cu.StreamSynchronize(g->stream) != 0 ||
+                cu.MemcpyDtoH(argmax_out, d_out, sizeof(int32_t)) != 0)
+                return false;
+            size_t full_b = sizeof(float) * (size_t)m->n_vocab;
+            if (full_b > sizeof(int32_t)) m->head_bytes_avoided += (uint64_t)(full_b - sizeof(int32_t));
+            return true;
+        }
+        return cu.StreamSynchronize(g->stream) == 0 &&
+               cu.MemcpyDtoH(m->mtp_logits, g->logits, sizeof(float) * (size_t)m->n_vocab) == 0;
     }
     // the copies below are plain (default-stream) copies: wait for the block
     if (cu.StreamSynchronize(g->stream) != 0) return false;
     if (cu.MemcpyDtoD(g->mtp_hid, last, (size_t)hcd * sizeof(float)) != 0) return false;
-    if (want_logits) {
+    if (want_logits || argmax_out) {
         if (!gpu_hc_mix(g, m, g->sw->mtp_head_norm, m->mtp_hc_head_down, m->mtp_hc_head_up,
                         NULL, last, g->xb, 0, 1)) return false;
         if (!enc_mv(g, m, m->mtp_head, g->xb, g->logits, E, m->n_vocab, 0, 1, 0, 0)) return false;
+        if (argmax_out) {
+            if (!launch(g, g->sw->f_head_argmax_part, HEAD_ARGMAX_CTAS, 1, 1, 256, p1) ||
+                !launch(g, g->sw->f_head_argmax_final, 1, 1, 1, 64, p2) ||
+                cu.StreamSynchronize(g->stream) != 0 ||
+                cu.MemcpyDtoH(argmax_out, d_out, sizeof(int32_t)) != 0)
+                return false;
+            size_t full_b = sizeof(float) * (size_t)m->n_vocab;
+            if (full_b > sizeof(int32_t)) m->head_bytes_avoided += (uint64_t)(full_b - sizeof(int32_t));
+            return true;
+        }
         if (cu.StreamSynchronize(g->stream) != 0) return false;
         if (cu.MemcpyDtoH(m->mtp_logits, g->logits, sizeof(float) * (size_t)m->n_vocab) != 0)
             return false;
     } else if (cu.StreamSynchronize(g->stream) != 0) {
         return false;
     }
-    // The head owns its position clock, independent of trunk verification.
-    // Paged KV was stored directly in the head's host rows; chained draft
-    // rows are provisional, and catch-up rewrites them with accepted pairs.
-    // Its device index is not part of the trunk's KV synchronization.
     return true;
+}
+
+bool gpu_mtp_run(model_t *m, bool chained, int slot0, const int32_t *tok, int n, int pos,
+                 bool want_logits) {
+    return gpu_mtp_run_core(m, chained, slot0, tok, n, pos, want_logits, 0, NULL);
+}
+
+bool gpu_mtp_run_argmax(model_t *m, bool use_hid, int q0, const int32_t *tok,
+                        int n, int pos, int vocab_cap, int *out_tok) {
+    return gpu_mtp_run_core(m, use_hid, q0, tok, n, pos, false, vocab_cap, out_tok);
 }
 
 // Speculative rollback of the device fold: the forward that advanced it
@@ -15367,7 +15592,15 @@ bool gpu_kv_sync_host(model_t *m, int upto) {
     // Unpoison [lo, hi) before cuMemcpyDtoH writes host kcache/vcache; re-poison
     // on error so an unsynced row can never be read in sanitized builds.
     kv_asan_mark(m, lo, hi, false);
-    bool ok = kv_copyback(g, m, lo, hi);
+    int nrows = hi - lo;
+    bool ok = false;
+    if (nrows >= 1 && nrows <= KVG_ROWS && kv_gather_rows_ok(g, nrows, false)) {
+        ok = kv_gather_rows_launch(g, m, lo, nrows) &&
+             (!g->stream || cu.StreamSynchronize(g->stream) == 0) &&
+             kv_gather_finish(g, m, lo, nrows);
+    } else {
+        ok = kv_copyback(g, m, lo, hi);
+    }
     if (!ok) {
         kv_asan_mark(m, lo, hi, true);
         return false;
@@ -16242,7 +16475,7 @@ static bool batch_decode_cols_run(gpu_batch *b, const int *idx, const int32_t *t
     bool gathered = false;
     for (int i = 0; i < n; i++) {
         model_t *m = b->seqs[idx[i]];
-        if (kv_gather_rows_ok(m->gpu, 1, false)) {
+        if (!kv_lazy_ok(m->gpu, m, false, false) && kv_gather_rows_ok(m->gpu, 1, false)) {
             if (!kv_gather_rows_launch(m->gpu, m, pos[i], 1)) return false;
             gathered = true;
         }
@@ -16251,6 +16484,11 @@ static bool batch_decode_cols_run(gpu_batch *b, const int *idx, const int32_t *t
     for (int i = 0; i < n; i++) {
         model_t *m = b->seqs[idx[i]];
         gpu_t   *gi = m->gpu;
+        if (kv_lazy_ok(gi, m, false, false)) {
+            kv_dirty_record(gi, m, pos[i], 1);
+            gi->kv_rows = pos[i] + 1;
+            continue;
+        }
         kv_dirty_clamp_below(gi, m, pos[i]);
         if (kv_gather_rows_ok(gi, 1, false) ? !kv_gather_finish(gi, m, pos[i], 1)
                                             : !kv_copyback(gi, m, pos[i], pos[i] + 1))
@@ -16438,10 +16676,17 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
     // graph captured on one factor set would replay it on the other, so a
     // set change captures again. RUNNER_TEST_ROPE_GRAPH_STALE=1 keeps the old
     // graph: the mutant tests/test_cuda_longrope.c has to catch.
+    bool lazy_kv = kv_lazy_ok(g, m, partial, false);
+    int rmode = (!partial && m->head_readout_mode != HEAD_READOUT_FULL &&
+                 gpu_head_readout_ok(m) && head_fast_ensure(g, m))
+              ? (int)m->head_readout_mode : 0;
+    if (rmode == HEAD_READOUT_TOPK64 && !head_fast_stage_temp(g, m->head_readout_temp))
+        rmode = 0;
     bool set_moved = g->gexec[gi] && g->graph_set[gi] != g->rope_set &&
                      !getenv("RUNNER_TEST_ROPE_GRAPH_STALE");
     bool mrope_moved = g->gexec[gi] && g->graph_mrope_epoch[gi] != g->mrope_epoch;
-    if (g->gexec[gi] && (g->graph_temp[gi] != temp || set_moved || mrope_moved)) {
+    bool readout_moved = g->gexec[gi] && g->graph_readout[gi] != rmode;
+    if (g->gexec[gi] && (g->graph_temp[gi] != temp || set_moved || mrope_moved || readout_moved)) {
         cu.GraphExecDestroy(g->gexec[gi]);
         cu.GraphDestroy(g->graph[gi]);
         g->gexec[gi] = NULL;
@@ -16451,6 +16696,7 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
         g->graph_temp[gi] = temp;
         g->graph_set[gi] = g->rope_set;
         g->graph_mrope_epoch[gi] = g->mrope_epoch;
+        g->graph_readout[gi] = rmode;
         prof.capturing = 1;
         // capture records the launch sequence without executing it; the
         // recorded graph is position-invariant because pos lives in device
@@ -16463,7 +16709,9 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
         const char *stage = NULL;
         if ((r = capture_begin(g->stream)) != 0) stage = "the start";
         else if (!fwd_tile(g, m, tokens, 1, pos, !partial, 0, m->gpu_layers)) stage = "the forward";
-        else if (g->kvg_dev && !kv_gather_launch(g, m)) stage = "the KV gather";
+        else if (rmode != 0 && !enc_head_readout(g, m, g->logits, 1, m->n_vocab, rmode))
+            stage = "the head readout";
+        else if (!lazy_kv && g->kvg_dev && !kv_gather_launch(g, m)) stage = "the KV gather";
         else if (!partial && qsa_gather_d1_ok(g, m) && !qsa_gather_d1_launch(g, m)) stage = "the QSA gather";
         else if ((r = capture_end(g->stream, &g->graph[gi])) != 0) stage = "the end";
         else if ((r = cu.GraphInstantiateWithFlags(&g->gexec[gi], g->graph[gi], 0)) != 0)
@@ -16479,27 +16727,41 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
     }
     if (g->gexec[gi]) {
         bool qsa_g = !partial && qsa_gather_d1_ok(g, m);
+        CUdeviceptr fast_src = (rmode == HEAD_READOUT_ARGMAX) ? (g->head_fast_dev + HEAD_OFF_ARGMAX)
+                             : (rmode == HEAD_READOUT_TOPK64) ? (g->head_fast_dev + HEAD_OFF_TOPK_OUT)
+                             : 0;
+        size_t fast_bytes = (rmode == HEAD_READOUT_ARGMAX) ? sizeof(int32_t)
+                          : (rmode == HEAD_READOUT_TOPK64) ? (64u * 8u)
+                          : 0;
         bool fast_async = !g->mtp_rows && !prof.on && cu.MemcpyDtoHAsync &&
-                          g->kvg_dev && g->kvg_pinned &&
-                          (partial ? g->h_x_pinned : g->h_logits_pinned) &&
+                          (lazy_kv || (g->kvg_dev && g->kvg_pinned)) &&
+                          (partial ? g->h_x_pinned : (rmode ? g->h_head_fast_pinned : g->h_logits_pinned)) &&
                           (!m->qsa || !g->qsa_kraw || !m->qsa_kraw || (qsa_g && g->qsa_gather_pinned));
         if (fast_async) {
             bool has_grp = qsa_g && ((pos + 1) / m->qsa_ratio > pos / m->qsa_ratio);
             size_t qb = qsa_g ? (size_t)(has_grp ? 2 : 1) * (size_t)g->qsa_dev_slots *
                                 (size_t)m->qwen4_index_dim * sizeof(float) : 0;
             bool ok_a = cu.GraphLaunch(g->gexec[gi], g->stream) == 0 &&
-                        cu.MemcpyDtoHAsync(g->kvg_host, g->kvg_dev, g->kvg_bytes, g->stream) == 0 &&
+                        (lazy_kv || cu.MemcpyDtoHAsync(g->kvg_host, g->kvg_dev, g->kvg_bytes, g->stream) == 0) &&
                         (!qsa_g || cu.MemcpyDtoHAsync(g->qsa_gather_host, g->qsa_sc, qb, g->stream) == 0) &&
                         (partial
                          ? cu.MemcpyDtoHAsync(g->h_x, g->x, sizeof(float) * (size_t)m->n_embd, g->stream) == 0
+                         : rmode
+                         ? cu.MemcpyDtoHAsync(g->h_head_fast, fast_src, fast_bytes, g->stream) == 0
                          : cu.MemcpyDtoHAsync(g->h_logits, g->logits, sizeof(float) * (size_t)m->n_vocab, g->stream) == 0) &&
                         cu.StreamSynchronize(g->stream) == 0;
             if (ok_a) {
                 if (partial) memcpy(m->x, g->h_x, sizeof(float) * (size_t)m->n_embd);
-                kv_dirty_clamp_below(g, m, pos);
-                kv_gather_unpack_host(g, m, pos, 1);
+                if (lazy_kv) {
+                    kv_dirty_record(g, m, pos, 1);
+                } else {
+                    kv_dirty_clamp_below(g, m, pos);
+                    kv_gather_unpack_host(g, m, pos, 1);
+                }
                 if (qsa_g) qsa_gather_d1_unpack(g, m, pos);
                 g->kv_rows = pos + 1;
+                if (rmode) head_fast_unpack_host(g, m, 1, rmode);
+                else g->last_logits_rows = partial ? 0 : 1;
                 if (!partial && m->qsa && g->qsa_kraw && !g->qsa_paged &&
                     (pos + 1) / m->qsa_ratio > m->qsa_budget / m->qsa_ratio) {
                     int h_fault_acc = 0;
@@ -16533,17 +16795,29 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
         if (gl) {
             if (!mtp_save_rows(g, m, 0, 1)) return -1;
             double tc0 = prof.on ? prof_now() : 0;
-            kv_dirty_clamp_below(g, m, pos);
-            if (g->kvg_dev ? !kv_gather_finish(g, m, pos, 1) : !kv_copyback(g, m, pos, pos + 1))
-                return -1;
+            if (lazy_kv) {
+                kv_dirty_record(g, m, pos, 1);
+            } else {
+                kv_dirty_clamp_below(g, m, pos);
+                if (g->kvg_dev ? !kv_gather_finish(g, m, pos, 1) : !kv_copyback(g, m, pos, pos + 1))
+                    return -1;
+            }
             if (prof.on) prof.t_copyback[m_] += prof_now() - tc0;
             g->kv_rows = pos + 1;
             double tl0 = prof.on ? prof_now() : 0;
             if (partial) {
+                g->last_logits_rows = 0;
                 if (cu.MemcpyDtoH(m->x, g->x, sizeof(float) * (size_t)m->n_embd) != 0)
                     return -1;
-            } else if (cu.MemcpyDtoH(g->h_logits, g->logits, sizeof(float) * m->n_vocab) != 0)
-                return -1;
+            } else if (rmode) {
+                if (cu.MemcpyDtoH(g->h_head_fast, fast_src, fast_bytes) != 0)
+                    return -1;
+                head_fast_unpack_host(g, m, 1, rmode);
+            } else {
+                g->last_logits_rows = 1;
+                if (cu.MemcpyDtoH(g->h_logits, g->logits, sizeof(float) * m->n_vocab) != 0)
+                    return -1;
+            }
             if (!partial && m->qsa && g->qsa_kraw && !g->qsa_paged &&
                 (pos + 1) / m->qsa_ratio > m->qsa_budget / m->qsa_ratio) {
                 int h_fault_acc = 0;
@@ -16659,9 +16933,23 @@ static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int 
         }
         g->rec_tile0 = false;
         if (!mtp_save_rows(g, m, i, tn)) return false;
+        if (last && !partial && !stream_all && m->head_readout_mode != HEAD_READOUT_FULL &&
+            gpu_head_readout_ok(m) && head_fast_ensure(g, m)) {
+            int erows = want_logits ? 1
+                      : (i == 0 && tn == n && m->spec_want_all >= n &&
+                         n <= m->spec_batch && n <= HEAD_FAST_ROWS_MAX) ? n
+                      : 0;
+            int rmode = (int)m->head_readout_mode;
+            if (erows > 0 &&
+                (rmode != HEAD_READOUT_TOPK64 || head_fast_stage_temp(g, m->head_readout_temp)) &&
+                enc_head_readout(g, m, g->logits, erows, m->n_vocab, rmode)) {
+                g->tile_fast_rows = erows;
+                g->tile_fast_mode = rmode;
+            }
+        }
         // one tile when the gather takes the rows (n <= KVG_ROWS <= win);
-        // skipped when S2 defers host copy-back for this prefill or stream_all ran all layers.
-        if (!stream_all && !kv_lazy_prefill_ok(g, m, n, partial) && kv_gather_rows_ok(g, n, partial) &&
+        // skipped when lazy KV defers host copy-back or stream_all ran all layers.
+        if (!stream_all && !kv_lazy_ok(g, m, partial, stream_all) && kv_gather_rows_ok(g, n, partial) &&
             !(n == 1 ? kv_gather_launch(g, m) : kv_gather_rows_launch(g, m, p, n)))
             return false;
         int inj = inject_fail_ordinal();
@@ -16726,15 +17014,10 @@ static bool cuda_fwd_finish(gpu_t *g, model_t *m, int n, int pos, bool want_logi
         memcpy((uint8_t *)m->x + (size_t)(n - 1) * (size_t)m->n_embd * sizeof(float),
                g->h_x, sizeof(float) * (size_t)m->n_embd);
 
-    bool lazy = !stream_all && kv_lazy_prefill_ok(g, m, n, partial);
+    bool lazy = !stream_all && kv_lazy_ok(g, m, partial, stream_all);
     if (g->snap_on) { g->snap_valid = n; g->snap_on = 0; }
-    // S2 (R18.12.2): on prefill of f32/f16 K/V on a fully device-resident dense
-    // model, leave the KV rows on the device and record [pos, pos + n) as dirty
-    // (ASan-poisoned in sanitized builds) until a save or fallback syncs them.
-    // Decode and all other cache kinds/models keep eager host copy-back.
     if (lazy) {
-        int nlo = (g->kv_dirty_lo < g->kv_dirty_hi && g->kv_dirty_lo < pos) ? g->kv_dirty_lo : pos;
-        kv_dirty_set(g, m, nlo, pos + n);
+        kv_dirty_record(g, m, pos, n);
     } else {
         double tc0 = prof.on ? prof_now() : 0;
         kv_dirty_clamp_below(g, m, pos);
@@ -16752,16 +17035,33 @@ static bool cuda_fwd_finish(gpu_t *g, model_t *m, int n, int pos, bool want_logi
         g->stream_ran_all = true;
     }
 
-    if (want_logits && !partial) {
+    if (!partial && g->tile_fast_rows > 0) {
         double tl0 = prof.on ? prof_now() : 0;
+        CUdeviceptr fast_src = (g->tile_fast_mode == HEAD_READOUT_ARGMAX)
+                             ? (g->head_fast_dev + HEAD_OFF_ARGMAX)
+                             : (g->head_fast_dev + HEAD_OFF_TOPK_OUT);
+        size_t fast_bytes = (g->tile_fast_mode == HEAD_READOUT_ARGMAX)
+                          ? (sizeof(int32_t) * (size_t)g->tile_fast_rows)
+                          : ((size_t)g->tile_fast_rows * 64u * 8u);
+        if (cu.MemcpyDtoH(g->h_head_fast, fast_src, fast_bytes) != 0)
+            return false;
+        head_fast_unpack_host(g, m, g->tile_fast_rows, g->tile_fast_mode);
+        if (prof.on) prof.t_logitscp[m_] += prof_now() - tl0;
+        if (want_logits && logits) *logits = g->h_logits;
+    } else if (want_logits && !partial) {
+        double tl0 = prof.on ? prof_now() : 0;
+        g->last_logits_rows = 1;
         if (cu.MemcpyDtoH(g->h_logits, g->logits, sizeof(float) * m->n_vocab) != 0)
             return false;
         if (prof.on) prof.t_logitscp[m_] += prof_now() - tl0;
         if (logits) *logits = g->h_logits;
     } else if (m->spec_want_all >= n && n <= m->spec_batch && !partial) {
         // the verify walk's rows, read lazily by gpu_spec_logits
+        g->last_logits_rows = n;
         if (cu.MemcpyDtoH(g->h_logits, g->logits, sizeof(float) * (size_t)n * m->n_vocab) != 0)
             return false;
+    } else {
+        g->last_logits_rows = 0;
     }
     if (prof.on) prof.wall_ms[m_] += prof_now() - t_fwd0;
     if (n == 1 && m->qsa && g->qsa_kraw && !g->qsa_paged &&
@@ -16789,7 +17089,11 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
                        bool want_logits, float **logits) {
     gpu_t *g = m->gpu;
     if (logits) *logits = NULL;
-    if (g) g->stream_ran_all = false;
+    if (g) {
+        g->stream_ran_all = false;
+        g->tile_fast_rows = 0;
+        g->tile_fast_mode = 0;
+    }
     if (n < 1) return true;
     // A prior recoverable GPU failure runs gpu_disable(), which frees the
     // context and clears m->gpu. Decline rather than deref a NULL g (the
@@ -17015,6 +17319,8 @@ struct gpu_ink2 {
     int tc_i8_n_in, tc_i8_xs, tc_i8_cols;
     bool tc_prompt_active, step_bucket_nks, fast_mode;
     CUfunction f_lora_a, f_lora_b;
+    CUfunction f_head_argmax_part, f_head_argmax_final;
+    gpu_ink2_kv *last_logits_kv;
     CUdeviceptr lora_x, lora_y, lora_t;
     size_t lora_x_cap, lora_y_cap, lora_t_cap;
     pthread_mutex_t mu;
@@ -17097,6 +17403,8 @@ gpu_ink2 *gpu_ink2_bind(void) {
     if (cu.ModuleGetFunction(&h->f_rscores, h->mod, "k_ink2_route_scores") != 0) h->f_rscores = NULL;
     if (cu.ModuleGetFunction(&h->f_rtopk, h->mod, "k_ink2_route_topk") != 0) h->f_rtopk = NULL;
     if (cu.ModuleGetFunction(&h->f_rtables, h->mod, "k_ink2_route_tables") != 0) h->f_rtables = NULL;
+    if (cu.ModuleGetFunction(&h->f_head_argmax_part, h->mod, "k_head_argmax_part_f32") != 0) h->f_head_argmax_part = NULL;
+    if (cu.ModuleGetFunction(&h->f_head_argmax_final, h->mod, "k_head_argmax_final_f32") != 0) h->f_head_argmax_final = NULL;
     {   // D1d.1
         static const char *const nm[6] = { "k_ink2_rms_rows", "k_ink2_depth_attn", "k_ink2_short_conv",
                                            "k_ink2_conv_store", "k_ink2_add", "k_ink2_softcap" };
@@ -18966,6 +19274,11 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
 size_t gpu_ink2_kv_bytes(const gpu_ink2_kv *kv) { return kv ? kv->bytes : 0; }
 void gpu_ink2_kv_free(gpu_ink2_kv *kv) {
     if (!kv) return;
+    if (kv->h) {
+        pthread_mutex_lock(&kv->h->mu);
+        if (kv->h->last_logits_kv == kv) kv->h->last_logits_kv = NULL;
+        pthread_mutex_unlock(&kv->h->mu);
+    }
     if (kv->h && cu.CtxSetCurrent(kv->h->ctx) == 0)
         for (int a = 0; a < kv->n_app; a++) {
             const unsigned char pk = kv->packed ? kv->packed[a] : 0;
@@ -20184,7 +20497,8 @@ static void ink2_step_prewarm_graph(gpu_ink2 *h, gpu_ink2_kv *kv) {
     }
     pthread_mutex_unlock(&h->mu);
 }
-bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, float *logits) {
+bool gpu_ink2_step_readout(gpu_ink2 *h, gpu_ink2_kv *kv, int p0,
+                           const float *emb_row, float *logits, model_t *m) {
     if (!h || !h->step || !kv || kv->h != h || !kv->post || p0 < 0 || !emb_row || !logits) return false;
     const struct ink2_step_prog *S = h->step;
     const gpu_ink2_step_plan *P = &S->P;
@@ -20197,7 +20511,7 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
     bool ok = cu.CtxSetCurrent(h->ctx) == 0;
     // Pre-size stored logits scratch before any graph capture so ink2_core_launch never calls cuMemAlloc mid-capture.
     if (ok) {
-        size_t max_alg = 0;
+        size_t max_alg = (m && m->head_readout_mode == HEAD_READOUT_ARGMAX) ? 1024 : 0;
         for (int a = 0; a < n; a++) {
             const size_t one = fb * (size_t)S->app[a].blk.nh * (size_t)kv->rows[a];
             if (one > max_alg) max_alg = one;
@@ -20263,7 +20577,7 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
             }
         }
         if (kv->graph_valid && kv->gexec && kv->graph_key == gkey) {
-            if (cu.GraphLaunch(kv->gexec, h->stream) == 0 && cu.StreamSynchronize(h->stream) == 0) {
+            if (cu.GraphLaunch(kv->gexec, h->stream) == 0) {
                 h->n_dense_apps += kv->graph_dense_apps;
                 h->n_grouped_apps += kv->graph_grouped_apps;
                 if (kv->graph_dgroups) __atomic_add_fetch(&g_ink2_dense_groups, kv->graph_dgroups, __ATOMIC_RELAXED);
@@ -20279,13 +20593,58 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
         }
     }
     if (ok && !served_graph) {
-        ok = ink2_step_body(h, kv, S, p0) &&
-             (!h->cur_stream || !cu.StreamSynchronize || cu.StreamSynchronize(h->cur_stream) == 0);
+        ok = ink2_step_body(h, kv, S, p0);
     }
+    bool fast_argmax = ok && m && m->head_readout_mode == HEAD_READOUT_ARGMAX &&
+                       gpu_head_readout_ok(m) && h->f_head_argmax_part && h->f_head_argmax_final &&
+                       h->alg && h->alg_cap >= 576;
+    if (fast_argmax) {
+        CUdeviceptr d_lg = S->logits;
+        CUdeviceptr d_part = h->alg;
+        CUdeviceptr d_out  = h->alg + 512;
+        int V = P->V;
+        float one_scale = 1.0f;
+        CUdeviceptr zero_sup = 0;
+        int zero_nsup = 0, n_parts = HEAD_ARGMAX_CTAS;
+        void *p1[] = { &d_lg, &V, &one_scale, &zero_sup, &zero_nsup, &d_part };
+        KPARAMS_CHECK(k_head_argmax_part_f32, p1);
+        void *p2[] = { &d_lg, &V, &zero_sup, &zero_nsup, &d_part, &n_parts, &d_out };
+        KPARAMS_CHECK(k_head_argmax_final_f32, p2);
+        ok = cu.LaunchKernel(h->f_head_argmax_part, HEAD_ARGMAX_CTAS, 1, 1, 256, 1, 1, 0, h->cur_stream, p1, NULL) == 0 &&
+             cu.LaunchKernel(h->f_head_argmax_final, 1, 1, 1, 64, 1, 1, 0, h->cur_stream, p2, NULL) == 0;
+    }
+    if (ok && h->cur_stream && cu.StreamSynchronize)
+        ok = cu.StreamSynchronize(h->cur_stream) == 0;
     h->fast_mode = false;
     h->cur_stream = NULL;
-    ok = ok && st_dtoh(h, logits, S->logits, fb * (size_t)P->V, false);
+    if (ok) {
+        h->last_logits_kv = kv;
+        if (fast_argmax) {
+            int32_t best_id = 0;
+            ok = st_dtoh(h, &best_id, h->alg + 512, sizeof(int32_t), false);
+            if (ok) {
+                m->head_fast_argmax[0] = best_id;
+                m->head_fast_rows = 1;
+                size_t full_b = fb * (size_t)P->V;
+                if (full_b > sizeof(int32_t)) m->head_bytes_avoided += (uint64_t)(full_b - sizeof(int32_t));
+            }
+        } else {
+            ok = st_dtoh(h, logits, S->logits, fb * (size_t)P->V, false);
+        }
+    }
     if (ok) h->n_steps++;
+    pthread_mutex_unlock(&h->mu);
+    return ok;
+}
+bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, float *logits) {
+    return gpu_ink2_step_readout(h, kv, p0, emb_row, logits, NULL);
+}
+bool gpu_ink2_fetch_last_logits(gpu_ink2 *h, gpu_ink2_kv *kv, float *logits, int n_vocab) {
+    if (!h || !h->step || !kv || !logits || n_vocab <= 0) return false;
+    pthread_mutex_lock(&h->mu);
+    bool ok = (h->last_logits_kv == kv && n_vocab <= h->step->P.V &&
+               cu.CtxSetCurrent(h->ctx) == 0 &&
+               cu.MemcpyDtoH(logits, h->step->logits, sizeof(float) * (size_t)n_vocab) == 0);
     pthread_mutex_unlock(&h->mu);
     return ok;
 }

@@ -1364,4 +1364,13 @@ bool    gpu_nc_record_event(gpu_nc *g, int event_id, int stream_id);
 bool    gpu_nc_stream_wait_event(gpu_nc *g, int stream_id, int event_id);
 bool    gpu_nc_sync_event(gpu_nc *g, int event_id);
 
+// Non-mutating GPU head readout (exact Argmax / Bitonic Top-64) and lazy full-row fallback.
+bool    gpu_head_readout_ok(const model_t *m);
+float  *gpu_head_fetch_full_row(model_t *m, int row);
+bool    gpu_mtp_run_argmax(model_t *m, bool use_hid, int q0, const int32_t *tok,
+                           int n, int pos, int vocab_cap, int *out_tok);
+bool    gpu_ink2_step_readout(gpu_ink2 *h, gpu_ink2_kv *kv, int p0,
+                              const float *emb_row, float *logits, model_t *m);
+bool    gpu_ink2_fetch_last_logits(gpu_ink2 *h, gpu_ink2_kv *kv, float *logits, int n_vocab);
+
 #endif // RUNNER_GPU_H

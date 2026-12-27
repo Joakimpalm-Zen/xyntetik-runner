@@ -3330,12 +3330,74 @@ static int decode_piece(engine *e, int tok, char *buf, int cap) {
 
 static bool gen_consume(engine *e, int tok, gen_cb cb, void *ud);
 
-// Choose the token for position `pos` from `logits` and take it into the
-// sampler. Returns the token, or -1 when the turn ends here: no valid
-// continuation or an allocation failure (stop_id stays -1, oom says which),
-// or a stop token (stop_id names it). hit_stop is set in each case.
-static int gen_choose(engine *e, float *logits, sample_ok_fn ok, int pos) {
-    int tok = engine_pick(e, logits, e->m->n_vocab, ok, pos);
+static bool engine_head_topk_env(void) {
+    const char *v = getenv("RUNNER_CUDA_HEAD_TOPK");
+    return v && (!strcmp(v, "1") || !strcmp(v, "on") || !strcmp(v, "true"));
+}
+
+static bool engine_spec_always_env(void) {
+    const char *v = getenv("RUNNER_SPEC_ALWAYS");
+    return v && (!strcmp(v, "1") || !strcmp(v, "on") || !strcmp(v, "true"));
+}
+
+static void engine_arm_head_readout(engine *e) {
+    if (!e || !e->m) return;
+    e->m->head_readout_mode = HEAD_READOUT_FULL;
+    e->m->head_readout_temp = 1.0f;
+    if (e->lp_cap > 0 || e->cl_cap > 0 || e->step_fwd != NULL) return;
+    if (engine_sample_filter(e) != NULL) return;
+    if (e->wm_prepare != NULL || e->think_smp) return;
+    sampler *s = e->smp;
+    if (!s || s->script != NULL || s->reweight != NULL) return;
+    bool pen_cfg = (s->repeat_penalty != 1.0f);
+    if (s->temp <= 0.0f || (s->temp < 1e-6f && !pen_cfg)) {
+        if (model_head_readout_ok(e->m, HEAD_READOUT_ARGMAX))
+            e->m->head_readout_mode = HEAD_READOUT_ARGMAX;
+        return;
+    }
+    if (!pen_cfg && s->top_k >= 1 && s->top_k <= 64 && s->top_k < e->m->n_vocab &&
+        (s->temp == 1.0f || engine_head_topk_env())) {
+        if (model_head_readout_ok(e->m, HEAD_READOUT_TOPK64)) {
+            e->m->head_readout_mode = HEAD_READOUT_TOPK64;
+            e->m->head_readout_temp = s->temp;
+        }
+    }
+}
+
+int engine_pick_with_head_readout(engine *e, float *logits, int row,
+                                  sample_ok_fn ok, int pos) {
+    if (e && e->m && row >= 0 && row < e->m->head_fast_rows &&
+        !e->wm_prepare && !e->think_smp && e->smp &&
+        !e->smp->script && !e->smp->reweight) {
+        if (e->m->head_readout_mode == HEAD_READOUT_ARGMAX) {
+            int best = e->m->head_fast_argmax[row];
+            if (best >= 0 && best < e->m->n_vocab && (!ok || ok(e, best)))
+                return best;
+            float *full = model_head_fetch_full_row(e->m, row);
+            if (full) return engine_pick(e, full, e->m->n_vocab, ok, pos);
+        } else if (e->m->head_readout_mode == HEAD_READOUT_TOPK64) {
+            if (!ok) {
+                int want_k = e->smp->top_k;
+                if (want_k < 1) want_k = 1;
+                if (want_k > 64) want_k = 64;
+                if (want_k > e->m->n_vocab) want_k = e->m->n_vocab;
+                float scaled_p[64];
+                int32_t ids[64];
+                for (int k = 0; k < want_k; k++) {
+                    scaled_p[k] = e->m->head_fast_topk[row][k].p;
+                    ids[k]      = e->m->head_fast_topk[row][k].id;
+                }
+                return sample_pick_from_topk(e->smp, scaled_p, ids, want_k);
+            }
+            float *full = model_head_fetch_full_row(e->m, row);
+            if (full) return engine_pick(e, full, e->m->n_vocab, ok, pos);
+        }
+    }
+    return engine_pick(e, logits, e->m->n_vocab, ok, pos);
+}
+
+static int gen_choose_row(engine *e, float *logits, int row, sample_ok_fn ok, int pos) {
+    int tok = engine_pick_with_head_readout(e, logits, row, ok, pos);
     if (tok < 0) {
         if (tok == -2) e->oom = true;  // error, not a clean stop
         note_pattern_fault(e);         // a mask a pattern automaton's limit emptied
@@ -3351,6 +3413,14 @@ static int gen_choose(engine *e, float *logits, sample_ok_fn ok, int pos) {
         return -1;
     }
     return tok;
+}
+
+// Choose the token for position `pos` from `logits` and take it into the
+// sampler. Returns the token, or -1 when the turn ends here: no valid
+// continuation or an allocation failure (stop_id stays -1, oom says which),
+// or a stop token (stop_id names it). hit_stop is set in each case.
+static int gen_choose(engine *e, float *logits, sample_ok_fn ok, int pos) {
+    return gen_choose_row(e, logits, 0, ok, pos);
 }
 
 // True when the token just consumed ended the turn: it completed the
@@ -3401,6 +3471,113 @@ static void spec_report(const engine *e, const spec_prof *pf) {
 // The token that ends a round (a bonus or a mismatch) becomes the next
 // round's `cur`; generation end forwards the last pending token so the KV
 // covers hist[0..pos) exactly as the solo path leaves it.
+typedef struct {
+    bool   enabled;
+    bool   seen_solo;
+    int    drafted_rounds;
+    int    pause_left;
+    int    calib_left;
+    int    probe_left;
+    int    probe_toks;
+    double probe_ms;
+    double ema_spec_tpms;
+    double ema_solo_tpms;
+    double ema_acc_rate;
+} spec_worth_t;
+
+static void spec_worth_observe(spec_worth_t *w, int drafted, int accepted,
+                               int emitted, double round_ms, bool was_solo) {
+    if (!w->enabled || emitted <= 0 || !(round_ms > 1e-4)) return;
+    double tpms = (double)emitted / round_ms;
+    if (was_solo || drafted == 0) {
+        if (!w->seen_solo) {
+            // Ignore first solo step latency so one-time CUDA Graph capture
+            // never biases solo throughput downward.
+            w->seen_solo = true;
+        } else {
+            w->ema_solo_tpms = (w->ema_solo_tpms > 0.0)
+                             ? (0.75 * w->ema_solo_tpms + 0.25 * tpms)
+                             : tpms;
+        }
+        if (w->calib_left > 0) w->calib_left--;
+        else if (w->pause_left > 0) {
+            w->pause_left--;
+            if (w->pause_left == 0) {
+                w->probe_left = 3;
+                w->probe_toks = 0;
+                w->probe_ms = 0.0;
+            }
+        }
+        return;
+    }
+    w->drafted_rounds++;
+    double acc = (double)accepted / (double)drafted;
+    w->ema_acc_rate = (w->drafted_rounds > 1)
+                    ? (0.75 * w->ema_acc_rate + 0.25 * acc)
+                    : acc;
+    w->ema_spec_tpms = (w->ema_spec_tpms > 0.0)
+                     ? (0.75 * w->ema_spec_tpms + 0.25 * tpms)
+                     : tpms;
+    if (w->probe_left > 0) {
+        w->probe_toks += emitted;
+        w->probe_ms += round_ms;
+        w->probe_left--;
+        if (w->probe_left == 0 && w->probe_ms > 1e-4 && w->ema_solo_tpms > 0.0) {
+            double p_tpms = (double)w->probe_toks / w->probe_ms;
+            if (p_tpms >= 0.97 * w->ema_solo_tpms || w->ema_acc_rate >= 0.35) {
+                w->ema_spec_tpms = p_tpms;
+            } else {
+                w->pause_left = 32;
+            }
+        }
+        return;
+    }
+    if (w->drafted_rounds >= 12) {
+        if (w->ema_solo_tpms <= 0.0 && w->ema_acc_rate < 0.25) {
+            w->calib_left = 3; // 1 graph-capture warmup + 2 measured solo steps
+        } else if (w->ema_solo_tpms > 0.0 &&
+                   w->ema_spec_tpms < 0.95 * w->ema_solo_tpms &&
+                   w->ema_acc_rate < 0.35) {
+            w->pause_left = 32;
+        }
+    }
+}
+
+// Hybrid tail extension: match the trailing [hist suffix + drafts[0..nd-1]] against
+// hist[0..hist_len-1] for an exact >= min_n-gram continuation.
+static int spec_lookup_tail_extend(const int32_t *hist, int hist_len,
+                                   int32_t *drafts, int nd, int cap, int min_n) {
+    if (!hist || !drafts || nd <= 0 || nd >= cap || min_n < 4 || min_n > 8) return 0;
+    int total_avail = hist_len + nd;
+    if (total_avail < min_n + 1) return 0;
+    int max_w = total_avail < 8 ? total_avail : 8;
+    if (max_w < min_n) return 0;
+    int32_t suf[8];
+    for (int j = 0; j < max_w; j++) {
+        int idx = total_avail - max_w + j;
+        suf[j] = (idx < hist_len) ? hist[idx] : drafts[idx - hist_len];
+    }
+    const int32_t s0 = suf[max_w - 1], s1 = suf[max_w - 2], s2 = suf[max_w - 3];
+    for (int n = max_w; n >= min_n; n--) {
+        if (hist_len < n + 1) continue;
+        const int32_t *want = suf + (max_w - n);
+        for (int end = hist_len - 2; end >= n - 1; end--) {
+            if (hist[end] != s0 || hist[end - 1] != s1 || hist[end - 2] != s2)
+                continue;
+            bool match = true;
+            for (int c = 3; c < n; c++) {
+                if (hist[end - c] != want[n - 1 - c]) { match = false; break; }
+            }
+            if (!match) continue;
+            int added = 0;
+            for (int t = end + 1; t < hist_len && nd + added < cap; t++)
+                drafts[nd + added++] = hist[t];
+            if (added > 0) return added;
+        }
+    }
+    return 0;
+}
+
 static int engine_generate_spec(engine *e, float *logits, int max_new,
                                 gen_cb cb, void *ud, double *gen_time) {
     // the same per-generation state the step path starts from; the count of
@@ -3436,6 +3613,9 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
     if (GK > SPEC_DRAFT_MAX - 1) GK = SPEC_DRAFT_MAX - 1;
     if (GK > m->n_batch - 1) GK = m->n_batch - 1; // same activation-buffer bound
     spec_prof pf = { .on = getenv("RUNNER_SPEC_PROF") != NULL, .t0 = t0 };
+    spec_worth_t worth = {0};
+    worth.enabled = !(e->spec_governor_off || engine_spec_always_env()) &&
+                    (dm != NULL || e->mtp_on || e->lookup_on);
     int cur = -1;   // emitted token at hist[pos] awaiting its forward
     while ((max_new < 0 || e->gen_count < max_new) && e->pos < m->n_ctx) {
         if (e->stop && e->stop(e->stop_ud)) break;
@@ -3459,6 +3639,8 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
             continue;            // re-check the budget with the token pending
         }
         e->spec_st.rounds++;
+        double round_t0 = worth.enabled ? now_s() : 0.0;
+        bool worth_paused = worth.enabled && (worth.calib_left > 0 || worth.pause_left > 0);
         // R4.40: the pending token goes to position pos. A LongRoPE sequence
         // still on its short set drafts no further than the model's original
         // context, so the tokens a round keeps are the plain path's: the set
@@ -3469,29 +3651,53 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         // the head's pair for the pending token: (hidden of the last consumed
         // token, cur) at position pos. A queue push; it runs with the draft.
         if (e->mtp_on) model_mtp_feed(m, cur);
+        // Per-draft source tag: 0 = model/mtp, 1 = grammar, 2 = lookup, 3 = hint
+        uint8_t d_src[SPEC_DRAFT_MAX] = {0};
         // a grammar-pinned run drafts for free and preempts the draft model
-        int nd = 0, gr = 0, lk = 0, hk = 0;
+        int nd = 0, gr = 0;
         if (e->gram_ff && constrained) {
             int cap = GK;
             if (max_new >= 0 && cap > max_new - e->gen_count) cap = max_new - e->gen_count;
             if (cap > lim - e->pos - 1) cap = lim - e->pos - 1;
             if (cap > 0) nd = gr = grammar_draft(e, d, cap);
+            for (int j = 0; j < nd; j++) d_src[j] = 1;
             e->spec_st.drafted += nd; e->spec_st.gr_drafted += nd;
         }
         // prompt-lookup drafts: the context hist[0..pos] (the pending token
         // included) is the only source; a miss drafts nothing and the round
         // is a one-row verify, i.e. plain decoding plus the search
         if (pf.on) pf.tp = now_s();
-        if (!nd && e->lookup_on && e->hist) {
+        if (!nd && !worth_paused && e->lookup_on && e->hist) {
             int cap = K;
             if (max_new >= 0 && cap > max_new - e->gen_count) cap = max_new - e->gen_count;
             if (cap > lim - e->pos - 1) cap = lim - e->pos - 1;
+            int lk = 0, hk = 0;
             if (cap > 0) nd = lk = engine_lookup_draft(e->hist, e->pos + 1, cap, d);
+            for (int j = 0; j < lk; j++) d_src[j] = 2;
             // the caller's hints, when the context itself had no match
-            if (!nd && cap > 0 && e->hint_len > 0)
+            if (!nd && cap > 0 && e->hint_len > 0) {
                 nd = lk = hk = engine_hint_draft(e->hist, e->pos + 1, e->hint,
                                                  e->hint_len, cap, d);
-            e->spec_st.drafted += nd; e->spec_st.lk_drafted += nd; e->spec_st.hint_drafted += hk;
+                for (int j = 0; j < hk; j++) d_src[j] = 3;
+            }
+            e->spec_st.drafted += nd; e->spec_st.lk_drafted += lk; e->spec_st.hint_drafted += hk;
+        }
+        int k_cap = K;
+        if (max_new >= 0 && k_cap > max_new - e->gen_count)
+            k_cap = max_new - e->gen_count;
+        int h_cap = (e->draft_k > 0) ? k_cap : (engine_cuda_full(e) ? 7 : 4);
+        if (h_cap > GK) h_cap = GK;
+        if (max_new >= 0 && h_cap > max_new - e->gen_count) h_cap = max_new - e->gen_count;
+        if (h_cap > lim - e->pos - 1) h_cap = lim - e->pos - 1;
+        // Zero-VRAM hybrid >= 6-gram prompt/output burst before MTP or Draft Model
+        if (!nd && (e->mtp_on || dm) && !e->lookup_on && e->hist && h_cap > 0) {
+            int hb = engine_lookup_draft_min(e->hist, e->pos + 1, 6, 8, h_cap, d);
+            if (hb > 0) {
+                nd = hb;
+                for (int j = 0; j < hb; j++) d_src[j] = 2;
+                e->spec_st.drafted += hb;
+                e->spec_st.lk_drafted += hb;
+            }
         }
         if (pf.on) pf.draft += now_s() - pf.tp;
         // NextN/MTP head drafts (no draft model). The head holds the pair
@@ -3501,15 +3707,13 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         // following positions. Provisional rows land at pos+1.. and are
         // overwritten by the true pairs once those tokens are known.
         if (pf.on) pf.tp = now_s();
-        int k_cap = K;
-        if (max_new >= 0 && k_cap > max_new - e->gen_count)
-            k_cap = max_new - e->gen_count;
-        if (!nd && !dm && e->mtp_on && k_cap > 0) {
+        if (!nd && !worth_paused && !dm && e->mtp_on && k_cap > 0) {
             if (model_mtp_position(m) != e->pos + 1)
                 model_mtp_reset(m, e->pos + 1); // desynced: no draft this round
             int best = model_mtp_draft_token(m);
             const float *h = model_mtp_hidden(m);
             while (best >= 0 && nd < k_cap && e->pos + nd + 1 < lim) {
+                d_src[nd] = 0;
                 d[nd++] = best;
                 e->spec_st.drafted++;
                 if (nd >= k_cap) break;
@@ -3519,7 +3723,7 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         }
         // catch the draft model up on hist[dpos..pos], the pending token
         // included, so its drafts start at pos+1
-        while (!nd && dm && k_cap > 0 && e->dpos <= e->pos) {
+        while (!nd && !worth_paused && dm && k_cap > 0 && e->dpos <= e->pos) {
             int want = e->pos + 1 - e->dpos;
             int chunk = want < dm->n_batch ? want : dm->n_batch;
             if (e->dpos + chunk > dm->n_ctx) { dl = NULL; break; }
@@ -3530,16 +3734,32 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         }
         // a recurrent draft's fold now covers hist[0..pos], the pending token
         // included: the point a rejection returns to (dpos_rewind)
-        if (!nd && dl && dm && k_cap > 0 && model_has_recurrent(dm))
+        if (!nd && !worth_paused && dl && dm && k_cap > 0 && model_has_recurrent(dm))
             e->dsnap = model_recurrent_snapshot(dm, e->dpos) ? e->dpos : -1;
         // draft up to k_cap tokens greedily (nd == 0 degrades to plain decoding)
-        while (!gr && dl && nd < k_cap && e->pos + nd + 1 < lim &&
+        while (!gr && !worth_paused && dl && nd < k_cap && e->pos + nd + 1 < lim &&
                e->dpos + 1 < dm->n_ctx) {
             int best = sample_argmax(dl, dm->n_vocab);
             if (best >= m->n_vocab) break; // padding id the target can't embed
+            d_src[nd] = 0;
             d[nd++] = best;
             e->spec_st.drafted++;
             dl = model_forward(dm, best, e->dpos++);
+        }
+        // Hybrid >= 5-gram tail extension / paused fallback for MTP & Draft Model
+        if (!gr && (e->mtp_on || dm) && !e->lookup_on && e->hist && nd < h_cap) {
+            int added = 0;
+            if (nd > 0) {
+                added = spec_lookup_tail_extend(e->hist, e->pos + 1, d, nd, h_cap, 5);
+            } else if (worth_paused && h_cap > 0) {
+                added = engine_lookup_draft_min(e->hist, e->pos + 1, 5, 8, h_cap, d);
+            }
+            if (added > 0) {
+                for (int j = 0; j < added; j++) d_src[nd + j] = 2;
+                nd += added;
+                e->spec_st.drafted += added;
+                e->spec_st.lk_drafted += added;
+            }
         }
         // Tracer 6: the batched verify below advances a recurrent TARGET's fold
         // through every row; snapshot the round-start fold so a partially-
@@ -3556,13 +3776,14 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         // token instead: plain decoding, one row.
         float *row0 = NULL;
         if (pf.on) pf.tp = now_s();
+        engine_arm_head_readout(e);
         // Nothing drafted: the round is one decode step, so it takes the
         // decode path itself, the same bits (test-spec-identity) and on CUDA
         // the captured graph the keep-forward does not use (a one-row verify
         // ran eager launches; lookup rounds with no match are most rounds on
         // text unlike the prompt). MTP reads the round's hidden rows, so it
-        // keeps the verify forward.
-        bool solo = nd == 0 && !e->mtp_on;
+        // keeps the verify forward unless worth_paused uses graph decode's mtp_save_rows.
+        bool solo = nd == 0 && (!e->mtp_on || worth_paused);
         if (solo) {
             row0 = model_forward(m, cur, e->pos);
         } else if (!model_forward_verify(m, b, nb, e->pos)) {
@@ -3583,6 +3804,7 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         // logits sample the token for position pos+i+1, which must equal
         // draft d[i] (= b[i+1]) for the walk to continue.
         int i = 0;
+        int round_acc = 0;
         for (; i <= nd; i++) {
             if (max_new >= 0 && e->gen_count >= max_new) break;
             // Row i consumes position pos+i and proposes pos+i+1. The
@@ -3592,7 +3814,10 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
             if (e->pos + i + 1 >= m->n_ctx) break;
             if (e->stop && e->stop(e->stop_ud)) break;
             if (pf.on) pf.tp = now_s();
-            float *ti = (i == 0 && row0) ? row0 : model_spec_row_logits(m, i);
+            bool row_fast = (i < m->head_fast_rows);
+            float *ti = row_fast
+                      ? (m->logits ? m->logits : (i == 0 && row0 ? row0 : model_spec_row_logits(m, i)))
+                      : ((i == 0 && row0) ? row0 : model_spec_row_logits(m, i));
             if (pf.on) pf.logits += now_s() - pf.tp;
             if (!ti) {
                 if (model_forward_failed(m)) e->fwd_failed = true;
@@ -3601,7 +3826,7 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
             }
             // b[i] is consumed: its hidden is the head's h for the next pair
             if (e->mtp_on) model_mtp_note_row(m, i);
-            int tok = gen_choose(e, ti, ok, e->pos + i + 1);
+            int tok = gen_choose_row(e, ti, i, ok, e->pos + i + 1);
             if (tok < 0) {
                 // no continuation, an allocation failure or a stop token:
                 // the turn ends with the consumed rows' KV kept
@@ -3616,9 +3841,10 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
             if (i < nd && tok == d[i] && !gone) {
                 e->hist[e->pos + i + 1] = tok; // accepted: its KV is already right
                 e->spec_st.accepted++;
-                if (gr) e->spec_st.gr_accepted++;
-                if (lk) e->spec_st.lk_accepted++;
-                if (hk) e->spec_st.hint_accepted++;
+                round_acc++;
+                if (d_src[i] == 1) e->spec_st.gr_accepted++;
+                else if (d_src[i] == 2) e->spec_st.lk_accepted++;
+                else if (d_src[i] == 3) { e->spec_st.lk_accepted++; e->spec_st.hint_accepted++; }
                 if (e->mtp_on) model_mtp_feed(m, tok); // pair (h of row i, tok)
                 if (cdone) {
                     if (gr) gtrace_emit(e, i + 1, -1, -1, -1);
@@ -3653,6 +3879,10 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
             // abandoned drafts; the next catch-up refeeds from here (the
             // pending token included), which also refreshes dl
             dpos_rewind(e, e->pos);
+            if (worth.enabled) {
+                spec_worth_observe(&worth, nd, round_acc, round_acc + 1,
+                                   (now_s() - round_t0) * 1e3, solo);
+            }
             if (gone) {
                 // An aborted callback is not only a client that left: a
                 // matched stop sequence arrives here too, and leaving by this
@@ -3693,6 +3923,8 @@ done:
     }
     constraint_close(e, cb, ud);
 out:
+    m->head_readout_mode = HEAD_READOUT_FULL;
+    m->head_fast_rows = 0;
     // the one exit: a completed document or a guard stop arrives here without
     // the pending-token forward and the close above, every other end through them
     if (gen_time) *gen_time = now_s() - t0;
@@ -3982,6 +4214,32 @@ bool engine_lookup_default(const engine *e, bool source_chosen) {
            model_spec_verify_ok(e->m);
 }
 
+int engine_lookup_draft_min(const int32_t *hist, int len, int min_n, int max_n,
+                            int k, int32_t *out) {
+    if (!hist || !out || k <= 0) return 0;
+    if (min_n < 3) min_n = 3;
+    if (max_n > 12) max_n = 12;
+    if (min_n > max_n || len < min_n + 1) return 0;
+    const int32_t s0 = hist[len - 1], s1 = hist[len - 2], s2 = hist[len - 3];
+    for (int n = max_n; n >= min_n; n--) {
+        if (len < n + 1) continue;
+        for (int end = len - 2; end >= n - 1; end--) {
+            if (hist[end] != s0 || hist[end - 1] != s1 || hist[end - 2] != s2)
+                continue;
+            bool match = true;
+            for (int c = 3; c < n; c++) {
+                if (hist[end - c] != hist[len - 1 - c]) { match = false; break; }
+            }
+            if (!match) continue;
+            int nd = 0, next = end + 1, P = len - next;
+            for (int t = next; nd < k; t++, nd++)
+                out[nd] = t < len ? hist[t] : out[nd - P];
+            return nd;
+        }
+    }
+    return 0;
+}
+
 int engine_lookup_draft(const int32_t *hist, int len, int k, int32_t *out) {
     if (!hist || !out || k <= 0 || len < ENGINE_LOOKUP_N_MIN + 1) return 0;
     // Single-pass reverse scan anchored on the mandatory trailing 3-gram
@@ -4049,8 +4307,13 @@ int engine_generate(engine *e, float *logits, int max_new,
     int32_t tok; int pos;
     while (engine_gen_step(e, logits, cb, ud, &tok, &pos) == ENGINE_STEP_MORE) {
         if (e->stop && e->stop(e->stop_ud)) break;
+        engine_arm_head_readout(e);
         logits = e->step_fwd ? e->step_fwd(e->step_fwd_ud, e->m, tok, pos)
                              : model_forward(e->m, tok, pos);
+    }
+    if (e->m) {
+        e->m->head_readout_mode = HEAD_READOUT_FULL;
+        e->m->head_fast_rows = 0;
     }
     return engine_gen_end(e, cb, ud, gen_time);
 }

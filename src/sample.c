@@ -356,6 +356,18 @@ static int prefix_decide(sampler *s, cand_t *valid, int k, double top,
     return -3;
 }
 
+int sample_pick_from_topk(sampler *s, const float *scaled_p, const int32_t *ids, int k) {
+    if (!s || !scaled_p || !ids || k < 1 || k > 64) return -2;
+    cand_t c[64];
+    int m = 0;
+    for (int i = 0; i < k; i++) {
+        if (ids[i] < 0) break;
+        c[m++] = (cand_t){ scaled_p[i], ids[i] };
+    }
+    if (m < 1) return -2;
+    return pick_scaled(s, c, m, 0.0f, -1.0f, NULL);
+}
+
 int sample_argmax(const float *x, int n) {
     return fp_argmax_f32(x, n);
 }

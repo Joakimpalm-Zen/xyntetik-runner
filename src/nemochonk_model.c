@@ -2178,6 +2178,7 @@ typedef struct {
     int             mtp_pend_kind;  // 0 = none, 1 = target_row, 2 = saved pend_h
     int             mtp_pend_row;
     float          *mtp_logits;     // [n_vocab]
+    int             last_dlogits_rows; // rows [0..last_dlogits_rows) live in rt->d_logits for lazy fetch
 } nc_rt;
 
 #define NC_PCIE_STAGE_SLOTS 8
@@ -5439,9 +5440,33 @@ static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tok
 
     int n_emit = keep_all ? T : 1;
     rt->mtp_dlogits_target_pos = -1;
+    rt->last_dlogits_rows = 0;
     uint64_t d_H_src = keep_all
         ? rt->d_H
         : (rt->d_H + (uint64_t)(sizeof(float) * (size_t)(T - 1) * 3u * (size_t)D));
+    if (m->head_readout_mode == HEAD_READOUT_ARGMAX && n_emit > 0 && n_emit <= 16 &&
+        chunk_row_off == 0 && model_nemochonk_head_readout_ok(m, HEAD_READOUT_ARGMAX)) {
+        if (!nc_gpu_hc_read(rt, d_H_src, &rt->hc_head_read, &rt->output_norm, rt->d_x, D, n_emit) ||
+            !nc_gpu_matvec(rt, &rt->output, rt->d_x, rt->d_logits, D, sh->n_vocab, n_emit))
+            return false;
+        int nv = sh->n_vocab;
+        for (int e = 0; e < n_emit; e++) {
+            uint64_t d_row = rt->d_logits + (uint64_t)(sizeof(float) * (size_t)e * (size_t)nv);
+            uint64_t d_out = rt->d_sel_keys + (uint64_t)(sizeof(int32_t) * (size_t)e);
+            void *args[] = { &d_row, &d_out, &nv };
+            if (!gpu_nc_launch(g, GPU_NC_K_ARGMAX_F32, 1, 1, 1, 256, 1, 1, 0, 0, args))
+                return false;
+        }
+        if (!gpu_nc_sync_stream(g, 0) ||
+            !gpu_nc_dtoh(g, m->head_fast_argmax, rt->d_sel_keys, sizeof(int32_t) * (size_t)n_emit))
+            return false;
+        rt->last_dlogits_rows = n_emit;
+        m->head_fast_rows = n_emit;
+        size_t full_b = sizeof(float) * (size_t)n_emit * (size_t)nv;
+        size_t sent_b = sizeof(int32_t) * (size_t)n_emit;
+        if (full_b > sent_b) m->head_bytes_avoided += (uint64_t)(full_b - sent_b);
+        return true;
+    }
     for (int e0 = 0; e0 < n_emit; e0 += 64) {
         int ne = (n_emit - e0) < 64 ? (n_emit - e0) : 64;
         uint64_t d_H_sub = d_H_src + (uint64_t)(sizeof(float) * (size_t)e0 * 3u * (size_t)D);
@@ -6780,6 +6805,8 @@ float *model_nemochonk_forward(model_t *m, const int32_t *tokens, int n,
     } else {
         rt->kept_n = 0;
     }
+    m->head_fast_rows = 0;
+    rt->last_dlogits_rows = 0;
 
     int done = 0;
     while (done < n) {
@@ -6810,17 +6837,44 @@ float *model_nemochonk_forward(model_t *m, const int32_t *tokens, int n,
     rt->cur_pos = pos + n;
     rt->last_ok = true;
     if (keep_all) {
-        memcpy(m->logits, rt->rows + (size_t)(n - 1) * (size_t)rt->s.n_vocab,
-               sizeof(float) * (size_t)rt->s.n_vocab);
+        if (m->head_fast_rows == 0)
+            memcpy(m->logits, rt->rows + (size_t)(n - 1) * (size_t)rt->s.n_vocab,
+                   sizeof(float) * (size_t)rt->s.n_vocab);
         return want_logits ? m->logits : NULL;
     }
     return want_logits ? m->logits : NULL;
 }
 
 float *model_nemochonk_row(model_t *m, int b) {
+    if (m && m->head_fast_rows > b && b >= 0)
+        return model_nemochonk_fetch_full_row(m, b);
     nc_rt *rt = nc_of(m);
     if (!rt || !rt->rows || b < 0 || b >= rt->kept_n) return NULL;
     return rt->rows + (size_t)b * (size_t)rt->s.n_vocab;
+}
+
+bool model_nemochonk_head_readout_ok(const model_t *m, model_head_readout_mode mode) {
+    const nc_rt *rt = m ? nc_of(m) : NULL;
+    if (!rt || !rt->on_cuda || !rt->gpu || mode != HEAD_READOUT_ARGMAX)
+        return false;
+    return gpu_head_readout_ok(m);
+}
+
+float *model_nemochonk_fetch_full_row(model_t *m, int row) {
+    nc_rt *rt = m ? nc_of(m) : NULL;
+    if (!rt || !rt->on_cuda || !rt->gpu || row < 0 || row >= rt->last_dlogits_rows)
+        return NULL;
+    float *dst = (rt->kept_n > row && rt->rows)
+               ? (rt->rows + (size_t)row * (size_t)rt->s.n_vocab)
+               : m->logits;
+    if (!dst) return NULL;
+    size_t row_b = sizeof(float) * (size_t)rt->s.n_vocab;
+    uint64_t src = rt->d_logits + (uint64_t)((size_t)row * row_b);
+    if (!gpu_nc_dtoh(rt->gpu, dst, src, row_b)) return NULL;
+    uint64_t delta = row_b > sizeof(int32_t) ? (uint64_t)(row_b - sizeof(int32_t)) : 0;
+    if (m->head_bytes_avoided >= delta) m->head_bytes_avoided -= delta;
+    else m->head_bytes_avoided = 0;
+    return dst;
 }
 
 void model_nemochonk_free(model_t *m) {

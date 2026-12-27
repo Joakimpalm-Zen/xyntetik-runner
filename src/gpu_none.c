@@ -863,3 +863,20 @@ void gpu_train_ink2_expert_stats(model_t *m, long *uploads, long *evictions, siz
     *peak = *cap = 0;
     *off = false;
 }
+
+bool gpu_head_readout_ok(const model_t *m) { (void)m; return false; }
+float *gpu_head_fetch_full_row(model_t *m, int row) { (void)m; (void)row; return NULL; }
+bool gpu_mtp_run_argmax(model_t *m, bool use_hid, int q0, const int32_t *tok,
+                        int n, int pos, int vocab_cap, int *out_tok) {
+    (void)m; (void)use_hid; (void)q0; (void)tok; (void)n; (void)pos; (void)vocab_cap; (void)out_tok;
+    return false;
+}
+bool gpu_ink2_step_readout(gpu_ink2 *h, gpu_ink2_kv *kv, int p0,
+                           const float *emb_row, float *logits, model_t *m) {
+    (void)h; (void)kv; (void)p0; (void)emb_row; (void)logits; (void)m;
+    return false;
+}
+bool gpu_ink2_fetch_last_logits(gpu_ink2 *h, gpu_ink2_kv *kv, float *logits, int n_vocab) {
+    (void)h; (void)kv; (void)logits; (void)n_vocab;
+    return false;
+}

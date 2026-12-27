@@ -191,6 +191,7 @@ typedef struct {
     bool t_exp_off;
     long t_exp_dev, t_exp_host, t_exp_fail;
     long t_exp_stage_at, t_exp_stage_n;   // TEST-ONLY RUNNER_TEST_INK2_TRAIN_EXP_STAGE_FAIL=k: the k-th call's staging fails
+    model_t *cur_m;         // live model_t during model_inkling2_forward for optional GPU head readout
 } ink2_rt;
 
 static ink2_rt *rt_of(model_t *m) { return (ink2_rt *)m->ink2; }
@@ -1539,7 +1540,7 @@ static int dev_step(void *dev, int p0, const float *emb_row, float *logits) {
     }
     r->seq_block = true;
     const bool inj = r->n_step_try++ == r->step_fail_at;   // TEST-ONLY: an injected failure, as the other device ops'
-    if (inj || !gpu_ink2_step(r->gpu, r->kv, p0, emb_row, logits)) {
+    if (inj || !gpu_ink2_step_readout(r->gpu, r->kv, p0, emb_row, logits, r->cur_m)) {
         if (!r->gpu_err) fprintf(stderr, "error: inkling2_loop: the decode step at position %d failed on the device\n", p0);
         r->gpu_err = true;
         return -1;
@@ -2415,9 +2416,12 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
     const char *dump = rows_dump;
     const bool dump_on = dump && *dump;
     const bool need_all = keep_all || dump_on;
+    m->head_fast_rows = 0;
+    r->cur_m = (!need_all && want_logits && n == 1) ? m : NULL;
     if (need_all && !r->rows) {
         r->rows = malloc(sizeof(float) * (size_t)r->rows_cap * (size_t)m->n_vocab);
         if (!r->rows) {
+            r->cur_m = NULL;
             ink2_set_tpool(prev_tp);
             fprintf(stderr, "error: out of memory for the logits rows\n");
             return NULL;
@@ -2444,11 +2448,13 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
             else if (r->prompt_on) r->post_host_newer = true;
         }
         if (st == INK2_OK && r->gpu_err) {   // on the flag alone: it does not depend on r->gpu
+            r->cur_m = NULL;
             ink2_set_tpool(prev_tp);
             fprintf(stderr, "error: inkling2_loop: the forward at position %d failed on the device\n", pos + done);
             return NULL;
         }
         if (st != INK2_OK) {
+            r->cur_m = NULL;
             ink2_set_tpool(prev_tp);
             fprintf(stderr, "error: inkling2_loop: the forward at position %d refused (status %d%s)\n", pos + done, (int)st,
                     st == INK2_REWIND ? ": not where the sequence ends, and this model does not rewind" : "");
@@ -2480,11 +2486,33 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
             r->kept_n = keep_all ? T : 0;
         }
     }
+    r->cur_m = NULL;
     ink2_set_tpool(prev_tp);
     r->last_ok = true;
     if (!want_logits) return NULL;
     if (need_all)
         memcpy(m->logits, r->rows + (size_t)(last_T - 1) * (size_t)m->n_vocab, sizeof(float) * (size_t)m->n_vocab);
+    return m->logits;
+}
+
+bool model_inkling2_head_readout_ok(const model_t *m, model_head_readout_mode mode) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    if (!r || !r->gpu || !r->kv || !r->step_on || mode != HEAD_READOUT_ARGMAX)
+        return false;
+    return gpu_head_readout_ok(m);
+}
+
+float *model_inkling2_fetch_full_row(model_t *m, int row) {
+    ink2_rt *r = m ? rt_of(m) : NULL;
+    if (!r || !r->gpu || !r->kv || row != 0 || !m->logits) return NULL;
+    if (!gpu_ink2_fetch_last_logits(r->gpu, r->kv, m->logits, m->n_vocab))
+        return NULL;
+    size_t full_b = sizeof(float) * (size_t)m->n_vocab;
+    size_t sent_b = sizeof(int32_t);
+    uint64_t delta = full_b > sent_b ? (uint64_t)(full_b - sent_b) : 0;
+    if (m->head_bytes_avoided >= delta) m->head_bytes_avoided -= delta;
+    else m->head_bytes_avoided = 0;
+    m->head_fast_rows = 0;
     return m->logits;
 }
 

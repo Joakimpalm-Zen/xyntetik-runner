@@ -81,6 +81,14 @@ typedef struct runner_vision_model {
     bool                gpu_mu_init;
     struct runner_vision_lora *lora;
     uint64_t            lora_epoch; // bumped (>0) whenever vm->lora loads, updates, scales, or clears
+    uint64_t            load_id;    // unique per-load instance ID for projected-embedding cache keys
+    pthread_mutex_t     cache_mu;   // guards immutable post-projector LRU embedding cache
+    bool                cache_mu_init;
+    struct vis_embed_cache_entry *cache_head;
+    struct vis_embed_cache_entry *cache_tail;
+    size_t              cache_bytes;
+    uint64_t            cache_hits;
+    uint64_t            cache_misses;
 } runner_vision_model;
 
 typedef struct {
@@ -130,6 +138,15 @@ bool runner_vision_encode_chw(runner_vision_model *vm, const float *chw,
 // Full image -> LLM token embeddings pipeline (preprocess + encode_chw).
 bool runner_vision_encode_image(runner_vision_model *vm, const runner_vision_image *img,
                                 runner_vision_embed *out, char *err, size_t err_cap);
+bool runner_vision_encode_image_cached(runner_vision_model *vm, const runner_vision_image *img,
+                                       bool allow_cache, runner_vision_embed *out,
+                                       char *err, size_t err_cap);
+void runner_vision_cache_clear(runner_vision_model *vm);
+void runner_vision_cache_stats(runner_vision_model *vm, uint64_t *hits,
+                               uint64_t *misses, size_t *bytes);
+bool runner_vision_image_geometry(const runner_vision_model *vm, int img_h, int img_w,
+                                  int *out_h, int *out_w, int *merged_h,
+                                  int *merged_w, int *n_tokens);
 void runner_vision_embed_free(runner_vision_embed *emb);
 
 // Backend GPU hooks (vision_cuda.c / cuda.c on CUDA, vision_metal.m on Metal, gpu_none.c on CPU-only).
@@ -360,5 +377,13 @@ bool runner_vision_extract_json_images(runner_vision_model *vm, const struct jv 
                                        const char *surface,
                                        runner_vision_embed **out_embs, int *out_n,
                                        char *err, size_t err_cap);
+bool runner_vision_extract_json_images_cached(runner_vision_model *vm, const struct jv *arr,
+                                              const char *surface, bool allow_cache,
+                                              runner_vision_embed **out_embs, int *out_n,
+                                              char *err, size_t err_cap);
+bool runner_vision_count_json_tokens(const runner_vision_model *vm, tokenizer *tok,
+                                     const struct jv *arr,
+                                     const int32_t *in_toks, int n_in, int *out_n,
+                                     char *err, size_t err_cap);
 
 #endif // RUNNER_VISION_H

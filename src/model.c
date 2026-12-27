@@ -23402,7 +23402,7 @@ static float *forward_gpu_leading(model_t *m, const int32_t *tokens, int n,
         if (m->gpu_layers >= m->n_layer) {
             float *lg = NULL;
             if (gpu_forward_batch(m, tokens, n, pos, want_logits, &lg)) {
-                apply_head_transforms(m, lg);
+                if (m->head_fast_rows == 0) apply_head_transforms(m, lg);
                 *done = true;
                 return lg;
             }
@@ -23464,6 +23464,7 @@ static float *forward_head(model_t *m, int n, int dbg) {
 
 static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int pos,
                                 bool want_logits) {
+    m->head_fast_rows = 0;
     if (!mv_begin(m)) return NULL;
     int dbg = forward_begin(m, n, pos);
     if (m->kv_sync_failed) return NULL;
@@ -23677,6 +23678,8 @@ void model_forward_refold(model_t *m, const int32_t *tokens, int n, int pos) {
 // lm_head is the single most expensive matvec in the model). Valid until
 // the next forward.
 float *model_spec_row_logits(model_t *m, int b) {
+    if (m && m->head_fast_rows > b && b >= 0)
+        return model_head_fetch_full_row(m, b);
     if (m->ink2) return model_inkling2_row(m, b);
     if (m->nemochonk) return model_nemochonk_row(m, b);
     if (!mv_begin(m)) return NULL;
@@ -23706,6 +23709,22 @@ float *model_spec_row_logits(model_t *m, int b) {
     t_mv_metal = previous;
     apply_head_transforms(m, lg);
     return mv_end(m) ? lg : NULL;
+}
+
+bool model_head_readout_ok(const model_t *m, model_head_readout_mode mode) {
+    if (!m || mode == HEAD_READOUT_FULL) return false;
+    if (m->ink2) return model_inkling2_head_readout_ok(m, mode);
+    if (m->nemochonk) return model_nemochonk_head_readout_ok(m, mode);
+    return gpu_head_readout_ok(m);
+}
+
+float *model_head_fetch_full_row(model_t *m, int row) {
+    if (!m || row < 0) return NULL;
+    if (m->ink2) return model_inkling2_fetch_full_row(m, row);
+    if (m->nemochonk) return model_nemochonk_fetch_full_row(m, row);
+    float *lg = gpu_head_fetch_full_row(m, row);
+    if (lg) apply_head_transforms(m, lg);
+    return lg;
 }
 
 // R22.11: row b's logits after a plain model_forward_batch(.., false) on the
@@ -24218,9 +24237,13 @@ void model_mtp_note_hidden(model_t *m, const float *h) {
 // its logit, the top-2 gap, a sum and the hash of the full float32 row), so
 // the device head can be compared against the CPU head on a fixture whose
 // drafts are never accepted. Off by default, one cached getenv.
+static plat_env_file g_mtp_dump_f;   // any slot may ask first (compat.h)
+static FILE *mtp_dump_fp(void) {
+    return plat_env_file_get(&g_mtp_dump_f, "RUNNER_MTP_DUMP");
+}
+
 static void mtp_dump(const model_t *m, const float *lg, int pos, const char *how) {
-    static plat_env_file f;   // any slot may ask first (compat.h)
-    FILE *fp = plat_env_file_get(&f, "RUNNER_MTP_DUMP");
+    FILE *fp = mtp_dump_fp();
     if (!fp || !lg) return;
     int a = 0, b = -1; double sum = 0;
     uint64_t hash = 0xcbf29ce484222325ull;
@@ -24290,9 +24313,29 @@ int model_mtp_draft_token(model_t *m) {
         if (tok >= 0) route_ran(m, RP_MTP, 1);
         return tok;
     }
+    int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
+    if (m->gpu && gpu_mtp_bound(m) && model_mtp_ready(m) && mtp_alloc(m) &&
+        m->mtp_qn > 0 && !mtp_dump_fp()) {
+        bool ok = true;
+        int best_tok = -1;
+        for (int off = 0; ok && off < m->mtp_qn; off += 64) {
+            int c = m->mtp_qn - off < 64 ? m->mtp_qn - off : 64;
+            if (off + c < m->mtp_qn) {
+                ok = gpu_mtp_run(m, false, off, m->mtp_tok + off, c, m->mtp_pos + off, false);
+            } else {
+                ok = gpu_mtp_run_argmax(m, false, off, m->mtp_tok + off, c, m->mtp_pos + off,
+                                        mv, &best_tok);
+            }
+        }
+        if (ok && best_tok >= 0) {
+            m->mtp_logits_pos = -1;
+            m->mtp_pos += m->mtp_qn;
+            m->mtp_qn = 0;
+            return best_tok;
+        }
+    }
     float *ml = model_mtp_draft_logits(m);
     if (!ml) return -1;
-    int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
     return mtp_argmax_host(ml, mv);
 }
 
@@ -24303,9 +24346,18 @@ int model_mtp_step_token(model_t *m, const float *h, int32_t tok, int pos) {
         if (best >= 0) route_ran(m, RP_MTP, 1);
         return best;
     }
+    int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
+    if (m->gpu && gpu_mtp_bound(m) && model_mtp_ready(m) && h &&
+        m->mtp_qn == 0 && !mtp_dump_fp()) {
+        int best_tok = -1;
+        if (gpu_mtp_run_argmax(m, true, 0, &tok, 1, pos, mv, &best_tok) && best_tok >= 0) {
+            m->mtp_logits_pos = -1;
+            route_ran(m, RP_MTP, 1);
+            return best_tok;
+        }
+    }
     float *ml = model_mtp_step(m, h, tok, pos);
     if (!ml) return -1;
-    int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
     return mtp_argmax_host(ml, mv);
 }
 

@@ -16313,3 +16313,20 @@ bool gpu_nc_sync_event(gpu_nc *g, int event_id) {
     (void)event_id;
     return gpu_nc_sync(g);
 }
+
+bool gpu_head_readout_ok(const model_t *m) { (void)m; return false; }
+float *gpu_head_fetch_full_row(model_t *m, int row) { (void)m; (void)row; return NULL; }
+bool gpu_mtp_run_argmax(model_t *m, bool use_hid, int q0, const int32_t *tok,
+                        int n, int pos, int vocab_cap, int *out_tok) {
+    (void)m; (void)use_hid; (void)q0; (void)tok; (void)n; (void)pos; (void)vocab_cap; (void)out_tok;
+    return false;
+}
+bool gpu_ink2_step_readout(gpu_ink2 *h, gpu_ink2_kv *kv, int p0,
+                           const float *emb_row, float *logits, model_t *m) {
+    (void)m;
+    return gpu_ink2_step(h, kv, p0, emb_row, logits);
+}
+bool gpu_ink2_fetch_last_logits(gpu_ink2 *h, gpu_ink2_kv *kv, float *logits, int n_vocab) {
+    (void)h; (void)kv; (void)logits; (void)n_vocab;
+    return false;
+}

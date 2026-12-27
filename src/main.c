@@ -9132,6 +9132,7 @@ static int run_verify_replay(cli_opts *o, cli_run *rt, cli_verify *vr, const cha
         }
     }
     bool stop_on = rs.n_strs > 0 || n_stop_ids > 0;
+    rt->e.spec_governor_off = true;
     engine_set_request_stops(&rt->e, stop_ids, n_stop_ids);
     int n_gen = stop_on
               ? engine_generate(&rt->e, logits, o->n_predict, replay_stop_cb, &rs, &gt)
@@ -10538,11 +10539,13 @@ static int run_oneshot(cli_opts *o, cli_run *rt, const char *load_path, bool wm_
             engine_set_request_stops(&rt->e, hdr_stops, nh);
         }
         think_trim_newlines(&co.ts, rt->m.think_trim_nl);
+        rt->e.spec_governor_off = (o->transcript_path != NULL);
         n_gen = engine_generate(&rt->e, logits, o->n_predict, chat_cb, &co, &gtime);
         think_finish(&co.ts, chat_emit, &co);
         if (co.in_think) fputs("\n[/thinking]", stdout);
         think_free(&co.ts);
     } else {
+        rt->e.spec_governor_off = (o->transcript_path != NULL);
         n_gen = engine_generate(&rt->e, logits, o->n_predict,
                                 o->transcript_path ? outcap_cb : stdout_cb,
                                 o->transcript_path ? &ocap : NULL, &gtime);
@@ -10803,6 +10806,7 @@ static int run_chat(cli_opts *o, cli_run *rt, int tmpl_override) {
             engine_set_request_stops(&rt->e, NULL, 0);
         }
         think_trim_newlines(&co.ts, rt->m.think_trim_nl);
+        rt->e.spec_governor_off = (o->transcript_path != NULL);
         n_gen = engine_generate(&rt->e, logits, o->n_predict, chat_cb, &co, &gtime);
         const char *hdr = (tmpl == TMPL_INKLING2 && rt->e.hit_stop && rt->e.stop_id >= 0)
                         ? tok_raw(&rt->tok, rt->e.stop_id) : NULL;

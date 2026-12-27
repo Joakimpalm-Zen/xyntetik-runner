@@ -72,6 +72,9 @@ void sampler_accept(sampler *s, int tok);
 // or -2 on an allocation failure (the caller must treat this as an error, not
 // a stop).
 int  sample_pick(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *ud);
+// Sample from a pre-sorted descending Top-K (k <= 64) device readout where
+// scaled_p[i] = logit[ids[i]] / temp in cand_cmp order.
+int  sample_pick_from_topk(sampler *s, const float *scaled_p, const int32_t *ids, int k);
 // The first index holding the greatest value: what the loop
 // `best = 0; for (i = 1..n) if (x[i] > x[best]) best = i;` returns on finite
 // input, in two passes a compiler vectorises (that loop is not: it carries

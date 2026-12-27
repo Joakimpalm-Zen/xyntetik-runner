@@ -234,7 +234,11 @@
 #define KPARAMS_k_gemvx_q6_K_x7             5
 #define KPARAMS_k_hc_combine                7
 #define KPARAMS_k_hc_gate_mean              7
+#define KPARAMS_k_head_argmax_final_f32     7
+#define KPARAMS_k_head_argmax_part_f32      6
 #define KPARAMS_k_head_attn_gate            6
+#define KPARAMS_k_head_topk64_final_f32     4
+#define KPARAMS_k_head_topk64_part_f32      8
 #define KPARAMS_k_ink2_add                  4
 #define KPARAMS_k_ink2_attn                 8
 #define KPARAMS_k_ink2_attn_dcore           8
