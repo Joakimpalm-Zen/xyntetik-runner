@@ -19084,10 +19084,9 @@ size_t gpu_ink2_block_bytes(gpu_ink2 *h) {
 typedef struct {
     int nh, nkv, hd, C, Q, R, window, global, ext;
     float scale;
-    int head_rows, pad_;
-    uint64_t k_tail, v_tail;
+    int head_rows;
 } ink2_attn_args_host;
-_Static_assert(sizeof(ink2_attn_args_host) == 64, "ink2_attn_args_host ABI");
+_Static_assert(sizeof(ink2_attn_args_host) == 44, "ink2_attn_args_host ABI");
 // the core over application app's ring, its queries, bank, sinks and positions in h->aq, arl, ask, apos (T of them,
 // from p0), into h->aatt (under h->mu, the context current): per group of queries the logits kernel, then the core
 // (each query reads only its own keys and logits, so the grouping changes no bit); the reference kernel instead when
@@ -19106,14 +19105,13 @@ static long g_ink2_attn_pcores;  // R4.48.64.21 (TEST-ONLY): the two-pass prompt
 static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p0, int nh, int nkv, int hd,
                              int window, int global, int ext, float scale) {
     const int hrows = kv->head_rows ? kv->head_rows[app] : 0;
-    const CUdeviceptr kt = kv->k_tail ? kv->k_tail[app] : 0, vt = kv->v_tail ? kv->v_tail[app] : 0;
-    ink2_attn_args_host a = { nh, nkv, hd, kv->C[app], nh * hd, kv->rows[app], window, global, ext, scale,
-                              hrows, 0, (uint64_t)kt, (uint64_t)vt };
+    CUdeviceptr kt = kv->k_tail ? kv->k_tail[app] : 0, vt = kv->v_tail ? kv->v_tail[app] : 0;
+    ink2_attn_args_host a = { nh, nkv, hd, kv->C[app], nh * hd, kv->rows[app], window, global, ext, scale, hrows };
     const bool q8 = kv->kind == 1;   // R4.48.8.5: a q8 ring's twins (the same arguments, the rings as bytes)
     const bool aligned16 = (kv->k[app] & 15) == 0 && (kv->v[app] & 15) == 0 &&
                            (hrows <= 0 || ((kt & 15) == 0 && (vt & 15) == 0));
     if (h->attn_ref) {
-        void *p[] = { &h->aq, &kv->k[app], &kv->v[app], &h->arl, &h->ask, &h->apos, &h->aatt, &a };
+        void *p[] = { &h->aq, &kv->k[app], &kt, &kv->v[app], &vt, &h->arl, &h->ask, &h->apos, &h->aatt, &a };
         KPARAMS_CHECK(k_ink2_attn_ref, p);
         KPARAMS_CHECK(k_ink2_attn_ref_q8, p);
         return cu.LaunchKernel(q8 ? h->f_attn_ref_q8 : h->f_attn_ref, (unsigned)T, (unsigned)nh, 1, 32, 1, 1, 0,
@@ -19154,8 +19152,12 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
                 CUdeviceptr sk_sub  = h->ask  + sizeof(float) * (size_t)g0 * (size_t)nh;
                 CUdeviceptr pos_sub = h->apos + sizeof(int)   * (size_t)g0;
                 CUdeviceptr att_sub = h->aatt + sizeof(float) * (size_t)g0 * (size_t)a.Q;
-                void *p1[] = { &q_sub, &kv->k[app], &rl_sub, &pos_sub, &h->apm, &tt, &ns, &a };
-                void *p2[] = { &q_sub, &kv->k[app], &kv->v[app], &rl_sub, &sk_sub, &pos_sub, &h->apm, &att_sub, &tt, &ns, &a };
+                void *p1[] = { &q_sub, &kv->k[app], &kt, &rl_sub, &pos_sub, &h->apm, &tt, &ns, &a };
+                void *p2[] = { &q_sub, &kv->k[app], &kt, &kv->v[app], &vt, &rl_sub, &sk_sub, &pos_sub, &h->apm, &att_sub, &tt, &ns, &a };
+                KPARAMS_CHECK(k_ink2_attn_pmax, p1);
+                KPARAMS_CHECK(k_ink2_attn_pmax_q8, p1);
+                KPARAMS_CHECK(k_ink2_attn_pcore, p2);
+                KPARAMS_CHECK(k_ink2_attn_pcore_q8, p2);
                 const unsigned nqt = (unsigned)((tt + INK2_PQ_HOST - 1) / INK2_PQ_HOST);
                 __atomic_add_fetch(&g_ink2_attn_pcores, 1, __ATOMIC_RELAXED);
                 pok = cu.LaunchKernel(fpm, nqt, (unsigned)nkv, (unsigned)ns, INK2_PT_HOST, 1, 1, INK2_PM_SMEM_HOST,
@@ -19182,8 +19184,12 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
     const CUfunction fdl = q8 ? h->f_attn_dlg_q8 : h->f_attn_dlg, fdc = q8 ? h->f_attn_dcore_q8 : h->f_attn_dcore;
     if (T == 1 && fdl && fdc && !h->attn_dcore_off && hd % 32 == 0 && hd <= INK2_DL_HD_HOST && nh % nkv == 0 &&
         nh / nkv <= INK2_DC_G_HOST && nks <= a.R && aligned16) {
-        void *pl[] = { &h->aq, &kv->k[app], &h->arl, &h->apos, &h->alg, &nks, &a };
-        void *pc[] = { &kv->v[app], &h->ask, &h->apos, &h->alg, &h->aatt, &nks, &a };
+        void *pl[] = { &h->aq, &kv->k[app], &kt, &h->arl, &h->apos, &h->alg, &nks, &a };
+        void *pc[] = { &kv->v[app], &vt, &h->ask, &h->apos, &h->alg, &h->aatt, &nks, &a };
+        KPARAMS_CHECK(k_ink2_attn_dlg, pl);
+        KPARAMS_CHECK(k_ink2_attn_dlg_q8, pl);
+        KPARAMS_CHECK(k_ink2_attn_dcore, pc);
+        KPARAMS_CHECK(k_ink2_attn_dcore_q8, pc);
         KPARAMS_CHECK(k_ink2_attn_dcore_w_q8, pc);
         // R4.48.64.22.7: under the switch, a q8 ring whose rows are a multiple of 4 bytes (C a multiple of 64): the wide
         // core, the same values
@@ -19202,17 +19208,19 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
         CUdeviceptr q = h->aq + fb * (size_t)g0 * (size_t)a.Q, rl = h->arl + fb * (size_t)g0 * (size_t)nh * (size_t)ext;
         CUdeviceptr sk = h->ask + fb * (size_t)g0 * (size_t)nh, ps = h->apos + sizeof(int) * (size_t)g0;
         CUdeviceptr at = h->aatt + fb * (size_t)g0 * (size_t)a.Q;
-        void *pl[] = { &q, &kv->k[app], &rl, &ps, &h->alg, &nks, &a };
+        void *pl[] = { &q, &kv->k[app], &kt, &rl, &ps, &h->alg, &nks, &a };
         KPARAMS_CHECK(k_ink2_attn_logits, pl);
         KPARAMS_CHECK(k_ink2_attn_logits_q8, pl);
-        void *pc[] = { &kv->v[app], &sk, &ps, &h->alg, &at, &nks, &a };
+        void *pc[] = { &kv->v[app], &vt, &sk, &ps, &h->alg, &at, &nks, &a };
         KPARAMS_CHECK(k_ink2_attn, pc);
         KPARAMS_CHECK(k_ink2_attn_q8, pc);
         // R4.48.47 attention: at T > 1 the logits by query tiles, each the per-key kernel's own bits
         const CUfunction ft = q8 ? h->f_attn_lg_q8_t : h->f_attn_lg_t;
         if (g >= 2 && hd <= 128 && ft && !h->attn_tile_off) {
             int gg = g;
-            void *plt[] = { &q, &kv->k[app], &rl, &ps, &h->alg, &nks, &gg, &a };
+            void *plt[] = { &q, &kv->k[app], &kt, &rl, &ps, &h->alg, &nks, &gg, &a };
+            KPARAMS_CHECK(k_ink2_attn_logits_t, plt);
+            KPARAMS_CHECK(k_ink2_attn_logits_q8_t, plt);
             ok = cu.LaunchKernel(ft, ((unsigned)nks + 15 + 63) / 64, (unsigned)nh, ((unsigned)g + 15) / 16, 256, 1, 1, 0,
                                  h->cur_stream, plt, NULL) == 0;
             __atomic_add_fetch(&g_ink2_attn_tiles, 1, __ATOMIC_RELAXED);
