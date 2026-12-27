@@ -89,8 +89,12 @@ typedef struct {
     uint64_t    converted, kept;
     const char *requant_only;
     bool        force_requant;
+    bool        kquant_refine;
+    bool        nvfp4_imatrix;
 } quantize_report;
 const quantize_report *quantize_last_report(void);
+bool  quantize_kquant_refine_on(void);
+bool  quantize_nvfp4_imatrix_on(void);
 // Optional hook run once after the output temporary `tmp_path` is closed and
 // verified, before either destination is touched: caller hashes `tmp_path`
 // and stages a companion sidecar partial (`sidecar_tmp` -> `sidecar_out`) so

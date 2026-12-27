@@ -10,6 +10,7 @@
 #include "arch.h"
 #include "compat.h"
 #include "fp16.h"
+#include "fpclass.h"
 #include "gpu.h"
 #include "pmath.h"
 #include "quants.h"
@@ -6071,13 +6072,7 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
 // Milestone 5: Depth-3 MTP Forward & Queue Drain (sm_120 CUDA + CPU Fallback)
 // -----------------------------------------------------------------------------
 static int nc_argmax_host(const float *x, int n) {
-    if (!x || n <= 0) return 0;
-    float mx = x[0];
-    for (int i = 1; i < n; i++) if (x[i] > mx) mx = x[i];
-    for (int i = 0; i < n; i++) if (x[i] == mx) return i;
-    int best = 0;
-    for (int i = 1; i < n; i++) if (x[i] > x[best]) best = i;
-    return best;
+    return fp_argmax_f32(x, n);
 }
 
 static bool nc_mtp_forward_cuda_body(nc_rt *rt, model_t *m, const int32_t *toks,
@@ -8684,6 +8679,9 @@ float *model_nemochonk_mtp_step(model_t *m, const float *h, int32_t tok, int pos
     if (tok < 0 || tok >= rt->s.n_vocab) return NULL;
     int mtp_slot = pos - 1; // shifted KV slot (e.g. target pos 65 -> MTP KV slot 64, length 65)
     if (mtp_slot < 0 || mtp_slot >= rt->n_ctx) return NULL;
+    rt->mtp_logits_target_pos  = -1;
+    rt->mtp_dlogits_target_pos = -1;
+    rt->mtp_best_target_pos    = -1;
     if (mtp_slot + 1 > rt->mtp_step_end) rt->mtp_step_end = mtp_slot + 1;
 #ifdef RUNNER_GPU_CUDA
     if (rt->on_cuda && !nc_kv_lend_step(rt, m, mtp_slot + 1, 0, false)) {
@@ -8721,6 +8719,9 @@ int model_nemochonk_mtp_step_token(model_t *m, const float *h, int32_t tok, int 
     if (tok < 0 || tok >= rt->s.n_vocab) return -1;
     int mtp_slot = pos - 1;
     if (mtp_slot < 0 || mtp_slot >= rt->n_ctx) return -1;
+    rt->mtp_logits_target_pos  = -1;
+    rt->mtp_dlogits_target_pos = -1;
+    rt->mtp_best_target_pos    = -1;
     if (mtp_slot + 1 > rt->mtp_step_end) rt->mtp_step_end = mtp_slot + 1;
 #ifdef RUNNER_GPU_CUDA
     if (rt->on_cuda && !nc_kv_lend_step(rt, m, mtp_slot + 1, 0, false)) {

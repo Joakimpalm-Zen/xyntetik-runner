@@ -357,17 +357,7 @@ static int prefix_decide(sampler *s, cand_t *valid, int k, double top,
 }
 
 int sample_argmax(const float *x, int n) {
-    // Finding the value and then its index are two loops a compiler
-    // vectorises; the one loop that tracks the index is not (682 us against
-    // 30 at 152k entries, 901 against 35 at 262k, Apple M1). When no entry
-    // equals the maximum found (a NaN upset the value pass) the tracking loop
-    // answers, so the result is always an index in range.
-    float mx = x[0];
-    for (int i = 1; i < n; i++) if (x[i] > mx) mx = x[i];
-    for (int i = 0; i < n; i++) if (x[i] == mx) return i;
-    int best = 0;
-    for (int i = 1; i < n; i++) if (x[i] > x[best]) best = i;
-    return best;
+    return fp_argmax_f32(x, n);
 }
 
 // RUNNER_SAMPLE_STATS=1 traces why the head fast path was or was not usable.

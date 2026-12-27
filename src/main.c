@@ -5735,6 +5735,8 @@ static bool stage_quantize_sidecar(const char *tmp_path, const char *out_path,
         sb_lit(&rec, "\"");
     }
     if (qr->force_requant) sb_lit(&rec, ",\"force_requant\":true");
+    if (qr->kquant_refine) sb_lit(&rec, ",\"kquant_refine\":true");
+    if (qr->nvfp4_imatrix) sb_lit(&rec, ",\"nvfp4_imatrix\":true");
     if (o->prune_experts) {
         sb_lit(&rec, ",\"prune_experts\":");
         lineage_put_input(&rec, o->prune_experts, NULL);

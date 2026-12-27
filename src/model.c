@@ -24280,13 +24280,7 @@ float *model_mtp_step(model_t *m, const float *h, int32_t tok, int pos) {
 }
 
 static int mtp_argmax_host(const float *x, int n) {
-    if (!x || n <= 0) return 0;
-    float mx = x[0];
-    for (int i = 1; i < n; i++) if (x[i] > mx) mx = x[i];
-    for (int i = 0; i < n; i++) if (x[i] == mx) return i;
-    int best = 0;
-    for (int i = 1; i < n; i++) if (x[i] > x[best]) best = i;
-    return best;
+    return fp_argmax_f32(x, n);
 }
 
 int model_mtp_draft_token(model_t *m) {

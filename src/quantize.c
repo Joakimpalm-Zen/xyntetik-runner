@@ -984,15 +984,18 @@ static uint8_t nvfp4_nearest(float x, float d, float scale, float *out_val) {
     return (uint8_t)best;
 }
 
-static bool nvfp4_imatrix_on(void) {
+bool quantize_nvfp4_imatrix_on(void) {
     const char *v = getenv("RUNNER_NVFP4_IMATRIX");
     return v && v[0] && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
 }
 
-static bool kquant_refine_on(void) {
+bool quantize_kquant_refine_on(void) {
     const char *v = getenv("RUNNER_KQUANT_REFINE");
     return v && v[0] && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
 }
+
+static inline bool nvfp4_imatrix_on(void) { return quantize_nvfp4_imatrix_on(); }
+static inline bool kquant_refine_on(void) { return quantize_kquant_refine_on(); }
 
 static void quantize_row_nvfp4_scaled_w(const float *x, uint8_t *dst, int n,
                                         float scale, const float *qw) {
@@ -1009,6 +1012,11 @@ static void quantize_row_nvfp4_scaled_w(const float *x, uint8_t *dst, int n,
         for (int s = 0; s < 4; s++) {
             const float *xb = x + i * 64 + s * 16;
             const float *wb = qw ? (qw + i * 64 + s * 16) : NULL;
+            bool has_pos_w = false;
+            if (wb) {
+                for (int j = 0; j < 16; j++)
+                    if (wb[j] > 0.0f) { has_pos_w = true; break; }
+            }
             float amax = 0.0f;
             for (int j = 0; j < 16; j++) {
                 float a = fabsf(xb[j]);
@@ -1028,7 +1036,7 @@ static void quantize_row_nvfp4_scaled_w(const float *x, uint8_t *dst, int n,
                     float qv;
                     q[j] = nvfp4_nearest(xb[j], d, scale, &qv);
                     double diff = (double)xb[j] - (double)qv;
-                    double wj = (wb && wb[j] > 0.0f) ? (double)wb[j] : 1.0;
+                    double wj = has_pos_w ? (wb[j] > 0.0f ? (double)wb[j] : 0.0) : 1.0;
                     mse += wj * diff * diff;
                 }
                 if (t == 0 || mse < best_mse) {
@@ -1549,19 +1557,47 @@ static double eval_k4_subblock_err(const float *x32, const float *w32, int nmax,
     return err;
 }
 
-static void refine_affine_k_w(const float *x, const float w_all[256], int nmax,
+static double eval_k4_actual_block_err(const float *x, const float qw_eff[256],
+                                       const uint8_t L[256], const uint8_t packed[12],
+                                       f16_t dh, f16_t mh) {
+    const float d16 = f16_to_f32(dh), m16 = f16_to_f32(mh);
+    double err = 0.0;
+    for (int j = 0; j < 8; j++) {
+        uint8_t sc, mn;
+        scale_min_k4(j, packed, &sc, &mn);
+        const float ds = d16 * (float)sc;
+        const float ms = m16 * (float)mn;
+        for (int l = 0; l < 32; l++) {
+            const float deq = ds * (float)L[32 * j + l] - ms;
+            const double diff = (double)x[32 * j + l] - (double)deq;
+            err += (double)qw_eff[32 * j + l] * diff * diff;
+        }
+    }
+    return err;
+}
+
+static void refine_affine_k_w(const float *x, const float *qw, int nmax,
                               uint8_t *L, uint8_t *packed, f16_t *dh, f16_t *mh) {
     static const int k_step3[3] = { 0, -1, 1 };
     static const int k_step5[5] = { 0, -1, 1, -2, 2 };
-    uint8_t ls[8], lm[8];
+    float qw_eff[256];
+    bool has_pos = false;
+    for (int i = 0; i < 256; i++)
+        if (qw[i] > 0.0f) { has_pos = true; break; }
+    for (int i = 0; i < 256; i++)
+        qw_eff[i] = has_pos ? (qw[i] > 0.0f ? qw[i] : 0.0f) : 1.0f;
+
+    const double base_err = eval_k4_actual_block_err(x, qw_eff, L, packed, *dh, *mh);
+    uint8_t ls[8], lm[8], cand_L[256], cand_packed[12];
+    f16_t cand_dh = *dh, cand_mh = *mh;
     for (int j = 0; j < 8; j++) scale_min_k4(j, packed, &ls[j], &lm[j]);
 
     for (int pass = 0; pass < 2; pass++) {
-        float d16 = f16_to_f32(*dh), m16 = f16_to_f32(*mh);
+        float d16 = f16_to_f32(cand_dh), m16 = f16_to_f32(cand_mh);
         for (int j = 0; j < 8; j++) {
             uint8_t sc0 = ls[j], mn0 = lm[j];
             uint8_t best_sc = sc0, best_mn = mn0;
-            double best_e = eval_k4_subblock_err(x + 32 * j, w_all + 32 * j, nmax,
+            double best_e = eval_k4_subblock_err(x + 32 * j, qw_eff + 32 * j, nmax,
                                                  d16, m16, sc0, mn0, NULL);
             for (int ds_i = 0; ds_i < 3; ds_i++) {
                 int sc_c = (int)sc0 + k_step3[ds_i];
@@ -1570,7 +1606,7 @@ static void refine_affine_k_w(const float *x, const float w_all[256], int nmax,
                     if (ds_i == 0 && dm_i == 0) continue;
                     int mn_c = (int)mn0 + k_step3[dm_i];
                     if (mn_c < 0 || mn_c > 63) continue;
-                    double e = eval_k4_subblock_err(x + 32 * j, w_all + 32 * j, nmax,
+                    double e = eval_k4_subblock_err(x + 32 * j, qw_eff + 32 * j, nmax,
                                                     d16, m16, (uint8_t)sc_c, (uint8_t)mn_c, NULL);
                     if (e < best_e) {
                         best_e = e;
@@ -1583,11 +1619,11 @@ static void refine_affine_k_w(const float *x, const float w_all[256], int nmax,
             lm[j] = best_mn;
         }
         if (pass == 0) {
-            f16_t dh0 = *dh, mh0 = *mh;
+            f16_t dh0 = cand_dh, mh0 = cand_mh;
             f16_t best_dh = dh0, best_mh = mh0;
             double best_tot = 0.0;
             for (int j = 0; j < 8; j++)
-                best_tot += eval_k4_subblock_err(x + 32 * j, w_all + 32 * j, nmax,
+                best_tot += eval_k4_subblock_err(x + 32 * j, qw_eff + 32 * j, nmax,
                                                  d16, m16, ls[j], lm[j], NULL);
             for (int dd_i = 0; dd_i < 5; dd_i++) {
                 int dh_c = (int)(dh0 & 0x7fffu) + k_step5[dd_i];
@@ -1600,7 +1636,7 @@ static void refine_affine_k_w(const float *x, const float w_all[256], int nmax,
                     float mc = f16_to_f32((f16_t)mh_c);
                     double tot = 0.0;
                     for (int j = 0; j < 8; j++)
-                        tot += eval_k4_subblock_err(x + 32 * j, w_all + 32 * j, nmax,
+                        tot += eval_k4_subblock_err(x + 32 * j, qw_eff + 32 * j, nmax,
                                                     dc, mc, ls[j], lm[j], NULL);
                     if (tot < best_tot) {
                         best_tot = tot;
@@ -1609,15 +1645,25 @@ static void refine_affine_k_w(const float *x, const float w_all[256], int nmax,
                     }
                 }
             }
-            *dh = best_dh;
-            *mh = best_mh;
+            cand_dh = best_dh;
+            cand_mh = best_mh;
         }
     }
-    pack_k4_scales(ls, lm, packed);
-    float d16 = f16_to_f32(*dh), m16 = f16_to_f32(*mh);
-    for (int j = 0; j < 8; j++)
-        (void)eval_k4_subblock_err(x + 32 * j, w_all + 32 * j, nmax,
-                                   d16, m16, ls[j], lm[j], L + 32 * j);
+    pack_k4_scales(ls, lm, cand_packed);
+    memcpy(cand_L, L, sizeof cand_L);
+    float d16 = f16_to_f32(cand_dh), m16 = f16_to_f32(cand_mh);
+    for (int j = 0; j < 8; j++) {
+        if (d16 * (float)ls[j] == 0.0f) continue;
+        (void)eval_k4_subblock_err(x + 32 * j, qw_eff + 32 * j, nmax,
+                                   d16, m16, ls[j], lm[j], cand_L + 32 * j);
+    }
+    const double cand_err = eval_k4_actual_block_err(x, qw_eff, cand_L, cand_packed, cand_dh, cand_mh);
+    if (cand_err < base_err) {
+        memcpy(L, cand_L, sizeof cand_L);
+        memcpy(packed, cand_packed, sizeof cand_packed);
+        *dh = cand_dh;
+        *mh = cand_mh;
+    }
 }
 
 // Shared weighted Q4_K/Q5_K fit; only their final level packing differs.
@@ -1671,7 +1717,7 @@ static void quantize_affine_k_w(const float *x, const float *qw, int nmax,
         }
     }
     if (kquant_refine_on())
-        refine_affine_k_w(x, w_all, nmax, L, packed, dh, mh);
+        refine_affine_k_w(x, qw, nmax, L, packed, dh, mh);
 }
 
 static void quantize_row_q4_K_w(const float *x, uint8_t *dst, int n, const float *qw) {
@@ -4018,6 +4064,8 @@ static bool quantize_job_decide_types(quantize_job *J, int target,
     // same-size conversions (Q4_K -> Q4_0) for diagnosing a quant type
     const bool grow = ms != NULL || getenv("RUNNER_FORCE_REQUANT") != NULL;
     g_qrep.force_requant = ms == NULL && getenv("RUNNER_FORCE_REQUANT") != NULL;
+    g_qrep.kquant_refine = ms == NULL && kquant_refine_on();
+    g_qrep.nvfp4_imatrix = ms == NULL && nvfp4_imatrix_on();
     for (uint64_t i = 0; J->w.ok && i < J->g.n_tensors; i++) {
         gguf_tensor *t = &J->g.tensors[i];
         if (J->drop && J->drop[i]) { J->out_type[i] = t->type; continue; }
