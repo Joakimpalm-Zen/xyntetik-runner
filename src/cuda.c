@@ -10780,7 +10780,16 @@ static bool moe_team4_exact_eligible(const gpu_t *g, const model_t *m,
 
 static bool moe_team4_exact_ok(const gpu_t *g, const model_t *m, const layer_t *ly,
                                int tn, int xdim) {
-    return g->exact_rows && moe_team4_exact_eligible(g, m, ly, tn, xdim);
+    if (!g->exact_rows || !moe_team4_exact_eligible(g, m, ly, tn, xdim))
+        return false;
+    // At low expert occupancy the four-row IQ3 teams cost more than the
+    // fused path on Qwen4 (8 rows, 8 of 256 experts per row, RTX 5060 Ti).
+    // Captured buckets still need the team kernel's active-row mask.
+    int gt = ly->ffn_gate_exps->type;
+    if (!g->vgraph_mode && m->qsa && tn <= GPU_SMALL_BATCH &&
+        (gt == T_IQ3_XXS || gt == T_IQ3_S) && tn * m->n_expert_used < ly->n_expert)
+        return false;
+    return true;
 }
 
 static bool enc_moe_mv_team4_one(gpu_t *g, model_t *m, gguf_tensor *w, uint64_t estride,
@@ -12873,8 +12882,9 @@ static bool tile_kv_store(gpu_t *g, model_t *m, int l, int tn, int pos, int hd,
         CUdeviceptr tap = l < m->n_layer ? g->tapdev : 0;
         if (dev_kv_paged(g, m, l)) {
             int slot = m->qsa_slot ? m->qsa_slot[l] : -1;
-            if (g->qsa_hot_on && !tap && slot >= 0 && slot < g->qsa_dev_slots &&
-                !model_kv_is_ring(m, l)) {
+            const bool hot_store = g->qsa_hot_on && !tap && slot >= 0 &&
+                                   slot < g->qsa_dev_slots && !model_kv_is_ring(m, l);
+            if (hot_store) {
                 const size_t slots_n = (size_t)g->qsa_dev_slots;
                 const size_t cap_g   = (size_t)g->qsa_hot_groups;
                 const size_t Gq      = (size_t)m->qsa_groups;
@@ -12887,7 +12897,11 @@ static bool tile_kv_store(gpu_t *g, model_t *m, int l, int tn, int pos, int hd,
                 void *pf[] = { &pl, &ow, &us, &g->pos_dev, &vnp_arg, &tn, &R, &G_max, &cap_gi };
                 KPARAMS_CHECK(k_qsa_cell_forget, pf);
                 ok = ok && launch(g, g->sw->f_qsa_cell_forget, 1, 1, 1, 64, pf);
-
+            }
+            // Invalidate overwritten groups for both paths. Wide prefill
+            // tiles already stage attention on the host, so batch their
+            // transfers instead of storing each KV row through mapped memory.
+            if (hot_store && tn <= GPU_SMALL_BATCH) {
                 uint64_t l_off = model_k_byte_off(m, l), v_off = model_v_byte_off(m, l);
                 CUdeviceptr kc_dst = g->host_kc_dev, vc_dst = g->host_vc_dev;
                 int kring = 0, tnp = 0, tst = 0;
@@ -13908,7 +13922,7 @@ static bool tile_attn_qsa_paged(gpu_t *g, model_t *m, int l, int tn, int pos,
     const bool replay = model_qsa_replay_on();
     const bool trace  = model_qsa_trace_on();
     CUdeviceptr kgrp_slot = qsa_kgrp_slot_ptr(g, slot, (size_t)G, (size_t)D);
-    if (g->qsa_hot_on && !replay && !trace && !g->tapdev && tn <= 8 && score_sub >= 2 &&
+    if (g->qsa_hot_on && !replay && !trace && !g->tapdev && tn <= GPU_SMALL_BATCH && score_sub >= 2 &&
         slot < g->qsa_dev_slots && !model_kv_is_ring(m, l) &&
         k_row == g->qsa_stage_k_row && v_row == g->qsa_stage_v_row) {
         const size_t slots_n = (size_t)g->qsa_dev_slots;
@@ -14413,7 +14427,7 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
         if (model_q_dim(m, l) > xdim) xdim = model_q_dim(m, l);
 
     bool ok = true;
-    if ((tn == 1 || g->vgraph_mode || (g->qsa_hot_on && tn <= 8)) &&
+    if ((tn == 1 || g->vgraph_mode || (g->qsa_hot_on && tn <= GPU_SMALL_BATCH)) &&
         m->qsa && g->qsa_kraw && (!g->qsa_paged || g->qsa_hot_on) &&
         !model_qsa_replay_on() && !model_qsa_trace_on() &&
         (g->qsa_plan.score_sub <= 0 || g->qsa_plan.score_sub >= 1)) {
