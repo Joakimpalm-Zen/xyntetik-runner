@@ -7,7 +7,7 @@
 //     avoid condvar futex parking (spin_wakes > 0) and park immediately when
 //     the outermost tpool_forward_end returns fwd_active to 0 (zero idle burn).
 //  5. Multi-thread shared-pool retain + concurrent forward scopes under TSan.
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "compat.h"
