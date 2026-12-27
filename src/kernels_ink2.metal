@@ -2754,18 +2754,28 @@ kernel void k_ink2_route_scores_fast_t1(device const float *wr [[buffer(0)]],
     int e0 = (int)tgpig * 4 + (int)sg * 2;
     if (e0 >= a.E) return;
     const bool has1 = (e0 + 1 < a.E);
-    int n4 = a.H >> 2;
-    device const packed_float4 *x4  = (device const packed_float4 *)x;
-    device const packed_float4 *w40 = (device const packed_float4 *)(wr + (ulong)e0 * (ulong)a.H);
-    device const packed_float4 *w41 = has1 ? (device const packed_float4 *)(wr + (ulong)(e0 + 1) * (ulong)a.H) : w40;
     float s0 = 0.0f, s1 = 0.0f;
-    for (int k = (int)lane; k < n4; k += 32) {
-        float4 xv = x4[k];
-        float4 w0 = w40[k];
-        s0 += (w0.x * xv.x + w0.y * xv.y) + (w0.z * xv.z + w0.w * xv.w);
-        if (has1) {
-            float4 w1 = w41[k];
-            s1 += (w1.x * xv.x + w1.y * xv.y) + (w1.z * xv.z + w1.w * xv.w);
+    if (a.H <= 4096 && (a.H & 3) == 0) {
+        int n4 = a.H >> 2;
+        device const packed_float4 *x4  = (device const packed_float4 *)x;
+        device const packed_float4 *w40 = (device const packed_float4 *)(wr + (ulong)e0 * (ulong)a.H);
+        device const packed_float4 *w41 = has1 ? (device const packed_float4 *)(wr + (ulong)(e0 + 1) * (ulong)a.H) : w40;
+        for (int k = (int)lane; k < n4; k += 32) {
+            float4 xv = x4[k];
+            float4 w0 = w40[k];
+            s0 += (w0.x * xv.x + w0.y * xv.y) + (w0.z * xv.z + w0.w * xv.w);
+            if (has1) {
+                float4 w1 = w41[k];
+                s1 += (w1.x * xv.x + w1.y * xv.y) + (w1.z * xv.z + w1.w * xv.w);
+            }
+        }
+    } else {
+        device const float *w0 = wr + (ulong)e0 * (ulong)a.H;
+        device const float *w1 = has1 ? (wr + (ulong)(e0 + 1) * (ulong)a.H) : w0;
+        for (int k = (int)lane; k < a.H; k += 32) {
+            float xv = x[k];
+            s0 += w0[k] * xv;
+            if (has1) s1 += w1[k] * xv;
         }
     }
     s0 = simd_sum(s0);

@@ -85,6 +85,7 @@ typedef struct {
     id<MTLComputePipelineState> p_moe_guag_q2k_q4k;           // mixed Q2_K gate + Q4_K up MoE decode
     id<MTLComputePipelineState> p_mvg_f32;                    // vectorized F32 decode matvec
     id<MTLComputePipelineState> p_dn_recur4, p_dn_conv_ring_l2, p_moe_sum_sh;
+    id<MTLComputePipelineState> p_dn_conv_keep, p_dn_recur4_keep;
     id<MTLComputePipelineState> p_hc_embed_init, p_silu_scale, p_hc_gate_mean, p_hc_combine, p_hc_combine_rmsnorm;
     id<MTLComputePipelineState> p_hc_up_q6k, p_hc_up_q8_0;
     id<MTLComputePipelineState> p_ple4_gate, p_ple4_conv, p_ple4_slide;
@@ -594,6 +595,7 @@ static void gpu_release_state(gpu_t *g, int n_layer) {
     [g->p_moe_guag_q2k_q4k release];
     [g->p_mvg_f32 release];
     [g->p_dn_recur4 release];
+    [g->p_dn_conv_keep release]; [g->p_dn_recur4_keep release];
     [g->p_hc_embed_init release]; [g->p_silu_scale release];
     [g->p_hc_gate_mean release]; [g->p_hc_combine release]; [g->p_hc_combine_rmsnorm release];
     [g->p_hc_up_q6k release]; [g->p_hc_up_q8_0 release];
@@ -1753,7 +1755,8 @@ bool gpu_moe_limb_has_tile(const model_t *m) { (void)m; return false; }
 int gpu_route_active(const model_t *m) { (void)m; return 0; }
 void gpu_recur_seq_force(int on) { (void)on; }          // CUDA's whole-tile recurrent kernels
 unsigned long gpu_recur_seq_dispatches(void) { return 0; }
-unsigned long gpu_exact_verify_tiles(void) { return 0; }  // CUDA's exact verify rows
+static _Atomic unsigned long g_exact_verify_tiles = 0;
+unsigned long gpu_exact_verify_tiles(void) { return g_exact_verify_tiles; }  // exact single-CB verify rows
 unsigned long gpu_tc_dispatches(void) { return g_tc_dispatches; }
 // per weight type, both tiled branches (tensor and mm) counted together
 enum { MM_TYPE_N = 64 };
@@ -3171,6 +3174,8 @@ static void metal_make_pipelines(const model_t *m, gpu_t *g, id<MTLDevice> dev, 
     if (!m || m->qwen35 || g->q4_fast) {
         g->p_dn_recur4        = mk_pipeline(dev, lib, @"k_dn_recur4");
         g->p_dn_conv_ring_l2  = mk_pipeline(dev, lib, @"k_dn_conv_ring_l2");
+        g->p_dn_conv_keep     = mk_pipeline(dev, lib, @"k_dn_conv_keep");
+        g->p_dn_recur4_keep   = mk_pipeline(dev, lib, @"k_dn_recur4_keep");
     }
     if (has_moe)
         g->p_moe_sum_sh       = mk_pipeline(dev, lib, @"k_moe_sum_sh");
@@ -4110,7 +4115,7 @@ static void enc_mv_n(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t *m,
         enc_mv_n_raw(g, e, m, w, x, x_off, y, y_off, n_in, n_out, bias, n_col, x_stride, y_stride);
         return;
     }
-    if (n_col > 3 && g->mpp_lib &&
+    if (n_col > 3 && !(m && m->spec_exact) && g->mpp_lib &&
         enc_mm_tiles_scaled(g, e, w, x, x_off, y, y_off, n_in, n_out, bias,
                             n_col, x_stride, y_stride, w->scale))
         return;
@@ -4128,6 +4133,11 @@ static void enc_mv_n_raw(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t *m,
                          id<MTLBuffer> y, NSUInteger y_off,
                          int n_in, int n_out, id<MTLBuffer> bias,
                          int n_col, int x_stride, int y_stride) {
+    if (m && m->spec_exact) {
+        enc_mv_cols(g, e, w, x, x_off, y, y_off, n_in, n_out, bias,
+                    n_col, x_stride, y_stride, g_mm_state != 0);
+        return;
+    }
     // The narrowest batches (2 and 3 columns) take the multi-column IDENTITY
     // matvec, not GEMM tiles that are mostly padding; 4 and up take the tiles.
     // Only prompt chunks and scoring reach this, none held to a solo step's
@@ -4280,11 +4290,13 @@ static void enc_mv_cols(gpu_t *g, id<MTLComputeCommandEncoder> e,
         mv = g->p_mvg[w->type];
         if (w->type == T_Q4_K || w->type == T_Q5_K || w->type == T_Q6_K) {
             rows_sg = 2;
-            nt_mv = (n_out < 1024) ? 32 : 64;
+            nt_mv = (n_out < 1024) ? 32 : (n_col > 1 ? 256 : 64);
+            if (n_col > 1 && a.col_tile > 8) a.col_tile = col_tile = 8;
         } else if (w->type == T_Q8_0 || (w->type == T_BF16 && (n_in & 3) == 0)) {
             if (n_out >= 1024) {
                 rows_sg = 4;
                 nt_mv = 128;
+                if (w->type == T_Q8_0 && n_col > 1 && a.col_tile > 8) a.col_tile = col_tile = 8;
             } else {
                 tg_rows_override = 2;
                 nt_mv = 128;
@@ -5239,9 +5251,36 @@ static void metal_mtp_save_rows(gpu_t *g, const model_t *m, int at, int n) {
     memcpy(g->mtp_rows + (size_t)at * m->n_embd, g->x.contents, sizeof(float) * (size_t)n * m->n_embd);
 }
 
+static bool metal_nan_trace(void);
+static int  metal_nan_stage(void);
+
+static bool metal_verify_exact_ok(gpu_t *g, model_t *m, int n, bool partial) {
+    if (!g || !m || !m->spec_exact || n <= 1) return false;
+    if (g->lora_a || m->lora || metal_nan_trace() || metal_nan_stage() > 0) return false;
+    if (model_kv_ring_active(m)) return false;
+    int n_gpu_layers = partial ? m->gpu_layers : m->n_layer;
+    for (int l = 0; l < n_gpu_layers; l++) {
+        const layer_t *ly = &m->layers[l];
+        if (ly->recurrent || ly->moe_gemma) return false;
+        if (metal_fuse_on() && !ly->skip_mixer && !m->attn_temp_all && !m->deepseek2 &&
+            metal_front_pipe(g, m, l) != nil)
+            return false;
+    }
+    return true;
+}
+
 static float *metal_forward_rows(model_t *m, const int32_t *tokens, int n, int pos,
                                  bool partial) {
     gpu_t *g = (gpu_t *)m->gpu;
+    if (metal_verify_exact_ok(g, m, n, partial)) {
+        float *lg = gpu_forward_native_batch(m, tokens, n, pos);
+        if (!lg) return NULL;
+        g_exact_verify_tiles += (unsigned long)n;
+        metal_mtp_save_rows(g, m, 0, n);
+        if (partial || (m->want_hidden && !m->hyper_conn))
+            metal_handoff_boundary(m, n);
+        return lg;
+    }
     size_t nv = (size_t)m->n_vocab;
     float *rows = partial ? NULL : malloc(sizeof(float) * nv * (size_t)n);
     if (!partial && !rows) return NULL;
@@ -5328,7 +5367,7 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
     // Grouped-MMA route (RUNNER_METAL_MOE_MM): sort slots by expert once,
     // then any expert tensor whose type has a k_moe_mm kernel runs as a real
     // GEMM over its token group; the rest stay on the slot-major matvec.
-    int mm_mode = n > 1 ? metal_moe_mm_on() : 0;
+    int mm_mode = (n > 1 && !m->spec_exact) ? metal_moe_mm_on() : 0;
     // per tensor (moe_mm_pick): its type has a kernel, its input is a width
     // the tile steps whole (gate and up read n_embd, down reads the expert
     // width), and a half-staged tile has its scale buffer
@@ -5370,7 +5409,7 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                        g->p_moe_guag_q2k_q4k && metal_mvg_on() &&
                        metal_mm_width_ok(T_Q2_K, n_embd) &&
                        (metal_mv_state() == MV_ALL || (metal_mv_state() == MV_Q4_K && n_embd >= 512));
-    bool gua = !gateless && n == 1 && metal_fuse_on() && !mm &&
+    bool gua = !gateless && (n == 1 || m->spec_exact) && metal_fuse_on() && !mm &&
                ((same_gu && g->p_moe_gua[ly->ffn_gate_exps->type]) || mix_q2k_q4k) &&
                (g->geb[l] != nil) == (g->ueb[l] != nil);
     if (gua) {
@@ -5590,7 +5629,7 @@ static void enc_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
         NSUInteger g_off = foff((size_t)n * n_embd);
         NSUInteger u_off = foff((size_t)n * n_embd + (size_t)n * nf);
         // Wave 1: Router + Shared Expert up/gate/gate_inp (all read g->xb, sharing g->xh on prefill!)
-        if (g->q4_fast && n > 3)
+        if (g->q4_fast && n > 3 && !m->spec_exact)
             enc_mv_n(g, e, m, ly->ffn_gate_inp, g->xb, 0, g->moe_logits, 0,
                      n_embd, ne, g->gib[l], n, xdim, ne);
         else
@@ -5621,7 +5660,7 @@ static void enc_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
         uint64_t gstride = (uint64_t)nff * ggml_row_size(ly->ffn_gate_exps->type, n_embd);
         uint64_t ustride = (uint64_t)nff * ggml_row_size(ly->ffn_up_exps->type, n_embd);
         uint64_t dstride = (uint64_t)n_embd * ggml_row_size(ly->ffn_down_exps->type, nff);
-        int mm_mode = n > 1 ? metal_moe_mm_on() : 0;
+        int mm_mode = (n > 1 && !m->spec_exact) ? metal_moe_mm_on() : 0;
         moe_mm_route gate_mm = moe_mm_pick(g, mm_mode, ly->ffn_gate_exps->type, n_embd, slots, used, ne);
         moe_mm_route up_mm   = moe_mm_pick(g, mm_mode, ly->ffn_up_exps->type,   n_embd, slots, used, ne);
         moe_mm_route down_mm = moe_mm_pick(g, mm_mode, ly->ffn_down_exps->type, nff,    slots, 0,    ne);
@@ -5676,7 +5715,7 @@ static void enc_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                                metal_mm_width_ok(T_Q2_K, n_embd) &&
                                (metal_mv_state() == MV_ALL || (metal_mv_state() == MV_Q4_K && n_embd >= 512));
             bool did_gua = false;
-            if (n == 1 && metal_fuse_on() &&
+            if ((n == 1 || m->spec_exact) && metal_fuse_on() &&
                 ((same_gu && g->p_moe_gua[ly->ffn_gate_exps->type]) || mix_q2k_q4k) &&
                 (g->geb[l] != nil) == (g->ueb[l] != nil)) {
                 uint64_t gw = 0, uw = 0;
@@ -5758,7 +5797,7 @@ static void enc_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
         enc_mem_barrier(g, e);
         return;
     }
-    if (g->q4_fast && n > 3)
+    if (g->q4_fast && n > 3 && !m->spec_exact)
         enc_mv_n(g, e, m, ly->ffn_gate_inp, g->xb, 0, g->moe_logits, 0,
                  m->n_embd, ne, g->gib[l], n, xdim, ne);
     else
@@ -6611,6 +6650,14 @@ static void metal_enc_attn_core(gpu_t *g, id<MTLComputeCommandEncoder> e, model_
 
 static void metal_enc_attention(metal_fwd *F, int l, const metal_layer_plan *P) {
     gpu_t *g = F->g;
+    if (F->m->spec_exact && F->n > 1) {
+        for (int c = 0; c < F->n; c++)
+            metal_enc_attn_core(g, F->e, F->m, l, 1, F->pos + c, F->q_dim, F->xdim,
+                                P->hd, P->n_kv, P->window,
+                                g->q, foff((size_t)c * F->q_dim), g,
+                                g->xb2, foff((size_t)c * F->xdim), F->timing);
+        return;
+    }
     metal_enc_attn_core(g, F->e, F->m, l, F->n, F->pos, F->q_dim, F->xdim, P->hd,
                         P->n_kv, P->window, g->q, 0, g, g->xb2, 0,
                         F->timing);
@@ -6885,10 +6932,16 @@ static bool metal_enc_layer_tail(metal_fwd *F, int l) {
     // for every prompt token was pure waste.
     if (l == m->n_layer - 1 && n_gpu_layers == m->n_layer) {
         // Speculative verify (model_forward_batch_keep) needs EVERY
-        // column's logits — the head runs per column then. The normal
-        // path keeps the last-column-only economy.
-        int c0 = m->spec_want_all >= n ? 0 : n - 1;
-        for (int c = c0; c < n; c++) {
+        // column's logits — encode all columns in one multi-column pass so
+        // the LM head weights stream once across the tile.
+        if (m->spec_want_all >= n && n > 1) {
+            enc_xnorm_n(g, F->e, g->x, 0, g->xb, 0, g->out_norm,
+                        n_embd, m->rms_eps, n, n_embd, xdim);
+            enc_mem_barrier(g, F->e);
+            enc_mv_n(g, F->e, m, m->output, g->xb, 0, g->logits, 0,
+                     n_embd, m->n_vocab, nil, n, xdim, m->n_vocab);
+        } else {
+            int c = n - 1;
             NSUInteger xo = foff((size_t)c * n_embd);
             NSUInteger xbo = foff((size_t)c * xdim);
             enc_xnorm(g, F->e, g->x, xo, g->xb, xbo, g->out_norm,
@@ -6897,7 +6950,6 @@ static bool metal_enc_layer_tail(metal_fwd *F, int l) {
             enc_mv(g, F->e, m, m->output, g->xb, xbo, g->logits,
                    foff((size_t)c * m->n_vocab),
                    n_embd, m->n_vocab, nil);
-            if (c + 1 < n) enc_mem_barrier(g, F->e);
         }
     }
     return true;
@@ -7198,7 +7250,7 @@ static bool metal_fwd_layer(metal_fwd *F, int l) {
                    !(m->qwen35 && m->layers[l + 1].recurrent) &&
                    !((m->granite_hybrid || m->nemotron_h) && m->layers[l + 1].recurrent) &&
                    !(m->lfm2 && m->layers[l + 1].recurrent);
-    bool sum_add = n == 1 && metal_fuse_on() && !f2b && !f2b_pfn && ly->is_moe &&
+    bool sum_add = (n == 1 || m->spec_exact) && metal_fuse_on() && !f2b && !f2b_pfn && ly->is_moe &&
                    !ly->moe_gemma && !ly->w_up_shexp && !ly->ffn_latent_down && !g->pfn[l] &&
                    m->resid_scale == 1.0f && !ly->ple_gate &&
                    !nantrace && !nanstage;
@@ -9177,6 +9229,9 @@ struct qwen4_fast_graph {
     int           pos_base, g0_base;
     id<MTLBuffer> head_out;
     size_t        head_out_cap;
+    int           head_ready_n;
+    id<MTLBuffer> dn_conv_keep, dn_state_keep, ple4_hist_keep_buf;
+    int           keep_cap;
 };
 
 static void qwen4_fast_graph_free(struct qwen4_fast_graph *q4) {
@@ -9196,7 +9251,8 @@ static void qwen4_fast_graph_free(struct qwen4_fast_graph *q4) {
         q4->hc_xn, q4->hc_lo, q4->hc_gate,
         q4->ple4_emb, q4->ple4_key, q4->ple4_qry, q4->ple4_gated, q4->ple4_val,
         q4->qsa_q, q4->qsa_k, q4->qsa_sc, q4->qsa_keep, q4->qsa_masked,
-        q4->mrope_pos3, q4->mrope_gpos3, q4->head_out
+        q4->mrope_pos3, q4->mrope_gpos3, q4->head_out,
+        q4->dn_conv_keep, q4->dn_state_keep, q4->ple4_hist_keep_buf
     };
     for (size_t i = 0; i < sizeof bufs / sizeof *bufs; i++) [bufs[i] release];
     if (q4->g) gpu_release_state(q4->g, q4->n_layer);
@@ -9218,6 +9274,69 @@ static id<MTLBuffer> q4_rebind_host_f32(id<MTLDevice> dev, float **host_p, size_
     free(*host_p);
     *host_p = (float *)mem;
     return b;
+}
+
+static id<MTLBuffer> q4_bind_keep_f32(id<MTLDevice> dev, float **host_p, size_t n_floats) {
+    if (!host_p || !n_floats) return nil;
+    const size_t page = (size_t)vm_page_size;
+    const size_t bytes = sizeof(float) * n_floats;
+    const size_t rounded = (bytes + page - 1) / page * page;
+    void *mem = NULL;
+    if (posix_memalign(&mem, page, rounded) != 0 || !mem) return nil; // portability: ok (Darwin-only Metal source)
+    memset(mem, 0, rounded);
+    if (*host_p) memcpy(mem, *host_p, bytes);
+    id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:mem length:rounded
+                                            options:MTLResourceStorageModeShared deallocator:nil];
+    if (!b) { free(mem); return nil; }
+    free(*host_p);
+    *host_p = (float *)mem;
+    return b;
+}
+
+static bool q4_ensure_keep(struct qwen4_fast_graph *q4, model_t *m, int n) {
+    if (n <= 1 || n > m->spec_batch) return false;
+    if (q4->keep_cap >= m->spec_batch && q4->dn_conv_keep && q4->dn_state_keep &&
+        (m->ple4_layer < 0 || q4->ple4_hist_keep_buf))
+        return true;
+    if (!q4->g->p_dn_conv_keep || !q4->g->p_dn_recur4_keep || !q4->g->p_trace_copy)
+        return false;
+    id<MTLDevice> dev = q4->g->dev;
+    size_t sb = (size_t)m->spec_batch;
+    size_t n_rec = (size_t)model_rec_count(m);
+    size_t convdim = (size_t)(2 * m->ssm.state * m->ssm.groups + m->ssm.inner);
+    size_t histn = (size_t)(m->ssm.conv_kernel > 0 ? m->ssm.conv_kernel - 1 : 0);
+    size_t hv = (size_t)(m->ssm.inner / m->ssm.v_heads);
+    size_t conv_fl = sb * n_rec * (histn > 0 ? histn : 1) * convdim;
+    size_t state_fl = sb * n_rec * (size_t)m->ssm.v_heads * hv * hv;
+    id<MTLBuffer> ck = q4->dn_conv_keep ? q4->dn_conv_keep : q4_bind_keep_f32(dev, &m->ssm_conv_keep, conv_fl);
+    id<MTLBuffer> sk = q4->dn_state_keep ? q4->dn_state_keep : q4_bind_keep_f32(dev, &m->ssm_state_keep, state_fl);
+    id<MTLBuffer> pk = q4->ple4_hist_keep_buf;
+    if (m->ple4_layer >= 0 && !pk) {
+        size_t hist = (size_t)(m->ple4_conv_kernel - 1) * (size_t)m->ple4_ngram;
+        size_t hcd = (size_t)m->hc_count * (size_t)m->n_embd;
+        pk = q4_bind_keep_f32(dev, &m->ple4_hist_keep, (hist + sb) * hcd);
+    }
+    if (!ck || !sk || (m->ple4_layer >= 0 && !pk)) {
+        if (ck != q4->dn_conv_keep) release_buf(ck);
+        if (sk != q4->dn_state_keep) release_buf(sk);
+        if (pk != q4->ple4_hist_keep_buf) release_buf(pk);
+        return false;
+    }
+    q4->dn_conv_keep = ck;
+    q4->dn_state_keep = sk;
+    q4->ple4_hist_keep_buf = pk;
+    q4->keep_cap = m->spec_batch;
+    if (@available(macOS 15.0, *)) {
+        id<MTLResidencySet> rs = (id<MTLResidencySet>)q4->g->rset;
+        if (rs) {
+            [rs addAllocation:ck];
+            [rs addAllocation:sk];
+            if (pk) [rs addAllocation:pk];
+            [rs commit];
+            [rs requestResidency];
+        }
+    }
+    return true;
 }
 
 static bool q4_fast_eligible(const model_t *m, int n, int pos) {
@@ -9574,17 +9693,20 @@ static void q4_enc_hc_mix(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncod
     enc_mem_barrier(g, e);
 
     float inv_hc = 1.0f / (float)hc;
-    if (n == 1 && metal_fuse_on() && !g->lora_a && hc == 4 && lr == 256 && hcd >= 1024 &&
+    if ((n == 1 || m->spec_exact) && g_mm_state != 0 && metal_fuse_on() && !g->lora_a &&
+        hc == 4 && lr == 256 && hcd >= 1024 &&
         w_up && w_up->scale == 1.0f && metal_mvg_for(g, (int)w_up->type, lr, hcd)) {
         id<MTLComputePipelineState> p_up = (w_up->type == T_Q6_K) ? g->p_hc_up_q6k
                                          : (w_up->type == T_Q8_0) ? g->p_hc_up_q8_0 : nil;
         uint64_t wu_off = 0;
         id<MTLBuffer> wbu = p_up ? metal_wbuf_for(g, (uint64_t)(uintptr_t)w_up->data, w_up->nbytes, &wu_off) : nil;
         if (p_up && wbu) {
-            struct { int E; uint64_t w_off; float inv_hc; int pad; } ua = { E, wu_off, inv_hc, 0 };
+            struct { int E; uint64_t w_off; float inv_hc; int lo_stride; int out_stride; int pad; } ua = {
+                E, wu_off, inv_hc, lo_stride, out_stride, 0
+            };
             metal_fuse_announce();
             [e setComputePipelineState:p_up];
-            kd_count(g, g->p_mvg[w_up->type]);
+            kd_count(g, p_up);
             g_mv_dispatches++;
             g_disp.mvf++;
             [e setBuffer:wbu offset:0 atIndex:0];
@@ -9592,7 +9714,7 @@ static void q4_enc_hc_mix(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncod
             [e setBuffer:q4->hc_xn offset:0 atIndex:2];
             [e setBuffer:out offset:out_off atIndex:3];
             [e setBytes:&ua length:sizeof(ua) atIndex:4];
-            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((E + 1) / 2), 1, 1)
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((E + 1) / 2), (NSUInteger)n, 1)
               threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             (*n_proj)++;
             if (g->xh_src == out) g->xh_src = nil;
@@ -9664,7 +9786,7 @@ static void q4_enc_hc_combine(struct qwen4_fast_graph *q4, id<MTLComputeCommandE
 
 static void q4_enc_ple4(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder> e,
                         model_t *m, layer_t *ly, NSUInteger x_off, NSUInteger emb_off,
-                        int n, unsigned long *n_proj) {
+                        int n, bool keep_rows, unsigned long *n_proj) {
     gpu_t *g = q4->g;
     const int E = m->n_embd, hc = m->hc_count, hcd = hc * E;
     const int ed = m->ple4_n_heads * m->ple4_head_dim;
@@ -9704,6 +9826,15 @@ static void q4_enc_ple4(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder
     [e dispatchThreads:MTLSizeMake((NSUInteger)hcd, (NSUInteger)n, 1)
       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     if (g->xh_src == q4->x_hc) g->xh_src = nil;
+    if (keep_rows && q4->ple4_hist_keep_buf) {
+        int copy_n = (hist + n) * hcd;
+        [e setComputePipelineState:g->p_trace_copy];
+        [e setBuffer:q4->ple4_hist offset:0 atIndex:0];
+        [e setBuffer:q4->ple4_hist_keep_buf offset:0 atIndex:1];
+        [e setBytes:&copy_n length:sizeof(copy_n) atIndex:2];
+        [e dispatchThreads:MTLSizeMake((NSUInteger)copy_n, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
     enc_mem_barrier(g, e);
 
     [e setComputePipelineState:g->p_ple4_slide];
@@ -9715,7 +9846,7 @@ static void q4_enc_ple4(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder
 }
 
 static void q4_enc_dn(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder> e,
-                      model_t *m, layer_t *ly, int l, int n, int xdim,
+                      model_t *m, layer_t *ly, int l, int n, int xdim, bool keep_rows,
                       unsigned long *n_proj, unsigned long *n_dn) {
     gpu_t *g = q4->g;
     const int n_embd = m->n_embd;
@@ -9791,6 +9922,21 @@ static void q4_enc_dn(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder> 
         enc_mem_barrier(g, e);
 
         if (histn) {
+            if (keep_rows && q4->dn_conv_keep && g->p_dn_conv_keep) {
+                struct { uint64_t row_stride; uint64_t slot_off; } ka = {
+                    (uint64_t)model_rec_count(m) * (uint64_t)histn * (uint64_t)convdim,
+                    (uint64_t)model_rec_slot(m, l) * (uint64_t)histn * (uint64_t)convdim
+                };
+                [e setComputePipelineState:g->p_dn_conv_keep];
+                [e setBuffer:g->dn_qkv offset:0 atIndex:0];
+                [e setBuffer:g->dn_conv offset:co atIndex:1];
+                [e setBuffer:q4->dn_conv_keep offset:0 atIndex:2];
+                [e setBytes:&a length:sizeof(a) atIndex:3];
+                [e setBytes:&ka length:sizeof(ka) atIndex:4];
+                [e dispatchThreads:MTLSizeMake((NSUInteger)convdim, (NSUInteger)n, 1)
+                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                enc_mem_barrier(g, e);
+            }
             [e setComputePipelineState:g->p_dn_ring];
             [e setBuffer:g->dn_qkv offset:0 atIndex:0];
             [e setBuffer:g->dn_conv offset:co atIndex:1];
@@ -9807,7 +9953,8 @@ static void q4_enc_dn(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder> 
     }
 
     bool use_r4 = g->p_dn_recur4 && hv == 128 && sk == 128;
-    [e setComputePipelineState:use_r4 ? g->p_dn_recur4 : g->p_dn_recur];
+    bool use_r4_keep = use_r4 && keep_rows && q4->dn_state_keep && g->p_dn_recur4_keep;
+    [e setComputePipelineState:use_r4_keep ? g->p_dn_recur4_keep : (use_r4 ? g->p_dn_recur4 : g->p_dn_recur)];
     [e setBuffer:g->dn_aux offset:0 atIndex:0];
     [e setBuffer:g->dn_braw offset:0 atIndex:1];
     [e setBuffer:a_buf offset:a_off atIndex:2];
@@ -9816,6 +9963,14 @@ static void q4_enc_dn(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder> 
     [e setBuffer:g->dn_state offset:so atIndex:5];
     [e setBuffer:g->dn_y offset:0 atIndex:6];
     [e setBytes:&a length:sizeof(a) atIndex:7];
+    if (use_r4_keep) {
+        struct { uint64_t row_stride; uint64_t slot_off; } ka = {
+            (uint64_t)model_rec_count(m) * (uint64_t)nh * (uint64_t)hv * (uint64_t)hv,
+            (uint64_t)model_rec_slot(m, l) * (uint64_t)nh * (uint64_t)hv * (uint64_t)hv
+        };
+        [e setBuffer:q4->dn_state_keep offset:0 atIndex:8];
+        [e setBytes:&ka length:sizeof(ka) atIndex:9];
+    }
     if (use_r4)
         [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(hv / 16), (NSUInteger)nh, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -10022,53 +10177,71 @@ static void q4_enc_attn(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder
         [e dispatchThreads:MTLSizeMake((NSUInteger)kv_units, (NSUInteger)n, 1)
           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
-    bool sparse_batch = qsa_live && g1 > gb;
-    if (sparse_batch) {
+    int c_sp = (qsa_live && g1 > gb) ? 0 : n;
+    if (m->spec_exact && n > 1 && qsa_live) {
+        c_sp = n;
+        for (int c = 0; c < n; c++) {
+            if ((pos + c + 1) / R > gb) { c_sp = c; break; }
+        }
+    }
+    int n_sp = n - c_sp;
+    qsa_args_m qa_sp = qa;
+    if (n_sp > 0) {
+        qa_sp.pos = pos + c_sp;
+        qa_sp.n_rows = n_sp;
         int max_cg = g1;
         [e setComputePipelineState:g->p_qsa_score];
-        [e setBuffer:q4->qsa_q offset:0 atIndex:0];
+        [e setBuffer:q4->qsa_q offset:foff((size_t)c_sp * (size_t)H_idx * (size_t)D_idx) atIndex:0];
         [e setBuffer:q4->qsa_kgrp offset:kgrp_off atIndex:1];
         [e setBuffer:q4->qsa_sc offset:0 atIndex:2];
-        [e setBytes:&qa length:sizeof(qa) atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((max_cg + 3) / 4), (NSUInteger)n, 1)
+        [e setBytes:&qa_sp length:sizeof(qa_sp) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((max_cg + 3) / 4), (NSUInteger)n_sp, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     enc_mem_barrier(g, e);
 
-    if (sparse_batch) {
+    if (c_sp > 0) {
+        if (m->spec_exact && n > 1) {
+            for (int c = 0; c < c_sp; c++)
+                metal_enc_attn_core(g, e, m, l, 1, pos + c, q_dim, xdim, hd, n_kv, window,
+                                    g->q, foff((size_t)c * (size_t)q_dim), g,
+                                    g->xb2, foff((size_t)c * (size_t)xdim), false);
+        } else {
+            metal_enc_attn_core(g, e, m, l, c_sp, pos, q_dim, xdim, hd, n_kv, window,
+                                g->q, 0, g, g->xb2, 0, false);
+        }
+        if (g->xh_src == g->xb2) g->xh_src = nil;
+    }
+    if (n_sp > 0) {
         [e setComputePipelineState:g->p_qsa_select];
         [e setBuffer:q4->qsa_sc offset:0 atIndex:0];
         [e setBuffer:q4->qsa_keep offset:0 atIndex:1];
         [e setBuffer:q4->qsa_masked offset:0 atIndex:2];
-        [e setBytes:&qa length:sizeof(qa) atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)n, 1, 1)
+        [e setBytes:&qa_sp length:sizeof(qa_sp) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)n_sp, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         enc_mem_barrier(g, e);
 
-        attn_args aa = { hd, m->n_head, n_kv, m->n_ctx, pos,
+        attn_args aa = { hd, m->n_head, n_kv, m->n_ctx, pos + c_sp,
                          metal_koff(g, m, l), model_attn_scale(m, l),
                          model_kv_kind_k(m), window, g->sinks[l] != nil,
                          q_dim, m->n_head * m->n_ctx, xdim,
                          model_kv_is_ring(m, l) ? m->kv_ring : 0,
                          metal_voff(g, m, l), model_kv_kind_v(m) };
         [e setComputePipelineState:g->p_attn_qsa];
-        [e setBuffer:g->q offset:0 atIndex:0];
+        [e setBuffer:g->q offset:foff((size_t)c_sp * (size_t)q_dim) atIndex:0];
         [e setBuffer:metal_kbuf(g, m, l) offset:0 atIndex:1];
         [e setBuffer:metal_vbuf(g, m, l) offset:0 atIndex:2];
-        [e setBuffer:g->xb2 offset:0 atIndex:4];
+        [e setBuffer:g->xb2 offset:foff((size_t)c_sp * (size_t)xdim) atIndex:4];
         [e setBytes:&aa length:sizeof(aa) atIndex:5];
         [e setBuffer:g->sinks[l] ? g->sinks[l] : g->dummy offset:0 atIndex:6];
         [e setBuffer:q4->qsa_keep offset:0 atIndex:7];
         [e setBuffer:q4->qsa_masked offset:0 atIndex:8];
-        [e setBytes:&qa length:sizeof(qa) atIndex:9];
-        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)m->n_head, (NSUInteger)n, 1)
+        [e setBytes:&qa_sp length:sizeof(qa_sp) atIndex:9];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)m->n_head, (NSUInteger)n_sp, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         if (g->xh_src == g->xb2) g->xh_src = nil;
         enc_mem_barrier(g, e);
-    } else {
-        metal_enc_attn_core(g, e, m, l, n, pos, q_dim, xdim, hd, n_kv, window,
-                            g->q, 0, g, g->xb2, 0, false);
-        if (g->xh_src == g->xb2) g->xh_src = nil;
     }
     (*n_attn)++;
 
@@ -10082,6 +10255,7 @@ static void q4_enc_attn(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder
 static id<MTLBuffer> q4_next_stage_norm(struct qwen4_fast_graph *q4, model_t *m,
                                         int l_from, bool after_mixer,
                                         id<MTLBuffer> tail_norm, int n) {
+    (void)n;
     if (!metal_fuse_on()) return nil;
     if (after_mixer && !m->layers[l_from].skip_ffn)
         return q4->hc_fnorm[l_from];
@@ -10092,13 +10266,13 @@ static id<MTLBuffer> q4_next_stage_norm(struct qwen4_fast_graph *q4, model_t *m,
         if (!ly->skip_ffn)
             return q4->hc_fnorm[l];
     }
-    return (n == 1) ? tail_norm : nil;
+    return tail_norm;
 }
 
 static void q4_enc_trunk_step(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder> e,
                               model_t *m, int n, int pos,
                               NSUInteger x_in_off, NSUInteger xhc_off, NSUInteger ple_emb_off,
-                              id<MTLBuffer> tail_norm, bool *tail_normed,
+                              id<MTLBuffer> tail_norm, bool *tail_normed, bool keep_rows,
                               unsigned long *n_proj, unsigned long *n_attn, unsigned long *n_dn) {
     gpu_t *g = q4->g;
     const int E = m->n_embd, hc = m->hc_count, xdim = m->xdim;
@@ -10118,14 +10292,14 @@ static void q4_enc_trunk_step(struct qwen4_fast_graph *q4, id<MTLComputeCommandE
         layer_t *ly = &m->layers[l];
         if (!ly->skip_mixer) {
             if (ly->ple4) {
-                q4_enc_ple4(q4, e, m, ly, xhc_off, ple_emb_off, n, n_proj);
+                q4_enc_ple4(q4, e, m, ly, xhc_off, ple_emb_off, n, keep_rows, n_proj);
                 xn_ready = false;
             }
             q4_enc_hc_mix(q4, e, m, q4->x_hc, xhc_off, q4->hc_anorm[l], xn_ready,
                           ly->hc_attn_down, ly->hc_attn_up, ly->hc_attn_inject,
                           g->xb, 0, xdim, n, n_proj);
             if (ly->recurrent)
-                q4_enc_dn(q4, e, m, ly, l, n, xdim, n_proj, n_dn);
+                q4_enc_dn(q4, e, m, ly, l, n, xdim, keep_rows, n_proj, n_dn);
             else
                 q4_enc_attn(q4, e, m, ly, l, n, pos, xdim, n_proj, n_attn);
             id<MTLBuffer> nn = q4_next_stage_norm(q4, m, l, true, tail_norm, n);
@@ -10155,24 +10329,43 @@ static void q4_enc_trunk_step(struct qwen4_fast_graph *q4, id<MTLComputeCommandE
             xn_ready = (nn != nil);
         }
     }
-    if (tail_normed) *tail_normed = (xn_ready && tail_norm != nil && n == 1);
+    if (tail_normed) *tail_normed = (xn_ready && tail_norm != nil);
 }
 
 int gpu_qwen4_metal_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
                                   bool want_logits, float **logits_out) {
     @autoreleasepool {
+    gpu_ink2 *h = m ? m->metal_products : NULL;
+    if (h && h->q4_graph) h->q4_graph->head_ready_n = 0;
     if (!q4_fast_eligible(m, n, pos)) return 0;
-    gpu_ink2 *h = m->metal_products;
     pthread_mutex_lock(&h->lock);
     struct qwen4_fast_graph *q4 = q4_fast_get(m);
     if (!q4 || !q4_ensure_batch(q4, m, n)) {
         pthread_mutex_unlock(&h->lock);
         return 0;
     }
+    q4->head_ready_n = 0;
     gpu_t *g = q4->g;
     g->xh_src = nil;
     m->ssm_keep_n = 0;
     m->ple4_keep_n = 0;
+
+    bool keep_rows = (m->spec_want_all >= n && n > 1 && n <= m->spec_batch) && q4_ensure_keep(q4, m, n);
+    bool want_all_head = (m->spec_want_all >= n && n > 1);
+    if (want_all_head) {
+        size_t need = (size_t)n * (size_t)m->n_vocab;
+        if (!q4->head_out || q4->head_out_cap < need) {
+            id<MTLBuffer> nb = new_f32_scratch(g->dev, need);
+            if (metal_buffer_ok(nb)) {
+                release_buf(q4->head_out);
+                q4->head_out = nb;
+                q4->head_out_cap = need;
+            } else {
+                release_buf(nb);
+                want_all_head = false;
+            }
+        }
+    }
 
     const int E = m->n_embd, hcd = m->hc_count * E, xdim = m->xdim;
     float *xin = (float *)g->x.contents;
@@ -10217,7 +10410,6 @@ int gpu_qwen4_metal_forward_batch(model_t *m, const int32_t *tokens, int n, int 
         }
     }
 #endif
-    int ed = m->ple4_n_heads * m->ple4_head_dim;
     if (m->ple4_layer >= 0)
         model_ple4_gather_rows(m, tokens, n, pos, (float *)q4->ple4_emb.contents);
 
@@ -10235,22 +10427,25 @@ int gpu_qwen4_metal_forward_batch(model_t *m, const int32_t *tokens, int n, int 
 
     unsigned long n_proj = 0, n_attn = 0, n_dn = 0;
     bool head_normed = false;
-    if (m->spec_exact && n > 1) {
-        for (int c = 0; c < n; c++) {
-            id<MTLBuffer> tn = (want_logits && c == n - 1) ? q4->hc_hnorm : nil;
-            q4_enc_trunk_step(q4, e, m, 1, pos + c,
-                              foff((size_t)c * (size_t)E),
-                              foff((size_t)c * (size_t)hcd),
-                              foff((size_t)c * (size_t)ed),
-                              tn, (c == n - 1) ? &head_normed : NULL,
-                              &n_proj, &n_attn, &n_dn);
-        }
-    } else {
-        id<MTLBuffer> tn = (want_logits && n == 1) ? q4->hc_hnorm : nil;
-        q4_enc_trunk_step(q4, e, m, n, pos, 0, 0, 0, tn, &head_normed, &n_proj, &n_attn, &n_dn);
-    }
+    id<MTLBuffer> tn = (want_all_head || (want_logits && n == 1)) ? q4->hc_hnorm : nil;
+    q4_enc_trunk_step(q4, e, m, n, pos, 0, 0, 0, tn, &head_normed, keep_rows, &n_proj, &n_attn, &n_dn);
 
-    if (want_logits) {
+    if (want_all_head) {
+        q4_enc_hc_mix(q4, e, m, q4->x_hc, 0, q4->hc_hnorm, head_normed,
+                      m->hc_head_down, m->hc_head_up, NULL,
+                      g->xb, 0, xdim, n, &n_proj);
+        enc_mv_n(g, e, m, m->output, g->xb, 0, q4->head_out, 0, E, m->n_vocab, nil, n, xdim, m->n_vocab);
+        n_proj++;
+        if (want_logits) {
+            int copy_v = m->n_vocab;
+            [e setComputePipelineState:g->p_trace_copy];
+            [e setBuffer:q4->head_out offset:foff((size_t)(n - 1) * (size_t)m->n_vocab) atIndex:0];
+            [e setBuffer:q4->logits_view offset:0 atIndex:1];
+            [e setBytes:&copy_v length:sizeof(copy_v) atIndex:2];
+            [e dispatchThreads:MTLSizeMake((NSUInteger)copy_v, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    } else if (want_logits) {
         NSUInteger last_off = foff((size_t)(n - 1) * (size_t)hcd);
         q4_enc_hc_mix(q4, e, m, q4->x_hc, last_off, q4->hc_hnorm, head_normed,
                       m->hc_head_down, m->hc_head_up, NULL,
@@ -10265,6 +10460,12 @@ int gpu_qwen4_metal_forward_batch(model_t *m, const int32_t *tokens, int n, int 
     [cb waitUntilCompleted];
     bool ok = cb.status == MTLCommandBufferStatusCompleted && !metal_command_failed(cb);
     if (ok) {
+        if (keep_rows) {
+            m->ssm_keep_n = n;
+            if (m->ple4_layer >= 0) m->ple4_keep_n = n;
+        }
+        if (want_all_head) q4->head_ready_n = n;
+        if (m->spec_exact && n > 1) g_exact_verify_tiles += (unsigned long)n;
         metal_product_buffers++;
         metal_product_dispatches += n_proj;
         metal_qwen_attn_dispatches += n_attn;
@@ -10281,17 +10482,22 @@ bool gpu_qwen4_metal_head_rows(model_t *m, int row0, int nrows, float *out) {
     if (!m || !out || row0 < 0 || nrows < 1 || row0 + nrows > m->n_batch) return false;
     gpu_ink2 *h = m->metal_products;
     if (!h || !h->q4_graph || h->q4_graph->init_failed || h->qwen_ordered) return false;
-    if (!q4_fast_eligible(m, nrows, 0)) return false;
 
     pthread_mutex_lock(&h->lock);
     struct qwen4_fast_graph *q4 = h->q4_graph;
-    if (!q4_ensure_batch(q4, m, nrows)) {
+    const int E = m->n_embd, hcd = m->hc_count * E, xdim = m->xdim, V = m->n_vocab;
+    if (row0 + nrows <= q4->head_ready_n && q4->head_out) {
+        memcpy(out, (const float *)q4->head_out.contents + (size_t)row0 * (size_t)V,
+               sizeof(float) * (size_t)nrows * (size_t)V);
+        pthread_mutex_unlock(&h->lock);
+        return true;
+    }
+    if (!q4_fast_eligible(m, nrows, 0) || !q4_ensure_batch(q4, m, nrows)) {
         pthread_mutex_unlock(&h->lock);
         return false;
     }
     gpu_t *g = q4->g;
     g->xh_src = nil;
-    const int E = m->n_embd, hcd = m->hc_count * E, xdim = m->xdim, V = m->n_vocab;
     bool direct = (nrows == 1 && out == m->logits);
     if (!direct) {
         size_t need = (size_t)nrows * (size_t)V;
@@ -10318,15 +10524,11 @@ bool gpu_qwen4_metal_head_rows(model_t *m, int row0, int nrows, float *out) {
     }
     g->conc_enc = true;
     unsigned long n_proj = 0;
-    for (int r = 0; r < nrows; r++) {
-        NSUInteger xoff = foff((size_t)(row0 + r) * (size_t)hcd);
-        q4_enc_hc_mix(q4, e, m, q4->x_hc, xoff, q4->hc_hnorm, false,
-                      m->hc_head_down, m->hc_head_up, NULL,
-                      g->xb, 0, xdim, 1, &n_proj);
-        enc_mv(g, e, m, m->output, g->xb, 0, dst, foff((size_t)r * (size_t)V), E, V, nil);
-        enc_mem_barrier(g, e);
-        n_proj++;
-    }
+    q4_enc_hc_mix(q4, e, m, q4->x_hc, foff((size_t)row0 * (size_t)hcd), q4->hc_hnorm, false,
+                  m->hc_head_down, m->hc_head_up, NULL,
+                  g->xb, 0, xdim, nrows, &n_proj);
+    enc_mv_cols(g, e, m->output, g->xb, 0, dst, 0, E, V, nil, nrows, xdim, V, g_mm_state != 0);
+    n_proj++;
     [e endEncoding];
     g->conc_enc = false;
     [cb commit];
@@ -10360,6 +10562,7 @@ const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const f
                                 float rcp) {
     @autoreleasepool {
     gpu_ink2 *h = m->metal_products;
+    if (h && h->q4_graph) h->q4_graph->head_ready_n = 0;
     const int sk = m->ssm.state, ng = m->ssm.groups, nh = m->ssm.v_heads;
     const int inner = m->ssm.inner, hv = inner / nh, kd = sk * ng, cd = 2 * kd + inner;
     const size_t cv_bytes = sizeof(float) * (size_t)n * cd;
@@ -10418,6 +10621,7 @@ static bool qwen4_metal_host_expert(const model_t *m, const gguf_tensor *w) {
 int gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
                        int ni, int no, const float *bias, int cols) {
     gpu_ink2 *h = m->metal_products;
+    if (h && h->q4_graph) h->q4_graph->head_ready_n = 0;
     if (!gpu_ink2_runs(h, w->type) || !w->data || ni <= 0 || no <= 0 ||
         ni % ggml_block_size(w->type) != 0 || w->ne[0] != (uint64_t)ni ||
         qwen4_metal_host_expert(m, w) || metal_inject_no_kernel(w->type))
@@ -10437,6 +10641,7 @@ int gpu_qwen4_metal_mm_parts(model_t *m, const qwen4_metal_mm_part *parts, int n
     if (!m || !parts || np < 2 || np > 512) return 0;
     gpu_ink2 *h = m->metal_products;
     if (!h) return 0;
+    if (h->q4_graph) h->q4_graph->head_ready_n = 0;
 
     id<MTLBuffer> wbufs[512];
     uint64_t woffs[512];
@@ -12639,7 +12844,7 @@ static bool ink2_mtl_route_launch(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
 
     const ink2_route_kargs ra = { E, H, K, T, want_mg ? 1 : 0, fast_mode ? 1 : 0, scale };
     if (fast_mode) {
-        const bool use_t1 = (T == 1 && (H & 3) == 0 && h->p_rscores_t1 != nil);
+        const bool use_t1 = (T == 1 && H <= 4096 && (H & 3) == 0 && h->p_rscores_t1 != nil);
         [ce setComputePipelineState:use_t1 ? h->p_rscores_t1 : h->p_rscores_fast];
         [ce setBuffer:h->t[ir].rows offset:h->t[ir].off atIndex:0];
         [ce setBuffer:dx offset:dx_off atIndex:1];
@@ -14795,12 +15000,6 @@ static const struct { const char *name, *args; } NC_MTL_FAST_K[GPU_NC_FAST_COUNT
     [GPU_NC_K_IQ3S_TC_W1     - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_s_tc_w1",    "ppppwiii" },
     [GPU_NC_K_IQ3S_TC_W2     - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_s_tc_w2",    "ppppwiiii" },
 #endif
-    [GPU_NC_K_MXFP4_W1Q8_FAST  - GPU_NC_K_COUNT] = { "k_mpp_nc_mxfp4_w1q8_fast",   "pppwiii" },
-#ifdef GPU_NC_HAS_MIXED_QUANTS
-    [GPU_NC_K_IQ3XXS_W1Q8_FAST - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_xxs_w1q8_fast", "pppwiii" },
-    [GPU_NC_K_IQ3S_W1Q8_FAST   - GPU_NC_K_COUNT] = { "k_mpp_nc_iq3_s_w1q8_fast",   "pppwiii" },
-#endif
-    [GPU_NC_K_ARGMAX_F32       - GPU_NC_K_COUNT] = { "k_mpp_nc_argmax_f32",        "pwi" },
 };
 
 size_t gpu_nc_max_buffer_bytes(void) {
@@ -15938,8 +16137,7 @@ bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
         }
     if (ok && is_fast) {
         if (kid == GPU_NC_K_GEMV_Q8_DP4A || kid == GPU_NC_K_GEMV_BF16_FAST ||
-            kid == GPU_NC_K_MXFP4_W1_FAST || kid == GPU_NC_K_MXFP4_W2_FAST ||
-            kid == GPU_NC_K_MXFP4_W1Q8_FAST) {
+            kid == GPU_NC_K_MXFP4_W1_FAST || kid == GPU_NC_K_MXFP4_W2_FAST) {
             bx = 64;
         } else if (kid == GPU_NC_K_GEMM_I8_Q8) {
             int32_t n_out = *(const int32_t *)args[4];
@@ -15950,8 +16148,7 @@ bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
         }
 #ifdef GPU_NC_HAS_MIXED_QUANTS
         else if (kid == GPU_NC_K_IQ3XXS_W1_FAST || kid == GPU_NC_K_IQ3XXS_W2_FAST ||
-                 kid == GPU_NC_K_IQ3S_W1_FAST   || kid == GPU_NC_K_IQ3S_W2_FAST ||
-                 kid == GPU_NC_K_IQ3XXS_W1Q8_FAST || kid == GPU_NC_K_IQ3S_W1Q8_FAST) {
+                 kid == GPU_NC_K_IQ3S_W1_FAST   || kid == GPU_NC_K_IQ3S_W2_FAST) {
             bx = 64;
         } else if (kid == GPU_NC_K_GEMV_Q4K_FAST || kid == GPU_NC_K_GEMV_Q5K_FAST ||
                    kid == GPU_NC_K_GEMV_Q6K_FAST) {
@@ -16127,27 +16324,6 @@ bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
             }
             break;
         }
-        case GPU_NC_K_MXFP4_W1Q8_FAST: {
-            const int64_t lat = *(const int32_t *)args[4], nff = *(const int32_t *)args[5], nt = *(const int32_t *)args[6];
-            if (lat > 0 && nff > 0 && nt > 0 && (lat % 32) == 0 && (nff % 32) == 0) {
-                const uint64_t zrows = (uint64_t)(nt < 64 ? 64 : nt);
-                hspan[0] = UINT64_MAX;
-                hspan[1] = zrows * (uint64_t)(lat / 32) * 40u;
-                hspan[2] = (uint64_t)nt * 16u;
-                hspan[3] = (uint64_t)nt * (uint64_t)(nff / 32) * 40u;
-                exact_spans = true;
-            }
-            break;
-        }
-        case GPU_NC_K_ARGMAX_F32: {
-            const int64_t n = *(const int32_t *)args[2];
-            if (n > 0) {
-                hspan[0] = (uint64_t)n * 4u;
-                hspan[1] = 4u;
-                exact_spans = true;
-            }
-            break;
-        }
         case GPU_NC_K_MXFP4_W1_FAST: {
             const int64_t lat = *(const int32_t *)args[4], nff = *(const int32_t *)args[5], nt = *(const int32_t *)args[6];
             if (lat > 0 && nff > 0 && nt > 0 && (lat % 32) == 0) {
@@ -16237,18 +16413,6 @@ bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
                 hspan[0] = (uint64_t)no * (uint64_t)(ni / 256) * sbb;
                 hspan[1] = (uint64_t)tt * (uint64_t)ni * 4u;
                 hspan[2] = (uint64_t)tt * (uint64_t)no * 4u;
-                exact_spans = true;
-            }
-            break;
-        }
-        case GPU_NC_K_IQ3XXS_W1Q8_FAST: case GPU_NC_K_IQ3S_W1Q8_FAST: {
-            const int64_t lat = *(const int32_t *)args[4], nff = *(const int32_t *)args[5], nt = *(const int32_t *)args[6];
-            if (lat > 0 && nff > 0 && nt > 0 && (lat % 256) == 0 && (nff % 32) == 0) {
-                const uint64_t zrows = (uint64_t)(nt < 64 ? 64 : nt);
-                hspan[0] = UINT64_MAX;
-                hspan[1] = zrows * (uint64_t)(lat / 32) * 40u;
-                hspan[2] = (uint64_t)nt * 16u;
-                hspan[3] = (uint64_t)nt * (uint64_t)(nff / 32) * 40u;
                 exact_spans = true;
             }
             break;

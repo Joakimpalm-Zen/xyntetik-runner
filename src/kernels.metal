@@ -2214,58 +2214,124 @@ kernel void k_mvfc_q4_K(MV_PARAMS) {
 // it took the kernel from 38.2 to 47.9 GB/s with the same bits.
 #define MVG_NR 4
 #define MVG4_NR 2
+#pragma clang fp contract(off) reassociate(off)
 static inline float q4k_tail_acc(float acc, float d, uchar s1, float dot1,
                                  float dmin, uchar m1, float sx1,
                                  uchar s2, float dot2, uchar m2, float sx2) {
-#pragma clang fp contract(off)
     return acc + (d * s1 * dot1 - dmin * m1 * sx1 + d * s2 * dot2 - dmin * m2 * sx2);
+}
+static inline float q6k_tail_acc(float acc, float d, char s0, float d0,
+                                 char s2, float d1, char s4, float d2,
+                                 char s6, float d3) {
+    return acc + d * (s0 * d0 + s2 * d1 + s4 * d2 + s6 * d3);
+}
+static inline float q80_tail_acc(float acc, float d, float dot) {
+    return acc + d * dot;
+}
+static inline float f4_sum4(float4 v) {
+    return (v.x + v.y + v.z) + v.w;
 }
 
 kernel void k_mvg_q4_K(MV_PARAMS) {
     uint row0 = (tgpig.x * (ntg.x / 32) + sgitg) * MVG4_NR;
     if (row0 >= (uint)a.n_out) return;
     int col_lo = (int)tgpig.y * a.col_tile;
-    int col_hi = min(col_lo + a.col_tile, a.n_col);
+    int ncol = min(min(a.col_tile, MVFC_COLS), a.n_col - col_lo);
     int nb = a.n_in / 256;
     int ix = tiisg >> 4, tid = tiisg & 15;
     int jj = tid >> 2, ir = tid & 3, l0 = ir * 8;
     bool hi = jj >= 2;
     int soff = (jj * 2) & 3;
-    for (int col = col_lo; col < col_hi; col++) {
-    device const float *x = x_all + (ulong)col * a.x_stride;
-    device float *y = y_all + (ulong)col * a.y_stride;
-    float s[MVG4_NR] = {0, 0};
-    for (int b = ix; b < nb; b += 2) {
-        device const packed_float4 *xl4 = (device const packed_float4 *)(x + b * 256 + jj * 64 + l0);
-        float4 xl0 = xl4[0], xl1 = xl4[1], xh0 = xl4[8], xh1 = xl4[9];
-        float4 sl = xl0 + xl1, sh = xh0 + xh1;
-        float sx1 = sl.x + sl.y + sl.z + sl.w, sx2 = sh.x + sh.y + sh.z + sh.w;
+    if (ncol == 1) {
+        device const float *x = x_all + (ulong)col_lo * a.x_stride;
+        device float *y = y_all + (ulong)col_lo * a.y_stride;
+        float s[MVG4_NR] = {0, 0};
+        for (int b = ix; b < nb; b += 2) {
+            device const packed_float4 *xl4 = (device const packed_float4 *)(x + b * 256 + jj * 64 + l0);
+            float4 xl0 = xl4[0], xl1 = xl4[1], xh0 = xl4[8], xh1 = xl4[9];
+            float sx1 = f4_sum4(xl0 + xl1), sx2 = f4_sum4(xh0 + xh1);
+            for (int r = 0; r < MVG4_NR; r++) {
+                uint row = row0 + r;
+                if (row >= (uint)a.n_out) break;
+                device const uchar *blk = wb + a.w_off + ((ulong)row * nb + b) * 144;
+                float d = (float)*(device const half *)blk;
+                float dmin = (float)*(device const half *)(blk + 2);
+                device const uchar *qsc = blk + 4;
+                ushort B = *(device const ushort *)(qsc + soff);
+                ushort C = *(device const ushort *)(qsc + soff + 4);
+                ushort A = *(device const ushort *)(qsc + soff + 8);
+                ushort sc = hi ? (ushort)((A & 0x0F0F) | ((B >> 2) & 0x3030)) : (ushort)(B & 0x3F3F);
+                ushort mn = hi ? (ushort)(((A >> 4) & 0x0F0F) | ((C >> 2) & 0x3030)) : (ushort)(C & 0x3F3F);
+                uchar s1 = sc & 0xFF, s2 = sc >> 8, m1 = mn & 0xFF, m2 = mn >> 8;
+                device const packed_uchar4 *q4 = (device const packed_uchar4 *)(blk + 16 + jj * 32 + l0);
+                uchar4 q0 = q4[0], q1 = q4[1];
+                float4 t1 = fma(float4(q0 & 0xF), xl0, float4(q1 & 0xF) * xl1);
+                float4 t2 = fma(float4(q0 >> 4),  xh0, float4(q1 >> 4)  * xh1);
+                s[r] = q4k_tail_acc(s[r], d, s1, f4_sum4(t1),
+                                    dmin, m1, sx1, s2, f4_sum4(t2), m2, sx2);
+            }
+        }
         for (int r = 0; r < MVG4_NR; r++) {
             uint row = row0 + r;
-            if (row >= (uint)a.n_out) break;
+            float v = simd_sum(s[r]);
+            if (tiisg == 0 && row < (uint)a.n_out) y[row] = a.has_bias ? v + bias[row] : v;
+        }
+        return;
+    }
+    float s[MVFC_COLS][MVG4_NR];
+    #pragma unroll
+    for (int c = 0; c < MVFC_COLS; c++) { s[c][0] = 0; s[c][1] = 0; }
+    for (int b = ix; b < nb; b += 2) {
+        float d[MVG4_NR], dmin[MVG4_NR];
+        uchar s1[MVG4_NR], s2[MVG4_NR], m1[MVG4_NR], m2[MVG4_NR];
+        uchar4 q0[MVG4_NR], q1[MVG4_NR];
+        bool r1_ok = (row0 + 1u) < (uint)a.n_out;
+        #pragma unroll
+        for (int r = 0; r < MVG4_NR; r++) {
+            if (r == 1 && !r1_ok) break;
+            uint row = row0 + (uint)r;
             device const uchar *blk = wb + a.w_off + ((ulong)row * nb + b) * 144;
-            float d = (float)*(device const half *)blk;
-            float dmin = (float)*(device const half *)(blk + 2);
+            d[r] = (float)*(device const half *)blk;
+            dmin[r] = (float)*(device const half *)(blk + 2);
             device const uchar *qsc = blk + 4;
             ushort B = *(device const ushort *)(qsc + soff);
             ushort C = *(device const ushort *)(qsc + soff + 4);
             ushort A = *(device const ushort *)(qsc + soff + 8);
             ushort sc = hi ? (ushort)((A & 0x0F0F) | ((B >> 2) & 0x3030)) : (ushort)(B & 0x3F3F);
             ushort mn = hi ? (ushort)(((A >> 4) & 0x0F0F) | ((C >> 2) & 0x3030)) : (ushort)(C & 0x3F3F);
-            uchar s1 = sc & 0xFF, s2 = sc >> 8, m1 = mn & 0xFF, m2 = mn >> 8;
+            s1[r] = sc & 0xFF; s2[r] = sc >> 8; m1[r] = mn & 0xFF; m2[r] = mn >> 8;
             device const packed_uchar4 *q4 = (device const packed_uchar4 *)(blk + 16 + jj * 32 + l0);
-            uchar4 q0 = q4[0], q1 = q4[1];
-            float4 t1 = fma(float4(q0 & 0xF), xl0, float4(q1 & 0xF) * xl1);
-            float4 t2 = fma(float4(q0 >> 4),  xh0, float4(q1 >> 4)  * xh1);
-            s[r] = q4k_tail_acc(s[r], d, s1, t1.x + t1.y + t1.z + t1.w,
-                                dmin, m1, sx1, s2, t2.x + t2.y + t2.z + t2.w, m2, sx2);
+            q0[r] = q4[0]; q1[r] = q4[1];
+        }
+        #pragma unroll
+        for (int c = 0; c < MVFC_COLS; c++) {
+            if (c >= ncol) break;
+            device const float *x = x_all + (ulong)(col_lo + c) * a.x_stride;
+            device const packed_float4 *xl4 = (device const packed_float4 *)(x + b * 256 + jj * 64 + l0);
+            float4 xl0 = xl4[0], xl1 = xl4[1], xh0 = xl4[8], xh1 = xl4[9];
+            float sx1 = f4_sum4(xl0 + xl1), sx2 = f4_sum4(xh0 + xh1);
+            float4 t1_0 = fma(float4(q0[0] & 0xF), xl0, float4(q1[0] & 0xF) * xl1);
+            float4 t2_0 = fma(float4(q0[0] >> 4),  xh0, float4(q1[0] >> 4)  * xh1);
+            s[c][0] = q4k_tail_acc(s[c][0], d[0], s1[0], f4_sum4(t1_0),
+                                   dmin[0], m1[0], sx1, s2[0], f4_sum4(t2_0), m2[0], sx2);
+            if (r1_ok) {
+                float4 t1_1 = fma(float4(q0[1] & 0xF), xl0, float4(q1[1] & 0xF) * xl1);
+                float4 t2_1 = fma(float4(q0[1] >> 4),  xh0, float4(q1[1] >> 4)  * xh1);
+                s[c][1] = q4k_tail_acc(s[c][1], d[1], s1[1], f4_sum4(t1_1),
+                                       dmin[1], m1[1], sx1, s2[1], f4_sum4(t2_1), m2[1], sx2);
+            }
         }
     }
-    for (int r = 0; r < MVG4_NR; r++) {
-        uint row = row0 + r;
-        float v = simd_sum(s[r]);
-        if (tiisg == 0 && row < (uint)a.n_out) y[row] = a.has_bias ? v + bias[row] : v;
-    }
+    #pragma unroll
+    for (int c = 0; c < MVFC_COLS; c++) {
+        if (c >= ncol) break;
+        device float *y = y_all + (ulong)(col_lo + c) * a.y_stride;
+        #pragma unroll
+        for (int r = 0; r < MVG4_NR; r++) {
+            uint row = row0 + (uint)r;
+            float v = simd_sum(s[c][r]);
+            if (tiisg == 0 && row < (uint)a.n_out) y[row] = a.has_bias ? v + bias[row] : v;
+        }
     }
 }
 
@@ -2278,7 +2344,8 @@ kernel void k_mvg_q6_K(MV_PARAMS) {
     uint row0 = (tgpig.x * (ntg.x / 32) + sgitg) * MVG6_NR;
     if (row0 >= (uint)a.n_out) return;
     int col_lo = (int)tgpig.y * a.col_tile;
-    int col_hi = min(col_lo + a.col_tile, a.n_col);
+    int ncol = min(min(a.col_tile, MVFC_COLS), a.n_col - col_lo);
+    int col_hi = col_lo + ncol;
     int nb = a.n_in / 256;
     if (nb == 1 && a.n_out >= 1024) {
         int tid16 = tiisg >> 1;
@@ -2319,35 +2386,91 @@ kernel void k_mvg_q6_K(MV_PARAMS) {
     }
     int ix = tiisg >> 4, tid = tiisg & 15;
     int ip = tid >> 3, il = tid & 7, l0 = il * 4, is = ip * 8 + (l0 >> 4);
-    for (int col = col_lo; col < col_hi; col++) {
-    device const float *x = x_all + (ulong)col * a.x_stride;
-    device float *y = y_all + (ulong)col * a.y_stride;
-    float s[MVG6_NR] = {0, 0};
-    for (int b = ix; b < nb; b += 2) {
-        device const packed_float4 *xp = (device const packed_float4 *)(x + b * 256 + ip * 128 + l0);
-        float4 x0 = xp[0], x1 = xp[8], x2 = xp[16], x3 = xp[24];
+    if (ncol == 1) {
+        device const float *x = x_all + (ulong)col_lo * a.x_stride;
+        device float *y = y_all + (ulong)col_lo * a.y_stride;
+        float s[MVG6_NR] = {0, 0};
+        for (int b = ix; b < nb; b += 2) {
+            device const packed_float4 *xp = (device const packed_float4 *)(x + b * 256 + ip * 128 + l0);
+            float4 x0 = xp[0], x1 = xp[8], x2 = xp[16], x3 = xp[24];
+            for (int r = 0; r < MVG6_NR; r++) {
+                uint row = row0 + r;
+                if (row >= (uint)a.n_out) break;
+                device const uchar *blk = wb + a.w_off + ((ulong)row * nb + b) * 210;
+                uchar4 lo = *(device const packed_uchar4 *)(blk + ip * 64 + l0);
+                uchar4 hi = *(device const packed_uchar4 *)(blk + ip * 64 + 32 + l0);
+                uchar4 h  = *(device const packed_uchar4 *)(blk + 128 + ip * 32 + l0);
+                device const char *sc = (device const char *)(blk + 192) + is;
+                float d = (float)*(device const half *)(blk + 208);
+                float4 a0 = fma(float4((h >> 0) & 3), 16.0f, float4(lo & 0xF) - 32.0f) * x0;
+                float4 a1 = fma(float4((h >> 2) & 3), 16.0f, float4(hi & 0xF) - 32.0f) * x1;
+                float4 a2 = fma(float4((h >> 4) & 3), 16.0f, float4(lo >> 4)  - 32.0f) * x2;
+                float4 a3 = fma(float4((h >> 6) & 3), 16.0f, float4(hi >> 4)  - 32.0f) * x3;
+                s[r] = q6k_tail_acc(s[r], d, sc[0], f4_sum4(a0), sc[2], f4_sum4(a1),
+                                    sc[4], f4_sum4(a2), sc[6], f4_sum4(a3));
+            }
+        }
         for (int r = 0; r < MVG6_NR; r++) {
             uint row = row0 + r;
-            if (row >= (uint)a.n_out) break;
+            float v = simd_sum(s[r]);
+            if (tiisg == 0 && row < (uint)a.n_out) y[row] = a.has_bias ? v + bias[row] : v;
+        }
+        return;
+    }
+    float s[MVFC_COLS][MVG6_NR];
+    #pragma unroll
+    for (int c = 0; c < MVFC_COLS; c++) { s[c][0] = 0; s[c][1] = 0; }
+    for (int b = ix; b < nb; b += 2) {
+        float d[MVG6_NR];
+        char sc0[MVG6_NR], sc2[MVG6_NR], sc4[MVG6_NR], sc6[MVG6_NR];
+        uchar4 lo[MVG6_NR], hi[MVG6_NR], h[MVG6_NR];
+        bool r1_ok = (row0 + 1u) < (uint)a.n_out;
+        #pragma unroll
+        for (int r = 0; r < MVG6_NR; r++) {
+            if (r == 1 && !r1_ok) break;
+            uint row = row0 + (uint)r;
             device const uchar *blk = wb + a.w_off + ((ulong)row * nb + b) * 210;
-            uchar4 lo = *(device const packed_uchar4 *)(blk + ip * 64 + l0);
-            uchar4 hi = *(device const packed_uchar4 *)(blk + ip * 64 + 32 + l0);
-            uchar4 h  = *(device const packed_uchar4 *)(blk + 128 + ip * 32 + l0);
+            lo[r] = *(device const packed_uchar4 *)(blk + ip * 64 + l0);
+            hi[r] = *(device const packed_uchar4 *)(blk + ip * 64 + 32 + l0);
+            h[r]  = *(device const packed_uchar4 *)(blk + 128 + ip * 32 + l0);
             device const char *sc = (device const char *)(blk + 192) + is;
-            float d = (float)*(device const half *)(blk + 208);
-            float4 a0 = (float4(lo & 0xF) + float4((h >> 0) & 3) * 16.0f - 32.0f) * x0;
-            float4 a1 = (float4(hi & 0xF) + float4((h >> 2) & 3) * 16.0f - 32.0f) * x1;
-            float4 a2 = (float4(lo >> 4)  + float4((h >> 4) & 3) * 16.0f - 32.0f) * x2;
-            float4 a3 = (float4(hi >> 4)  + float4((h >> 6) & 3) * 16.0f - 32.0f) * x3;
-            s[r] += d * (sc[0] * (a0.x + a0.y + a0.z + a0.w) + sc[2] * (a1.x + a1.y + a1.z + a1.w) +
-                         sc[4] * (a2.x + a2.y + a2.z + a2.w) + sc[6] * (a3.x + a3.y + a3.z + a3.w));
+            sc0[r] = sc[0]; sc2[r] = sc[2]; sc4[r] = sc[4]; sc6[r] = sc[6];
+            d[r] = (float)*(device const half *)(blk + 208);
+        }
+        #pragma unroll
+        for (int c = 0; c < MVFC_COLS; c++) {
+            if (c >= ncol) break;
+            device const float *x = x_all + (ulong)(col_lo + c) * a.x_stride;
+            device const packed_float4 *xp = (device const packed_float4 *)(x + b * 256 + ip * 128 + l0);
+            float4 x0 = xp[0], x1 = xp[8], x2 = xp[16], x3 = xp[24];
+            {
+                float4 a0 = fma(float4((h[0] >> 0) & 3), 16.0f, float4(lo[0] & 0xF) - 32.0f) * x0;
+                float4 a1 = fma(float4((h[0] >> 2) & 3), 16.0f, float4(hi[0] & 0xF) - 32.0f) * x1;
+                float4 a2 = fma(float4((h[0] >> 4) & 3), 16.0f, float4(lo[0] >> 4)  - 32.0f) * x2;
+                float4 a3 = fma(float4((h[0] >> 6) & 3), 16.0f, float4(hi[0] >> 4)  - 32.0f) * x3;
+                s[c][0] = q6k_tail_acc(s[c][0], d[0], sc0[0], f4_sum4(a0), sc2[0], f4_sum4(a1),
+                                       sc4[0], f4_sum4(a2), sc6[0], f4_sum4(a3));
+            }
+            if (r1_ok) {
+                float4 a0 = fma(float4((h[1] >> 0) & 3), 16.0f, float4(lo[1] & 0xF) - 32.0f) * x0;
+                float4 a1 = fma(float4((h[1] >> 2) & 3), 16.0f, float4(hi[1] & 0xF) - 32.0f) * x1;
+                float4 a2 = fma(float4((h[1] >> 4) & 3), 16.0f, float4(lo[1] >> 4)  - 32.0f) * x2;
+                float4 a3 = fma(float4((h[1] >> 6) & 3), 16.0f, float4(hi[1] >> 4)  - 32.0f) * x3;
+                s[c][1] = q6k_tail_acc(s[c][1], d[1], sc0[1], f4_sum4(a0), sc2[1], f4_sum4(a1),
+                                       sc4[1], f4_sum4(a2), sc6[1], f4_sum4(a3));
+            }
         }
     }
-    for (int r = 0; r < MVG6_NR; r++) {
-        uint row = row0 + r;
-        float v = simd_sum(s[r]);
-        if (tiisg == 0 && row < (uint)a.n_out) y[row] = a.has_bias ? v + bias[row] : v;
-    }
+    #pragma unroll
+    for (int c = 0; c < MVFC_COLS; c++) {
+        if (c >= ncol) break;
+        device float *y = y_all + (ulong)(col_lo + c) * a.y_stride;
+        #pragma unroll
+        for (int r = 0; r < MVG6_NR; r++) {
+            uint row = row0 + (uint)r;
+            float v = simd_sum(s[c][r]);
+            if (tiisg == 0 && row < (uint)a.n_out) y[row] = a.has_bias ? v + bias[row] : v;
+        }
     }
 }
 
@@ -2360,51 +2483,113 @@ kernel void k_mvg_q5_K(MV_PARAMS) {
     uint row0 = (tgpig.x * (ntg.x / 32) + sgitg) * MVG5_NR;
     if (row0 >= (uint)a.n_out) return;
     int col_lo = (int)tgpig.y * a.col_tile;
-    int col_hi = min(col_lo + a.col_tile, a.n_col);
+    int ncol = min(min(a.col_tile, MVFC_COLS), a.n_col - col_lo);
     int nb = a.n_in / 256;
     int ix = tiisg >> 4, tid = tiisg & 15;
     int jj = tid >> 2, ir = tid & 3, l0 = ir * 8;
     bool hi = jj >= 2;
     uchar u1 = (uchar)(1u << (2 * jj)), u2 = (uchar)(2u << (2 * jj));
     int soff = (jj * 2) & 3;
-    for (int col = col_lo; col < col_hi; col++) {
-    device const float *x = x_all + (ulong)col * a.x_stride;
-    device float *y = y_all + (ulong)col * a.y_stride;
-    float s[MVG5_NR] = {0, 0};
-    for (int b = ix; b < nb; b += 2) {
-        device const packed_float4 *xl4 = (device const packed_float4 *)(x + b * 256 + jj * 64 + l0);
-        float4 xl0 = xl4[0], xl1 = xl4[1], xh0 = xl4[8], xh1 = xl4[9];
-        float4 sl = xl0 + xl1, sh = xh0 + xh1;
-        float sx1 = sl.x + sl.y + sl.z + sl.w, sx2 = sh.x + sh.y + sh.z + sh.w;
+    if (ncol == 1) {
+        device const float *x = x_all + (ulong)col_lo * a.x_stride;
+        device float *y = y_all + (ulong)col_lo * a.y_stride;
+        float s[MVG5_NR] = {0, 0};
+        for (int b = ix; b < nb; b += 2) {
+            device const packed_float4 *xl4 = (device const packed_float4 *)(x + b * 256 + jj * 64 + l0);
+            float4 xl0 = xl4[0], xl1 = xl4[1], xh0 = xl4[8], xh1 = xl4[9];
+            float sx1 = f4_sum4(xl0 + xl1), sx2 = f4_sum4(xh0 + xh1);
+            for (int r = 0; r < MVG5_NR; r++) {
+                uint row = row0 + r;
+                if (row >= (uint)a.n_out) break;
+                device const uchar *blk = wb + a.w_off + ((ulong)row * nb + b) * 176;
+                float d = (float)*(device const half *)blk;
+                float dmin = (float)*(device const half *)(blk + 2);
+                device const uchar *qsc = blk + 4;
+                ushort B = *(device const ushort *)(qsc + soff);
+                ushort C = *(device const ushort *)(qsc + soff + 4);
+                ushort A = *(device const ushort *)(qsc + soff + 8);
+                ushort sc = hi ? (ushort)((A & 0x0F0F) | ((B >> 2) & 0x3030)) : (ushort)(B & 0x3F3F);
+                ushort mn = hi ? (ushort)(((A >> 4) & 0x0F0F) | ((C >> 2) & 0x3030)) : (ushort)(C & 0x3F3F);
+                uchar s1 = sc & 0xFF, s2 = sc >> 8, m1 = mn & 0xFF, m2 = mn >> 8;
+                device const packed_uchar4 *q4  = (device const packed_uchar4 *)(blk + 48 + jj * 32 + l0);
+                device const packed_uchar4 *qh4 = (device const packed_uchar4 *)(blk + 16 + l0);
+                uchar4 q0 = q4[0], q1 = q4[1], h0 = qh4[0], h1 = qh4[1];
+                float4 t1 = fma(float4(q0 & 0xF) + select(float4(0.0f), float4(16.0f), (h0 & u1) != 0), xl0,
+                               (float4(q1 & 0xF) + select(float4(0.0f), float4(16.0f), (h1 & u1) != 0)) * xl1);
+                float4 t2 = fma(float4(q0 >> 4)  + select(float4(0.0f), float4(16.0f), (h0 & u2) != 0), xh0,
+                               (float4(q1 >> 4)  + select(float4(0.0f), float4(16.0f), (h1 & u2) != 0)) * xh1);
+                s[r] = q4k_tail_acc(s[r], d, s1, f4_sum4(t1),
+                                    dmin, m1, sx1, s2, f4_sum4(t2), m2, sx2);
+            }
+        }
         for (int r = 0; r < MVG5_NR; r++) {
             uint row = row0 + r;
-            if (row >= (uint)a.n_out) break;
+            float v = simd_sum(s[r]);
+            if (tiisg == 0 && row < (uint)a.n_out) y[row] = a.has_bias ? v + bias[row] : v;
+        }
+        return;
+    }
+    float s[MVFC_COLS][MVG5_NR];
+    #pragma unroll
+    for (int c = 0; c < MVFC_COLS; c++) { s[c][0] = 0; s[c][1] = 0; }
+    for (int b = ix; b < nb; b += 2) {
+        float d[MVG5_NR], dmin[MVG5_NR];
+        uchar s1[MVG5_NR], s2[MVG5_NR], m1[MVG5_NR], m2[MVG5_NR];
+        uchar4 q0[MVG5_NR], q1[MVG5_NR], h0[MVG5_NR], h1[MVG5_NR];
+        bool r1_ok = (row0 + 1u) < (uint)a.n_out;
+        #pragma unroll
+        for (int r = 0; r < MVG5_NR; r++) {
+            if (r == 1 && !r1_ok) break;
+            uint row = row0 + (uint)r;
             device const uchar *blk = wb + a.w_off + ((ulong)row * nb + b) * 176;
-            float d = (float)*(device const half *)blk;
-            float dmin = (float)*(device const half *)(blk + 2);
+            d[r] = (float)*(device const half *)blk;
+            dmin[r] = (float)*(device const half *)(blk + 2);
             device const uchar *qsc = blk + 4;
             ushort B = *(device const ushort *)(qsc + soff);
             ushort C = *(device const ushort *)(qsc + soff + 4);
             ushort A = *(device const ushort *)(qsc + soff + 8);
             ushort sc = hi ? (ushort)((A & 0x0F0F) | ((B >> 2) & 0x3030)) : (ushort)(B & 0x3F3F);
             ushort mn = hi ? (ushort)(((A >> 4) & 0x0F0F) | ((C >> 2) & 0x3030)) : (ushort)(C & 0x3F3F);
-            uchar s1 = sc & 0xFF, s2 = sc >> 8, m1 = mn & 0xFF, m2 = mn >> 8;
+            s1[r] = sc & 0xFF; s2[r] = sc >> 8; m1[r] = mn & 0xFF; m2[r] = mn >> 8;
             device const packed_uchar4 *q4  = (device const packed_uchar4 *)(blk + 48 + jj * 32 + l0);
             device const packed_uchar4 *qh4 = (device const packed_uchar4 *)(blk + 16 + l0);
-            uchar4 q0 = q4[0], q1 = q4[1], h0 = qh4[0], h1 = qh4[1];
-            float4 t1 = fma(float4(q0 & 0xF) + select(float4(0.0f), float4(16.0f), (h0 & u1) != 0), xl0,
-                           (float4(q1 & 0xF) + select(float4(0.0f), float4(16.0f), (h1 & u1) != 0)) * xl1);
-            float4 t2 = fma(float4(q0 >> 4)  + select(float4(0.0f), float4(16.0f), (h0 & u2) != 0), xh0,
-                           (float4(q1 >> 4)  + select(float4(0.0f), float4(16.0f), (h1 & u2) != 0)) * xh1);
-            s[r] += d * s1 * (t1.x + t1.y + t1.z + t1.w) - dmin * m1 * sx1 +
-                    d * s2 * (t2.x + t2.y + t2.z + t2.w) - dmin * m2 * sx2;
+            q0[r] = q4[0]; q1[r] = q4[1]; h0[r] = qh4[0]; h1[r] = qh4[1];
+        }
+        #pragma unroll
+        for (int c = 0; c < MVFC_COLS; c++) {
+            if (c >= ncol) break;
+            device const float *x = x_all + (ulong)(col_lo + c) * a.x_stride;
+            device const packed_float4 *xl4 = (device const packed_float4 *)(x + b * 256 + jj * 64 + l0);
+            float4 xl0 = xl4[0], xl1 = xl4[1], xh0 = xl4[8], xh1 = xl4[9];
+            float sx1 = f4_sum4(xl0 + xl1), sx2 = f4_sum4(xh0 + xh1);
+            {
+                float4 t1 = fma(float4(q0[0] & 0xF) + select(float4(0.0f), float4(16.0f), (h0[0] & u1) != 0), xl0,
+                               (float4(q1[0] & 0xF) + select(float4(0.0f), float4(16.0f), (h1[0] & u1) != 0)) * xl1);
+                float4 t2 = fma(float4(q0[0] >> 4)  + select(float4(0.0f), float4(16.0f), (h0[0] & u2) != 0), xh0,
+                               (float4(q1[0] >> 4)  + select(float4(0.0f), float4(16.0f), (h1[0] & u2) != 0)) * xh1);
+                s[c][0] = q4k_tail_acc(s[c][0], d[0], s1[0], f4_sum4(t1),
+                                       dmin[0], m1[0], sx1, s2[0], f4_sum4(t2), m2[0], sx2);
+            }
+            if (r1_ok) {
+                float4 t1 = fma(float4(q0[1] & 0xF) + select(float4(0.0f), float4(16.0f), (h0[1] & u1) != 0), xl0,
+                               (float4(q1[1] & 0xF) + select(float4(0.0f), float4(16.0f), (h1[1] & u1) != 0)) * xl1);
+                float4 t2 = fma(float4(q0[1] >> 4)  + select(float4(0.0f), float4(16.0f), (h0[1] & u2) != 0), xh0,
+                               (float4(q1[1] >> 4)  + select(float4(0.0f), float4(16.0f), (h1[1] & u2) != 0)) * xh1);
+                s[c][1] = q4k_tail_acc(s[c][1], d[1], s1[1], f4_sum4(t1),
+                                       dmin[1], m1[1], sx1, s2[1], f4_sum4(t2), m2[1], sx2);
+            }
         }
     }
-    for (int r = 0; r < MVG5_NR; r++) {
-        uint row = row0 + r;
-        float v = simd_sum(s[r]);
-        if (tiisg == 0 && row < (uint)a.n_out) y[row] = a.has_bias ? v + bias[row] : v;
-    }
+    #pragma unroll
+    for (int c = 0; c < MVFC_COLS; c++) {
+        if (c >= ncol) break;
+        device float *y = y_all + (ulong)(col_lo + c) * a.y_stride;
+        #pragma unroll
+        for (int r = 0; r < MVG5_NR; r++) {
+            uint row = row0 + (uint)r;
+            float v = simd_sum(s[c][r]);
+            if (tiisg == 0 && row < (uint)a.n_out) y[row] = a.has_bias ? v + bias[row] : v;
+        }
     }
 }
 
@@ -2417,12 +2602,12 @@ kernel void k_mvg_q8_0(MV_PARAMS) {
         uint row0 = (tgpig.x * (ntg.x / 32) + sgitg) * MVG_NR;
         if (row0 >= (uint)a.n_out) return;
         int col_lo = (int)tgpig.y * a.col_tile;
-        int col_hi = min(col_lo + a.col_tile, a.n_col);
+        int ncol = min(min(a.col_tile, MVFC_COLS), a.n_col - col_lo);
         int nb = a.n_in / 32;
         int il = tiisg & 3;
-        for (int col = col_lo; col < col_hi; col++) {
-            device const float *x = x_all + (ulong)col * a.x_stride;
-            device float *y = y_all + (ulong)col * a.y_stride;
+        if (ncol == 1) {
+            device const float *x = x_all + (ulong)col_lo * a.x_stride;
+            device float *y = y_all + (ulong)col_lo * a.y_stride;
             float s[MVG_NR] = {0, 0, 0, 0};
             for (int b = (int)(tiisg >> 2); b < nb; b += 8) {
                 device const packed_float4 *xp = (device const packed_float4 *)(x + b * 32 + il * 8);
@@ -2434,12 +2619,56 @@ kernel void k_mvg_q8_0(MV_PARAMS) {
                     float d = (float)*(device const half *)blk;
                     device const packed_char4 *q4 = (device const packed_char4 *)(blk + 2 + il * 8);
                     float4 t = fma(float4(q4[1]), x1, float4(q4[0]) * x0);
-                    s[r] += d * (t.x + t.y + t.z + t.w);
+                    s[r] = q80_tail_acc(s[r], d, f4_sum4(t));
                 }
             }
             for (int r = 0; r < MVG_NR; r++) {
                 uint row = row0 + r;
                 float v = simd_sum(s[r]);
+                if (tiisg == 0 && row < (uint)a.n_out)
+                    y[row] = a.has_bias ? v + bias[row] : v;
+            }
+            return;
+        }
+        float s[MVFC_COLS][MVG_NR];
+        #pragma unroll
+        for (int c = 0; c < MVFC_COLS; c++)
+            #pragma unroll
+            for (int r = 0; r < MVG_NR; r++) s[c][r] = 0;
+        for (int b = (int)(tiisg >> 2); b < nb; b += 8) {
+            float d[MVG_NR];
+            char4 q0[MVG_NR], q1[MVG_NR];
+            #pragma unroll
+            for (int r = 0; r < MVG_NR; r++) {
+                uint row = row0 + (uint)r;
+                if (row >= (uint)a.n_out) break;
+                device const uchar *blk = wb + a.w_off + ((ulong)row * nb + b) * 34;
+                d[r] = (float)*(device const half *)blk;
+                device const packed_char4 *q4 = (device const packed_char4 *)(blk + 2 + il * 8);
+                q0[r] = q4[0]; q1[r] = q4[1];
+            }
+            #pragma unroll
+            for (int c = 0; c < MVFC_COLS; c++) {
+                if (c >= ncol) break;
+                device const float *x = x_all + (ulong)(col_lo + c) * a.x_stride;
+                device const packed_float4 *xp = (device const packed_float4 *)(x + b * 32 + il * 8);
+                float4 x0 = xp[0], x1 = xp[1];
+                #pragma unroll
+                for (int r = 0; r < MVG_NR; r++) {
+                    if (row0 + (uint)r >= (uint)a.n_out) break;
+                    float4 t = fma(float4(q1[r]), x1, float4(q0[r]) * x0);
+                    s[c][r] = q80_tail_acc(s[c][r], d[r], f4_sum4(t));
+                }
+            }
+        }
+        #pragma unroll
+        for (int c = 0; c < MVFC_COLS; c++) {
+            if (c >= ncol) break;
+            device float *y = y_all + (ulong)(col_lo + c) * a.y_stride;
+            #pragma unroll
+            for (int r = 0; r < MVG_NR; r++) {
+                uint row = row0 + (uint)r;
+                float v = simd_sum(s[c][r]);
                 if (tiisg == 0 && row < (uint)a.n_out)
                     y[row] = a.has_bias ? v + bias[row] : v;
             }
@@ -2485,6 +2714,7 @@ kernel void k_mvg_q8_0(MV_PARAMS) {
     if (col + 1 < col_hi) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+#pragma clang fp contract(fast) reassociate(on)
 
 kernel void k_mvg_q4_0(MV_PARAMS) {
     uint row0 = (tgpig.x * (ntg.x / 32) + sgitg) * MVG_NR;
@@ -5545,6 +5775,7 @@ static inline float ffn_gua_apply(float gx, float ux, int act) {
     return act_silu(gx) * ux;
 }
 
+#pragma clang fp contract(off) reassociate(off)
 static inline float ffn_q5k_acc_16l(float acc, device const uchar *wb, ulong w_off, uint row, int nb, int b,
                                     int jj, int l0, int soff, bool hi, uchar u1, uchar u2,
                                     float4 xl0, float4 xl1, float4 xh0, float4 xh1,
@@ -5566,9 +5797,8 @@ static inline float ffn_q5k_acc_16l(float acc, device const uchar *wb, ulong w_o
                    (float4(q1 & 0xF) + select(float4(0.0f), float4(16.0f), (h1 & u1) != 0)) * xl1);
     float4 t2 = fma(float4(q0 >> 4)  + select(float4(0.0f), float4(16.0f), (h0 & u2) != 0), xh0,
                    (float4(q1 >> 4)  + select(float4(0.0f), float4(16.0f), (h1 & u2) != 0)) * xh1);
-    acc += d * s1 * (t1.x + t1.y + t1.z + t1.w) - dmin * m1 * sx1 +
-           d * s2 * (t2.x + t2.y + t2.z + t2.w) - dmin * m2 * sx2;
-    return acc;
+    return q4k_tail_acc(acc, d, s1, f4_sum4(t1),
+                        dmin, m1, sx1, s2, f4_sum4(t2), m2, sx2);
 }
 
 static inline float ffn_q6k_acc_16l(float acc, device const uchar *wb, ulong w_off, uint row, int nb, int b,
@@ -5580,13 +5810,12 @@ static inline float ffn_q6k_acc_16l(float acc, device const uchar *wb, ulong w_o
     uchar4 h  = *(device const packed_uchar4 *)(blk + 128 + ip * 32 + l0);
     device const char *sc = (device const char *)(blk + 192) + is;
     float d = (float)*(device const half *)(blk + 208);
-    float4 a0 = (float4(lo & 0xF) + float4((h >> 0) & 3) * 16.0f - 32.0f) * x0;
-    float4 a1 = (float4(hi & 0xF) + float4((h >> 2) & 3) * 16.0f - 32.0f) * x1;
-    float4 a2 = (float4(lo >> 4)  + float4((h >> 4) & 3) * 16.0f - 32.0f) * x2;
-    float4 a3 = (float4(hi >> 4)  + float4((h >> 6) & 3) * 16.0f - 32.0f) * x3;
-    acc += d * (sc[0] * (a0.x + a0.y + a0.z + a0.w) + sc[2] * (a1.x + a1.y + a1.z + a1.w) +
-                sc[4] * (a2.x + a2.y + a2.z + a2.w) + sc[6] * (a3.x + a3.y + a3.z + a3.w));
-    return acc;
+    float4 a0 = fma(float4((h >> 0) & 3), 16.0f, float4(lo & 0xF) - 32.0f) * x0;
+    float4 a1 = fma(float4((h >> 2) & 3), 16.0f, float4(hi & 0xF) - 32.0f) * x1;
+    float4 a2 = fma(float4((h >> 4) & 3), 16.0f, float4(lo >> 4)  - 32.0f) * x2;
+    float4 a3 = fma(float4((h >> 6) & 3), 16.0f, float4(hi >> 4)  - 32.0f) * x3;
+    return q6k_tail_acc(acc, d, sc[0], f4_sum4(a0), sc[2], f4_sum4(a1),
+                        sc[4], f4_sum4(a2), sc[6], f4_sum4(a3));
 }
 
 #define FFN_GUA_PARAMS \
@@ -5611,8 +5840,7 @@ kernel void k_ffn_gua_q5_K(FFN_GUA_PARAMS) {
     for (int b = ix; b < nb; b += 2) {
         device const packed_float4 *xl4 = (device const packed_float4 *)(x + b * 256 + jj * 64 + l0);
         float4 xl0 = xl4[0], xl1 = xl4[1], xh0 = xl4[8], xh1 = xl4[9];
-        float4 sl = xl0 + xl1, sh = xh0 + xh1;
-        float sx1 = sl.x + sl.y + sl.z + sl.w, sx2 = sh.x + sh.y + sh.z + sh.w;
+        float sx1 = f4_sum4(xl0 + xl1), sx2 = f4_sum4(xh0 + xh1);
         for (int r = 0; r < 2; r++) {
             uint row = row0 + r;
             if (row >= (uint)a.n_out) break;
@@ -5662,8 +5890,7 @@ kernel void k_ffn_gua_q5k_q6k(FFN_GUA_PARAMS) {
     for (int b = ix; b < nb; b += 2) {
         device const packed_float4 *xl4 = (device const packed_float4 *)(x + b * 256 + jj * 64 + l0_5);
         float4 xl0 = xl4[0], xl1 = xl4[1], xh0 = xl4[8], xh1 = xl4[9];
-        float4 sl = xl0 + xl1, sh = xh0 + xh1;
-        float sx1 = sl.x + sl.y + sl.z + sl.w, sx2 = sh.x + sh.y + sh.z + sh.w;
+        float sx1 = f4_sum4(xl0 + xl1), sx2 = f4_sum4(xh0 + xh1);
         for (int r = 0; r < 2; r++) {
             uint row = row0 + r;
             if (row >= (uint)a.n_out) break;
@@ -5703,8 +5930,7 @@ kernel void k_ffn_gua_q6k_q5k(FFN_GUA_PARAMS) {
         }
         device const packed_float4 *xl4 = (device const packed_float4 *)(x + b * 256 + jj * 64 + l0_5);
         float4 xl0 = xl4[0], xl1 = xl4[1], xh0 = xl4[8], xh1 = xl4[9];
-        float4 sl = xl0 + xl1, sh = xh0 + xh1;
-        float sx1 = sl.x + sl.y + sl.z + sl.w, sx2 = sh.x + sh.y + sh.z + sh.w;
+        float sx1 = f4_sum4(xl0 + xl1), sx2 = f4_sum4(xh0 + xh1);
         for (int r = 0; r < 2; r++) {
             uint row = row0 + r;
             if (row >= (uint)a.n_out) break;
@@ -5736,8 +5962,8 @@ static inline float ffn_q4k_acc_16l(float acc, device const uchar *wb, ulong w_o
     uchar4 q0 = q4[0], q1 = q4[1];
     float4 t1 = fma(float4(q0 & 0xF), xl0, float4(q1 & 0xF) * xl1);
     float4 t2 = fma(float4(q0 >> 4),  xh0, float4(q1 >> 4)  * xh1);
-    return q4k_tail_acc(acc, d, s1, t1.x + t1.y + t1.z + t1.w,
-                        dmin, m1, sx1, s2, t2.x + t2.y + t2.z + t2.w, m2, sx2);
+    return q4k_tail_acc(acc, d, s1, f4_sum4(t1),
+                        dmin, m1, sx1, s2, f4_sum4(t2), m2, sx2);
 }
 
 kernel void k_ffn_gua_q4_K(FFN_GUA_PARAMS) {
@@ -5750,8 +5976,7 @@ kernel void k_ffn_gua_q4_K(FFN_GUA_PARAMS) {
     for (int b = ix; b < nb; b += 2) {
         device const packed_float4 *xl4 = (device const packed_float4 *)(x + b * 256 + jj * 64 + l0);
         float4 xl0 = xl4[0], xl1 = xl4[1], xh0 = xl4[8], xh1 = xl4[9];
-        float4 sl = xl0 + xl1, sh = xh0 + xh1;
-        float sx1 = sl.x + sl.y + sl.z + sl.w, sx2 = sh.x + sh.y + sh.z + sh.w;
+        float sx1 = f4_sum4(xl0 + xl1), sx2 = f4_sum4(xh0 + xh1);
         for (int r = 0; r < MVG4_NR; r++) {
             uint row = row0 + r;
             if (row >= (uint)a.n_out) break;
@@ -5765,6 +5990,7 @@ kernel void k_ffn_gua_q4_K(FFN_GUA_PARAMS) {
         if (tiisg == 0 && row < (uint)a.n_out) y[row] = ffn_gua_apply(vg, vu, a.act);
     }
 }
+#pragma clang fp contract(fast) reassociate(on)
 
 kernel void k_add(device float       *x [[buffer(0)]],
                   device const float *d [[buffer(1)]],
@@ -7948,6 +8174,91 @@ kernel void k_dn_recur4(device const float *cv    [[buffer(0)]],
     }
 }
 
+struct dn_keep_args {
+    ulong row_stride;
+    ulong slot_off;
+};
+
+// Speculative verify per-row conv window checkpoint: before k_dn_ring overwrites
+// the persistent ring, file row b's post-step conv window [histn][convdim].
+kernel void k_dn_conv_keep(device const float  *in        [[buffer(0)]],
+                           device const float  *ring      [[buffer(1)]],
+                           device float        *conv_keep [[buffer(2)]],
+                           constant dn_args    &a         [[buffer(3)]],
+                           constant dn_keep_args &ka      [[buffer(4)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    int c = (int)gid.x, b = (int)gid.y;
+    if (c >= a.convdim || b >= a.n || a.histn <= 0) return;
+    device float *dst = conv_keep + (ulong)b * ka.row_stride + ka.slot_off;
+    for (int k = 0; k < a.histn; k++) {
+        int e = (b + 1) + k;
+        float v = e < a.histn ? ring[(ulong)e * (ulong)a.convdim + (ulong)c]
+                              : in[(ulong)(e - a.histn) * (ulong)a.in_stride + (ulong)c];
+        dst[(ulong)k * (ulong)a.convdim + (ulong)c] = v;
+    }
+}
+
+// Speculative verify twin of k_dn_recur4: identical register recurrence per step b,
+// additionally filing each row b's post-step DeltaNet state for O(1) rollback.
+kernel void k_dn_recur4_keep(device const float  *cv         [[buffer(0)]],
+                             device const float  *braw       [[buffer(1)]],
+                             device const float  *araw       [[buffer(2)]],
+                             device const float  *dt         [[buffer(3)]],
+                             device const float  *A          [[buffer(4)]],
+                             device float        *state      [[buffer(5)]],
+                             device float        *y          [[buffer(6)]],
+                             constant dn_args    &a          [[buffer(7)]],
+                             device float        *state_keep [[buffer(8)]],
+                             constant dn_keep_args &ka       [[buffer(9)]],
+                             uint2 tg    [[threadgroup_position_in_grid]],
+                             uint  sgitg [[simdgroup_index_in_threadgroup]],
+                             uint  lane  [[thread_index_in_simdgroup]]) {
+    int j0 = ((int)tg.x * 4 + (int)sgitg) * 4;
+    int h  = (int)tg.y, hv = a.hv;
+    if (j0 >= hv || h >= a.nh) return;
+    float ls[4][4];
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < 4; r++) {
+        device float *st = state + ((ulong)h * (ulong)hv + (ulong)(j0 + r)) * (ulong)hv;
+        #pragma clang loop unroll(full)
+        for (int t = 0; t < 4; t++) ls[r][t] = st[lane + 32 * t];
+    }
+    int group = h % a.ng;
+    int bas = a.ba_stride > 0 ? a.ba_stride : a.nh;
+    float qscale = sqrt((float)a.sk);
+    float dt_h = dt[h], A_h = A[h];
+    for (int b = 0; b < a.n; b++) {
+        device const float *c = cv + (ulong)b * (ulong)a.convdim;
+        device const float *q = c + group * 128;
+        device const float *k = c + a.keydim + group * 128;
+        float q0 = q[lane], q1 = q[lane + 32], q2 = q[lane + 64], q3 = q[lane + 96];
+        float k0 = k[lane], k1 = k[lane + 32], k2 = k[lane + 64], k3 = k[lane + 96];
+        float beta  = act_sigmoid(braw[(ulong)b * (ulong)bas + (ulong)h]);
+        float decay = exp(A_h * dn_softplus(araw[(ulong)b * (ulong)bas + (ulong)h] + dt_h));
+        device const float *vp = c + 2 * a.keydim + h * hv + j0;
+        device float *yp = y + (ulong)b * (ulong)a.inner + h * hv + j0;
+        device float *skp = state_keep + (ulong)b * ka.row_stride + ka.slot_off;
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 4; r++) {
+            ls[r][0] *= decay; ls[r][1] *= decay; ls[r][2] *= decay; ls[r][3] *= decay;
+            float pred = simd_sum(ls[r][0] * k0 + ls[r][1] * k1 + ls[r][2] * k2 + ls[r][3] * k3);
+            float delta = (vp[r] - pred) * beta;
+            ls[r][0] += delta * k0; ls[r][1] += delta * k1; ls[r][2] += delta * k2; ls[r][3] += delta * k3;
+            float out = simd_sum(ls[r][0] * q0 + ls[r][1] * q1 + ls[r][2] * q2 + ls[r][3] * q3);
+            if (lane == 0) yp[r] = out / qscale;
+            device float *dst = skp + ((ulong)h * (ulong)hv + (ulong)(j0 + r)) * (ulong)hv;
+            #pragma clang loop unroll(full)
+            for (int t = 0; t < 4; t++) dst[lane + 32 * t] = ls[r][t];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < 4; r++) {
+        device float *st = state + ((ulong)h * (ulong)hv + (ulong)(j0 + r)) * (ulong)hv;
+        #pragma clang loop unroll(full)
+        for (int t = 0; t < 4; t++) st[lane + 32 * t] = ls[r][t];
+    }
+}
+
 // one simdgroup per (head, column): y's head slice RMS-normed by the shared
 // hv-wide weight, then gated by silu(z), in place
 kernel void k_dn_gnorm(device float       *y [[buffer(0)]],
@@ -8350,13 +8661,15 @@ struct hc_up_args {
     int   E;
     ulong w_off;
     float inv_hc;
+    int   lo_stride;
+    int   out_stride;
     int   pad;
 };
 
-// Fused n==1 Hyper-Connection tail (lr==256, hc==4, 4*E>=1024): stages act_silu(hc_lo * inv_hc)
-// in threadgroup SRAM (leaving global hc_lo[0..lr+hc-1] untouched), runs the exact 0-ULP
-// k_mvg_{q6_K,q8_0} per-lane dot across the 4 stream rows (e, E+e, 2E+e, 3E+e), and accumulates
-// the ordered c=0..3 sigmoid-gated mean directly into mixed[e].
+// Fused Hyper-Connection tail (lr==256, hc==4, 4*E>=1024, grid=((E+1)/2, n, 1)): stages
+// act_silu(hc_lo * inv_hc) for column tgpig.y in threadgroup SRAM (leaving global hc_lo
+// untouched), runs the exact 0-ULP k_mvg_{q6_K,q8_0} per-lane dot across the 4 stream
+// rows (e, E+e, 2E+e, 3E+e), and accumulates the ordered c=0..3 sigmoid-gated mean.
 kernel void k_hc_up_gate_mean_q6_K(device const uchar *wb    [[buffer(0)]],
                                    device const float *hc_lo [[buffer(1)]],
                                    device const float *xn    [[buffer(2)]],
@@ -8367,13 +8680,17 @@ kernel void k_hc_up_gate_mean_q6_K(device const uchar *wb    [[buffer(0)]],
                                    uint  tiisg [[thread_index_in_simdgroup]],
                                    uint  sgitg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float tg_lo[256];
+    uint col = tgpig.y;
+    device const float *lo_col = hc_lo + (ulong)col * (ulong)a.lo_stride;
     for (uint i = tid; i < 256u; i += 64u)
-        tg_lo[i] = act_silu(hc_lo[i] * a.inv_hc);
+        tg_lo[i] = act_silu(lo_col[i] * a.inv_hc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint e = tgpig.x * 2u + sgitg;
     if (e >= (uint)a.E) return;
 
+    device const float *xn_col = xn + (ulong)col * (ulong)(4 * a.E);
+    device float *out_col = mixed + (ulong)col * (ulong)a.out_stride;
     int tid16 = (int)(tiisg >> 1);
     int ip = tid16 >> 3, il = tid16 & 7, l0 = il * 4 + (int)(tiisg & 1u) * 2;
     int is = ip * 8 + (l0 >> 4);
@@ -8400,10 +8717,10 @@ kernel void k_hc_up_gate_mean_q6_K(device const uchar *wb    [[buffer(0)]],
                         sc[4] * (a2.x + a2.y) + sc[6] * (a3.x + a3.y));
         float gc = simd_sum(sr);
         if (tiisg == 0u)
-            acc += xn[(ulong)c * (ulong)a.E + (ulong)e] * act_sigmoid(gc);
+            acc += xn_col[(ulong)c * (ulong)a.E + (ulong)e] * act_sigmoid(gc);
     }
     if (tiisg == 0u)
-        mixed[e] = acc * a.inv_hc;
+        out_col[e] = acc * a.inv_hc;
 }
 
 kernel void k_hc_up_gate_mean_q8_0(device const uchar *wb    [[buffer(0)]],
@@ -8416,13 +8733,17 @@ kernel void k_hc_up_gate_mean_q8_0(device const uchar *wb    [[buffer(0)]],
                                    uint  tiisg [[thread_index_in_simdgroup]],
                                    uint  sgitg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float tg_lo[256];
+    uint col = tgpig.y;
+    device const float *lo_col = hc_lo + (ulong)col * (ulong)a.lo_stride;
     for (uint i = tid; i < 256u; i += 64u)
-        tg_lo[i] = act_silu(hc_lo[i] * a.inv_hc);
+        tg_lo[i] = act_silu(lo_col[i] * a.inv_hc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint e = tgpig.x * 2u + sgitg;
     if (e >= (uint)a.E) return;
 
+    device const float *xn_col = xn + (ulong)col * (ulong)(4 * a.E);
+    device float *out_col = mixed + (ulong)col * (ulong)a.out_stride;
     int b = (int)(tiisg >> 2), il = (int)(tiisg & 3u);
     threadgroup const float4 *xp = (threadgroup const float4 *)(tg_lo + b * 32 + il * 8);
     float4 x0 = xp[0], x1 = xp[1];
@@ -8437,10 +8758,10 @@ kernel void k_hc_up_gate_mean_q8_0(device const uchar *wb    [[buffer(0)]],
         float sr = d * (t.x + t.y + t.z + t.w);
         float gc = simd_sum(sr);
         if (tiisg == 0u)
-            acc += xn[(ulong)c * (ulong)a.E + (ulong)e] * act_sigmoid(gc);
+            acc += xn_col[(ulong)c * (ulong)a.E + (ulong)e] * act_sigmoid(gc);
     }
     if (tiisg == 0u)
-        mixed[e] = acc * a.inv_hc;
+        out_col[e] = acc * a.inv_hc;
 }
 
 kernel void k_hc_combine(device float       *x_hc   [[buffer(0)]],

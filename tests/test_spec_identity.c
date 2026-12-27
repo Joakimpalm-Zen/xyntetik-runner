@@ -298,6 +298,8 @@ int main(int argc, char **argv) {
     const bool mamba2 = V.granite_hybrid || V.nemotron_h;
 #ifndef __APPLE__
     const bool dev_snap = mamba2 || (V.qwen35 && V.mtp_ready);
+#else
+    const bool apple_q4 = V.hyper_conn && V.ple4_prev != NULL;
 #endif
     // the host files a per-row checkpoint for these families on every
     // verify forward (model_recurrent_restore_row's CPU branch)
@@ -322,7 +324,14 @@ int main(int argc, char **argv) {
                "file them)\nspec-identity: FAILED\n");
         return 1;
     }
-#ifndef __APPLE__
+#ifdef __APPLE__
+    char gname[64] = "";
+    if (!cpu && gpu_available(gname, (int)sizeof gname) && apple_q4 && (tiles == 0 || restored == 0)) {
+        printf("FAIL: qwen4exp Metal verify did not run exact tiles (%lu) or device row restores (%d)\n"
+               "spec-identity: FAILED\n", tiles, restored);
+        return 1;
+    }
+#else
     if (!cpu && strcmp(where, "gpu") == 0 && tiles == 0) {
         printf("FAIL: no exact verify tile ran on the device: the rows came from "
                "another path\nspec-identity: FAILED\n");
