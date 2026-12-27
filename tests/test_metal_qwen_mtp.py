@@ -71,6 +71,22 @@ def _spec(err):
     raise AssertionError(err[-800:])
 
 
+def _head_counts(drafted, accepted, lookup_drafted, lookup_accepted):
+    """These unconstrained MTP requests can also draft from repeated text by lookup."""
+    assert 0 <= lookup_accepted <= lookup_drafted
+    proposed = drafted - lookup_drafted
+    kept = accepted - lookup_accepted
+    assert proposed > 0 and 0 <= kept <= proposed
+    return proposed, kept
+
+
+def _mtp_counts(err):
+    _, drafted, accepted = _spec(err)
+    lookup = re.search(r"^spec: .*?, lookup (\d+)/(\d+),", err, re.MULTILINE)
+    assert lookup, err[-800:]
+    return _head_counts(drafted, accepted, int(lookup[2]), int(lookup[1]))
+
+
 def _head(err):
     """The products route's mtp-head line: (projections on Metal, on the host, attention on Metal, on the host)."""
     return _head_line(err)[2:]
@@ -333,10 +349,12 @@ def test_device_head_drafts_with_the_trunk_on_metal(runner_bin, whole, family, s
     routes = [line for line in err.splitlines() if line.startswith("route: ")]
     assert routes and all("backend=metal" in r and "draft=mtp" in r for r in routes), routes[:3]
     rounds, drafted, accepted = _spec(err)
-    # the random head's drafts are rejected: every round rolls the verify back to the pending token
+    # The random head proposes rejected drafts even when lookup supplies accepted ones.
     assert rounds > 0 and 0 < drafted <= rounds * int(k) and drafted - accepted > 0
     runs, rows, failed, host_runs, host_failed = _device_head(err)
-    assert runs >= drafted and rows >= runs and failed == host_runs == host_failed == 0, err[-400:]
+    head_drafted, head_accepted = _mtp_counts(err)
+    assert head_accepted < head_drafted
+    assert runs >= head_drafted and rows >= runs and failed == host_runs == host_failed == 0, err[-400:]
 
 
 @pytest.mark.parametrize("head", ["mtp", "norms"])
@@ -379,16 +397,20 @@ def test_device_head_accepted_drafts(runner_bin, whole, family, mode, source):
     stats = _spec(err)
     assert stats == _spec(cerr), (stats, _spec(cerr))
     rounds, drafted, accepted = stats
+    head_drafted, head_accepted = _mtp_counts(err)
+    assert (head_drafted, head_accepted) == _mtp_counts(cerr)
     if mode == "accept":
+        assert head_accepted == head_drafted
         assert accepted == drafted > 0
     else:
         assert 0 < accepted < drafted and accepted >= rounds - 1
-    assert _device_head(err)[0] >= drafted
+        assert 0 < head_accepted < head_drafted
+    assert _device_head(err)[0] >= head_drafted
 
 
 @pytest.mark.parametrize("family", FAMILIES)
 def test_device_head_serves_a_second_prompt(runner_bin, whole, family):
-    """One server: a prompt whose drafts are partly accepted, one whose drafts are all rejected, then the first again
+    """One server: a prompt whose drafts are partly accepted, one whose head drafts are all rejected, then the first again
     (the head reset onto each prompt's kept prefix): the text without drafts, every request drafting."""
     model, draft = _wsource(whole, family, "external", head="partial")
     prompts = ["oh hello", "the quick brown fox", "oh hello"]
@@ -400,7 +422,9 @@ def test_device_head_serves_a_second_prompt(runner_bin, whole, family):
     assert [g["choices"] for g in got] == plain
     specs = [g["runner_telemetry"]["speculation"] for g in got]
     assert all(s["source"] == "mtp" and s["drafted"] > 0 for s in specs), specs
-    assert specs[0]["accepted"] > 0 and specs[1]["accepted"] == 0 and specs[2]["accepted"] == specs[0]["accepted"], specs
+    assert specs[2]["accepted"] == specs[0]["accepted"], specs
+    heads = [_head_counts(s["drafted"], s["accepted"], s["lookup_drafted"], s["lookup_accepted"]) for s in specs]
+    assert heads[0][1] > 0 and heads[1][1] == 0 and heads[2] == heads[0], specs
 
 
 @pytest.mark.parametrize("family", FAMILIES)
