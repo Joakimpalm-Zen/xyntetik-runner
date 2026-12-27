@@ -5209,7 +5209,7 @@ static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tok
             }
 
             if (n_warm_picks > 0) {
-                gpu_nc_submit(g);
+                if (T > 1) gpu_nc_submit(g);
                 int n_groups = nc_build_warm_groups(warm_picks, n_warm_picks, warm_groups);
                 size_t warm_b = (size_t)n_warm_picks * (size_t)lat * sizeof(float);
                 bool can_compact = (total_picks <= 65535 && warm_b <= rt->hot_h_cap_bytes &&
@@ -5302,7 +5302,7 @@ static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tok
 
         // Step 2B (DUAL-BUS CONCURRENT: async PCIe 5.0 x8 stream 1 + CPU AVX-512 DDR5 workers):
         if (n_warm_picks > 0) {
-            gpu_nc_submit(g);
+            if (T > 1) gpu_nc_submit(g);
             int n_groups = nc_build_warm_groups(warm_picks, n_warm_picks, warm_groups);
             bool pcie_homog = (eh >= (int)sh->file_hot[b] || hot_et == warm_et);
             int n_stream = (rt->pcie_frac > 0.0f && rt->d_pcie_w1 && pcie_homog)
@@ -6279,7 +6279,7 @@ static bool nc_mtp_forward_cuda_body(nc_rt *rt, model_t *m, const int32_t *toks,
                                  n_hot_tasks, n_mtp_tiles, mtp_tc, lat, n_ff_e, K_u))
         return false;
     if (n_warm_picks > 0) {
-        gpu_nc_submit(g);
+        if (T > 1) gpu_nc_submit(g);
         int n_groups = nc_build_warm_groups(warm_picks, n_warm_picks, warm_groups);
         size_t warm_b = (size_t)n_warm_picks * (size_t)lat * sizeof(float);
         bool can_compact = (rt->fast_cuda && rt->h_warm_dst && total_picks <= 65535 &&

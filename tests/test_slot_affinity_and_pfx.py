@@ -174,13 +174,28 @@ def test_interleaved_two_slot_turn2_affinity(fam_models, family):
                     {"prompt": prompt_text, "max_tokens": 4, "temperature": 0, "seed": 7},
                 )
 
-            # Fire both Turn-1 requests concurrently so Slot 0 and Slot 1 take one conversation each
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                fa = pool.submit(send_t1, p_alpha)
-                fb = pool.submit(send_t1, p_beta)
-                ra1 = fa.result()
-                rb1 = fb.result()
-            assert ra1["usage"]["prompt_tokens"] >= 18
+            # Deterministically pin p_alpha on one slot via open SSE stream while p_beta runs on the other slot,
+            # avoiding thread-scheduling races where a fast 4-token Turn-1 finishes before the second connects.
+            req_a1 = urllib.request.Request(
+                srv.base_url + "/v1/completions",
+                data=json.dumps(
+                    {"prompt": p_alpha, "max_tokens": 8, "temperature": 0, "seed": 7, "stream": True}
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            got_first_chunk = False
+            with urllib.request.urlopen(req_a1, timeout=60) as resp_a1:
+                for raw_line in resp_a1:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if line.startswith("data: ") and line != "data: [DONE]":
+                        got_first_chunk = True
+                        break
+                assert got_first_chunk, f"{family} ({gpu_mode}) alpha Turn-1 SSE emitted no chunk"
+                # While resp_a1 keeps its slot occupied mid-stream, p_beta MUST land on the other slot:
+                rb1 = send_t1(p_beta)
+                # Drain the remainder of resp_a1 so both slots hold one distinct Turn-1 conversation:
+                _ = resp_a1.read()
             assert rb1["usage"]["prompt_tokens"] >= 18
 
             # Now send Turn 2 in both orders sequentially while both slots are idle: whichever slot pops from

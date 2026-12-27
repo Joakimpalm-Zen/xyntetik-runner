@@ -3461,7 +3461,7 @@ static bool try_affinity_handoff(slot_t *s, sock_t fd, const char *method,
     if (!SV.q.shutdown && SV.slots) {
         for (int i = 0; i < SV.n_slots; i++) {
             slot_t *p = &SV.slots[i];
-            if (p != s && p->parked && !p->has_handoff &&
+            if (p != s && (p->parked || p->draining) && !p->has_handoff &&
                 p->adapter == adapter && p->e.pos >= 16) {
                 any_peer = true;
                 break;
@@ -3515,7 +3515,7 @@ static bool try_affinity_handoff(slot_t *s, sock_t fd, const char *method,
         int best_score = self_score;
         for (int i = 0; i < SV.n_slots; i++) {
             slot_t *p = &SV.slots[i];
-            if (p == s || !p->parked || p->has_handoff || p->adapter != adapter)
+            if (p == s || !(p->parked || p->draining) || p->has_handoff || p->adapter != adapter)
                 continue;
             int sc = engine_affinity_score(&p->e, ptoks, n_ptoks, want_route);
             if (sc > best_score) {
@@ -3535,10 +3535,12 @@ static bool try_affinity_handoff(slot_t *s, sock_t fd, const char *method,
             h.adapter = adapter;
             h.queue_wait_s = s->queue_wait_s;
             h.req_t0 = s->req_t0;
+            bool was_parked = best_peer->parked;
             best_peer->handoff = h;
             best_peer->has_handoff = true;
             best_peer->parked = false;
-            pthread_cond_signal(&best_peer->wake_cv);
+            best_peer->draining = false;
+            if (was_parked) pthread_cond_signal(&best_peer->wake_cv);
             handed = true;
         }
     }
@@ -3984,6 +3986,11 @@ static void *slot_worker(void *arg) {
                                h.content_length, h.req, h.adapter, true, NULL);
             jv_free(h.req);
             free(h.body);
+            if (s->wake_ready && SV.n_reg == 0 && SV.n_slots > 1) {
+                pthread_mutex_lock(&SV.q.mu);
+                if (!SV.q.shutdown) s->draining = true;
+                pthread_mutex_unlock(&SV.q.mu);
+            }
             sock_close_drained(h.fd);
             continue;
         }
@@ -3992,6 +3999,11 @@ static void *slot_worker(void *arg) {
         bool handed_off = false;
         handle_conn(s, fd, &handed_off);
         if (!handed_off) {
+            if (s->wake_ready && SV.n_reg == 0 && SV.n_slots > 1) {
+                pthread_mutex_lock(&SV.q.mu);
+                if (!SV.q.shutdown) s->draining = true;
+                pthread_mutex_unlock(&SV.q.mu);
+            }
             // a refusal before the body was read leaves bytes in the receive
             // buffer; drain them so the reply leaves as FIN, never RST
             sock_close_drained(fd);

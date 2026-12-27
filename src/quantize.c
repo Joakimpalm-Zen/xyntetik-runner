@@ -1836,13 +1836,16 @@ static bool quantize_row_writable(int type) {
            type == T_MXFP4 || type == T_NVFP4;
 }
 
-// The types an importance matrix shapes; every other type is written as
-// without one.
+// The types an importance matrix shapes by default (printed in --help);
+// opt-in RUNNER_NVFP4_IMATRIX=1 additionally enables T_NVFP4 via imatrix_active_type.
 static bool imatrix_weighted_type(int type) {
     return type == T_Q3_K || type == T_Q4_0 || type == T_Q5_0 || type == T_Q5_1 ||
            type == T_Q4_K || type == T_Q5_K || type == T_Q6_K ||
-           type == T_IQ3_XXS || type == T_IQ4_XS || type == T_IQ4_NL ||
-           (type == T_NVFP4 && nvfp4_imatrix_on());
+           type == T_IQ3_XXS || type == T_IQ4_XS || type == T_IQ4_NL;
+}
+
+static bool imatrix_active_type(int type) {
+    return imatrix_weighted_type(type) || (type == T_NVFP4 && nvfp4_imatrix_on());
 }
 
 // One row with its importance weights (NULL: the reference writer).
@@ -4393,7 +4396,7 @@ static void quantize_job_write_layout(quantize_job *J) {
 // summary; NULL otherwise.
 static const imatrix_entry *imatrix_for_tensor(const gguf_tensor *t, int out_type) {
     if (!g_imx.n) return NULL;
-    if (!imatrix_weighted_type(out_type)) {
+    if (!imatrix_active_type(out_type)) {
         g_imx.tensors_other_type++;
         return NULL;
     }

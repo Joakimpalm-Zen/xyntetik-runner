@@ -81,10 +81,12 @@ struct slot_s {
     bool        rq_live;
     atomic_int  rq_cancel;
     struct cancel_ticket *rq_ticket;
-    // Idle-slot prefix affinity (guarded by SV.q.mu): when parked is true,
-    // this slot's worker is asleep on wake_cv and another worker may inspect
-    // its read-only engine history/mark and transfer one pre-parsed request.
+    // Idle-slot prefix affinity (guarded by SV.q.mu): when parked or draining
+    // (closing the previous client socket after request completion) is true,
+    // another worker may inspect this slot's read-only engine history/mark and
+    // transfer one pre-parsed request.
     bool            parked;
+    bool            draining;
     bool            wake_ready;
     pthread_cond_t  wake_cv;
     bool            has_handoff;

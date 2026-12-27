@@ -682,6 +682,7 @@ sock_t q_pop_slot(slot_t *s, double *waited, slot_handoff *hout, bool *got_hando
     if (got_handoff) *got_handoff = false;
     if (!s || !s->wake_ready) return q_pop(waited);
     pthread_mutex_lock(&SV.q.mu);
+    s->draining = false;
     for (;;) {
         if (s->has_handoff) {
             if (hout) *hout = s->handoff;
@@ -752,6 +753,7 @@ void queue_shutdown(void) {
                 SV.slots[i].has_handoff = false;
             }
             SV.slots[i].parked = false;
+            SV.slots[i].draining = false;
             if (SV.slots[i].wake_ready)
                 pthread_cond_broadcast(&SV.slots[i].wake_cv);
         }
