@@ -658,6 +658,11 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
     (void)h; (void)n_app; (void)rows; (void)C; (void)hist_rows; (void)kind; (void)pack;
     return NULL;
 }
+gpu_ink2_kv *gpu_ink2_kv_new_tiered(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
+                                    const unsigned char *pack, const int *dev_rows) {
+    (void)h; (void)n_app; (void)rows; (void)C; (void)hist_rows; (void)kind; (void)pack; (void)dev_rows;
+    return NULL;
+}
 bool gpu_ink2_block_ok(const gpu_ink2 *h) { (void)h; return false; }
 bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_block *b, int T, const int *pos,
                          const float *xq, const float *xk, const float *xv, float *out) {
