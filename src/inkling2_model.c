@@ -2417,6 +2417,8 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
     const bool dump_on = dump && *dump;
     const bool need_all = keep_all || dump_on;
     m->head_fast_rows = 0;
+    m->head_fetch_failed = false;
+    m->head_fast_fetched_mask = 0;
     r->cur_m = (!need_all && want_logits && n == 1) ? m : NULL;
     if (need_all && !r->rows) {
         r->rows = malloc(sizeof(float) * (size_t)r->rows_cap * (size_t)m->n_vocab);
@@ -2512,7 +2514,6 @@ float *model_inkling2_fetch_full_row(model_t *m, int row) {
     uint64_t delta = full_b > sent_b ? (uint64_t)(full_b - sent_b) : 0;
     if (m->head_bytes_avoided >= delta) m->head_bytes_avoided -= delta;
     else m->head_bytes_avoided = 0;
-    m->head_fast_rows = 0;
     return m->logits;
 }
 

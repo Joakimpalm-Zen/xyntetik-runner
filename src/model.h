@@ -637,6 +637,9 @@ typedef struct {
     model_head_readout_mode head_readout_mode; // default HEAD_READOUT_FULL (0)
     float                   head_readout_temp; // sampler temp for HEAD_READOUT_TOPK64
     int                     head_fast_rows;    // >0 when last forward populated fast readout for rows [0..head_fast_rows)
+    bool                    head_fetch_failed; // lazy device full-row readback failed
+    uint32_t                head_fast_fetched_mask; // bitmask of rows already fetched for current forward
+    float                  *head_fast_fetched_ptr[16];
     int32_t                 head_fast_argmax[16];
     model_head_cand         head_fast_topk[16][64];
     uint64_t                head_bytes_avoided; // net logit DtoH bytes saved by GPU head readout

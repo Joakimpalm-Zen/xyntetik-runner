@@ -2901,22 +2901,29 @@ static void send_models(sock_t fd) {
 // request saved; this says whether the cache is earning its memory —
 // hit rate, resident bytes against the budget, and the prefill time it has
 // avoided so far.
+static struct runner_vision_model *VISION_CFG = NULL;
+
 static void send_prefix_cache(sock_t fd) {
     prefix_cache_stats st;
     prefix_cache_stats_get(&st);
-    char b[640];
+    uint64_t vh = 0, vm_st = 0;
+    size_t vb = 0;
+    if (VISION_CFG) runner_vision_cache_stats(VISION_CFG, &vh, &vm_st, &vb);
+    char b[768];
     int n = snprintf(b, sizeof(b),
         "{\"object\":\"runner.prefix_cache\","
         "\"enabled\":%s,\"entries\":%d,\"bytes\":%llu,\"budget_bytes\":%llu,"
         "\"ttl_seconds\":%.1f,\"hits\":%llu,\"misses\":%llu,\"stores\":%llu,"
         "\"evictions\":%llu,\"tokens_reused\":%llu,"
-        "\"saved_prefill_seconds\":%.6f,\"prefill_seconds_per_token\":%.9f}",
+        "\"saved_prefill_seconds\":%.6f,\"prefill_seconds_per_token\":%.9f,"
+        "\"vision_cache_hits\":%llu,\"vision_cache_misses\":%llu,\"vision_cache_bytes\":%llu}",
         st.budget ? "true" : "false", st.entries,
         (unsigned long long)st.bytes, (unsigned long long)st.budget, st.ttl,
         (unsigned long long)st.hits, (unsigned long long)st.misses,
         (unsigned long long)st.stores, (unsigned long long)st.evictions,
         (unsigned long long)st.tokens_reused,
-        st.saved_prefill_s, st.cost_per_token_s);
+        st.saved_prefill_s, st.cost_per_token_s,
+        (unsigned long long)vh, (unsigned long long)vm_st, (unsigned long long)vb);
     send_response(fd, 200, "application/json", b, n);
 }
 
@@ -3733,6 +3740,7 @@ static void handle_conn(slot_t *s, sock_t fd, bool *handed_off) {
         // Explicit release, for benchmarks that need a cold cache and for
         // operators reclaiming the memory without unloading the model.
         prefix_cache_clear();
+        if (VISION_CFG) runner_vision_cache_clear(VISION_CFG);
         send_prefix_cache(fd);
     } else if (!strcmp(method, "GET") &&
                !strcmp(path, "/v1/runner/provenance")) {
@@ -4148,6 +4156,7 @@ static bool accept_fastpath(sock_t fd) {
     else if (pfx_stats)  send_prefix_cache(fd);
     else if (pfx_clear) {
         prefix_cache_clear();
+        if (VISION_CFG) runner_vision_cache_clear(VISION_CFG);
         send_prefix_cache(fd);
     } else {
         send_capabilities(fd);
@@ -4394,7 +4403,6 @@ void server_set_watermark(const wm_key *key) {
     WM_CFG_ON = true;
 }
 
-static struct runner_vision_model *VISION_CFG = NULL;
 void server_set_vision(struct runner_vision_model *vm) { VISION_CFG = vm; }
 
 void server_set_adapters(const char *const *names, const char *const *paths,

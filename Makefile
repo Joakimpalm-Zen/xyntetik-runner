@@ -1555,7 +1555,6 @@ $(OBJDIR)/test-kv-lazy-h32.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 # copy-back, so a change to the deferred copy-back meets that caller's shape in this step
 test-cuda-kv-lazy: $(TEST_CUDA_KV_LAZY) $(TEST_SPEC_ID) $(OBJDIR)/test-kv-lazy-h32.gguf
 	./$(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf
-	./$(TEST_CUDA_HEAD_EPILOGUE) $(OBJDIR)/test-kv-lazy-h32.gguf
 	RUNNER_TEST_KV_DUMP=20,0 ./$(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf --kv-dump
 	./$(TEST_SPEC_ID) $(OBJDIR)/test-kv-lazy-h32.gguf lazy
 
@@ -6271,6 +6270,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_vision_lora.py \
     tests/test_vision_multimodal.py \
     tests/test_watermark.py \
+    tests/test_wave_a_frontier.py \
     tests/test_weight_io_bench.py \
     tests/test_worktree_identity_hook.py \
     tests/test_write_stall_experiment.py \

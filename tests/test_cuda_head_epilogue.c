@@ -346,6 +346,22 @@ static void test_engine_end_to_end(const char *path) {
     int blocked1[1] = { winner };
     g_fctx.block_ids = blocked1;
     g_fctx.n_block = 1;
+
+    // 2a. Failed lazy full-row readback under ARGMAX must fail the turn cleanly
+    //     (e.fwd_failed = true, return -1, hit_stop = false) and NEVER sample stale host f0!
+    {
+        int sentinel = (winner + 1) % m.n_vocab;
+        for (int j = 0; j < m.n_vocab; j++) f0[j] = (j == sentinel) ? 100.0f : -100.0f;
+        plat_setenv("RUNNER_TEST_HEAD_FETCH_FAIL", "1");
+        e.fwd_failed = false; e.oom = false; e.hit_stop = false;
+        int bad_pick = engine_pick_with_head_readout(&e, f0, 0, test_filter_ok, 1);
+        clear_env("RUNNER_TEST_HEAD_FETCH_FAIL");
+        ck(bad_pick == -1 && e.fwd_failed && !e.oom && !e.hit_stop,
+           "failed lazy readback on blocked ARGMAX sets fwd_failed and refuses stale host logits");
+        e.fwd_failed = false;
+        m.head_fetch_failed = false;
+    }
+
     int fallback_pick = engine_pick_with_head_readout(&e, f0, 0, test_filter_ok, 1);
     ck(fallback_pick >= 0 && fallback_pick != winner,
        "blocked argmax winner lazily fetched full row and picked second-best legal token");
@@ -369,8 +385,22 @@ static void test_engine_end_to_end(const char *path) {
         g_fctx.block_ids = blocked64;
         g_fctx.n_block = 64;
 
-        sampler expect_s = smp;
+        // 3a. Failed lazy full-row readback under TOPK64 with filter must set fwd_failed,
+        //     never read stale host ft, and advance RNG 0 times!
+        int sentinel_tk = 0;
+        while (sentinel_tk < m.n_vocab && !test_filter_ok(NULL, sentinel_tk)) sentinel_tk++;
+        for (int j = 0; j < m.n_vocab; j++) ft[j] = (j == sentinel_tk) ? 100.0f : -100.0f;
         uint64_t rng_before = smp.rng;
+        plat_setenv("RUNNER_TEST_HEAD_FETCH_FAIL", "1");
+        e.fwd_failed = false; e.oom = false; e.hit_stop = false;
+        int bad_tk = engine_pick_with_head_readout(&e, ft, 0, test_filter_ok, 1);
+        clear_env("RUNNER_TEST_HEAD_FETCH_FAIL");
+        ck(bad_tk == -1 && e.fwd_failed && !e.oom && !e.hit_stop && smp.rng == rng_before,
+           "failed lazy readback on filtered TOPK64 sets fwd_failed without reading stale logits or advancing RNG");
+        e.fwd_failed = false;
+        m.head_fetch_failed = false;
+
+        sampler expect_s = smp;
         int picked = engine_pick_with_head_readout(&e, ft, 0, test_filter_ok, 1);
         // Reference: pick directly from the lazily fetched full row on identical initial RNG
         float *full_ref = model_head_fetch_full_row(&m, 0);

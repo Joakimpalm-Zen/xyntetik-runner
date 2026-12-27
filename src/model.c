@@ -23465,6 +23465,8 @@ static float *forward_head(model_t *m, int n, int dbg) {
 static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int pos,
                                 bool want_logits) {
     m->head_fast_rows = 0;
+    m->head_fetch_failed = false;
+    m->head_fast_fetched_mask = 0;
     if (!mv_begin(m)) return NULL;
     int dbg = forward_begin(m, n, pos);
     if (m->kv_sync_failed) return NULL;
@@ -23604,6 +23606,8 @@ void model_kv_host_wrote(model_t *m, int lo) {
     if (lo <= 0) {
         m->kv_sync_failed = false;
         m->cpu_mv_failed = false;
+        m->head_fetch_failed = false;
+        m->head_fast_fetched_mask = 0;
     }
     if (m->gpu) gpu_kv_host_wrote(m, lo);
 }
@@ -23719,11 +23723,30 @@ bool model_head_readout_ok(const model_t *m, model_head_readout_mode mode) {
 }
 
 float *model_head_fetch_full_row(model_t *m, int row) {
-    if (!m || row < 0) return NULL;
-    if (m->ink2) return model_inkling2_fetch_full_row(m, row);
-    if (m->nemochonk) return model_nemochonk_fetch_full_row(m, row);
-    float *lg = gpu_head_fetch_full_row(m, row);
-    if (lg) apply_head_transforms(m, lg);
+    if (!m || row < 0 || row >= 16) return NULL;
+    const char *inj = getenv("RUNNER_TEST_HEAD_FETCH_FAIL");
+    if (inj && (!strcmp(inj, "1") || !strcmp(inj, "on") || !strcmp(inj, "true"))) {
+        m->head_fetch_failed = true;
+        return NULL;
+    }
+    uint32_t bit = 1u << (unsigned)row;
+    if ((m->head_fast_fetched_mask & bit) && m->head_fast_fetched_ptr[row])
+        return m->head_fast_fetched_ptr[row];
+    float *lg = NULL;
+    if (m->ink2) {
+        lg = model_inkling2_fetch_full_row(m, row);
+    } else if (m->nemochonk) {
+        lg = model_nemochonk_fetch_full_row(m, row);
+    } else {
+        lg = gpu_head_fetch_full_row(m, row);
+        if (lg) apply_head_transforms(m, lg);
+    }
+    if (!lg) {
+        m->head_fetch_failed = true;
+        return NULL;
+    }
+    m->head_fast_fetched_mask |= bit;
+    m->head_fast_fetched_ptr[row] = lg;
     return lg;
 }
 
@@ -24403,13 +24426,13 @@ float *model_forward(model_t *m, int token, int pos) {
 }
 
 bool model_forward_failed(const model_t *m) {
-    return m && (m->cpu_mv_failed || m->kv_sync_failed ||
+    return m && (m->cpu_mv_failed || m->kv_sync_failed || m->head_fetch_failed ||
                  (m->ink2 && model_inkling2_device_failed(m)) ||
                  (m->nemochonk && model_nemochonk_device_failed(m)));
 }
 
 bool model_forward_errored(const model_t *m) {
-    return m && (m->cpu_mv_failed || m->kv_sync_failed ||
+    return m && (m->cpu_mv_failed || m->kv_sync_failed || m->head_fetch_failed ||
                  (m->ink2 && !model_inkling2_last_ok(m)) ||
                  (m->nemochonk && !model_nemochonk_last_ok(m)));
 }

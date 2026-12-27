@@ -461,6 +461,52 @@ static void check_family(const char *dir, runner_vision_kind kind, const char *l
     printf("ok: %-18s (%2d sites, %2d finite-diff checks): shift=%.3e tape_diff=%.2e gpu_diff=%.2e worst_rel=%.2e train_gpu_diff=%.2e\n",
            label, n_ad, checked, max_shift, max_tape_diff, max_gpu_diff, worst_rel, max_tg_diff);
 
+    // Same-process SHA-256 projected-embedding cache hit + Vision LoRA epoch/scale invalidation check:
+    if (vm->lora) vm->lora->train_gpu = false;
+    runner_vision_cache_clear(vm);
+    {
+        uint64_t ch = 99, cm = 99; size_t cb = 99;
+        runner_vision_cache_stats(vm, &ch, &cm, &cb);
+        assert(ch == 0 && cm == 0 && cb == 0);
+        uint8_t *rgba = calloc((size_t)(img_w * img_h * 4), 1);
+        assert(rgba);
+        for (int p = 0; p < img_w * img_h * 4; p++) rgba[p] = (uint8_t)((p * 37 + 11) & 0xff);
+        runner_vision_image rimg = { .rgba = rgba, .width = img_w, .height = img_h };
+        runner_vision_embed et = {0}, e1 = {0}, e2 = {0}, e3 = {0};
+        runner_vision_lora_set_user_scale(vm, 1.0f);
+        // 1) Active training sites (.trainable == true) must bypass the cache automatically:
+        assert(runner_vision_encode_image_cached(vm, &rimg, true, &et, err, sizeof err));
+        runner_vision_cache_stats(vm, &ch, &cm, &cb);
+        assert(ch == 0 && cm == 0 && cb == 0);
+        runner_vision_embed_free(&et);
+        // 2) Switch adapter to serving mode (.trainable = false) and verify hit + epoch invalidation:
+        if (vm->lora) {
+            for (int i = 0; i < vm->lora->n_sites; i++) {
+                vm->lora->sites[i].trainable = false;
+                free(vm->lora->sites[i].ga); vm->lora->sites[i].ga = NULL;
+                free(vm->lora->sites[i].gb); vm->lora->sites[i].gb = NULL;
+            }
+        }
+        assert(runner_vision_encode_image_cached(vm, &rimg, true, &e1, err, sizeof err));
+        runner_vision_cache_stats(vm, &ch, &cm, &cb);
+        assert(ch == 0 && cm == 1 && cb > 0);
+        assert(runner_vision_encode_image_cached(vm, &rimg, true, &e2, err, sizeof err));
+        runner_vision_cache_stats(vm, &ch, &cm, &cb);
+        assert(ch == 1 && cm == 1);
+        assert(e1.n_tokens == e2.n_tokens && e1.proj_dim == e2.proj_dim);
+        assert(memcmp(e1.data, e2.data, (size_t)e1.n_tokens * (size_t)e1.proj_dim * sizeof(float)) == 0);
+        // Changing Vision LoRA user_scale / lora_epoch must invalidate the cached key in-process:
+        runner_vision_lora_set_user_scale(vm, 3.0f);
+        assert(runner_vision_encode_image_cached(vm, &rimg, true, &e3, err, sizeof err));
+        runner_vision_cache_stats(vm, &ch, &cm, &cb);
+        assert(ch == 1 && cm == 2);
+        assert(memcmp(e1.data, e3.data, (size_t)e1.n_tokens * (size_t)e1.proj_dim * sizeof(float)) != 0);
+        runner_vision_embed_free(&e1);
+        runner_vision_embed_free(&e2);
+        runner_vision_embed_free(&e3);
+        free(rgba);
+    }
+
     free(target);
     free(d_emb);
     runner_vision_embed_free(&bare_cpu);

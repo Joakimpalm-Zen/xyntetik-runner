@@ -6806,6 +6806,8 @@ float *model_nemochonk_forward(model_t *m, const int32_t *tokens, int n,
         rt->kept_n = 0;
     }
     m->head_fast_rows = 0;
+    m->head_fetch_failed = false;
+    m->head_fast_fetched_mask = 0;
     rt->last_dlogits_rows = 0;
 
     int done = 0;

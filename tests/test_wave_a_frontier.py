@@ -56,6 +56,11 @@ def _make_png(width: int = 56, height: int = 56, seed: int = 1) -> bytes:
     )
 
 
+def _get_json(url: str, timeout: int = 60) -> tuple[int, dict]:
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.status, json.loads(r.read().decode("utf-8"))
+
+
 def _post_json(url: str, payload: dict, headers: dict | None = None, timeout: int = 60) -> tuple[int, dict]:
     hdrs = {"Content-Type": "application/json"}
     if headers:
@@ -296,7 +301,18 @@ def test_vision_sha256_cache_reorder_duplicate_optout_lora_and_count_tokens(runn
              "--parallel", "2"],
             env={"RUNNER_VISION_CACHE_MB": cache_mb},
         ) as srv:
-            # 1. Corrupt image rejected with 400 without poisoning server
+            def vstats() -> tuple[int, int, int]:
+                st_c, b_c = _get_json(srv.base + "/v1/runner/prefix-cache")
+                assert st_c == 200
+                return (
+                    b_c["vision_cache_hits"],
+                    b_c["vision_cache_misses"],
+                    b_c["vision_cache_bytes"],
+                )
+
+            assert vstats() == (0, 0, 0)
+
+            # 1. Corrupt image rejected with 400 without poisoning server or cache stats
             st_bad, _ = _post_json(
                 srv.base + "/v1/chat/completions",
                 {
@@ -309,8 +325,9 @@ def test_vision_sha256_cache_reorder_duplicate_optout_lora_and_count_tokens(runn
                 },
             )
             assert st_bad == 400
+            assert vstats() == (0, 0, 0)
 
-            # 2. Zero-ViT /v1/messages/count_tokens matches /v1/messages usage.input_tokens
+            # 2. Zero-ViT /v1/messages/count_tokens runs ZERO vision forwards (hits=0, misses=0)
             anth_msgs = [{
                 "role": "user",
                 "content": [
@@ -324,12 +341,19 @@ def test_vision_sha256_cache_reorder_duplicate_optout_lora_and_count_tokens(runn
                 {"model": model.name, "messages": anth_msgs},
             )
             assert st_ct == 200
+            assert vstats() == (0, 0, 0), "count_tokens must not execute ViT forwards"
+
             st_m, m_body = _post_json(
                 srv.base + "/v1/messages",
                 {"model": model.name, "messages": anth_msgs, "max_tokens": 4, "temperature": 0.0},
             )
             assert st_m == 200
             assert ct_body["input_tokens"] == m_body["usage"]["input_tokens"]
+            if int(cache_mb) > 0:
+                h1, m1, b1 = vstats()
+                assert (h1, m1) == (0, 1) and b1 > 0
+            else:
+                assert vstats() == (0, 0, 0)
 
             st_ct_bad, _ = _post_json(
                 srv.base + "/v1/messages/count_tokens",
@@ -341,7 +365,7 @@ def test_vision_sha256_cache_reorder_duplicate_optout_lora_and_count_tokens(runn
             )
             assert st_ct_bad == 400
 
-            # 3. Cancelled SSE stream mid-turn followed by cached queries
+            # 3. Cancelled SSE stream mid-turn hits cached A (+1 hit, +0 misses)
             _post_sse_events(
                 srv.base + "/v1/chat/completions",
                 {
@@ -355,8 +379,17 @@ def test_vision_sha256_cache_reorder_duplicate_optout_lora_and_count_tokens(runn
                 },
                 cancel_after=1,
             )
+            if int(cache_mb) > 0:
+                assert vstats()[:2] == (1, 1)
 
-            # 4. [A, B], [B, A], [A, A], and cache_prompt=false with logprobs
+            # 4. [A, B], [B, A], [A, A], warm [A, B], and cache_prompt=false with unrounded logprobs
+            expected_deltas = {
+                "ab": (1, 1),          # A hit (+1), B miss (+1)
+                "ba": (2, 0),          # B hit (+1), A hit (+1)
+                "aa": (2, 0),          # A hit (+1), A hit (+1)
+                "ab_warm": (2, 0),     # A hit (+1), B hit (+1)
+                "ab_nocache": (0, 0),  # cache_prompt=false bypasses cache completely
+            }
             for tag, imgs, cprompt in [
                 ("ab", [url_a, url_b], True),
                 ("ba", [url_b, url_a], True),
@@ -364,6 +397,7 @@ def test_vision_sha256_cache_reorder_duplicate_optout_lora_and_count_tokens(runn
                 ("ab_warm", [url_a, url_b], True),
                 ("ab_nocache", [url_a, url_b], False),
             ]:
+                h_pre, m_pre, _ = vstats()
                 content = [{"type": "image_url", "image_url": {"url": u}} for u in imgs]
                 content.append({"type": "text", "text": "Compare."})
                 st, body = _post_json(
@@ -379,8 +413,17 @@ def test_vision_sha256_cache_reorder_duplicate_optout_lora_and_count_tokens(runn
                     },
                 )
                 assert st == 200
+                h_post, m_post, _ = vstats()
+                if int(cache_mb) > 0:
+                    assert (h_post - h_pre, m_post - m_pre) == expected_deltas[tag], tag
+                else:
+                    assert (h_post, m_post) == (0, 0)
                 lps = body["choices"][0]["logprobs"]["content"]
-                res[tag] = [(x["token"], round(x["logprob"], 5)) for x in lps]
+                res[tag] = [
+                    (x["token"], x["logprob"],
+                     [(a["token"], a["logprob"]) for a in x["top_logprobs"]])
+                    for x in lps
+                ]
             assert res["ab"] == res["ab_warm"] == res["ab_nocache"]
         return res
 

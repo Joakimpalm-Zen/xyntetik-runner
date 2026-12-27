@@ -3366,32 +3366,35 @@ static void engine_arm_head_readout(engine *e) {
 
 int engine_pick_with_head_readout(engine *e, float *logits, int row,
                                   sample_ok_fn ok, int pos) {
-    if (e && e->m && row >= 0 && row < e->m->head_fast_rows &&
-        !e->wm_prepare && !e->think_smp && e->smp &&
-        !e->smp->script && !e->smp->reweight) {
-        if (e->m->head_readout_mode == HEAD_READOUT_ARGMAX) {
+    if (e && e->m && row >= 0 && row < e->m->head_fast_rows) {
+        bool direct_ok = !e->wm_prepare && !e->think_smp && e->smp &&
+                         !e->smp->script && !e->smp->reweight &&
+                         e->lp_cap <= 0 && e->cl_cap <= 0;
+        if (direct_ok && e->m->head_readout_mode == HEAD_READOUT_ARGMAX) {
             int best = e->m->head_fast_argmax[row];
             if (best >= 0 && best < e->m->n_vocab && (!ok || ok(e, best)))
                 return best;
-            float *full = model_head_fetch_full_row(e->m, row);
-            if (full) return engine_pick(e, full, e->m->n_vocab, ok, pos);
-        } else if (e->m->head_readout_mode == HEAD_READOUT_TOPK64) {
-            if (!ok) {
-                int want_k = e->smp->top_k;
-                if (want_k < 1) want_k = 1;
-                if (want_k > 64) want_k = 64;
-                if (want_k > e->m->n_vocab) want_k = e->m->n_vocab;
-                float scaled_p[64];
-                int32_t ids[64];
-                for (int k = 0; k < want_k; k++) {
-                    scaled_p[k] = e->m->head_fast_topk[row][k].p;
-                    ids[k]      = e->m->head_fast_topk[row][k].id;
-                }
-                return sample_pick_from_topk(e->smp, scaled_p, ids, want_k);
+        } else if (direct_ok && e->m->head_readout_mode == HEAD_READOUT_TOPK64 && !ok) {
+            int want_k = e->smp->top_k;
+            if (want_k < 1) want_k = 1;
+            if (want_k > 64) want_k = 64;
+            if (want_k > e->m->n_vocab) want_k = e->m->n_vocab;
+            float scaled_p[64];
+            int32_t ids[64];
+            for (int k = 0; k < want_k; k++) {
+                scaled_p[k] = e->m->head_fast_topk[row][k].p;
+                ids[k]      = e->m->head_fast_topk[row][k].id;
             }
-            float *full = model_head_fetch_full_row(e->m, row);
-            if (full) return engine_pick(e, full, e->m->n_vocab, ok, pos);
+            return sample_pick_from_topk(e->smp, scaled_p, ids, want_k);
         }
+        // Any compact row that cannot be consumed directly must materialize
+        // the full device row; never fall through to stale host `logits`.
+        float *full = model_head_fetch_full_row(e->m, row);
+        if (!full) {
+            e->fwd_failed = true;
+            return -1;
+        }
+        return engine_pick(e, full, e->m->n_vocab, ok, pos);
     }
     return engine_pick(e, logits, e->m->n_vocab, ok, pos);
 }
@@ -3400,6 +3403,7 @@ static int gen_choose_row(engine *e, float *logits, int row, sample_ok_fn ok, in
     int tok = engine_pick_with_head_readout(e, logits, row, ok, pos);
     if (tok < 0) {
         if (tok == -2) e->oom = true;  // error, not a clean stop
+        if (e->fwd_failed) return -1;  // device readback failure is not a clean stop
         note_pattern_fault(e);         // a mask a pattern automaton's limit emptied
         e->hit_stop = true;
         return -1;
@@ -3828,12 +3832,13 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
             if (e->mtp_on) model_mtp_note_row(m, i);
             int tok = gen_choose_row(e, ti, i, ok, e->pos + i + 1);
             if (tok < 0) {
-                // no continuation, an allocation failure or a stop token:
+                // no continuation, an allocation/device failure or a stop token:
                 // the turn ends with the consumed rows' KV kept
                 e->pos += i + 1;
                 spec_fold_sync(e, b, i + 1, nb, round_pos);
                 dpos_rewind(e, e->pos);
                 cur = -1;
+                if (e->fwd_failed || e->oom) goto out;
                 goto done;
             }
             bool gone = gen_consume(e, tok, cb, ud);
