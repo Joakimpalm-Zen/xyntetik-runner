@@ -2781,7 +2781,9 @@ $(TEST_ATTN_BW): $(TEST_ATTN_BW_SRC) src/model.c $(HDR) tests/attn_ref.h
 # cuda.c or metal.m -- which is exactly how it rotted, so the gate has to be
 # the link itself. -O0 because what is under test is the interface, not the
 # code generation, and this is the one build in the tree nobody else pays for.
-CPU_STUB_SRC = $(filter-out $(GPU_SRC),$(SRC)) src/gpu_none.c
+# Compile the Inkling model with the stub flags too. Its Metal object
+# references device-only KV verification routines.
+CPU_STUB_SRC = $(filter-out $(GPU_SRC) $(OBJDIR)/inkling2_model.o,$(SRC)) src/inkling2_model.c src/gpu_none.c
 test-gpu-stub: $(CPU_STUB_SRC) $(HDR)
 	$(CC) -O0 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I src \
 	    $(CPU_STUB_SRC) -o runner-gpu-stub $(LDFLAGS)
