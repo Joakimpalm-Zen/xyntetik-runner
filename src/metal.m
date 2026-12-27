@@ -17275,14 +17275,14 @@ static dflash_shared_weights *g_dflash_cache = NULL;
 static bool dflash_resolve_files(const char *path, char *cfg_out, size_t cfg_cap,
                                  char *st_out, size_t st_cap) {
     if (!path || !*path) return false;
-    struct stat st;
-    if (stat(path, &st) != 0) return false;
+    plat_stat_t st;
+    if (plat_stat(path, &st) != 0) return false;
     if (S_ISDIR(st.st_mode)) {
         size_t n = strlen(path);
         while (n > 1 && path[n - 1] == '/') n--;
         if ((size_t)snprintf(cfg_out, cfg_cap, "%.*s/config.json", (int)n, path) >= cfg_cap) return false;
         if ((size_t)snprintf(st_out, st_cap, "%.*s/model.safetensors", (int)n, path) >= st_cap) return false;
-        return access(cfg_out, R_OK) == 0 && access(st_out, R_OK) == 0;
+        return plat_file_readable(cfg_out) && plat_file_readable(st_out);
     }
     const char *slash = strrchr(path, '/');
     const char *ext   = strrchr(path, '.');
@@ -17295,11 +17295,11 @@ static bool dflash_resolve_files(const char *path, char *cfg_out, size_t cfg_cap
         if ((size_t)snprintf(cfg_out, cfg_cap, "config.json") >= cfg_cap) return false;
     }
     if ((size_t)snprintf(st_out, st_cap, "%s", path) >= st_cap) return false;
-    return access(cfg_out, R_OK) == 0 && access(st_out, R_OK) == 0;
+    return plat_file_readable(cfg_out) && plat_file_readable(st_out);
 }
 
 static char *dflash_slurp_small(const char *path, size_t max_bytes, size_t *len_out) {
-    int fd = open(path, O_RDONLY);
+    int fd = plat_open(path, O_RDONLY, 0);
     if (fd < 0) return NULL;
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size <= 0 || (size_t)st.st_size > max_bytes) {
@@ -17544,9 +17544,9 @@ static bool df_st_require_bf16(const char *hdr, const char *end, const char *nam
 static dflash_shared_weights *dflash_weights_acquire(id<MTLDevice> dev,
                                                      const char *cfg_path,
                                                      const char *st_path) {
-    struct stat st, cst;
-    if (stat(st_path, &st) != 0 || st.st_size <= 16) return NULL;
-    if (stat(cfg_path, &cst) != 0 || cst.st_size <= 2) return NULL;
+    plat_stat_t st, cst;
+    if (plat_stat(st_path, &st) != 0 || st.st_size <= 16) return NULL;
+    if (plat_stat(cfg_path, &cst) != 0 || cst.st_size <= 2) return NULL;
     pthread_mutex_lock(&g_dflash_mu);
     for (dflash_shared_weights *it = g_dflash_cache; it; it = it->next) {
         if (it->dev == dev &&
@@ -17569,7 +17569,7 @@ static dflash_shared_weights *dflash_weights_acquire(id<MTLDevice> dev,
         return NULL;
     }
 
-    int fd = open(st_path, O_RDONLY);
+    int fd = plat_open(st_path, O_RDONLY, 0);
     if (fd < 0) { free(sw); return NULL; }
     uint8_t h8[8];
     if (pread(fd, h8, 8, 0) != 8) { close(fd); free(sw); return NULL; }
