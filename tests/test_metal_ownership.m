@@ -108,6 +108,33 @@ void model_moe_replay_count(unsigned long forced, unsigned long differed,
     abort();
 }
 
+bool model_spec_verify_ok(const model_t *m) {
+    (void)m;
+    return false;
+}
+
+bool model_inkling2_verify_enabled(const model_t *m) {
+    (void)m;
+    return false;
+}
+
+bool model_inkling2_verify_enable(model_t *m) {
+    (void)m;
+    return false;
+}
+
+bool model_inkling2_dflash_bind(model_t *m, void **gpu_out, void **kv_out,
+                                int *n_app_out, int *vocab_full_out, float *eps_out) {
+    (void)m; (void)gpu_out; (void)kv_out;
+    (void)n_app_out; (void)vocab_full_out; (void)eps_out;
+    return false;
+}
+
+bool model_inkling2_dflash_embed(const model_t *m, int32_t id, float *dst) {
+    (void)m; (void)id; (void)dst;
+    return false;
+}
+
 // Every per-layer buffer table gpu_init() allocates must come back.
 //
 // gpu_release_state keeps THREE hand-written rosters of the same set — the

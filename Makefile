@@ -4811,9 +4811,19 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-iquants PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-vision-lora-metal PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-metal-dflash PYTHON="$(PYTHON)"
 	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-metal
 test-metal: SHELL := $(GATE_SHELL)
 test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-metal
+
+.PHONY: test-metal-dflash
+test-metal-dflash: runner $(TEST_SPEC_ID) $(TEST_INKLING2_VERIFY)
+ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-dflash.xml tests/test_dflash_metal.py
+	$(PYTHON) scripts/check-junit.py --no-skips .build/ci/metal-dflash.xml
+else
+	@echo "dflash metal: SKIP (Metal-only backend)"
+endif
 
 .PHONY: test-metal-qwen4
 test-metal-qwen4: runner
@@ -6345,6 +6355,7 @@ ROOT_PYTEST_TESTS = \
 # its own Makefile target or fixture block instead of the root batch):
 #   tests/test_attn_knobs.py     test (after generating test-attn/*.gguf)
 #   tests/test_deepseek2.py      test-deepseek2
+#   tests/test_dflash_metal.py   test-metal-dflash (via test-metal)
 #   tests/test_inkling2_decode_core.py test-cuda-ink2-decode-core (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_inkling2_dense_group.py test-cuda-ink2-dense-group (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_inkling2_prompt_core.py test-cuda-ink2-prompt-core (a CUDA host's, scripts/cuda-gate.sh)
@@ -6354,6 +6365,7 @@ ROOT_PYTEST_TESTS = \
 ROOT_PYTEST_EXCLUDE = \
     tests/test_attn_knobs.py \
     tests/test_deepseek2.py \
+    tests/test_dflash_metal.py \
     tests/test_inkling2_decode_core.py \
     tests/test_inkling2_dense_group.py \
     tests/test_inkling2_prompt_core.py \

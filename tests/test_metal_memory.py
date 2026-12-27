@@ -111,7 +111,7 @@ ENTRY_POINTS = ["gpu_available", "gpu_max_working_set", "gpu_metal_placement", "
                 "gpu_ink2_test_swiglu", "gpu_ink2_test_scaled_clip", "gpu_ink2_test_rms_rows",
                 "gpu_ink2_test_depth_attn", "gpu_ink2_test_depth_attn_ix", "gpu_ink2_test_short_conv",
                 "gpu_ink2_test_add_softcap", "gpu_ink2_attn_block", "gpu_ink2_kv_post_init",
-                "gpu_ink2_step", "gpu_ink2_prompt", "gpu_ink2_test_kv_store_q8",
+                "gpu_ink2_step", "gpu_ink2_prompt", "gpu_ink2_test_kv_store_q8", "gpu_ink2_kv_verify_enable",
                 "gpu_nc_max_buffer_bytes",
                 "gpu_nc_attach_weights", "gpu_nc_detach_weights",
                 "gpu_nc_open", "gpu_nc_close", "gpu_nc_alloc", "gpu_nc_free_ptr", "gpu_nc_launch", "gpu_nc_lora_apply",

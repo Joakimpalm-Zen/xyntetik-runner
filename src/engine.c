@@ -4694,8 +4694,12 @@ int engine_draft_k(const engine *e) {
         if (e->draft_k > 0) return e->draft_k < cap ? e->draft_k : cap;
         return cap; // Depth-3 MTP / 5-slot GDP ring -> W <= 4 (1 + 3) verify
     }
+    if (e->dm && e->dm->dflash) {
+        int max_k = dflash_max_k(e->dm->dflash);
+        int k = e->draft_k > 0 ? e->draft_k : dflash_default_k(e->dm->dflash);
+        return k > max_k ? max_k : k;
+    }
     if (e->draft_k > 0) return e->draft_k;
-    if (e->dm && e->dm->dflash) return dflash_default_k(e->dm->dflash);
     if (engine_cuda_full(e) && !e->dm) {
         if (e->mtp_on) return 2;
         if (e->lookup_on) return 7;

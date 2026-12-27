@@ -14,6 +14,7 @@ bool       dflash_is_checkpoint_path(const char *path);
 dflash_rt *dflash_load(const char *path, model_t *target, const model_params *mp);
 void       dflash_model_free(model_t *m);
 int        dflash_default_k(const dflash_rt *df);
+int        dflash_max_k(const dflash_rt *df);
 void       dflash_rewind(dflash_rt *df, int target_pos);
 void       dflash_reset(dflash_rt *df);
 void       dflash_get_bounds(const dflash_rt *df, int *kv_pos, int *ring_lo,
@@ -30,6 +31,7 @@ static inline dflash_rt *dflash_load(const char *path, model_t *target, const mo
 }
 static inline void dflash_model_free(model_t *m) { (void)m; }
 static inline int  dflash_default_k(const dflash_rt *df) { (void)df; return 4; }
+static inline int  dflash_max_k(const dflash_rt *df) { (void)df; return 15; }
 static inline void dflash_rewind(dflash_rt *df, int target_pos) { (void)df; (void)target_pos; }
 static inline void dflash_reset(dflash_rt *df) { (void)df; }
 static inline void dflash_get_bounds(const dflash_rt *df, int *kv_pos, int *ring_lo,

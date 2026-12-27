@@ -51,7 +51,7 @@ def runner_bin():
 def spec_id_bin(runner_bin):
     p = ROOT / "test-spec-identity"
     if not p.exists():
-        subprocess.run(["make", "STRICT=1", f"PYTHON={sys.executable}", "test-spec-identity"],
+        subprocess.run(["make", f"PYTHON={sys.executable}", "test-spec-identity"],
                        cwd=ROOT, check=True)
     return str(p)
 
@@ -60,7 +60,7 @@ def spec_id_bin(runner_bin):
 def ink2_verify_bin(runner_bin):
     p = ROOT / "test-inkling2-verify"
     if not p.exists():
-        subprocess.run(["make", "STRICT=1", f"PYTHON={sys.executable}", "test-inkling2-verify"],
+        subprocess.run(["make", f"PYTHON={sys.executable}", "test-inkling2-verify"],
                        cwd=ROOT, check=True)
     return str(p)
 
@@ -177,11 +177,14 @@ def test_chunked_score_matches_solo_on_metal(runner_bin, tmp_path):
     )
     pin = {
         **os.environ,
+        "RUNNER_GPU_FALLBACK": "fail",
         "RUNNER_METAL_MM": "0",
         "RUNNER_METAL_MV": "0",
+        "RUNNER_METAL_MVG": "0",
         "RUNNER_METAL_FUSE": "0",
         "RUNNER_METAL_ATTN_COOP": "0",
         "RUNNER_METAL_ATTN_TILE": "0",
+        "RUNNER_METAL_ATTN_CHUNK": "0",
     }
     s0 = subprocess.run([runner_bin, "-m", str(gguf), "-c", "256", "--score", "8", "-f", str(txt)],
                         capture_output=True, text=True, check=True, env={**pin, "RUNNER_SCORE_CHUNKED": "0"})
@@ -189,16 +192,31 @@ def test_chunked_score_matches_solo_on_metal(runner_bin, tmp_path):
                         capture_output=True, text=True, check=True, env={**pin, "RUNNER_SCORE_CHUNKED": "1"})
     j0, j1 = json.loads(s0.stdout), json.loads(s1.stdout)
     assert j0["n_scored"] >= 35
+    assert j0["score_route"]["backend"] == "metal"
+    assert j1["score_route"]["backend"] == "metal"
+    assert "solo" in j0["score_route"]["paths"]
+    assert "keep" in j1["score_route"]["paths"]
+    assert j1["score_route"]["paths"]["keep"]["rows_max"] >= 8
     assert j0["tokens"] == j1["tokens"]
-    assert j0["logprobs"] == pytest.approx(j1["logprobs"], abs=1e-5)
-    for k in ("mean_nll", "perplexity", "nll_sum"):
-        if k in j0:
-            assert j0[k] == pytest.approx(j1[k], abs=1e-5)
-    if "top" in j0:
-        for r0, r1 in zip(j0["top"], j1["top"]):
-            ids0 = [e[0] if isinstance(e, list) else e["id"] for e in r0]
-            ids1 = [e[0] if isinstance(e, list) else e["id"] for e in r1]
-            assert ids0 == ids1
+    assert j0["logprobs"] == j1["logprobs"]
+    assert j0["argmax"] == j1["argmax"]
+    assert j0["top"] == j1["top"]
+    for k in ("top1", "top1_rate", "nll_total", "nll_mean", "ppl"):
+        assert j0[k] == j1[k]
+
+    # Unpinned default Metal route must also populate all rows 0..n-1 with zero fallback
+    def_env = {**os.environ, "RUNNER_GPU_FALLBACK": "fail"}
+    d0 = json.loads(subprocess.run([runner_bin, "-m", str(gguf), "-c", "256", "--score", "8", "-f", str(txt)],
+                                   capture_output=True, text=True, check=True,
+                                   env={**def_env, "RUNNER_SCORE_CHUNKED": "0"}).stdout)
+    d1 = json.loads(subprocess.run([runner_bin, "-m", str(gguf), "-c", "256", "--score", "8", "-f", str(txt)],
+                                   capture_output=True, text=True, check=True,
+                                   env={**def_env, "RUNNER_SCORE_CHUNKED": "1"}).stdout)
+    assert d0["score_route"]["backend"] == "metal" and d1["score_route"]["backend"] == "metal"
+    assert "keep" in d1["score_route"]["paths"] and d1["score_route"]["paths"]["keep"]["rows_max"] >= 8
+    # Unpinned n=16 uses FP16-staged prefill GEMM vs n=1 FP32 GEMV; every row must be populated within FP16 tol
+    assert d0["logprobs"] == pytest.approx(d1["logprobs"], abs=5e-3)
+    assert sum(a == b for a, b in zip(d0["argmax"], d1["argmax"])) >= len(d0["argmax"]) - 2
 
 
 def test_variable_ffn_widths_stride_skew_and_mm0_mv1_spec_identity(runner_bin, spec_id_bin, tmp_path):
@@ -311,6 +329,13 @@ def test_dflash2_end_to_end_proposals_and_ineligible_qwen4_decline(runner_bin, t
                 if "drafted" in part:
                     drafted = int(part.strip().split()[0])
     assert drafted > 0, err_txt
+
+    # Explicit --draft-k 15 on a block_size=8 DFlash2 checkpoint clamps reported & effective width to 7
+    capped = subprocess.run([runner_bin, "-m", str(q4), "--draft", str(df_dir), "--draft-k", "15",
+                             "-c", "256", "-p", "hello world test", "-n", "12", "--temp", "0"],
+                            capture_output=True, check=True, env=q4_env)
+    assert "(7 tokens per round)" in capped.stderr.decode("utf-8", "replace")
+    assert solo.stdout.startswith(capped.stdout[:12])
 
     # Disqualify q4_fast_eligible via RUNNER_TEST_QWEN4_ATTN_CHECK=1 -> explicit load-time decline
     declined = subprocess.run([runner_bin, "-m", str(q4), "--draft", str(df_dir), "-c", "256",

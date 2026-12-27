@@ -8347,6 +8347,8 @@ struct gpu_ink2 {
     // twin and the batched twin per type, each built on first use (co_tried: attempted, so a missing one stays nil)
     id<MTLComputePipelineState> co_native[T_Q2_0 + 1], co_batched[T_Q2_0 + 1];
     bool co_tried[2][T_Q2_0 + 1];
+    bool moe_grp_tried[2][T_Q2_0 + 1];
+    bool step_t1_tried, rscores_t1_tried, gqa_gate_tried, moe_eoff_tried;
     struct qwen4_fast_graph *q4_graph;
 };
 static void qwen4_fast_graph_free(struct qwen4_fast_graph *q4);
@@ -8440,12 +8442,6 @@ gpu_ink2 *gpu_ink2_bind(void) {
     for (size_t i = 0; i < sizeof(MOE_GUAG_KERNELS) / sizeof(*MOE_GUAG_KERNELS); i++)
         h->moe_guag[MOE_GUAG_KERNELS[i].type] =
             mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_GUAG_KERNELS[i].name]);
-    for (size_t i = 0; i < sizeof(MOE_MVG_GRP_KERNELS) / sizeof(*MOE_MVG_GRP_KERNELS); i++)
-        h->moe_mvg_grp[MOE_MVG_GRP_KERNELS[i].type] =
-            mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_MVG_GRP_KERNELS[i].name]);
-    for (size_t i = 0; i < sizeof(MOE_GUAG_GRP_KERNELS) / sizeof(*MOE_GUAG_GRP_KERNELS); i++)
-        h->moe_guag_grp[MOE_GUAG_GRP_KERNELS[i].type] =
-            mk_pipeline(dev, lib, [NSString stringWithUTF8String:MOE_GUAG_GRP_KERNELS[i].name]);
 
     h->mpp_capable = metal_device_supports_mpp(dev);
 
@@ -8457,24 +8453,19 @@ gpu_ink2 *gpu_ink2_bind(void) {
     h->p_softcap       = mk_pipeline(h->dev, h->lib, @"k_ink2_softcap");
     h->p_dattn_ix_t    = mk_pipeline(h->dev, h->lib, @"k_ink2_depth_attn_ix_t");
     h->p_dattn         = mk_pipeline(h->dev, h->lib, @"k_ink2_depth_attn");
-    h->p_step_read_t1  = mk_pipeline(h->dev, h->lib, @"k_ink2_step_read_t1");
     h->p_sclip         = mk_pipeline(h->dev, h->lib, @"k_ink2_scaled_clip");
     h->p_kv_prep       = mk_pipeline(h->dev, h->lib, @"k_ink2_kv_prep");
     h->p_kvst_q8_test  = mk_pipeline(h->dev, h->lib, @"k_ink2_kv_store_q8_test");
     h->p_sconv         = mk_pipeline(h->dev, h->lib, @"k_ink2_short_conv");
     h->p_cstore        = mk_pipeline(h->dev, h->lib, @"k_ink2_conv_store");
-    h->p_sconv_t1      = mk_pipeline(h->dev, h->lib, @"k_ink2_sconv_store_add_t1");
     h->p_bank_t        = mk_pipeline(h->dev, h->lib, @"k_ink2_bank_t");
     h->p_gate          = mk_pipeline(h->dev, h->lib, @"k_ink2_gate");
     h->p_gqa_chunk     = mk_pipeline(h->dev, h->lib, @"k_ink2_gqa_chunk");
     h->p_gqa_reduce    = mk_pipeline(h->dev, h->lib, @"k_ink2_gqa_reduce");
-    h->p_gqa_reduce_gate = mk_pipeline(h->dev, h->lib, @"k_ink2_gqa_reduce_gate");
     h->p_rscores_exact = mk_pipeline(h->dev, h->lib, @"k_ink2_route_scores_exact");
     h->p_rscores_fast  = mk_pipeline(h->dev, h->lib, @"k_ink2_route_scores_fast");
-    h->p_rscores_t1    = mk_pipeline(h->dev, h->lib, @"k_ink2_route_scores_fast_t1");
     h->p_rtopk_slots   = mk_pipeline(h->dev, h->lib, @"k_ink2_route_topk_slots");
     h->p_hroute_slots  = mk_pipeline(h->dev, h->lib, @"k_ink2_host_route_slots");
-    h->p_moe_eoff      = mk_pipeline(h->dev, h->lib, @"k_ink2_moe_build_eoff");
     h->p_swiglu_slots  = mk_pipeline(h->dev, h->lib, @"k_ink2_swiglu_slots");
     h->p_msum_slots    = mk_pipeline(h->dev, h->lib, @"k_ink2_moe_sum_slots");
     h->p_test_ptanh    = mk_pipeline(h->dev, h->lib, @"k_ink2_test_ptanh");
@@ -12584,6 +12575,10 @@ static bool ink2_mtl_attn_core(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
         const int ml_cap = (int)(h->gqa_ml.length / ml_per_tok);
         if (ml_cap < slice_cap) slice_cap = ml_cap;
         if (slice_cap >= 1) {
+            if (fused_gate_out && !h->gqa_gate_tried) {
+                h->gqa_gate_tried = true;
+                h->p_gqa_reduce_gate = mk_pipeline(h->dev, h->lib, @"k_ink2_gqa_reduce_gate");
+            }
             const bool fuse_gate = fused_gate_out && h->p_gqa_reduce_gate != nil;
             const int fast_i = fast_mode ? 1 : 0;
             for (int t0 = 0; t0 < T;) {
@@ -12825,6 +12820,31 @@ static bool ink2_mtl_block_core(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
     return ink2_mtl_lin(h, ce, b->vi[GI2_O], b->vtype[GI2_O], Q, H, T, h->aatt, 0, Q, dout, dout_off, H, 1.0f, fast_mode, -1);
 }
 
+static void ink2_ensure_moe_grp_locked(gpu_ink2 *h, int type13, int type2) {
+    if (!h->moe_eoff_tried) {
+        h->moe_eoff_tried = true;
+        h->p_moe_eoff = mk_pipeline(h->dev, h->lib, @"k_ink2_moe_build_eoff");
+    }
+    if (type13 >= 0 && type13 <= T_Q2_0 && !h->moe_grp_tried[0][type13]) {
+        h->moe_grp_tried[0][type13] = true;
+        for (size_t i = 0; i < sizeof(MOE_GUAG_GRP_KERNELS) / sizeof(*MOE_GUAG_GRP_KERNELS); i++)
+            if (MOE_GUAG_GRP_KERNELS[i].type == type13) {
+                h->moe_guag_grp[type13] =
+                    mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:MOE_GUAG_GRP_KERNELS[i].name]);
+                break;
+            }
+    }
+    if (type2 >= 0 && type2 <= T_Q2_0 && !h->moe_grp_tried[1][type2]) {
+        h->moe_grp_tried[1][type2] = true;
+        for (size_t i = 0; i < sizeof(MOE_MVG_GRP_KERNELS) / sizeof(*MOE_MVG_GRP_KERNELS); i++)
+            if (MOE_MVG_GRP_KERNELS[i].type == type2) {
+                h->moe_mvg_grp[type2] =
+                    mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:MOE_MVG_GRP_KERNELS[i].name]);
+                break;
+            }
+    }
+}
+
 static bool ink2_mtl_experts_slots(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
                                    int i13, int i2, int type13, int type2, size_t rb13, size_t rb2,
                                    int H, int F, int E, int K, int T,
@@ -12959,6 +12979,10 @@ static bool ink2_mtl_experts_slots(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
             .estride_g = est13, .estride_u = est13,
             .xs = H, .has_bias = s13_buf != nil ? 2 : 0, .act = 3, .slots_per_token = K, .ys = F
         };
+        if (T >= 2 && E <= 512 &&
+            h->moe_colmap.length >= sizeof(int) * (size_t)nslots &&
+            h->moe_eoff.length >= sizeof(int) * 2u * (size_t)(E + 1))
+            ink2_ensure_moe_grp_locked(h, type13, type2);
         const bool can_grp = T >= 2 && E <= 512 && h->p_moe_eoff &&
                              h->moe_colmap.length >= sizeof(int) * (size_t)nslots &&
                              h->moe_eoff.length >= sizeof(int) * 2u * (size_t)(E + 1) &&
@@ -13106,6 +13130,10 @@ static bool ink2_mtl_route_launch(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
 
     const ink2_route_kargs ra = { E, H, K, T, want_mg ? 1 : 0, fast_mode ? 1 : 0, scale };
     if (fast_mode) {
+        if (T == 1 && H <= 4096 && (H & 3) == 0 && !h->rscores_t1_tried) {
+            h->rscores_t1_tried = true;
+            h->p_rscores_t1 = mk_pipeline(h->dev, h->lib, @"k_ink2_route_scores_fast_t1");
+        }
         const bool use_t1 = (T == 1 && H <= 4096 && (H & 3) == 0 && h->p_rscores_t1 != nil);
         [ce setComputePipelineState:use_t1 ? h->p_rscores_t1 : h->p_rscores_fast];
         [ce setBuffer:h->t[ir].rows offset:h->t[ir].off atIndex:0];
@@ -14292,6 +14320,11 @@ bool gpu_ink2_step_set(gpu_ink2 *h, const gpu_ink2_step_plan *P) {
              metal_ink2_attn_buffer(h, &h->cap_buf, fb * 4);
     }
     free(ix);
+    if (ok && !h->step_t1_tried) {
+        h->step_t1_tried = true;
+        h->p_step_read_t1 = mk_pipeline(h->dev, h->lib, @"k_ink2_step_read_t1");
+        h->p_sconv_t1     = mk_pipeline(h->dev, h->lib, @"k_ink2_sconv_store_add_t1");
+    }
     if (ok) h->step = S;
     else { h->step = S; ink2_mtl_step_free(h); }
     pthread_mutex_unlock(&h->lock);
@@ -17815,9 +17848,17 @@ void dflash_model_free(model_t *m) {
     }
 }
 
+int dflash_max_k(const dflash_rt *df) {
+    if (!df || !df->sw) return 15;
+    int max_k = df->sw->block_size - 1;
+    if (df->target && df->target->ink2 && max_k > 7) max_k = 7;
+    if (max_k > 15) max_k = 15;
+    return max_k < 1 ? 1 : max_k;
+}
+
 int dflash_default_k(const dflash_rt *df) {
     if (!df || !df->sw) return 4;
-    const int max_k = df->sw->block_size - 1;
+    const int max_k = dflash_max_k(df);
     // Calibrated for 0-ULP spec_exact verify: Qwen4 (256 experts, top-8) peaks
     // at k=5; Inkling-2 (32 experts, top-4, 4-column grouped verify pass) and
     // dense 30B targets peak at k=3 (4 verify rows). --draft-k overrides.

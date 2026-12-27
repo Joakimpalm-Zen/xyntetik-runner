@@ -242,7 +242,10 @@ int main(int argc, char **argv) {
         bool last = (off + step == init_prompt);
         lv = model_forward_batch(&V, prompt + off, step, off, last);
         lr = model_forward_batch(&R, prompt + off, step, off, last);
-        if (!lv || !lr) break;
+        if (model_forward_failed(&V) || model_forward_failed(&R) || (last && (!lv || !lr))) {
+            lv = lr = NULL;
+            break;
+        }
         off += step;
     }
     if (!lv || !lr || memcmp(lv, lr, sizeof(float) * (size_t)nv) != 0) {

@@ -2214,25 +2214,29 @@ kernel void k_mvfc_q4_K(MV_PARAMS) {
 // it took the kernel from 38.2 to 47.9 GB/s with the same bits.
 #define MVG_NR 4
 #define MVG4_NR 2
-#pragma clang fp contract(off) reassociate(off)
 static inline float q4k_tail_acc(float acc, float d, uchar s1, float dot1,
                                  float dmin, uchar m1, float sx1,
                                  uchar s2, float dot2, uchar m2, float sx2) {
+#pragma clang fp contract(off) reassociate(off)
     return acc + (d * s1 * dot1 - dmin * m1 * sx1 + d * s2 * dot2 - dmin * m2 * sx2);
 }
 static inline float q6k_tail_acc(float acc, float d, char s0, float d0,
                                  char s2, float d1, char s4, float d2,
                                  char s6, float d3) {
+#pragma clang fp contract(off) reassociate(off)
     return acc + d * (s0 * d0 + s2 * d1 + s4 * d2 + s6 * d3);
 }
 static inline float q80_tail_acc(float acc, float d, float dot) {
+#pragma clang fp contract(off) reassociate(off)
     return acc + d * dot;
 }
 static inline float f4_sum4(float4 v) {
+#pragma clang fp contract(off) reassociate(off)
     return (v.x + v.y + v.z) + v.w;
 }
 
 kernel void k_mvg_q4_K(MV_PARAMS) {
+#pragma clang fp contract(off) reassociate(off)
     int col_lo = (int)tgpig.y * a.col_tile;
     int ncol = min(min(a.col_tile, MVFC_COLS), a.n_col - col_lo);
     int nb = a.n_in / 256;
@@ -2351,6 +2355,7 @@ kernel void k_mvg_q4_K(MV_PARAMS) {
 // rows per simdgroup on solo decode and four rows per simdgroup on multi-column tiles.
 #define MVG6_NR 2
 kernel void k_mvg_q6_K(MV_PARAMS) {
+#pragma clang fp contract(off) reassociate(off)
     int col_lo = (int)tgpig.y * a.col_tile;
     int ncol = min(min(a.col_tile, MVFC_COLS), a.n_col - col_lo);
     int col_hi = col_lo + ncol;
@@ -2496,6 +2501,7 @@ kernel void k_mvg_q6_K(MV_PARAMS) {
 // and 4-row Q4_0, Q2_K, Q3_K, IQ4_NL, IQ4_XS, IQ2/IQ3 codebooks, BF16 and F16.
 #define MVG5_NR 2
 kernel void k_mvg_q5_K(MV_PARAMS) {
+#pragma clang fp contract(off) reassociate(off)
     int col_lo = (int)tgpig.y * a.col_tile;
     int ncol = min(min(a.col_tile, MVFC_COLS), a.n_col - col_lo);
     int nb = a.n_in / 256;
@@ -2622,6 +2628,7 @@ kernel void k_mvg_q5_K(MV_PARAMS) {
 // (n_out < 1024, e.g. GQA wk/wv with 256 rows) split K across 4 simdgroups (2 rows/TG)
 // to saturate all 40 GPU cores.
 kernel void k_mvg_q8_0(MV_PARAMS) {
+#pragma clang fp contract(off) reassociate(off)
     if (a.n_out >= 1024) {
         uint row0 = (tgpig.x * (ntg.x / 32) + sgitg) * MVG_NR;
         if (row0 >= (uint)a.n_out) return;
@@ -2738,7 +2745,6 @@ kernel void k_mvg_q8_0(MV_PARAMS) {
     if (col + 1 < col_hi) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
-#pragma clang fp contract(fast) reassociate(on)
 
 kernel void k_mvg_q4_0(MV_PARAMS) {
     uint row0 = (tgpig.x * (ntg.x / 32) + sgitg) * MVG_NR;
@@ -5799,11 +5805,11 @@ static inline float ffn_gua_apply(float gx, float ux, int act) {
     return act_silu(gx) * ux;
 }
 
-#pragma clang fp contract(off) reassociate(off)
 static inline float ffn_q5k_acc_16l(float acc, device const uchar *wb, ulong w_off, uint row, int nb, int b,
                                     int jj, int l0, int soff, bool hi, uchar u1, uchar u2,
                                     float4 xl0, float4 xl1, float4 xh0, float4 xh1,
                                     float sx1, float sx2) {
+#pragma clang fp contract(off) reassociate(off)
     device const uchar *blk = wb + w_off + ((ulong)row * nb + b) * 176;
     float d = (float)*(device const half *)blk;
     float dmin = (float)*(device const half *)(blk + 2);
@@ -5828,6 +5834,7 @@ static inline float ffn_q5k_acc_16l(float acc, device const uchar *wb, ulong w_o
 static inline float ffn_q6k_acc_16l(float acc, device const uchar *wb, ulong w_off, uint row, int nb, int b,
                                     int ip, int l0, int is,
                                     float4 x0, float4 x1, float4 x2, float4 x3) {
+#pragma clang fp contract(off) reassociate(off)
     device const uchar *blk = wb + w_off + ((ulong)row * nb + b) * 210;
     uchar4 lo = *(device const packed_uchar4 *)(blk + ip * 64 + l0);
     uchar4 hi = *(device const packed_uchar4 *)(blk + ip * 64 + 32 + l0);
@@ -5866,6 +5873,7 @@ static inline float ffn_q5k_dot_16l(float acc, float d, float dmin, uint sm,
                                     uchar u1, uchar u2,
                                     float4 xl0, float4 xl1, float4 xh0, float4 xh1,
                                     float sx1, float sx2) {
+#pragma clang fp contract(off) reassociate(off)
     float4 t1 = fma(float4(q0 & 0xF) + select(float4(0.0f), float4(16.0f), (h0 & u1) != 0), xl0,
                    (float4(q1 & 0xF) + select(float4(0.0f), float4(16.0f), (h1 & u1) != 0)) * xl1);
     float4 t2 = fma(float4(q0 >> 4)  + select(float4(0.0f), float4(16.0f), (h0 & u2) != 0), xh0,
@@ -5892,6 +5900,7 @@ static inline void ffn_q6k_load_16l(device const uchar *wb, ulong w_off, uint ro
 static inline float ffn_q6k_dot_16l(float acc, float d, char4 sv,
                                     uchar4 lo, uchar4 hi, uchar4 h,
                                     float4 x0, float4 x1, float4 x2, float4 x3) {
+#pragma clang fp contract(off) reassociate(off)
     float4 a0 = fma(float4((h >> 0) & 3), 16.0f, float4(lo & 0xF) - 32.0f) * x0;
     float4 a1 = fma(float4((h >> 2) & 3), 16.0f, float4(hi & 0xF) - 32.0f) * x1;
     float4 a2 = fma(float4((h >> 4) & 3), 16.0f, float4(lo >> 4)  - 32.0f) * x2;
@@ -5912,6 +5921,7 @@ static inline float ffn_q6k_dot_16l(float acc, float d, char4 sv,
     ushort sgitg [[simdgroup_index_in_threadgroup]]
 
 kernel void k_ffn_gua_q5_K(FFN_GUA_PARAMS) {
+#pragma clang fp contract(off) reassociate(off)
     int nb = a.n_in / 256, ix = tiisg >> 4, tid = tiisg & 15;
     int jj = tid >> 2, ir = tid & 3, l0 = ir * 8, soff = (jj * 2) & 3;
     bool hi = jj >= 2;
@@ -5967,6 +5977,7 @@ kernel void k_ffn_gua_q5_K(FFN_GUA_PARAMS) {
 }
 
 kernel void k_ffn_gua_q6_K(FFN_GUA_PARAMS) {
+#pragma clang fp contract(off) reassociate(off)
     int nb = a.n_in / 256, ix = tiisg >> 4, tid = tiisg & 15;
     int ip = tid >> 3, il = tid & 7, l0 = il * 4, is = ip * 8 + (l0 >> 4);
     if (a.n_col <= 1) {
@@ -6018,6 +6029,7 @@ kernel void k_ffn_gua_q6_K(FFN_GUA_PARAMS) {
 }
 
 kernel void k_ffn_gua_q5k_q6k(FFN_GUA_PARAMS) {
+#pragma clang fp contract(off) reassociate(off)
     int nb = a.n_in / 256, ix = tiisg >> 4, tid = tiisg & 15;
     int jj = tid >> 2, ir = tid & 3, l0_5 = ir * 8, soff = (jj * 2) & 3;
     bool hi = jj >= 2;
@@ -6085,6 +6097,7 @@ kernel void k_ffn_gua_q5k_q6k(FFN_GUA_PARAMS) {
 }
 
 kernel void k_ffn_gua_q6k_q5k(FFN_GUA_PARAMS) {
+#pragma clang fp contract(off) reassociate(off)
     int nb = a.n_in / 256, ix = tiisg >> 4, tid = tiisg & 15;
     int jj = tid >> 2, ir = tid & 3, l0_5 = ir * 8, soff = (jj * 2) & 3;
     bool hi = jj >= 2;
@@ -6155,6 +6168,7 @@ static inline float ffn_q4k_acc_16l(float acc, device const uchar *wb, ulong w_o
                                     uint row, int nb, int b, int jj, int l0, int soff, bool hi,
                                     float4 xl0, float4 xl1, float4 xh0, float4 xh1,
                                     float sx1, float sx2) {
+#pragma clang fp contract(off) reassociate(off)
     device const uchar *blk = wb + w_off + ((ulong)row * nb + b) * 144;
     float d = (float)*(device const half *)blk;
     float dmin = (float)*(device const half *)(blk + 2);
@@ -6195,6 +6209,7 @@ static inline float ffn_q4k_dot_16l(float acc, float d, float dmin, uint sm,
                                     uchar4 q0, uchar4 q1,
                                     float4 xl0, float4 xl1, float4 xh0, float4 xh1,
                                     float sx1, float sx2) {
+#pragma clang fp contract(off) reassociate(off)
     float4 t1 = fma(float4(q0 & 0xF), xl0, float4(q1 & 0xF) * xl1);
     float4 t2 = fma(float4(q0 >> 4),  xh0, float4(q1 >> 4)  * xh1);
     return q4k_tail_acc(acc, d, (uchar)(sm & 0xFFu), f4_sum4(t1),
@@ -6204,6 +6219,7 @@ static inline float ffn_q4k_dot_16l(float acc, float d, float dmin, uint sm,
 }
 
 kernel void k_ffn_gua_q4_K(FFN_GUA_PARAMS) {
+#pragma clang fp contract(off) reassociate(off)
     int nb = a.n_in / 256, ix = tiisg >> 4, tid = tiisg & 15;
     int jj = tid >> 2, ir = tid & 3, l0 = ir * 8, soff = (jj * 2) & 3;
     bool hi = jj >= 2;
@@ -6256,7 +6272,6 @@ kernel void k_ffn_gua_q4_K(FFN_GUA_PARAMS) {
         if (tiisg == 0) y[(ulong)c * a.y_stride + row] = ffn_gua_apply(vg, vu, a.act);
     }
 }
-#pragma clang fp contract(fast) reassociate(on)
 
 kernel void k_add(device float       *x [[buffer(0)]],
                   device const float *d [[buffer(1)]],
@@ -8063,21 +8078,21 @@ MOE_MVG_PAIR(iq4_nl,
           for (int r = 0; r < MVG_NR; r++) { uint row = row0 + r; if (row >= (uint)a.n_out) break; MOE_ROW_IQ4_NL(gbase, sg[r]); MOE_ROW_IQ4_NL(ubase, su[r]); }
       } }))
 
-#pragma clang fp contract(off) reassociate(off)
 static inline float moe_nvfp4_acc8(float acc, float sc, float4 vl, float4 vh, float4 xl, float4 xh) {
+#pragma clang fp contract(off) reassociate(off)
     float4 t = fma(vh, xh, vl * xl);
     return acc + sc * ((t.x + t.y + t.z) + t.w);
 }
 
 static inline float moe_iq_acc16(float acc, float4 w0a, float4 w0b, float4 w1a, float4 w1b,
                                  float4 xv0, float4 xv1, float4 xv2, float4 xv3) {
+#pragma clang fp contract(off) reassociate(off)
     float4 t = w0a * xv0;
     t = fma(w0b, xv1, t);
     t = fma(w1a, xv2, t);
     t = fma(w1b, xv3, t);
     return acc + ((t.x + t.y + t.z) + t.w);
 }
-#pragma clang fp contract(fast) reassociate(on)
 
 #define MOE_ROW_NVFP4(BASE, ACC) do { \
     device const uchar *blk = (BASE) + ((ulong)row * nb + b) * 36; \
