@@ -31,11 +31,14 @@ Runner 1.30.0 reduces repeated work when you serve conversations with images, ru
 
 ### Gates
 
-- Release checks run against the version commit `e8d4623a`. The Linux compatibility candidate passed startup and fixture inference on Ubuntu 24.04 and with glibc 2.38.
+- Linux passed all 39 CUDA device checks, 13 smoke checks, the activation probe, and both two-slot Inkling memory-pressure tests at 65,536 tokens. The Linux Python suite passed 4,995 tests. All skips matched the release list.
+- Apple M5 passed all eight macOS gates, including 5,330 Python tests, 576 API conformance tests with the optional SDKs, a server soak with 1,679 concurrent requests, and the T3 Metal suite. All skips matched the release list.
+- Both platforms passed all 25 offline CPU reference tests. Linux replayed training across the 1.24.0 boundary. The Ubuntu 24.04 candidate passed the glibc 2.38 startup and inference checks.
+- All six Tier 1 files passed on CPU, CUDA and Metal. Four device-specific answers were updated after isolating changes to CUDA prompt processing and a Metal scale-buffer fix.
 
 ### Known limits
 
-- No physical Windows CUDA host was available for this release. Hosted Windows checks cover the build and CPU behaviour.
+- No physical Windows CUDA host was available for this release. Hosted Windows checks cover the build, version and CPU smoke test.
 - DFlash2 requires Metal and a compatible checkpoint. The draft width depends on the checkpoint and model. NemoChonk MTP verifies at most three proposals per round on Metal. Inkling 2 does not support standalone lookup drafting.
 - Named contexts cannot include images. Vision LoRA supports the Inkling 2, Qwen4, Pixtral and Muse projector paths documented in the manual. DeepStack projectors are unsupported.
 
