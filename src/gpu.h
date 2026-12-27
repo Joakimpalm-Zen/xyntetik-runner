@@ -1406,6 +1406,13 @@ void          gpu_cuda_vmm_test_reset_seq(void);
 bool          gpu_cuda_vmm_instance_info(const model_t *m, size_t *gran_out,
                                          size_t *phys_bytes_out, size_t *va_bytes_out,
                                          uint64_t *kc_va_out, uint64_t *moe_va_out);
+bool          gpu_cuda_vmm_fit_estimate(const model_t *pm, int n_ctx, int gpu_layers,
+                                        bool mtp_bound, bool ring, int ring_rows,
+                                        const bool *is_swa, bool qsa_paged, bool kv_mapped,
+                                        bool v_shared, bool host_experts, bool has_lora,
+                                        const uint64_t *k_row_b, const uint64_t *v_row_b,
+                                        size_t *gran_out, uint64_t *phys_one_out,
+                                        uint64_t *va_one_out);
 gpu_vmm_pool *gpu_nc_vmm_pool_create(gpu_nc *g, int n_pages, size_t *gran_out);
 void          gpu_nc_vmm_pool_destroy(gpu_nc *g, gpu_vmm_pool *vp);
 bool          gpu_nc_vmm_reserve_va(gpu_nc *g, gpu_vmm_pool *vp, size_t bytes, uint64_t *va_out);

@@ -3098,6 +3098,45 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         f->gpu_weights[k] = dev_w;
         f->host_need[k] = host_w + (ring ? ring_kv : per_tok[k] * (uint64_t)f->n_ctx * slots)
                         + f->qsa_index_bytes * slots + f->cpu_mv_bytes;
+        f->vmm_on[k] = false;
+        f->vmm_phys[k] = 0;
+        f->vmm_va[k] = 0;
+        if (G > 0) {
+            uint64_t *k_rb = calloc((size_t)blocks, sizeof(uint64_t));
+            uint64_t *v_rb = calloc((size_t)blocks, sizeof(uint64_t));
+            bool eff_cpu_moe = (host_experts || f->cpu_moe_req) && pm.n_expert > 0 &&
+                               f->cpu_moe_layers_req != CPU_MOE_AUTO;
+            if (eff_cpu_moe) {
+                pm.cpu_moe = true;
+                pm.moe_host = calloc((size_t)pm.n_layer + 1, sizeof(bool));
+                if (pm.moe_host)
+                    model_moe_place_host(&pm, host_experts ? CPU_MOE_ALL : f->cpu_moe_layers_req);
+            }
+            if (k_rb && v_rb) {
+                for (int l = 0; l < blocks; l++) {
+                    if ((qsa_paged && geo.is_qsa[l]) ||
+                        (kv_mapped && (l >= f->n_layer || !is_swa[l])))
+                        continue;
+                    fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &k_rb[l], &v_rb[l]);
+                }
+                size_t vg = 0;
+                uint64_t vp1 = 0, vv1 = 0;
+                if (gpu_cuda_vmm_fit_estimate(&pm, f->n_ctx, G, is_full && f->mtp,
+                                              ring, rows, is_swa, qsa_paged, kv_mapped,
+                                              geo.v_shared, pm.moe_host != NULL, f->has_lora,
+                                              k_rb, v_rb, &vg, &vp1, &vv1)) {
+                    f->vmm_gran = (uint64_t)vg;
+                    f->vmm_on[k] = true;
+                    f->vmm_phys[k] = vp1 * slots;
+                    f->vmm_va[k] = vv1 * slots;
+                }
+            }
+            free(pm.moe_host);
+            pm.moe_host = NULL;
+            pm.cpu_moe = false;
+            free(k_rb);
+            free(v_rb);
+        }
     }
     free(is_swa);
     free(lb);
@@ -15641,8 +15680,17 @@ bool model_lora_use(model_t *m, const lora_set *ls) {
     struct lora_w *want_tab = ls ? ls->tab : NULL;
     if (m->lora == want_tab && m->lora_id == want_id && m->lora_borrowed == (ls != NULL))
         return true;
+    struct lora_w *prev_lora = m->lora;
+    bool prev_borrowed = m->lora_borrowed;
+    uint64_t prev_id = m->lora_id;
+    float prev_alpha = m->lora_alpha;
+    int prev_n_lora = m->n_lora;
+    struct lora_w *prev_s0_tab = m->lora_stack[0].tab;
+    float prev_s0_alpha = m->lora_stack[0].alpha;
+    uint64_t prev_s0_id = m->lora_stack[0].id;
+    bool prev_s0_borrowed = m->lora_stack[0].borrowed;
 #ifdef RUNNER_GPU_CUDA
-    if (m->gpu) gpu_lora_unbind(m);
+    if (!ls && m->gpu) gpu_lora_unbind(m);
 #endif
 #ifdef RUNNER_GPU_METAL
     // A switch to the bare model has no adapter hook to invalidate old pairs.
@@ -15659,14 +15707,24 @@ bool model_lora_use(model_t *m, const lora_set *ls) {
     m->lora_stack[0].borrowed = ls != NULL;
 #ifdef RUNNER_GPU_CUDA
     if (ls && m->gpu && !gpu_lora_bind(m)) {
-        m->lora = NULL;
-        m->lora_borrowed = false;
-        m->lora_id = 0;
-        m->lora_alpha = 0;
-        m->n_lora = 0;
-        memset(&m->lora_stack[0], 0, sizeof(m->lora_stack[0]));
+        // gpu_lora_bind stages replacement buffers transactionally before
+        // releasing any existing device adapter; restore m's prior state so
+        // model, device binding, and slot KV identity remain consistent.
+        m->lora = prev_lora;
+        m->lora_borrowed = prev_borrowed;
+        m->lora_id = prev_id;
+        m->lora_alpha = prev_alpha;
+        m->n_lora = prev_n_lora;
+        m->lora_stack[0].tab = prev_s0_tab;
+        m->lora_stack[0].alpha = prev_s0_alpha;
+        m->lora_stack[0].id = prev_s0_id;
+        m->lora_stack[0].borrowed = prev_s0_borrowed;
         return false;
     }
+#else
+    (void)prev_lora; (void)prev_borrowed; (void)prev_id;
+    (void)prev_alpha; (void)prev_n_lora;
+    (void)prev_s0_tab; (void)prev_s0_alpha; (void)prev_s0_id; (void)prev_s0_borrowed;
 #endif
     return true;
 }

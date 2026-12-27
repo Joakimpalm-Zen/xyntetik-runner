@@ -152,7 +152,7 @@ def dense_model(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def muse_vlm_pair(tmp_path_factory):
-    from tests.test_vision_lora import _make_mmproj
+    from test_vision_lora import _make_mmproj
 
     d = tmp_path_factory.mktemp("wave_a_vlm")
     m15_tmpl = d / "muse15.jinja"

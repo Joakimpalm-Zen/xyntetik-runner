@@ -3913,6 +3913,24 @@ test-cuda-spec-identity: runner $(TEST_SPEC_ID) test.gguf test-q8.gguf test-bf16
 	export RUNNER_CUDA_TC_DECODE=1; env=RUNNER_CUDA_TC_DECODE=1; \
 	for f in test-spec-wide-q4k.gguf test-spec-moe-g4.gguf test-spec-moe256-q8.gguf; do $(SPEC_ID_RUN); done; \
 	unset RUNNER_CUDA_TC_DECODE; \
+	for tf in test.gguf test-q8.gguf; do \
+	  for tkv in "" fp4; do \
+	    ./$(TEST_SPEC_ID) $$tf tree $$tkv > test-cuda-spec-identity.out 2>&1 || { cat test-cuda-spec-identity.out; exit 1; }; \
+	    if grep -q 'cpu,\|skipped' test-cuda-spec-identity.out; then \
+	      cat test-cuda-spec-identity.out; echo "test-cuda-spec-identity: skipped (no CUDA device for tree $$tf)"; exit 1; fi; \
+	    echo "$$tf tree $${tkv:-f16}: $$(tail -1 test-cuda-spec-identity.out)"; \
+	  done; \
+	done; \
+	for tf in test-spec-wide-q4k.gguf test-spec-moe256-q8.gguf; do \
+	  for tkv in "" q8 k8v4 fp4; do \
+	    ./$(TEST_SPEC_ID) $$tf tree $$tkv > test-cuda-spec-identity.out 2>&1 || { cat test-cuda-spec-identity.out; exit 1; }; \
+	    if grep -q 'cpu,\|skipped' test-cuda-spec-identity.out; then \
+	      cat test-cuda-spec-identity.out; echo "test-cuda-spec-identity: skipped (no CUDA device for tree $$tf)"; exit 1; fi; \
+	    echo "$$tf tree $${tkv:-f16}: $$(tail -1 test-cuda-spec-identity.out)"; \
+	  done; \
+	done; \
+	./$(TEST_SPEC_ID) test-spec-wide-q4k.gguf tree-cpu q8 > test-cuda-spec-identity.out 2>&1 || { cat test-cuda-spec-identity.out; exit 1; }; \
+	echo "test-spec-wide-q4k.gguf tree-cpu q8: $$(tail -1 test-cuda-spec-identity.out)"; \
 	rm -f test-spec-moe256.*.gguf test-spec-moe256-q8.gguf; \
 	QWEN4EXP_TEST_FUSED=1 QWEN4EXP_TEST_PLE_SCALE=1 QWEN4EXP_TEST_TOPK=8 QWEN4EXP_TEST_MTP=1 \
 	  QWEN4EXP_TEST_CTX=256 QWEN4EXP_TEST_HEAD_DIM=32 \

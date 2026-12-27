@@ -193,6 +193,27 @@ static void test_generic_moe_vmm_and_seg_graph(const char *moe_path) {
     ck(vmm_active && kc_va0 != 0 && moe_va0 != 0 && va_b > phys_b,
        "generic CUDA VMM instance active with distinct invariant KV/MoE VAs and va_bytes > phys_bytes");
 
+    // Verify model_fit_gpu VMM physical and VA estimates match live runtime instance byte-for-byte!
+    {
+        gguf_file gf_fit = { 0 };
+        model_fit fit = { 0 };
+        uint64_t gbud = 0, ghead = 0;
+        bool fit_ok = gguf_open_header(&gf_fit, moe_path) &&
+                      model_fit_report(&gf_fit, N_CTX, mp.n_batch, false, NULL, GPU_AUTO, &fit) &&
+                      gpu_offload_budget(0, &gbud, &ghead);
+        if (fit_ok) {
+            const char *cc = gpu_compute_capability();
+            if (cc && *cc) fit.gpu_cc_major = atoi(cc);
+            fit.kv_ring_mode = mp.kv_ring;
+            fit.has_lora = false;
+            fit_ok = model_fit_gpu(&gf_fit, &fit, gbud, ghead, 0, true);
+        }
+        ck(fit_ok && fit.vmm_on[0] && fit.vmm_gran == (uint64_t)gran &&
+           fit.vmm_phys[0] == (uint64_t)phys_b && fit.vmm_va[0] == (uint64_t)va_b,
+           "model_fit_gpu VMM physical and VA bytes match runtime gpu_cuda_vmm_instance_info byte-for-byte");
+        gguf_close(&gf_fit);
+    }
+
     float *v0 = model_forward(&m_vmm, prompt[0], 0);
     assert(v0);
     float mx0 = 0.0f;

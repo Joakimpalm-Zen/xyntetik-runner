@@ -2346,13 +2346,13 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
         fj_u64(w, "scratch_and_headroom_bytes", f->gpu_fixed);
         fj_u64(w, "headroom_bytes", v->headroom);
         {
-            size_t vmm_gran = 0;
-            if (gpu_cuda_vmm_requested() && gpu_cuda_vmm_granularity(&vmm_gran) && vmm_gran > 0) {
-                int vfmt = v->full > 0 ? v->full : (used.kv_format >= 0 && used.kv_format < 4 ? used.kv_format : 0);
-                uint64_t kv_phys = ((kv[vfmt] + (uint64_t)vmm_gran - 1ULL) / (uint64_t)vmm_gran) * (uint64_t)vmm_gran;
+            int vfmt = (f->requested_kv >= FIT_KV_F16 && f->requested_kv <= FIT_KV_FP4)
+                     ? f->requested_kv : -1;
+            if (vfmt >= 0 && f->vmm_on[vfmt] && f->vmm_gran > 0) {
                 fj_bool(w, "vmm_enabled", true);
-                fj_u64(w, "vmm_granularity_bytes", (uint64_t)vmm_gran);
-                fj_u64(w, "vmm_va_reserved_bytes", 2ULL * kv_phys * slots);
+                fj_u64(w, "vmm_granularity_bytes", f->vmm_gran);
+                fj_u64(w, "vmm_physical_bytes", f->vmm_phys[vfmt]);
+                fj_u64(w, "vmm_va_reserved_bytes", f->vmm_va[vfmt]);
             }
         }
         fj_obj(w, "per_kv_format");
@@ -2519,6 +2519,9 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     // R3.50: the KV ring the load would turn on (f.n_batch was set in
     // model_fit_report by the load's own batch rule)
     f.kv_ring_mode = mp->kv_ring;
+    f.has_lora = mp->lora_path != NULL || mp->fit_adapter_count > 0;
+    f.cpu_moe_req = mp->cpu_moe;
+    f.cpu_moe_layers_req = mp->cpu_moe_layers;
     // R3.58: a load that keeps every expert bank on the host (--cpu-moe, or
     // nemotron_h_moe's CUDA default, model.c model_default_placement) is
     // charged as that load charges it. --cpu-moe N and auto keep only some
@@ -3206,6 +3209,7 @@ typedef struct {
     float lora_scale;
     const char *lora_paths[MODEL_MAX_LORAS];
     float lora_scales[MODEL_MAX_LORAS];
+    float raw_lora_scales[MODEL_MAX_LORAS];
     int n_loras, n_lora_scales;
     const char *train_path, *train_out, *dpo_path, *train_lp_path, *train_teacher;
     int train_steps, train_ctx, lora_rank, save_every;
@@ -3786,19 +3790,18 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
                 return false;
             }
             o->lora_paths[o->n_loras] = v;
-            o->lora_scales[o->n_loras] = o->lora_scale;
+            o->lora_scales[o->n_loras] = 1.0f;
             o->n_loras++;
             o->lora_path = o->lora_paths[0];
         }
         else if (!strcmp(a, "--lora-scale")) {
             float sc = (float)float_arg(a, cli_next(a, argc, argv, &i), 0, FLT_MAX);
-            o->lora_scale = sc;
-            o->n_lora_scales++;
-            if (o->n_lora_scales == 1) {
-                for (int li = 0; li < o->n_loras; li++) o->lora_scales[li] = sc;
-            } else if (o->n_loras > 0) {
-                o->lora_scales[o->n_loras - 1] = sc;
+            if (o->n_lora_scales >= MODEL_MAX_LORAS) {
+                fprintf(stderr, "error: at most %d --lora-scale values\n", MODEL_MAX_LORAS);
+                *rc = 1;
+                return false;
             }
+            o->raw_lora_scales[o->n_lora_scales++] = sc;
         }
         else if (!strcmp(a, "--adapter")) {
             char *spec = strdup(cli_next(a, argc, argv, &i));
@@ -4073,6 +4076,32 @@ static bool cli_resolve_shape(cli_opts *o) {
         } else {
             o->fit_path = o->model_path;
         }
+    }
+    if (o->n_loras == 0) {
+        if (o->n_lora_scales > 1) {
+            fprintf(stderr, "error: multiple --lora-scale values require matching --lora adapters\n");
+            return false;
+        }
+        if (o->n_lora_scales == 1) o->lora_scale = o->raw_lora_scales[0];
+    } else if (o->n_lora_scales == 0) {
+        for (int li = 0; li < o->n_loras; li++) o->lora_scales[li] = 1.0f;
+        o->lora_scale = 1.0f;
+    } else if (o->n_lora_scales == 1) {
+        for (int li = 0; li < o->n_loras; li++) o->lora_scales[li] = o->raw_lora_scales[0];
+        o->lora_scale = o->raw_lora_scales[0];
+    } else if (o->n_lora_scales == o->n_loras) {
+        for (int li = 0; li < o->n_loras; li++) o->lora_scales[li] = o->raw_lora_scales[li];
+        o->lora_scale = o->lora_scales[0];
+    } else {
+        fprintf(stderr, "error: got %d --lora-scale value(s) for %d --lora adapter(s); "
+                        "pass one scale to broadcast or one per adapter\n",
+                o->n_lora_scales, o->n_loras);
+        return false;
+    }
+    if (o->n_loras > 1 && o->lora_sig) {
+        fprintf(stderr, "error: --lora-sig cannot be combined with multiple --lora adapters; "
+                        "place each bundle at <adapter>.sig\n");
+        return false;
     }
     // recommend's knobs, refused elsewhere rather than ignored
     if ((o->roster_path || o->memory_gib > 0 || o->ram_share > 0) && !o->recommend) {
@@ -6177,25 +6206,19 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
             oms_result_json(&osr, rt->model_sig_json, sizeof rt->model_sig_json);
         // R1.2.3: an adapter changes what is served, so the same trusted key
         // and the same "required" apply to it, with its own bundle
-        oms_result aosr;
-        memset(&aosr, 0, sizeof aosr);
+        oms_result asigs[MODEL_MAX_LORAS];
+        memset(asigs, 0, sizeof asigs);
         if (o->lora_path) {
-            oms_policy apol = { o->lora_sig, o->model_pubkey, o->require_signed_model };
-            if (!oms_check_artifact(o->lora_path, &apol, "adapter", &aosr)) {
-                *rc = 1;
-                return true;
-            }
-            if (aosr.status[0])
-                oms_result_json(&aosr, rt->adapter_sig_json, sizeof rt->adapter_sig_json);
-            for (int li = 1; li < o->n_loras; li++) {
-                oms_result eosr;
-                memset(&eosr, 0, sizeof eosr);
-                oms_policy epol = { NULL, o->model_pubkey, o->require_signed_model };
-                if (!oms_check_artifact(o->lora_paths[li], &epol, "adapter", &eosr)) {
+            for (int li = 0; li < o->n_loras; li++) {
+                oms_policy apol = { li == 0 ? o->lora_sig : NULL,
+                                    o->model_pubkey, o->require_signed_model };
+                if (!oms_check_artifact(o->lora_paths[li], &apol, "adapter", &asigs[li])) {
                     *rc = 1;
                     return true;
                 }
             }
+            if (asigs[0].status[0])
+                oms_result_json(&asigs[0], rt->adapter_sig_json, sizeof rt->adapter_sig_json);
         }
         if (!model_load(&rt->m, load_path, &o->mp)) { *rc = 1; return true; }
         if (!tokenizer_init(&rt->tok, &rt->m.gf)) return cli_load_refused(rt, rc);
@@ -6270,8 +6293,11 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
             if (o->serve)
                 provenance_note_load(&(provenance_load){
                     .model_path = load_path,
-                    .adapter_path = o->lora_path, .adapter_scale = o->lora_scale,
-                    .signature = &osr, .adapter_signature = &aosr,
+                    .signature = &osr,
+                    .n_adapters = o->n_loras,
+                    .adapter_paths = o->lora_paths,
+                    .adapter_scales = o->lora_scales,
+                    .adapter_signatures = asigs,
                     .envelope_state = env_state, .envelope_detail = env_line });
         }
         if (rt->m.mtp_layers)
@@ -11175,6 +11201,12 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
         cli_resolve_threads(o);
         o->mp.n_threads = o->n_threads;
         o->mp.lora_path = o->lora_path;
+        o->mp.lora_scale = o->n_loras > 0 ? o->lora_scales[0] : o->lora_scale;
+        o->mp.n_lora_extra = o->n_loras > 1 ? (o->n_loras - 1) : 0;
+        for (int li = 0; li < o->mp.n_lora_extra; li++) {
+            o->mp.lora_extra_paths[li] = o->lora_paths[li + 1];
+            o->mp.lora_extra_scales[li] = o->lora_scales[li + 1];
+        }
         o->mp.fit_adapter_paths = o->adapter_paths;
         o->mp.fit_adapter_count = o->n_adapters;
         return run_fit_check(o->fit_path, o->mp.n_ctx, &o->mp, o->parallel,

@@ -16357,6 +16357,22 @@ bool gpu_cuda_vmm_instance_info(const model_t *m, size_t *gran_out,
     if (moe_va_out) *moe_va_out = 0;
     return false;
 }
+bool gpu_cuda_vmm_fit_estimate(const model_t *pm, int n_ctx, int gpu_layers,
+                               bool mtp_bound, bool ring, int ring_rows,
+                               const bool *is_swa, bool qsa_paged, bool kv_mapped,
+                               bool v_shared, bool host_experts, bool has_lora,
+                               const uint64_t *k_row_b, const uint64_t *v_row_b,
+                               size_t *gran_out, uint64_t *phys_one_out,
+                               uint64_t *va_one_out) {
+    (void)pm; (void)n_ctx; (void)gpu_layers; (void)mtp_bound; (void)ring;
+    (void)ring_rows; (void)is_swa; (void)qsa_paged; (void)kv_mapped;
+    (void)v_shared; (void)host_experts; (void)has_lora;
+    (void)k_row_b; (void)v_row_b;
+    if (gran_out) *gran_out = 0;
+    if (phys_one_out) *phys_one_out = 0;
+    if (va_one_out) *va_one_out = 0;
+    return false;
+}
 gpu_vmm_pool *gpu_nc_vmm_pool_create(gpu_nc *g, int n_pages, size_t *gran_out) {
     (void)g; (void)n_pages;
     if (gran_out) *gran_out = 0;

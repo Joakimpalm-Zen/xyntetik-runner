@@ -22,6 +22,7 @@
    --info fit --format json VMM schema invariants.
 """
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -570,9 +571,11 @@ def test_spec_tree_wrong_first_draft_rescue_and_multiturn_compaction(
         )
         assert st3 == 200 and st4 == 200
         assert r_tr2["choices"][0]["message"]["content"] == r_ref2["choices"][0]["message"]["content"]
-        lp_ref = [x["token"] for x in r_ref2["choices"][0]["logprobs"]["content"]]
-        lp_tr = [x["token"] for x in r_tr2["choices"][0]["logprobs"]["content"]]
-        assert lp_tr == lp_ref
+        c_lp_ref = r_ref2["choices"][0]["logprobs"]["content"]
+        c_lp_tr = r_tr2["choices"][0]["logprobs"]["content"]
+        assert [x["token"] for x in c_lp_tr] == [x["token"] for x in c_lp_ref]
+        for x_tr, x_ref in zip(c_lp_tr, c_lp_ref):
+            assert abs(x_tr["logprob"] - x_ref["logprob"]) <= 1e-5
 
 
 def test_spec_tree_json_schema_stochastic_and_clean_fallbacks(
@@ -875,6 +878,164 @@ def test_stacked_multi_lora_merge_equivalence_and_refusals(
     )
     assert rc_rec != 0 and "--lora" in err_rec
 
+    # Scale occurrence-order zipping, singleton broadcast, and count-mismatch refusals:
+    _, sc_pre_raw, _ = _run_cli(
+        runner_bin,
+        [
+            "--gpu",
+            "off",
+            "-m",
+            str(f32),
+            "--lora-scale",
+            "0.75",
+            "--lora",
+            str(a1),
+            "--lora-scale",
+            "1.25",
+            "--lora",
+            str(a2),
+            "-c",
+            "128",
+            "--score",
+            "-p",
+            score_prompt,
+        ],
+    )
+    _, sc_zip_raw, _ = _run_cli(
+        runner_bin,
+        [
+            "--gpu",
+            "off",
+            "-m",
+            str(f32),
+            "--lora",
+            str(a1),
+            "--lora",
+            str(a2),
+            "--lora-scale",
+            "0.75",
+            "--lora-scale",
+            "1.25",
+            "-c",
+            "128",
+            "--score",
+            "-p",
+            score_prompt,
+        ],
+    )
+    _, sc_bcast_raw, _ = _run_cli(
+        runner_bin,
+        [
+            "--gpu",
+            "off",
+            "-m",
+            str(f32),
+            "--lora",
+            str(a1),
+            "--lora-scale",
+            "1.25",
+            "--lora",
+            str(a2),
+            "-c",
+            "128",
+            "--score",
+            "-p",
+            score_prompt,
+        ],
+    )
+    assert json.loads(sc_pre_raw)["logprobs"] == stk_cpu["logprobs"]
+    assert json.loads(sc_zip_raw)["logprobs"] == stk_cpu["logprobs"]
+    assert json.loads(sc_bcast_raw)["logprobs"] != stk_cpu["logprobs"]
+
+    # Ambiguous count mismatches (2 adapters + 3 scales, 0 adapters + 2 scales) refuse cleanly:
+    rc_m1, _, err_m1 = _run_cli(
+        runner_bin,
+        [
+            "--gpu",
+            "off",
+            "-m",
+            str(f32),
+            "--lora",
+            str(a1),
+            "--lora",
+            str(a2),
+            "--lora-scale",
+            "0.5",
+            "--lora-scale",
+            "0.75",
+            "--lora-scale",
+            "1.0",
+            "--score",
+            "-p",
+            "hi",
+        ],
+        expect_ok=False,
+    )
+    assert rc_m1 != 0 and "--lora-scale" in err_m1
+    rc_m2, _, err_m2 = _run_cli(
+        runner_bin,
+        [
+            "--gpu",
+            "off",
+            "-m",
+            str(f32),
+            "--lora-scale",
+            "0.5",
+            "--lora-scale",
+            "1.0",
+            "--score",
+            "-p",
+            "hi",
+        ],
+        expect_ok=False,
+    )
+    assert rc_m2 != 0 and "--lora-scale" in err_m2
+
+    # GET /v1/runner/provenance reports the full ordered stack with exact scales & digests
+    # on BOTH initial load AND POST /unload + registry reload!
+    sha1 = hashlib.sha256(a1.read_bytes()).hexdigest()
+    sha2 = hashlib.sha256(a2.read_bytes()).hexdigest()
+    prov_cmd = [
+        str(runner_bin),
+        "--gpu",
+        "off",
+        "-m",
+        str(f32),
+        "-c",
+        "128",
+        "--parallel",
+        "1",
+        "--lora",
+        str(a1),
+        "--lora-scale",
+        "0.75",
+        "--lora",
+        str(a2),
+        "--lora-scale",
+        "1.25",
+    ]
+    with _Server(prov_cmd) as spv:
+        with urllib.request.urlopen(spv.base + "/v1/runner/provenance", timeout=10) as rp:
+            pv0 = json.loads(rp.read().decode("utf-8"))
+        st0 = pv0["adapter"]
+        assert isinstance(st0, list) and len(st0) == 2
+        assert st0[0]["path"] == str(a1) and st0[0]["sha256"] == sha1 and st0[0]["scale"] == 0.75
+        assert st0[1]["path"] == str(a2) and st0[1]["sha256"] == sha2 and st0[1]["scale"] == 1.25
+
+        req_u = urllib.request.Request(spv.base + "/unload", data=b"", method="POST")
+        with urllib.request.urlopen(req_u, timeout=15) as ru:
+            assert ru.status == 200
+        st_c, _ = _post_json(
+            spv.base + "/v1/completions", {"prompt": "hello", "max_tokens": 2, "temperature": 0}
+        )
+        assert st_c == 200
+        with urllib.request.urlopen(spv.base + "/v1/runner/provenance", timeout=10) as rp2:
+            pv1 = json.loads(rp2.read().decode("utf-8"))
+        st1 = pv1["adapter"]
+        assert isinstance(st1, list) and len(st1) == 2
+        assert st1[0]["path"] == str(a1) and st1[0]["sha256"] == sha1 and st1[0]["scale"] == 0.75
+        assert st1[1]["path"] == str(a2) and st1[1]["sha256"] == sha2 and st1[1]["scale"] == 1.25
+
 
 def test_cuda_solospec_per_request_adapter_serving(
     wc_runner: Path, wc_fixtures: dict[str, Path]
@@ -962,6 +1123,67 @@ def test_cuda_solospec_per_request_adapter_serving(
         assert _ask1("one") == ref_one
         assert _ask1(None) == ref_base
 
+    # Failed CUDA per-request adapter switch (HTTP 500 on call 2 via RUNNER_TEST_GPU_LORA_OOM=at:2)
+    # must remain transactional and never leak prior adapter KV rows into subsequent bare or A turns!
+    if is_cuda:
+        oom_cmd = [
+            str(runner_bin),
+            "-m",
+            str(model),
+            "--gpu",
+            "auto",
+            "-c",
+            "512",
+            "--parallel",
+            "1",
+            "--adapter",
+            f"one={a1}",
+            "--adapter",
+            f"two={a2}",
+        ]
+        with _Server(
+            oom_cmd, env={**env, "RUNNER_TEST_GPU_LORA_OOM": "at:2"}
+        ) as soom:
+            def _ask_lp(tag: str | None, cache: bool = True) -> tuple[int, dict]:
+                payload = {
+                    "prompt": PROMPT,
+                    "temperature": 0,
+                    "max_tokens": 8,
+                    "logprobs": 4,
+                    "cache_prompt": cache,
+                    "ignore_eos": True,
+                }
+                if tag is not None:
+                    payload["model"] = f"{model.name}:{tag}"
+                return _post_json(soom.base + "/v1/completions", payload)
+
+            st_b0, b0 = _ask_lp(None, cache=False)
+            assert st_b0 == 200
+            st_a0, a0 = _ask_lp("one", cache=False)
+            assert st_a0 == 200
+            # Warm cached reference for "one" (189 cached KV rows + 1 decode column):
+            st_aw, a0_warm = _ask_lp("one", cache=True)
+            assert st_aw == 200
+            # Call #2 to gpu_lora_bind ("two") fails with HTTP 500:
+            st_fail, _ = _ask_lp("two", cache=True)
+            assert st_fail == 500
+            # Immediately after HTTP 500, cached "one" matches warm "one" at 0 ULP
+            # AND cached bare drops "one"'s KV and matches cold bare b0 at 0 ULP!
+            st_a_after, a_after = _ask_lp("one", cache=True)
+            assert st_a_after == 200
+            assert a_after["choices"][0]["text"] == a0["choices"][0]["text"]
+            assert (
+                a_after["choices"][0]["logprobs"]["token_logprobs"]
+                == a0_warm["choices"][0]["logprobs"]["token_logprobs"]
+            )
+            st_b_after, b_after = _ask_lp(None, cache=True)
+            assert st_b_after == 200
+            assert b_after["choices"][0]["text"] == b0["choices"][0]["text"]
+            assert (
+                b_after["choices"][0]["logprobs"]["token_logprobs"]
+                == b0["choices"][0]["logprobs"]["token_logprobs"]
+            )
+
 
 def test_host_moe_seg_graphs_warm_share_and_vmm_fit_schema(
     wc_runner: Path, wc_fixtures: dict[str, Path]
@@ -983,7 +1205,7 @@ def test_host_moe_seg_graphs_warm_share_and_vmm_fit_schema(
 
     _, fit_vmm_raw, _ = _run_cli(
         runner_bin,
-        ["-m", str(moe_q8), "-c", "2048", "--info", "fit", "--format", "json"],
+        ["-m", str(moe_q8), "-c", "16384", "--info", "fit", "--format", "json"],
         env={"RUNNER_CUDA_VMM": "1"},
     )
     fit_vmm = json.loads(fit_vmm_raw)
@@ -992,7 +1214,48 @@ def test_host_moe_seg_graphs_warm_share_and_vmm_fit_schema(
         assert dev_pl_vmm.get("vmm_enabled") is True
         gran = dev_pl_vmm.get("vmm_granularity_bytes", 0)
         assert isinstance(gran, int) and gran >= 4096 and (gran & (gran - 1)) == 0
-        assert dev_pl_vmm.get("vmm_va_reserved_bytes", 0) >= gran
+        # No host-MoE lending on full-GPU MoE: VA equals physical (2 layers x 4 MiB K + 4 MiB V = 16 MiB).
+        assert dev_pl_vmm.get("vmm_physical_bytes") == dev_pl_vmm.get("vmm_va_reserved_bytes")
+        phys_full = dev_pl_vmm["vmm_physical_bytes"]
+
+        # With --cpu-moe 99 + RUNNER_MOE_KV_LEND=1, physical KV stays identical while VA adds lent MoE pages!
+        _, fit_lend_raw, _ = _run_cli(
+            runner_bin,
+            [
+                "-m",
+                str(moe_q8),
+                "--cpu-moe",
+                "99",
+                "-c",
+                "16384",
+                "--info",
+                "fit",
+                "--format",
+                "json",
+            ],
+            env={"RUNNER_CUDA_VMM": "1", "RUNNER_MOE_KV_LEND": "1"},
+        )
+        pl_lend = json.loads(fit_lend_raw)["plans"]["device"]["placement"]
+        assert pl_lend["vmm_physical_bytes"] == phys_full
+        assert pl_lend["vmm_va_reserved_bytes"] == phys_full + gran
+
+        # Selected --kv q8 and --gpu 1 halve physical VMM charge accordingly, and paged QSA declines VMM:
+        _, fit_g1_raw, _ = _run_cli(
+            runner_bin,
+            ["-m", str(moe_q8), "--gpu", "1", "-c", "16384", "--info", "fit", "--format", "json"],
+            env={"RUNNER_CUDA_VMM": "1"},
+        )
+        pl_g1 = json.loads(fit_g1_raw)["plans"]["device"]["placement"]
+        assert pl_g1["vmm_physical_bytes"] == phys_full // 2
+        assert pl_g1["vmm_va_reserved_bytes"] == phys_full // 2
+
+        _, fit_q4_paged_raw, _ = _run_cli(
+            runner_bin,
+            ["-m", str(wc_fixtures["qwen4"]), "-c", "256", "--info", "fit", "--format", "json"],
+            env={"RUNNER_CUDA_VMM": "1", "RUNNER_TEST_QSA_PAGED": "1"},
+        )
+        pl_q4p = json.loads(fit_q4_paged_raw)["plans"]["device"]["placement"]
+        assert "vmm_enabled" not in pl_q4p
 
     if not is_cuda:
         return

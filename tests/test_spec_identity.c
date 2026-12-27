@@ -51,6 +51,7 @@
 #include "runner.h"
 #include "gate_gpu.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,7 +92,8 @@ int main(int argc, char **argv) {
     test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     const char *mode = argc > 2 ? argv[2] : "";
-    bool cpu = strcmp(mode, "cpu") == 0;
+    bool cpu = strcmp(mode, "cpu") == 0 || strcmp(mode, "tree-cpu") == 0;
+    bool tree = strcmp(mode, "tree") == 0 || strcmp(mode, "tree-cpu") == 0;
     bool lazy = strcmp(mode, "lazy") == 0;
     g_mtp = strcmp(mode, "mtp") == 0 || strcmp(mode, "mtp-cpumoe") == 0;
     g_cpu_moe = strcmp(mode, "cpumoe") == 0 || strcmp(mode, "mtp-cpumoe") == 0;
@@ -122,6 +124,71 @@ int main(int argc, char **argv) {
         return 0;
     }
     int nv = V.n_vocab;
+    if (tree) {
+        if (model_spec_tree_max_rows(&V) < 7) {
+            fprintf(stderr, "spec-identity(tree): FAIL: tree verification declined on %s (%s)\n",
+                    path, where);
+            model_free(&V); model_free(&R);
+            return 1;
+        }
+        int32_t tprompt[PROMPT];
+        for (int i = 0; i < PROMPT; i++) tprompt[i] = (int32_t)((2 + 2 * i) % nv);
+        float *lv_t = model_forward_batch(&V, tprompt, PROMPT, 0, true);
+        float *lr_t = model_forward_batch(&R, tprompt, PROMPT, 0, true);
+        if (!lv_t || !lr_t || memcmp(lv_t, lr_t, sizeof(float) * (size_t)nv) != 0) {
+            fprintf(stderr, "spec-identity(tree): FAIL: prefill mismatch on %s\n", path);
+            model_free(&V); model_free(&R);
+            return 1;
+        }
+        int tpos = PROMPT;
+        const int idx[4] = { 0, 4, 5, 6 };
+        const uint32_t tmask[7] = { 1u, 3u, 7u, 15u, 17u, 49u, 113u };
+        int tchecked = 0;
+        for (int round = 0; round < 12; round++) {
+            if (tpos + 7 >= V.n_ctx) break;
+            int32_t toks[7] = {
+                (int32_t)((1 + round) % nv), (int32_t)(3 % nv), (int32_t)(4 % nv), (int32_t)(5 % nv),
+                (int32_t)((7 + round) % nv), (int32_t)(8 % nv), (int32_t)(9 % nv)
+            };
+            int32_t po[7] = { tpos, tpos + 1, tpos + 2, tpos + 3, tpos + 1, tpos + 2, tpos + 3 };
+            if (!model_forward_verify_tree(&V, toks, 7, tpos, po, tmask)) {
+                fprintf(stderr, "spec-identity(tree): FAIL: model_forward_verify_tree failed at round %d\n", round);
+                model_free(&V); model_free(&R);
+                return 1;
+            }
+            for (int i = 0; i < 4; i++) {
+                float *lg = model_spec_row_logits(&V, idx[i]);
+                float *rr = model_forward(&R, toks[idx[i]], tpos + i);
+                if (!lg || !rr) {
+                    fprintf(stderr, "spec-identity(tree): FAIL: NULL logits at round %d row %d\n", round, i);
+                    model_free(&V); model_free(&R);
+                    return 1;
+                }
+                if (memcmp(lg, rr, sizeof(float) * (size_t)nv) != 0) {
+                    float mx = 0.0f;
+                    for (int j = 0; j < nv; j++) {
+                        float d = fabsf(lg[j] - rr[j]);
+                        if (d > mx) mx = d;
+                    }
+                    fprintf(stderr, "spec-identity(tree): FAIL round %d sibling-row %d max_abs=%g\n",
+                            round, i, (double)mx);
+                    model_free(&V); model_free(&R);
+                    return 1;
+                }
+                tchecked++;
+            }
+            if (!model_kv_compact_tree(&V, tpos, idx, 4)) {
+                fprintf(stderr, "spec-identity(tree): FAIL: model_kv_compact_tree failed at round %d\n", round);
+                model_free(&V); model_free(&R);
+                return 1;
+            }
+            tpos += 4;
+        }
+        model_free(&V); model_free(&R);
+        printf("spec-identity: ok (%s, %s cache, tree [0,4,5,6] %d full logit rows byte-identical to solo steps)\n",
+               where, g_kv ? g_kv : "f16", tchecked);
+        return 0;
+    }
     float *rows = malloc(sizeof(float) * (size_t)ROWS_MAX * nv);
     if (!rows) return 1;
     unsigned long tiles0 = gpu_exact_verify_tiles();

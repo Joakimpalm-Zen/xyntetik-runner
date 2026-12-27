@@ -15235,19 +15235,32 @@ bool gpu_lora_bind(model_t *m) {
         return true;
     }
     if (cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
-    lora_graphs_drop(g);
-    lora_dev_release(g);
+
+    static _Atomic int g_lora_bind_seq = 0;
+    int bind_seq = __atomic_add_fetch(&g_lora_bind_seq, 1, __ATOMIC_SEQ_CST);
+    const char *lora_oom = getenv("RUNNER_TEST_GPU_LORA_OOM");
+    bool inject_oom = false;
+    if (lora_oom && *lora_oom) {
+        if (!strncmp(lora_oom, "at:", 3)) {
+            int want_seq = atoi(lora_oom + 3);
+            inject_oom = (want_seq > 0 && bind_seq == want_seq);
+        } else if (strcmp(lora_oom, "0") != 0) {
+            inject_oom = true;
+        }
+    }
+
     size_t n = (size_t)n_st * (size_t)m->n_layer * LW_SLOTS;
-    g->lora_stack_n = n_st;
-    g->lora_n = (int)n;
-    g->lora_a = calloc(n, sizeof(*g->lora_a));
-    g->lora_b = calloc(n, sizeof(*g->lora_b));
-    g->lora_r_of = calloc(n, sizeof(*g->lora_r_of));
-    g->lora_scale = calloc(n, sizeof(*g->lora_scale));
-    if (!g->lora_a || !g->lora_b || !g->lora_r_of || !g->lora_scale) {
-        gpu_lora_unbind(m);
+    CUdeviceptr *new_a = calloc(n, sizeof(*new_a));
+    CUdeviceptr *new_b = calloc(n, sizeof(*new_b));
+    int *new_r_of = calloc(n, sizeof(*new_r_of));
+    float *new_scale = calloc(n, sizeof(*new_scale));
+    CUdeviceptr new_t = 0;
+    int new_max_r = 0;
+    if (!new_a || !new_b || !new_r_of || !new_scale) {
+        free(new_a); free(new_b); free(new_r_of); free(new_scale);
         return false;
     }
+
     int G = m->gpu_layers < m->n_layer ? m->gpu_layers : m->n_layer;
     size_t bytes = 0;
     for (int k = 0; k < n_st; k++) {
@@ -15261,46 +15274,66 @@ bool gpu_lora_bind(model_t *m) {
                 if (r > LORA_R_DEV_MAX) {
                     fprintf(stderr, "error: adapter rank %d exceeds the device "
                             "path's %d; run with --gpu off\n", r, LORA_R_DEV_MAX);
-                    gpu_lora_unbind(m);
-                    return false;
+                    goto fail_stage;
                 }
                 size_t na = sizeof(float) * (size_t)r * (size_t)n_in;
                 size_t nb = sizeof(float) * (size_t)n_out * (size_t)r;
                 size_t idx = ((size_t)k * (size_t)m->n_layer + (size_t)l) * LW_SLOTS + (size_t)sl;
-                const char *lora_oom = getenv("RUNNER_TEST_GPU_LORA_OOM");
-                bool inject_oom = lora_oom && *lora_oom && strcmp(lora_oom, "0") != 0;
                 if (inject_oom ||
-                    cu.MemAlloc(&g->lora_a[idx], na) != 0 ||
-                    cu.MemcpyHtoD(g->lora_a[idx], a, na) != 0 ||
-                    cu.MemAlloc(&g->lora_b[idx], nb) != 0 ||
-                    cu.MemcpyHtoD(g->lora_b[idx], b, nb) != 0) {
+                    cu.MemAlloc(&new_a[idx], na) != 0 ||
+                    cu.MemcpyHtoD(new_a[idx], a, na) != 0 ||
+                    cu.MemAlloc(&new_b[idx], nb) != 0 ||
+                    cu.MemcpyHtoD(new_b[idx], b, nb) != 0) {
                     fprintf(stderr, "error: cannot place the adapter in VRAM "
                             "(%.1f MB placed); run with --gpu off\n", bytes / 1e6);
-                    gpu_lora_unbind(m);
-                    return false;
+                    goto fail_stage;
                 }
-                g->lora_r_of[idx] = r;
-                g->lora_scale[idx] = scale;
-                if (r > g->lora_r) g->lora_r = r;
+                new_r_of[idx] = r;
+                new_scale[idx] = scale;
+                if (r > new_max_r) new_max_r = r;
                 bytes += na + nb;
             }
         }
     }
-    if (!g->lora_r) {          // adapter loaded, nothing on the device half
+    if (!new_max_r) {          // adapter loaded, nothing on the device half
+        free(new_a); free(new_b); free(new_r_of); free(new_scale);
         gpu_lora_unbind(m);
         return true;
     }
-    if (cu.MemAlloc(&g->lora_t,
-                    sizeof(float) * (size_t)g->win * (size_t)g->lora_r) != 0) {
+    if (cu.MemAlloc(&new_t,
+                    sizeof(float) * (size_t)g->win * (size_t)new_max_r) != 0) {
         fprintf(stderr, "error: cannot place the adapter scratch in VRAM; "
                 "run with --gpu off\n");
-        gpu_lora_unbind(m);
-        return false;
+        goto fail_stage;
     }
-    lora_graphs_drop(g);       // a graph captured before the adapter lacks its launches
+
+    // Commit atomically: release any prior binding only after the replacement is ready.
+    lora_graphs_drop(g);
+    lora_dev_release(g);
+    g->lora_stack_n = n_st;
+    g->lora_n = (int)n;
+    g->lora_a = new_a;
+    g->lora_b = new_b;
+    g->lora_r_of = new_r_of;
+    g->lora_scale = new_scale;
+    g->lora_r = new_max_r;
+    g->lora_t = new_t;
+    g->lora_generation++;
     fprintf(stderr, "gpu: %d adapter%s on device for %d block%s (%.1f MB VRAM)\n",
             n_st, n_st == 1 ? "" : "s", G, G == 1 ? "" : "s", bytes / 1e6);
     return true;
+
+fail_stage:
+    for (size_t i = 0; i < n; i++) {
+        if (new_a[i]) cu.MemFree(new_a[i]);
+        if (new_b[i]) cu.MemFree(new_b[i]);
+    }
+    if (new_t) cu.MemFree(new_t);
+    free(new_a);
+    free(new_b);
+    free(new_r_of);
+    free(new_scale);
+    return false;
 }
 
 void gpu_lora_unbind(model_t *m) {
@@ -25720,5 +25753,171 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
     out->patch_w  = wp;
     out->merged_h = hm;
     out->merged_w = wm;
+    return true;
+}
+
+static bool moe_lend_layer_ok_fit(const model_t *pm, int G, int l) {
+    if (!pm || l < 0 || l >= G || l >= pm->n_layer) return false;
+    const layer_t *ly = &pm->layers[l];
+    if (!ly->is_moe || (pm->moe_host && !pm->moe_host[l]) ||
+        ly->moe_split || ly->moe_gemma || pm->hyper_conn ||
+        pm->ffn_relu2 || pm->ffn_act != ACT_SILU)
+        return false;
+    if (!moe_bank_device_ok(pm, l)) return false;
+    if (ly->n_expert != pm->n_expert || ly->n_expert <= 0 ||
+        ly->n_expert > MOE_HOT_MAX_EXPERT || ly->n_expert > MOE_ROUTE_MAX)
+        return false;
+    if (ly->ffn_gate_inp_b || ly->ffn_gate_exps_b || ly->ffn_up_exps_b ||
+        ly->ffn_down_exps_b || ly->down_exps_scale)
+        return false;
+    if (!ly->ffn_gate_inp || !gpu_tensor_type_ok(ly->ffn_gate_inp)) return false;
+    const gguf_tensor *tw[3] = { ly->ffn_gate_exps, ly->ffn_up_exps, ly->ffn_down_exps };
+    for (int j = 0; j < 3; j++)
+        if (!tw[j] || tw[j]->scale != 1.0f || tw[j]->has_scale_companion ||
+            !gpu_tensor_type_ok(tw[j]) || !moe_indirect_type_ok(tw[j]->type))
+            return false;
+    return true;
+}
+
+bool gpu_cuda_vmm_fit_estimate(const model_t *pm, int n_ctx, int gpu_layers,
+                               bool mtp_bound, bool ring, int ring_rows,
+                               const bool *is_swa, bool qsa_paged, bool kv_mapped,
+                               bool v_shared, bool host_experts, bool has_lora,
+                               const uint64_t *k_row_b, const uint64_t *v_row_b,
+                               size_t *gran_out, uint64_t *phys_one_out,
+                               uint64_t *va_one_out) {
+    if (gran_out) *gran_out = 0;
+    if (phys_one_out) *phys_one_out = 0;
+    if (va_one_out) *va_one_out = 0;
+    size_t gran = 0;
+    if (!pm || qsa_paged || kv_mapped || gpu_layers <= 0 || n_ctx <= 0 ||
+        !k_row_b || !v_row_b || !gpu_cuda_vmm_requested() ||
+        !gpu_cuda_vmm_granularity(&gran) || gran == 0)
+        return false;
+
+    const bool mtp_dev = mtp_bound && gpu_layers == pm->n_layer;
+    const int n_dev = gpu_layers + (mtp_dev ? 1 : 0);
+    size_t *k_off = calloc((size_t)(n_dev > 0 ? n_dev : 1), sizeof(size_t));
+    size_t *v_off = calloc((size_t)(n_dev > 0 ? n_dev : 1), sizeof(size_t));
+    if (!k_off || !v_off) { free(k_off); free(v_off); return false; }
+
+    size_t k_raw = 0, v_raw = 0;
+    for (int l = 0; l < n_dev; l++) {
+        k_off[l] = k_raw;
+        v_off[l] = v_raw;
+        if (model_kv_owner(pm, l) != l) continue;
+        bool l_ring = ring && l < pm->n_layer && is_swa && is_swa[l];
+        size_t rows_l = (size_t)(l_ring ? ring_rows : n_ctx);
+        k_raw += (size_t)k_row_b[l] * rows_l;
+        if (!v_shared) v_raw += (size_t)v_row_b[l] * rows_l;
+    }
+    if (k_raw == 0) {
+        free(k_off); free(v_off);
+        return false;
+    }
+    size_t k_va_b = vmm_align_up_sz(k_raw, gran);
+    size_t v_va_b = v_shared ? 0u : vmm_align_up_sz(v_raw, gran);
+    uint64_t phys_one = (uint64_t)k_va_b + (uint64_t)v_va_b;
+    uint64_t moe_va_b = 0ULL;
+
+    const char *hot_e = getenv("RUNNER_MOE_HOT");
+    bool hot_req = hot_e && *hot_e && atoi(hot_e) > 0;
+    bool trace_req = model_moe_trace_on();
+    if (host_experts && !has_lora && !hot_req && !trace_req &&
+        !model_moe_replay_on() && moe_kv_lend_cfg() && pm->n_expert > 0) {
+        int min_rows = n_ctx / 4;
+        if (min_rows > 2048) min_rows = 2048;
+        if (min_rows < 256)  min_rows = 256;
+        const char *mr_e = getenv("RUNNER_TEST_MOE_KV_LEND_MIN_ROWS");
+        if (mr_e && *mr_e) {
+            int mv = atoi(mr_e);
+            if (mv >= 16 && mv < n_ctx) min_rows = mv;
+        }
+        int nk = (int)(k_va_b / gran);
+        int nv = (int)(v_va_b / gran);
+        int *elig = malloc(sizeof(int) * (size_t)pm->n_layer);
+        cuda_vmm_lend_page *cands = (nk + nv > 0)
+                                  ? malloc(sizeof(*cands) * (size_t)(nk + nv)) : NULL;
+        if (min_rows < n_ctx && elig && cands) {
+            int n_elig = 0;
+            for (int l = 0; l < gpu_layers && l < pm->n_layer; l++)
+                if (moe_lend_layer_ok_fit(pm, gpu_layers, l))
+                    elig[n_elig++] = l;
+            int n_cand = 0;
+            for (int bid = 0; n_elig > 0 && bid < 2; bid++) {
+                int np = bid == 0 ? nk : nv;
+                for (int p = 0; p < np; p++) {
+                    size_t b0 = (size_t)p * gran;
+                    size_t b1 = b0 + gran;
+                    int ev = n_ctx;
+                    bool pinned = false;
+                    for (int l = 0; l < n_dev; l++) {
+                        if (model_kv_owner(pm, l) != l) continue;
+                        size_t row_b = (size_t)(bid == 0 ? k_row_b[l] : v_row_b[l]);
+                        if (row_b == 0) continue;
+                        bool l_ring = ring && l < pm->n_layer && is_swa && is_swa[l];
+                        size_t rows_l = (size_t)(l_ring ? ring_rows : n_ctx);
+                        size_t l0 = bid == 0 ? k_off[l] : v_off[l];
+                        size_t l1 = l0 + rows_l * row_b;
+                        size_t ov0 = b0 > l0 ? b0 : l0;
+                        size_t ov1 = b1 < l1 ? b1 : l1;
+                        if (ov0 >= ov1) continue;
+                        if (l >= pm->n_layer || l_ring || model_kv_dim(pm, l) <= 0) {
+                            pinned = true;
+                            break;
+                        }
+                        int r_first = (int)((ov0 - l0) / row_b);
+                        if (r_first < min_rows) {
+                            pinned = true;
+                            break;
+                        }
+                        if (r_first < ev) ev = r_first;
+                    }
+                    if (!pinned && ev >= min_rows) {
+                        cands[n_cand++] = (cuda_vmm_lend_page){
+                            .buf_id = bid, .kv_page_idx = p, .evict_row = ev, .moe_page_id = -1
+                        };
+                    }
+                }
+            }
+            if (n_cand > 0 && n_elig > 0) {
+                qsort(cands, (size_t)n_cand, sizeof(*cands), vmm_lend_page_cmp_desc);
+                size_t moe_cap_bytes = (size_t)n_cand * gran;
+                size_t cursor = 0;
+                int n_placed = 0, max_page_used = -1;
+                for (int e = 0; e < pm->n_expert; e++) {
+                    bool any_in_rung = false;
+                    for (int li = 0; li < n_elig; li++) {
+                        int l = elig[li];
+                        const layer_t *ly = &pm->layers[l];
+                        uint64_t gs, us, ds;
+                        moe_hot_strides(ly, pm->n_embd, pm->n_ff_exp, &gs, &us, &ds);
+                        uint64_t gs_a = (gs + 255ULL) & ~255ULL;
+                        uint64_t us_a = (us + 255ULL) & ~255ULL;
+                        uint64_t ds_a = (ds + 255ULL) & ~255ULL;
+                        size_t rec_b = (size_t)(gs_a + us_a + ds_a);
+                        if (rec_b == 0 || cursor + rec_b > moe_cap_bytes) continue;
+                        if ((cursor >> 8) > (size_t)INT_MAX) continue;
+                        int p_hi = (int)((cursor + rec_b - 1u) / gran);
+                        if (p_hi >= n_cand) continue;
+                        cursor += rec_b;
+                        n_placed++;
+                        if (p_hi > max_page_used) max_page_used = p_hi;
+                        any_in_rung = true;
+                    }
+                    if (!any_in_rung) break;
+                }
+                if (n_placed > 0 && max_page_used >= 0)
+                    moe_va_b = (uint64_t)(max_page_used + 1) * (uint64_t)gran;
+            }
+        }
+        free(elig);
+        free(cands);
+    }
+    free(k_off);
+    free(v_off);
+    if (gran_out) *gran_out = gran;
+    if (phys_one_out) *phys_one_out = phys_one;
+    if (va_one_out) *va_one_out = phys_one + moe_va_b;
     return true;
 }

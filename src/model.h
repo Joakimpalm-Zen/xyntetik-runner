@@ -2080,6 +2080,13 @@ typedef struct {
     uint64_t gpu_inst_raw;
     uint64_t gpu_inst_allow;
     uint64_t gpu_batch_charge;
+    bool     has_lora;
+    bool     cpu_moe_req;
+    int      cpu_moe_layers_req;
+    uint64_t vmm_gran;
+    bool     vmm_on[4];
+    uint64_t vmm_phys[4];
+    uint64_t vmm_va[4];
 } model_fit;
 
 enum { FIT_KV_F16 = 0, FIT_KV_Q8, FIT_KV_K8V4, FIT_KV_FP4 };

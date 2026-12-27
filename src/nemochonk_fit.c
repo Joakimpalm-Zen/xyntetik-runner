@@ -1044,9 +1044,11 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     const char *reason = NULL;
     if (mp->fit_adapter_count && mp->lora_path)
         reason = "use either --lora or per-request --adapter";
-    const int count = mp->lora_path ? 1 : mp->fit_adapter_count;
+    const int count = mp->lora_path ? (1 + mp->n_lora_extra) : mp->fit_adapter_count;
     for (int i = 0; !reason && i < count; i++) {
-        const char *file = mp->lora_path ? mp->lora_path : mp->fit_adapter_paths[i];
+        const char *file = mp->lora_path
+                         ? (i == 0 ? mp->lora_path : mp->lora_extra_paths[i - 1])
+                         : mp->fit_adapter_paths[i];
         uint64_t pairs = 0, rank = 0;
         if (!nc_adapter_fit(g, &s, file, &pairs, &rank)) {
             reason = "cannot read a compatible NemoChonk LoRA adapter header";
@@ -1120,12 +1122,12 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         uint64_t kv_floor_0 = L_fit.mqa_paged ? L_fit.mqa_vram_kv : 0ULL;
         uint64_t rung_b = (can_warm && s.n_moe_blocks > 0)
                         ? 2ULL * (uint64_t)s.n_moe_blocks * slice_b : 0ULL;
-        if (nc_vmm_on && rung_b > 0)
-            rung_b = ((rung_b + (uint64_t)nc_vmm_gran - 1ULL) / (uint64_t)nc_vmm_gran) * (uint64_t)nc_vmm_gran;
         uint64_t chunk_fit_b = L_fit.mqa_chunk_bytes;
         if (nc_vmm_on && chunk_fit_b > 0)
             chunk_fit_b = ((chunk_fit_b + (uint64_t)nc_vmm_gran - 1ULL) / (uint64_t)nc_vmm_gran) * (uint64_t)nc_vmm_gran;
         uint64_t max_warm_b = (can_warm && max_rem > 0) ? (uint64_t)max_rem * rung_b : 0ULL;
+        if (nc_vmm_on && max_warm_b > 0)
+            max_warm_b = ((max_warm_b + (uint64_t)nc_vmm_gran - 1ULL) / (uint64_t)nc_vmm_gran) * (uint64_t)nc_vmm_gran;
         uint64_t max_kv_b   = L_fit.mqa_paged
                             ? (uint64_t)(L_fit.mqa_host > 0 ? slots : 1) *
                               (uint64_t)L_fit.mqa_n_chunks * chunk_fit_b : 0ULL;
@@ -1137,17 +1139,24 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
             opp_b = (vram_free_budget - vram_total - safety_floor) & ~255ULL;
             if (nc_vmm_on) opp_b = (opp_b / (uint64_t)nc_vmm_gran) * (uint64_t)nc_vmm_gran;
             if (opp_b > max_opp) opp_b = max_opp;
-            if (L_fit.mqa_host == 0)
-                opp_b = rung_b > 0 ? (opp_b / rung_b) * rung_b : 0ULL;
-            else if (!can_warm)
-                opp_b = chunk_fit_b > 0
-                      ? (opp_b / chunk_fit_b) * chunk_fit_b : 0ULL;
+            if (!nc_vmm_on) {
+                if (L_fit.mqa_host == 0)
+                    opp_b = rung_b > 0 ? (opp_b / rung_b) * rung_b : 0ULL;
+                else if (!can_warm)
+                    opp_b = chunk_fit_b > 0
+                          ? (opp_b / chunk_fit_b) * chunk_fit_b : 0ULL;
+            } else if (!can_warm && chunk_fit_b > 0) {
+                opp_b = (opp_b / chunk_fit_b) * chunk_fit_b;
+            }
         }
         elastic_pool_est = kv_floor_0 + opp_b;
-        if (nc_vmm_on) {
+        if (nc_vmm_on && elastic_pool_est > 0) {
+            elastic_pool_est = ((elastic_pool_est + (uint64_t)nc_vmm_gran - 1ULL) / (uint64_t)nc_vmm_gran) * (uint64_t)nc_vmm_gran;
             nc_vmm_va_est = max_warm_b + (L_fit.mqa_paged
                 ? (uint64_t)(L_fit.mqa_host > 0 ? slots : 1) * (uint64_t)L_fit.mqa_n_chunks * chunk_fit_b
                 : 0ULL);
+        } else {
+            nc_vmm_on = false;
         }
         cuda_elastic = L_fit.mqa_paged || elastic_pool_est > 0;
         if (can_warm && rung_b > 0 && elastic_pool_est > 0) {
@@ -1266,6 +1275,7 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         if (nc_vmm_on) {
             fj_bool(w, "vmm_enabled", true);
             fj_u64(w, "vmm_granularity_bytes", (uint64_t)nc_vmm_gran);
+            fj_u64(w, "vmm_physical_bytes", elastic_pool_est);
             fj_u64(w, "vmm_va_reserved_bytes", nc_vmm_va_est);
         }
         fj_i64_or_null(w, "extra_hot_est_max_per_layer", cuda_disc, extra_hot_max_est);

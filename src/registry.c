@@ -314,22 +314,30 @@ int swap_to_expect(const char *want, const resident_expect *ex, sock_t owner) {
         oms_result osr;
         memset(&osr, 0, sizeof osr);
         bool sig_refused = !oms_check_model(SV.reg[idx].path, &SV.signing, &osr);
-        // the --lora adapter comes back with every reload, under the same
+        // the --lora adapter stack comes back with every reload, under the same
         // trusted key (R1.2.3)
-        oms_result aosr;
-        memset(&aosr, 0, sizeof aosr);
-        if (!sig_refused && SV.mp.lora_path) {
-            oms_policy apol = { SV.mp.lora_sig, SV.signing.pubkey_path,
-                                SV.signing.required };
-            sig_refused = !oms_check_artifact(SV.mp.lora_path, &apol,
-                                              "adapter", &aosr);
-            for (int li = 0; !sig_refused && li < SV.mp.n_lora_extra; li++) {
+        int n_prov_loras = 0;
+        const char *prov_paths[MODEL_MAX_LORAS] = {0};
+        float prov_scales[MODEL_MAX_LORAS] = {0};
+        oms_result prov_asigs[MODEL_MAX_LORAS];
+        memset(prov_asigs, 0, sizeof prov_asigs);
+        if (SV.mp.lora_path) {
+            prov_paths[n_prov_loras] = SV.mp.lora_path;
+            prov_scales[n_prov_loras] = SV.mp.lora_scale;
+            n_prov_loras++;
+            for (int li = 0; li < SV.mp.n_lora_extra && n_prov_loras < MODEL_MAX_LORAS; li++) {
                 if (!SV.mp.lora_extra_paths[li]) continue;
-                oms_result eosr;
-                memset(&eosr, 0, sizeof eosr);
-                oms_policy epol = { NULL, SV.signing.pubkey_path, SV.signing.required };
-                sig_refused = !oms_check_artifact(SV.mp.lora_extra_paths[li], &epol,
-                                                  "adapter", &eosr);
+                prov_paths[n_prov_loras] = SV.mp.lora_extra_paths[li];
+                prov_scales[n_prov_loras] = SV.mp.lora_extra_scales[li];
+                n_prov_loras++;
+            }
+        }
+        if (!sig_refused && n_prov_loras > 0) {
+            for (int li = 0; !sig_refused && li < n_prov_loras; li++) {
+                oms_policy apol = { li == 0 ? SV.mp.lora_sig : NULL,
+                                    SV.signing.pubkey_path, SV.signing.required };
+                sig_refused = !oms_check_artifact(prov_paths[li], &apol,
+                                                  "adapter", &prov_asigs[li]);
             }
         }
         bool model_ok = m && !sig_refused && model_load(m, SV.reg[idx].path, &SV.mp);
@@ -485,8 +493,11 @@ int swap_to_expect(const char *want, const resident_expect *ex, sock_t owner) {
         }
         provenance_note_load(&(provenance_load){
             .model_path = SV.reg[idx].path,
-            .adapter_path = SV.mp.lora_path, .adapter_scale = SV.mp.lora_scale,
-            .signature = &osr, .adapter_signature = &aosr,
+            .signature = &osr,
+            .n_adapters = n_prov_loras,
+            .adapter_paths = prov_paths,
+            .adapter_scales = prov_scales,
+            .adapter_signatures = prov_asigs,
             .envelope_state = env_state, .envelope_detail = env_line });
         resident_store(idx);
     }
@@ -520,21 +531,31 @@ bool slot_use_adapter(slot_t *s, int idx, sock_t fd) {
     if (lock_dev) sched_prefill_begin();
     bool ok = model_lora_use(s->m, want_set);
     if (lock_dev) sched_prefill_end();
+    if (s->m->lora_id != before) {
+        // Reconcile slot tag and drop any KV rows computed under the prior
+        // adapter even if a non-transactional backend dropped to bare on !ok.
+        if (ok) {
+            s->adapter = idx;
+        } else if (s->m->lora_id == 0) {
+            s->adapter = -1;
+        } else {
+            s->adapter = -1;
+            for (int i = 0; i < SV.n_adapters; i++) {
+                if (SV.adapters[i].set && model_lora_set_id(SV.adapters[i].set) == s->m->lora_id) {
+                    s->adapter = i;
+                    break;
+                }
+            }
+        }
+        engine_refresh_identity(&s->e);
+        engine_reset(&s->e);
+    } else if (ok) {
+        s->adapter = idx;
+    }
     if (!ok) {
         send_error(fd, 500, "cannot install the requested adapter on this "
                             "slot (see server log)");
         return false;
-    }
-    s->adapter = idx;
-    if (s->m->lora_id != before) {
-        // The shared prefix cache keys on the identity, which folds in the
-        // adapter id; the slot's OWN KV is matched by tokens alone
-        // (engine_rewind), so rows computed under the previous adapter are
-        // dropped here or the next request reuses them. Measured: a bare
-        // request after an adapted one with the same prompt answered with
-        // logprobs ~0.07 off the bare reference before this reset.
-        engine_refresh_identity(&s->e);
-        engine_reset(&s->e);
     }
     return true;
 }

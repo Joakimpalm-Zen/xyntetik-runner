@@ -34,10 +34,14 @@
 
 typedef struct {
     const char *model_path;
-    const char *adapter_path;     // NULL = no adapter
+    const char *adapter_path;     // NULL = no adapter (single-adapter convenience)
     float       adapter_scale;
     const oms_result *signature;  // NULL or empty status = none requested/found
     const oms_result *adapter_signature;   // the same, for adapter_path
+    int         n_adapters;       // >0: ordered --lora stack (overrides adapter_path)
+    const char *const *adapter_paths;
+    const float *adapter_scales;
+    const oms_result *adapter_signatures;
     int         envelope_state;   // enum envelope_state
     const char *envelope_detail;  // the gate's one-line summary ("" when silent)
 } provenance_load;
