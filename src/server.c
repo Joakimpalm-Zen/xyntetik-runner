@@ -3470,8 +3470,9 @@ static bool try_affinity_handoff(slot_t *s, sock_t fd, const char *method,
     if (!SV.q.shutdown && SV.slots) {
         for (int i = 0; i < SV.n_slots; i++) {
             slot_t *p = &SV.slots[i];
-            if (p != s && !p->has_handoff && p->adapter == adapter &&
-                (p->finishing || ((p->parked || p->draining) && p->e.pos >= 16))) {
+            if (p != s && !p->has_handoff &&
+                (p->finishing || ((p->parked || p->draining) && p->e.pos >= 16)) &&
+                p->adapter == adapter) {
                 any_peer = true;
                 break;
             }
@@ -3508,7 +3509,7 @@ static bool try_affinity_handoff(slot_t *s, sock_t fd, const char *method,
             g_affinity_chat_prompt = NULL;
         }
     }
-    if (!ptoks || n_ptoks < 2 || n_ptoks >= s->m->n_ctx) {
+    if (!ptoks || n_ptoks < 17 || n_ptoks >= s->m->n_ctx) {
         free(ptoks);
         return false;
     }
@@ -4270,14 +4271,16 @@ static bool stop_was_requested(void) { return win_stop_requested != 0; }
 // process may serve again (tests/test_server_restart.c). Nothing after
 // server_run returns may block on output: the server writes only to unbuffered
 // stderr, so exit() has nothing left to flush. docs/server-notes.md.
-static double drain_grace_s = 2.0, drain_hard_s = 10.0, drain_late_s = 0;
+static atomic_llong drain_grace_us = 2000000LL,
+                    drain_hard_us  = 10000000LL,
+                    drain_late_us  = 0LL;
 static _Atomic(const char *) drain_stage;   // static strings, safe for the watchdog to read
 #define DRAIN_FIRING UINT_MAX     // drain_owner once a watchdog has claimed the exit
 static atomic_uint drain_owner, drain_runs;
 
 double server_drain_deadline(void) {
     long long t = atomic_load(&stop_at_us);
-    return t ? t / 1e6 + drain_grace_s : 0;
+    return t ? t / 1e6 + (double)atomic_load(&drain_grace_us) / 1e6 : 0;
 }
 
 // The test hooks shorten both bounds (RUNNER_TEST_DRAIN_GRACE_MS,
@@ -4287,10 +4290,10 @@ double server_drain_deadline(void) {
 static void drain_bounds_init(void) {
     const char *g = getenv("RUNNER_TEST_DRAIN_GRACE_MS");
     const char *h = getenv("RUNNER_TEST_DRAIN_HARD_MS");
-    drain_grace_s = g && *g ? atof(g) / 1000.0 : 2.0;
-    drain_hard_s = h && *h ? atof(h) / 1000.0 : 10.0;
+    atomic_store(&drain_grace_us, g && *g ? (long long)(atof(g) * 1000.0 + 0.5) : 2000000LL);
+    atomic_store(&drain_hard_us,  h && *h ? (long long)(atof(h) * 1000.0 + 0.5) : 10000000LL);
     const char *l = getenv("RUNNER_TEST_DRAIN_LATE_MS");
-    drain_late_s = l && *l ? atof(l) / 1000.0 : 0;
+    atomic_store(&drain_late_us,  l && *l ? (long long)(atof(l) * 1000.0 + 0.5) : 0LL);
     atomic_store(&stop_at_us, 0);
     atomic_store(&drain_stage, "admission");
 }
@@ -4323,7 +4326,9 @@ static void *drain_note(void *arg) {
 // arg: the number of the server_run whose stop this watchdog bounds
 static void *drain_watchdog(void *arg) {
     unsigned me = (unsigned)(uintptr_t)arg;
-    double hard = drain_hard_s;
+    if (atomic_load(&drain_owner) != me) return NULL;
+    double hard = (double)atomic_load(&drain_hard_us) / 1e6;
+    double late = (double)atomic_load(&drain_late_us) / 1e6;
     // Armed before serving: an accept-path handler, a full queue, or the
     // rejection of queued clients can block before the worker joins begin.
     long long t;
@@ -4349,7 +4354,7 @@ static void *drain_watchdog(void *arg) {
         if (left <= 0) break;
         plat_sleep_ms(left > 0.1 ? 100 : (int)(left * 1000) + 1);
     }
-    if (drain_late_s > 0) plat_sleep_ms((int)(drain_late_s * 1000));
+    if (late > 0) plat_sleep_ms((int)(late * 1000));
     // claim the exit, unless the run released its bound at this very moment
     unsigned owner = me;
     if (!atomic_compare_exchange_strong(&drain_owner, &owner, DRAIN_FIRING)) return NULL;

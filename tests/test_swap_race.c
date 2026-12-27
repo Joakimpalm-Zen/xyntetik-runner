@@ -130,6 +130,125 @@ static void *churn_thread(void *arg) {
     return NULL;
 }
 
+static atomic_int g_adapter_ok;
+
+typedef struct {
+    model_t   m;
+    tokenizer tok;
+    int       rc;
+} adapter_srv_ctx;
+
+static void *adapter_serve_thread(void *arg) {
+    adapter_srv_ctx *c = arg;
+    model_params p;
+    memset(&p, 0, sizeof(p));
+    p.gpu_mode  = GPU_OFF;
+    p.n_threads = 1;
+    p.n_ctx     = 256;
+    p.n_batch   = 16;
+    if (!model_load(&c->m, g_model, &p)) { c->rc = -1; return NULL; }
+    if (!tokenizer_init(&c->tok, &c->m.gf)) { model_free(&c->m); c->rc = -2; return NULL; }
+    sampler smp = {0};
+    sampler_reset(&smp);
+    sampler_override ov;
+    memset(&ov, 0, sizeof(ov));
+    sampler_resolve(&smp, c->m.arch, NULL, -1, &ov);
+    c->rc = server_run(&c->m, &c->tok, g_model, &p, smp, &ov, g_port,
+                       2, 1, -1, NULL, 0, false, 0, NULL, -1.0f, false, false, -1, false, NULL);
+    tokenizer_free(&c->tok);
+    model_free(&c->m);
+    return NULL;
+}
+
+static void *adapter_client_thread(void *arg) {
+    int tid = (int)(intptr_t)arg;
+    const char *base_name = plat_path_base(g_model);
+    for (int i = 0; i < 16 && !g_fail; i++) {
+        char mname[256], body[512], req[1024];
+        int mode = (tid + i) % 3;
+        if (mode == 0) snprintf(mname, sizeof mname, "%s", base_name);
+        else if (mode == 1) snprintf(mname, sizeof mname, "%s:tuned", base_name);
+        else snprintf(mname, sizeof mname, "%s:zero", base_name);
+        int bn = snprintf(body, sizeof body,
+                          "{\"model\":\"%s\",\"prompt\":\"the quick brown fox "
+                          "jumps over the lazy dog again and again across "
+                          "every single token boundary for slot affinity %d\","
+                          "\"max_tokens\":2,\"temperature\":0}",
+                          mname, (tid + i) % 4);
+        int n = snprintf(req, sizeof req,
+                         "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                         "Content-Type: application/json\r\n"
+                         "Content-Length: %d\r\n\r\n%s", bn, body);
+        char *r = http_req(req, (size_t)n, 15.0);
+        if (r) {
+            if (strstr(r, "200 OK")) atomic_fetch_add(&g_adapter_ok, 1);
+            free(r);
+        }
+    }
+    return NULL;
+}
+
+static void run_parallel_adapter_affinity_race(void) {
+    char ad1[512], ad2[512];
+    snprintf(ad1, sizeof ad1, "swap-race-tuned-%d.gguf", g_port);
+    snprintf(ad2, sizeof ad2, "swap-race-zero-%d.gguf", g_port);
+    model_t gm;
+    memset(&gm, 0, sizeof gm);
+    model_params gp;
+    memset(&gp, 0, sizeof gp);
+    gp.gpu_mode  = GPU_OFF;
+    gp.n_threads = 1;
+    gp.n_ctx     = 128;
+    gp.n_batch   = 8;
+    ck(model_load(&gm, g_model, &gp), "load base model for adapter fixture");
+    if (g_fail) return;
+    ck(model_lora_train_init(&gm, 2, 4.0f, 7) && model_lora_save(&gm, ad2),
+       "write zero adapter fixture");
+    model_lora_free(&gm);
+    ck(model_lora_train_init(&gm, 2, 8.0f, 11) && model_lora_save(&gm, ad1),
+       "write tuned adapter fixture");
+    model_free(&gm);
+    if (g_fail) { remove(ad1); remove(ad2); return; }
+
+    const char *names[2] = { "tuned", "zero" };
+    const char *paths[2] = { ad1, ad2 };
+    server_set_adapters(names, paths, 2, 1.0f);
+
+    adapter_srv_ctx actx;
+    memset(&actx, 0, sizeof actx);
+    actx.rc = -99;
+    g_port++;
+    pthread_t sth;
+    ck(pthread_create(&sth, NULL, adapter_serve_thread, &actx) == 0,
+       "start parallel=2 adapter server thread");
+    if (!g_fail) {
+        static const char HEALTH[] =
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        char *up = NULL;
+        double dl = plat_now() + 20.0;
+        while (!up && plat_now() < dl) {
+            up = http_req(HEALTH, sizeof(HEALTH) - 1, 2.0);
+            if (!up) plat_sleep_ms(20);
+        }
+        ck(up != NULL, "parallel=2 adapter server answered /health");
+        free(up);
+
+        pthread_t cth[4];
+        for (int i = 0; i < 4; i++)
+            pthread_create(&cth[i], NULL, adapter_client_thread, (void *)(intptr_t)i);
+        for (int i = 0; i < 4; i++)
+            pthread_join(cth[i], NULL);
+
+        server_request_stop();
+        pthread_join(sth, NULL);
+        ck(actx.rc == 0, "parallel=2 adapter server_run returned 0");
+        ck(atomic_load(&g_adapter_ok) == 64, "all 64 concurrent adapter completions returned 200");
+    }
+    server_set_adapters(NULL, NULL, 0, 1.0f);
+    remove(ad1);
+    remove(ad2);
+}
+
 #include "test_stdout.h"
 int main(int argc, char **argv) {
     test_stdout_by_line();
@@ -178,10 +297,13 @@ int main(int argc, char **argv) {
     pthread_join(server_th, NULL);
     ck(g_rc == 0, "server_run returned 0");
 
+    if (!g_fail) run_parallel_adapter_affinity_race();
+
     if (g_fail) {
         fprintf(stderr, "swap race: FAILED\n");
         return 1;
     }
-    printf("swap race: %d capabilities answers across model swaps\n", answered);
+    printf("swap race: %d capabilities answers across model swaps + %d parallel adapter turns\n",
+           answered, atomic_load(&g_adapter_ok));
     return 0;
 }
