@@ -4816,6 +4816,12 @@ test-metal:
 test-metal: SHELL := $(GATE_SHELL)
 test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-metal
 
+# Other tests put alternate implementations in OBJDIR. The standalone
+# DFlash probes supply their own main and need only the runner's objects.
+.PHONY: print-dflash-objects
+print-dflash-objects:
+	@printf '%s\n' $(filter-out $(OBJDIR)/main.o,$(RUNNER_OBJ))
+
 .PHONY: test-metal-dflash
 test-metal-dflash: runner $(TEST_SPEC_ID) $(TEST_INKLING2_VERIFY)
 ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)

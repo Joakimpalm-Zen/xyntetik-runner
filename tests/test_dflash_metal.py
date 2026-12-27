@@ -16,13 +16,12 @@ Covers:
    `[4,2041)` draft IDs with `ring_lo == 4`) and `config.json` identity isolation in the shared
    weight cache across hardlinked `model.safetensors`.
 """
-import glob
+import filecmp
 import json
 import math
 import os
 import pathlib
 import random
-import shutil
 import struct
 import subprocess
 import sys
@@ -48,6 +47,22 @@ def runner_bin():
     if not caps.get("gpu"):
         pytest.skip("Metal GPU unavailable")
     return str(exe)
+
+
+@pytest.fixture(scope="module")
+def probe_objects(runner_bin):
+    # Helper builds can switch config.stamp. Match the executable under test
+    # and ask make for its link inputs, excluding other tests' objects.
+    linked = next((p for p in (ROOT / ".build").glob("*/runner")
+                   if p.is_file() and filecmp.cmp(p, runner_bin, shallow=False)), None)
+    assert linked, f"no matching build for {runner_bin}"
+    result = subprocess.run(
+        ["make", "-s", "--no-print-directory", f"OBJDIR={linked.parent.relative_to(ROOT)}",
+         "print-dflash-objects"], cwd=ROOT, env=nested_make_env(),
+        capture_output=True, text=True, check=True)
+    objs = [str(ROOT / name) for name in result.stdout.splitlines()]
+    assert objs and all(pathlib.Path(obj).is_file() for obj in objs), objs
+    return objs
 
 
 @pytest.fixture(scope="module")
@@ -279,7 +294,7 @@ def test_qwen4_spec_identity_qsa_boundary_and_state64_refold(spec_id_bin, tmp_pa
     assert "byte-identical to solo steps" in r_64.stdout
 
 
-def test_inkling2_512_experts_and_fast_partial_commits(runner_bin, ink2_verify_bin, tmp_path):
+def test_inkling2_512_experts_and_fast_partial_commits(runner_bin, ink2_verify_bin, probe_objects, tmp_path):
     ink_512 = tmp_path / "ink2_e512.gguf"
     subprocess.run([sys.executable, str(ROOT / "tests" / "inkling2_tiny.py"),
                     str(ink_512), "--dense", "q8_0", "--verify", "--experts", "512", "--wide"], check=True)
@@ -291,10 +306,6 @@ def test_inkling2_512_experts_and_fast_partial_commits(runner_bin, ink2_verify_b
         assert "44 accept cases" in rv.stdout
 
     # T>=16 MPP prefill at E=512: verify first-use vs repeat T=24 prefill takes identical route & bits
-    stamp = ROOT / ".build" / "config.stamp"
-    assert stamp.exists(), ".build/config.stamp missing"
-    objdir = ROOT / ".build" / stamp.read_text().strip()
-    objs = [str(p) for p in sorted(objdir.glob("*.o")) if p.name != "main.o"]
     probe_c = tmp_path / "ink2_first_use.c"
     probe_bin = tmp_path / "ink2_first_use"
     probe_c.write_text(r"""
@@ -354,7 +365,7 @@ int main(int argc, char **argv) {
 }
 """, encoding="utf-8")
     subprocess.run(["cc", "-O2", "-std=gnu11", "-DRUNNER_GPU_METAL", "-I", str(ROOT / "src"),
-                    str(probe_c), *objs, "-o", str(probe_bin),
+                    str(probe_c), *probe_objects, "-o", str(probe_bin),
                     "-lm", "-lpthread", "-framework", "Metal", "-framework", "Foundation"], check=True)
     subprocess.run([str(probe_bin), str(ink_512)], capture_output=True, text=True, check=True)
     subprocess.run([str(probe_bin), str(ink_512)], capture_output=True, text=True, check=True,
@@ -412,14 +423,7 @@ def test_dflash2_end_to_end_proposals_and_ineligible_qwen4_decline(runner_bin, t
     assert "Qwen4 target fast Metal graph is ineligible" in declined.stderr.decode("utf-8", "replace")
 
 
-def test_dflash2_wrap_rewind_ring_bounds_and_config_cache_isolation(runner_bin, tmp_path):
-    # Locate compiled object directory matching runner_bin
-    stamp = (ROOT / ".build" / "config.stamp")
-    assert stamp.exists(), ".build/config.stamp missing"
-    objdir = ROOT / ".build" / stamp.read_text().strip()
-    objs = [str(p) for p in sorted(objdir.glob("*.o")) if p.name != "main.o"]
-    assert objs, f"no objects in {objdir}"
-
+def test_dflash2_wrap_rewind_ring_bounds_and_config_cache_isolation(runner_bin, probe_objects, tmp_path):
     dense = tmp_path / "dense_ring.gguf"
     subprocess.run([sys.executable, str(ROOT / "scripts" / "make-test-model.py"),
                     "--layers", "2", "--n-embd", "256", "--n-ff", "512", "--head-dim", "64",
@@ -562,7 +566,7 @@ int main(int argc, char **argv) {
 """, encoding="utf-8")
 
     subprocess.run(["cc", "-O2", "-std=gnu11", "-DRUNNER_GPU_METAL", "-I", str(ROOT / "src"),
-                    str(probe_c)] + objs + ["-o", str(probe_bin), "-lm", "-lpthread",
+                    str(probe_c), *probe_objects, "-o", str(probe_bin), "-lm", "-lpthread",
                     "-framework", "Metal", "-framework", "Foundation"], check=True)
     rp = subprocess.run([str(probe_bin), str(dense), str(df_dir8), str(df_dir4)],
                         capture_output=True, text=True)
