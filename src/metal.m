@@ -920,7 +920,7 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
     id<MTLBuffer> kt     = new_f32_scratch(g->dev, nb * (size_t)kv_dim);
     id<MTLBuffer> vt     = new_f32_scratch(g->dev, nb * (size_t)kv_dim);
     size_t nff_scr       = m->n_ff > 0 ? (size_t)m->n_ff : 1;
-    size_t hb_scr        = nff_scr + (((nff_scr & 511u) == 0) ? 64u : 0u);
+    size_t hb_scr        = nff_scr + 64u;
     id<MTLBuffer> hb     = new_f32_scratch(g->dev, nb * hb_scr);
     id<MTLBuffer> hb2    = new_f32_scratch(g->dev, nb * hb_scr);
     // the scores of as many columns as the scratch's bound allows: a wider
@@ -7009,7 +7009,11 @@ static bool metal_enc_ffn(metal_fwd *F, int l, const metal_layer_plan *P) {
             if (g->xh_src == g->hb) g->xh_src = nil;
             enc_mem_barrier(g, F->e);
         } else {
-            int hb_stride = (n > 1 && (nff_l & 511) == 0 && nff_l <= m->n_ff) ? (nff_l + 64) : nff_l;
+            int hb_stride = nff_l;
+            if (n > 1 && (nff_l & 511) == 0 && nff_l <= m->n_ff &&
+                (size_t)n * (size_t)(nff_l + 64) * sizeof(float) <= g->hb.length &&
+                (size_t)n * (size_t)(nff_l + 64) * sizeof(float) <= g->hb2.length)
+                hb_stride = nff_l + 64;
             if ((n == 1 || (m->spec_exact && n <= 8)) && metal_fuse_on() && !g->lora_a &&
                 enc_ffn_gua_decode(g, F->e, m, ly, ffn_in, n_embd, nff_l, n, ffn_stride, hb_stride)) {
                 enc_mem_barrier(g, F->e);
@@ -7105,15 +7109,18 @@ static bool metal_enc_layer_tail(metal_fwd *F, int l) {
             enc_mv_n(g, F->e, m, m->output, g->xb, 0, g->logits, 0,
                      n_embd, m->n_vocab, nil, n, xdim, m->n_vocab);
         } else {
-            int c = n - 1;
-            NSUInteger xo = foff((size_t)c * n_embd);
-            NSUInteger xbo = foff((size_t)c * xdim);
-            enc_xnorm(g, F->e, g->x, xo, g->xb, xbo, g->out_norm,
-                        n_embd, m->rms_eps);
-            enc_mem_barrier(g, F->e);
-            enc_mv(g, F->e, m, m->output, g->xb, xbo, g->logits,
-                   foff((size_t)c * m->n_vocab),
-                   n_embd, m->n_vocab, nil);
+            int c0 = m->spec_want_all >= n ? 0 : n - 1;
+            for (int c = c0; c < n; c++) {
+                if (c > c0) enc_mem_barrier(g, F->e);
+                NSUInteger xo = foff((size_t)c * n_embd);
+                NSUInteger xbo = foff((size_t)c * xdim);
+                enc_xnorm(g, F->e, g->x, xo, g->xb, xbo, g->out_norm,
+                          n_embd, m->rms_eps);
+                enc_mem_barrier(g, F->e);
+                enc_mv(g, F->e, m, m->output, g->xb, xbo, g->logits,
+                       foff((size_t)c * m->n_vocab),
+                       n_embd, m->n_vocab, nil);
+            }
         }
     }
     return true;
@@ -9311,6 +9318,9 @@ static void qwen4_metal_bind_recurrence(model_t *m, gpu_ink2 *h) {
     m->ssm_state_mem = state;
 }
 
+static bool q4_fast_eligible(const model_t *m, int n, int pos);
+static struct qwen4_fast_graph *q4_fast_get(model_t *m);
+
 bool gpu_qwen4_metal_bind(model_t *m, bool ordered) {
     @autoreleasepool {
     if (metal_init_injected("device")) return false;
@@ -9362,6 +9372,8 @@ bool gpu_qwen4_metal_bind(model_t *m, bool ordered) {
     h->qwen_ordered = ordered;
     qwen4_metal_bind_recurrence(m, h);
     m->metal_products = h;
+    if (!ordered && q4_fast_eligible(m, 1, 0))
+        (void)q4_fast_get(m);
     if (getenv("RUNNER_DEBUG_VRAM"))
         fprintf(stderr, "Qwen4 Metal workspace: %zu bytes per slot\n", workspace);
     fprintf(stderr, "gpu: Qwen4 Metal projections active; %s attention and %s DeltaNet recurrence\n",
@@ -9376,6 +9388,8 @@ bool gpu_qwen4_metal_dn_ready(const model_t *m) {
 
 static _Atomic unsigned long metal_qwen_dn_dispatches;
 unsigned long gpu_metal_qwen4_dn_dispatches(void) { return metal_qwen_dn_dispatches; }
+static _Atomic unsigned long metal_qwen_qsa_dispatches;
+unsigned long gpu_metal_qwen4_qsa_dispatches(void) { return metal_qwen_qsa_dispatches; }
 
 // ---- Single-Command-Buffer 40-Layer Qwen4 Metal Graph ------------------------
 
@@ -10408,6 +10422,7 @@ static void q4_enc_attn(struct qwen4_fast_graph *q4, id<MTLComputeCommandEncoder
                          model_kv_is_ring(m, l) ? m->kv_ring : 0,
                          metal_voff(g, m, l), model_kv_kind_v(m) };
         [e setComputePipelineState:g->p_attn_qsa];
+        metal_qwen_qsa_dispatches += (unsigned long)n_sp;
         [e setBuffer:g->q offset:foff((size_t)c_sp * (size_t)q_dim) atIndex:0];
         [e setBuffer:metal_kbuf(g, m, l) offset:0 atIndex:1];
         [e setBuffer:metal_vbuf(g, m, l) offset:0 atIndex:2];
@@ -12837,12 +12852,12 @@ static bool ink2_mtl_experts_slots(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
     // Regime 3: Apple M5 Metal 4 TensorOps Grouped MoE GEMM for prefill (T >= 16)
     const int bs13 = ggml_block_size(type13), bs2 = ggml_block_size(type2);
     const size_t max_tiles = (size_t)(nslots / 32 + E + 4);
-    if (fast_mode && T >= 16 && metal_moe_mm_on() && metal_mm_on() && h->mpp_lib &&
+    if (fast_mode && T >= 16 && E <= 512 && metal_moe_mm_on() && metal_mm_on() && h->mpp_lib &&
         h->mpp_moe[type13] && h->mpp_moe[type2] && h->mpp_moe_tiles && h->mpp_pack_xh && h->p_moe_eoff &&
         (H % 64 == 0) && (F % 64 == 0) && bs13 > 0 && bs2 > 0 && (H % bs13 == 0) && (F % bs2 == 0) &&
         h->eact.length >= fb * (size_t)nslots * (size_t)(2 * F) &&
         h->moe_colmap.length >= sizeof(int) * (size_t)nslots &&
-        h->moe_eoff.length >= sizeof(int) * (size_t)(E + 1) &&
+        h->moe_eoff.length >= 2u * sizeof(int) * (size_t)(E + 1) &&
         h->mpp_tiles.length >= sizeof(uint32_t) * (1 + 3 * max_tiles) &&
         h->mpp_xh.length >= sizeof(uint16_t) * (size_t)(T * H > nslots * F ? T * H : nslots * F) &&
         h->mpp_xsc.length >= fb * (size_t)nslots) {
@@ -17140,6 +17155,10 @@ typedef struct dflash_shared_weights {
     ino_t    file_ino;
     uint64_t file_size;
     int64_t  file_mtime;
+    dev_t    cfg_dev;
+    ino_t    cfg_ino;
+    uint64_t cfg_size;
+    int64_t  cfg_mtime;
     id<MTLDevice> dev;
     id<MTLBuffer> wbuf;
     size_t   payload_bytes;
@@ -17167,6 +17186,7 @@ struct dflash_rt {
     int                    logit_stride;
     int                    kv_pos;
     int                    ring_lo;
+    int                    feat_lo;
     int                    feat_hi;
     int                    commit_cap;
     id<MTLComputePipelineState> p_cap, p_gather, p_rms, p_conv;
@@ -17476,12 +17496,16 @@ static bool df_st_require_bf16(const char *hdr, const char *end, const char *nam
 static dflash_shared_weights *dflash_weights_acquire(id<MTLDevice> dev,
                                                      const char *cfg_path,
                                                      const char *st_path) {
-    struct stat st;
+    struct stat st, cst;
     if (stat(st_path, &st) != 0 || st.st_size <= 16) return NULL;
+    if (stat(cfg_path, &cst) != 0 || cst.st_size <= 2) return NULL;
     pthread_mutex_lock(&g_dflash_mu);
     for (dflash_shared_weights *it = g_dflash_cache; it; it = it->next) {
-        if (it->dev == dev && it->file_dev == st.st_dev && it->file_ino == st.st_ino &&
-            it->file_size == (uint64_t)st.st_size && it->file_mtime == (int64_t)st.st_mtime) {
+        if (it->dev == dev &&
+            it->file_dev == st.st_dev && it->file_ino == st.st_ino &&
+            it->file_size == (uint64_t)st.st_size && it->file_mtime == (int64_t)st.st_mtime &&
+            it->cfg_dev == cst.st_dev && it->cfg_ino == cst.st_ino &&
+            it->cfg_size == (uint64_t)cst.st_size && it->cfg_mtime == (int64_t)cst.st_mtime) {
             it->refs++;
             pthread_mutex_unlock(&g_dflash_mu);
             return it;
@@ -17621,6 +17645,10 @@ static dflash_shared_weights *dflash_weights_acquire(id<MTLDevice> dev,
     sw->file_ino      = st.st_ino;
     sw->file_size     = (uint64_t)st.st_size;
     sw->file_mtime    = (int64_t)st.st_mtime;
+    sw->cfg_dev       = cst.st_dev;
+    sw->cfg_ino       = cst.st_ino;
+    sw->cfg_size      = (uint64_t)cst.st_size;
+    sw->cfg_mtime     = (int64_t)cst.st_mtime;
     sw->dev           = [dev retain];
     sw->wbuf          = wbuf;
     sw->payload_bytes = (size_t)payload;
@@ -17673,11 +17701,14 @@ static void dflash_enc_capture_raw(dflash_rt *df, id<MTLComputeCommandEncoder> e
         } else if (pos > df->feat_hi) {
             df->ring_lo = pos;
             df->kv_pos  = pos;
+            df->feat_lo = pos;
             df->feat_hi = pos;
         }
     }
     int r_skip = n_rows > DFLASH_RING_CAP ? (n_rows - DFLASH_RING_CAP) : 0;
     int n_keep = n_rows - r_skip;
+    int phys_flo = pos + n_rows - DFLASH_RING_CAP;
+    if (phys_flo > df->feat_lo) df->feat_lo = phys_flo;
     struct { int H, n_slots, slot, pos, n_rows, src_stride, r_skip; } ca = {
         sw->hidden_size, sw->n_targets, slot, pos, n_rows, src_stride, r_skip
     };
@@ -17802,6 +17833,7 @@ void dflash_reset(dflash_rt *df) {
     if (!df) return;
     df->kv_pos  = 0;
     df->ring_lo = 0;
+    df->feat_lo = 0;
     df->feat_hi = 0;
 }
 
@@ -17811,12 +17843,28 @@ void dflash_rewind(dflash_rt *df, int target_pos) {
         dflash_reset(df);
         return;
     }
-    if (target_pos < df->kv_pos) {
-        if (df->kv_pos - target_pos >= DFLASH_RING_CAP || target_pos < df->ring_lo)
-            df->ring_lo = target_pos;
-        df->kv_pos = target_pos;
+    if (target_pos < df->feat_lo) {
+        df->feat_lo = target_pos;
+        df->feat_hi = target_pos;
+        df->ring_lo = target_pos;
+        df->kv_pos  = target_pos;
+        return;
     }
     if (target_pos < df->feat_hi) df->feat_hi = target_pos;
+    if (target_pos < df->ring_lo) {
+        df->ring_lo = target_pos;
+        df->kv_pos  = target_pos;
+    } else if (target_pos < df->kv_pos) {
+        df->kv_pos = target_pos;
+    }
+}
+
+void dflash_get_bounds(const dflash_rt *df, int *kv_pos, int *ring_lo,
+                       int *feat_lo, int *feat_hi) {
+    if (kv_pos)  *kv_pos  = df ? df->kv_pos  : 0;
+    if (ring_lo) *ring_lo = df ? df->ring_lo : 0;
+    if (feat_lo) *feat_lo = df ? df->feat_lo : 0;
+    if (feat_hi) *feat_hi = df ? df->feat_hi : 0;
 }
 
 static bool dflash_ensure_commit_cap(dflash_rt *df, int need) {
@@ -17969,6 +18017,10 @@ static bool dflash_embed_token(dflash_rt *df, const model_t *target, int32_t id,
     size_t ers = ggml_row_size(target->tok_embd->type, H);
     dequant_row(target->tok_embd->type,
                 (const uint8_t *)target->tok_embd->data + (size_t)id * ers, dst, H);
+    float sc = target->tok_embd->scale * target->embd_scale;
+    if (sc != 1.0f) {
+        for (int i = 0; i < H; i++) dst[i] *= sc;
+    }
     return true;
 }
 
@@ -18015,10 +18067,20 @@ dflash_rt *dflash_load(const char *path, model_t *target, const model_params *mp
         g->queue = [ink_h->q retain];
         g->dummy = [ink_h->dummy retain];
         if (metal_device_supports_mpp(g->dev)) {
-            char mwhy[256] = "";
-            g->mpp_lib = mpp_library(g->dev, mwhy, sizeof mwhy);
+            pthread_mutex_lock(&ink_h->lock);
+            ink2_mtl_ensure_mpp_locked(ink_h);
+            if (ink_h->mpp_lib) g->mpp_lib = [ink_h->mpp_lib retain];
+            pthread_mutex_unlock(&ink_h->lock);
+            if (!g->mpp_lib) {
+                char mwhy[256] = "";
+                g->mpp_lib = mpp_library(g->dev, mwhy, sizeof mwhy);
+            }
         }
     } else if (target->qwen4_text_export && target->metal_products) {
+        if (!q4_fast_eligible(target, 1, 0)) {
+            fprintf(stderr, "draft: Qwen4 target fast Metal graph is ineligible — ignoring --draft\n");
+            return NULL;
+        }
         struct qwen4_fast_graph *q4 = q4_fast_get(target);
         if (!q4 || !q4->g || !model_spec_verify_ok(target)) {
             fprintf(stderr, "draft: Qwen4 target Metal graph is not active — ignoring --draft\n");
@@ -18027,7 +18089,9 @@ dflash_rt *dflash_load(const char *path, model_t *target, const model_params *mp
         g = q4->g;
         target_max_id = target->hyper_conn ? (target->n_layer - 2) : (target->n_layer - 1);
         target_embed_rows = target->tok_embd ? (int)target->tok_embd->ne[1] : target->n_vocab;
-    } else if (target->gpu && target->gpu_layers >= target->n_layer && model_spec_verify_ok(target)) {
+    } else if (target->gpu && target->gpu_layers >= target->n_layer &&
+               !target->deepseek2 && !target->nemochonk && !target->hyper_conn &&
+               model_spec_verify_ok(target)) {
         g = (gpu_t *)target->gpu;
         target_max_id = target->n_layer - 1;
         target_embed_rows = target->tok_embd ? (int)target->tok_embd->ne[1] : target->n_vocab;
@@ -18202,7 +18266,7 @@ int dflash_propose(dflash_rt *df, model_t *target, int32_t cur_tok, int cur_pos,
     if (max_p <= 0) return 0;
 
     // Require target features covering the uncommitted accepted span.
-    if (df->feat_hi < cur_pos) return 0;
+    if (df->feat_hi < cur_pos || df->feat_lo >= cur_pos) return 0;
 
     gpu_ink2 *lock_owner = df->ink_h ? df->ink_h : (gpu_ink2 *)target->metal_products;
     if (lock_owner) pthread_mutex_lock(&lock_owner->lock);
@@ -18217,10 +18281,9 @@ int dflash_propose(dflash_rt *df, model_t *target, int32_t cur_tok, int cur_pos,
 
     int commit_start = df->kv_pos;
     int min_window   = cur_pos > DFLASH_RING_CAP ? (cur_pos - DFLASH_RING_CAP) : 0;
-    if (commit_start < min_window) {
-        commit_start = min_window;
-        if (df->ring_lo < commit_start) df->ring_lo = commit_start;
-    }
+    if (df->feat_lo > min_window) min_window = df->feat_lo;
+    if (commit_start < min_window) commit_start = min_window;
+    if (df->ring_lo < min_window) df->ring_lo = min_window;
     int commit_rows = cur_pos - commit_start;
     if (commit_rows > 0 && !dflash_ensure_commit_cap(df, commit_rows)) {
         if (lock_owner) pthread_mutex_unlock(&lock_owner->lock);
@@ -18466,10 +18529,18 @@ int dflash_propose(dflash_rt *df, model_t *target, int32_t cur_tok, int cur_pos,
     g->conc_enc = false;
     [e endEncoding];
     if (ok) {
+        if (commit_rows > 0) {
+            int phys_klo = cur_pos - DFLASH_RING_CAP;
+            if (phys_klo > df->ring_lo) df->ring_lo = phys_klo;
+        }
         if (df->ink_h) ink2_rset_commit(df->ink_h);
         [cb commit];
         [cb waitUntilCompleted];
         ok = (cb.status == MTLCommandBufferStatusCompleted && !metal_command_failed(cb));
+        if (!ok && commit_rows > 0) {
+            df->ring_lo = cur_pos;
+            df->kv_pos  = cur_pos;
+        }
     }
     if (ok && commit_rows > 0) df->kv_pos = cur_pos;
     if (lock_owner) pthread_mutex_unlock(&lock_owner->lock);

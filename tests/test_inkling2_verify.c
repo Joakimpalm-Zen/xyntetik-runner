@@ -204,6 +204,13 @@ static bool identity(model_t *m, bool cpu, bool per_op) {
             fprintf(stderr, "FAIL: verification grew device buffers\n");
             goto done;
         }
+#ifdef RUNNER_GPU_METAL
+        if (!per_op && model_inkling2_verify_fast_commits(m) != 28) {
+            fprintf(stderr, "FAIL: expected 28 O(1) Metal partial verify commits, got %lu\n",
+                    model_inkling2_verify_fast_commits(m));
+            goto done;
+        }
+#endif
     }
     printf("ok (%s %s): %d accept cases, %d verify rows, %d follow-up rows, %zu state bytes, "
            "%zu journal bytes, 0 diffs; missing rollback and corrupt byte detected\n",

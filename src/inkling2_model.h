@@ -38,6 +38,7 @@ bool   model_inkling2_verify_enabled(const model_t *m);
 bool   model_inkling2_verify_begin(model_t *m, const int32_t *tokens, int n, int pos);
 bool   model_inkling2_verify_commit(model_t *m, int accepted);
 size_t model_inkling2_verify_journal_bytes(const model_t *m);
+unsigned long model_inkling2_verify_fast_commits(const model_t *m);
 bool   model_inkling2_dflash_bind(model_t *m, void **gpu_out, void **kv_out,
                                   int *n_app_out, int *vocab_full_out, float *eps_out);
 bool   model_inkling2_dflash_embed(const model_t *m, int32_t id, float *dst);

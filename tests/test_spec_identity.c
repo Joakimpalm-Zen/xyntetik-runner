@@ -74,6 +74,10 @@ static bool load(model_t *m, const char *path, bool cpu) {
     memset(&p, 0, sizeof(p));
     p.gpu_mode = cpu ? GPU_OFF : GPU_AUTO;
     p.n_ctx = 256;
+    const char *ctx_env = getenv("RUNNER_TEST_SPEC_CTX");
+    if (ctx_env && atoi(ctx_env) >= 256) p.n_ctx = atoi(ctx_env);
+    else if (getenv("RUNNER_TEST_QSA_CROSS") && strcmp(getenv("RUNNER_TEST_QSA_CROSS"), "0") != 0)
+        p.n_ctx = 2304;
     p.mtp = g_mtp;
     p.cpu_moe = g_cpu_moe;
     p.cpu_moe_layers = g_cpu_moe ? -1 : 0;
@@ -108,8 +112,13 @@ int main(int argc, char **argv) {
     if (!load(&V, path, cpu) || !load(&R, path, cpu)) return 1;
     // a device run that fell back to the CPU for want of its kernel module
     // would compare the CPU against itself
-    if (!cpu && !V.gpu && gate_no_device("spec-identity")) { model_free(&V); model_free(&R); return 1; }
-    const char *where = V.gpu ? "gpu" : "cpu";
+    const bool on_dev = V.gpu != NULL
+#ifdef RUNNER_GPU_METAL
+                        || V.metal_products != NULL
+#endif
+                        ;
+    if (!cpu && !on_dev && gate_no_device("spec-identity")) { model_free(&V); model_free(&R); return 1; }
+    const char *where = on_dev ? "gpu" : "cpu";
     // the asked format must engage on both instances, not fall back to f16 with a note
     if (g_kv && (strcmp(model_kv_name(&V), g_kv) || strcmp(model_kv_name(&R), g_kv))) {
         fprintf(stderr, "spec-identity: FAIL: asked for a %s cache, the models kept %s and %s\n", g_kv,
@@ -192,6 +201,9 @@ int main(int argc, char **argv) {
     float *rows = malloc(sizeof(float) * (size_t)ROWS_MAX * nv);
     if (!rows) return 1;
     unsigned long tiles0 = gpu_exact_verify_tiles();
+#ifdef RUNNER_GPU_METAL
+    unsigned long qsa_disp0 = gpu_metal_qwen4_qsa_dispatches();
+#endif
     size_t blob_n = model_recurrent_blob_bytes(&R);
     uint8_t *blob = blob_n ? malloc(blob_n) : NULL;
     if (blob_n && !blob) return 1;
@@ -206,12 +218,33 @@ int main(int argc, char **argv) {
             R.qsa_budget = qb;
         }
     }
+    bool qsa_cross = getenv("RUNNER_TEST_QSA_CROSS") && strcmp(getenv("RUNNER_TEST_QSA_CROSS"), "0") != 0;
+    if (qsa_cross) {
+        if (V.qsa_budget <= 0 || !V.qsa_kraw || !R.qsa_kraw) {
+            fprintf(stderr, "FAIL: RUNNER_TEST_QSA_CROSS requested, but qsa_kraw was not allocated (n_ctx=%d, budget=%d)\n",
+                    V.n_ctx, V.qsa_budget);
+            return 1;
+        }
+    }
+    int init_prompt = PROMPT;
+    if (qsa_cross && V.qsa_budget > 3 && V.qsa_budget + 64 <= V.n_ctx)
+        init_prompt = V.qsa_budget - 3;
     int32_t *seq = malloc(sizeof(int32_t) * (size_t)V.n_ctx);
     if (!seq) return 1;
     int32_t *prompt = seq;
-    for (int i = 0; i < PROMPT; i++) prompt[i] = (int32_t)((5 + 7 * i) % nv);
-    float *lv = model_forward_batch(&V, prompt, PROMPT, 0, true);
-    float *lr = model_forward_batch(&R, prompt, PROMPT, 0, true);
+    for (int i = 0; i < init_prompt; i++) prompt[i] = (int32_t)((5 + 7 * i) % nv);
+    float *lv = NULL, *lr = NULL;
+    int max_step = qsa_cross ? 64 : V.n_batch;
+    if (max_step > V.n_batch) max_step = V.n_batch;
+    for (int off = 0; off < init_prompt; ) {
+        int step = init_prompt - off;
+        if (step > max_step) step = max_step;
+        bool last = (off + step == init_prompt);
+        lv = model_forward_batch(&V, prompt + off, step, off, last);
+        lr = model_forward_batch(&R, prompt + off, step, off, last);
+        if (!lv || !lr) break;
+        off += step;
+    }
     if (!lv || !lr || memcmp(lv, lr, sizeof(float) * (size_t)nv) != 0) {
         fprintf(stderr, "FAIL: the two instances' prefills differ\n");
         return 1;
@@ -220,7 +253,7 @@ int main(int argc, char **argv) {
     gpu_kv_dirty_range(&R, &dlo, &dhi);
     const int deferred = dhi > dlo ? dhi - dlo : 0;
     int32_t cur = argmax(lv, nv);
-    int pos = PROMPT;
+    int pos = init_prompt;
     uint32_t lcg = 12345u;
     int fails = 0, checked = 0, restored = 0;
     for (int round = 0; round < ROUNDS && !fails; round++) {
@@ -303,11 +336,16 @@ int main(int argc, char **argv) {
         pos += acc;
     }
     unsigned long tiles = gpu_exact_verify_tiles() - tiles0;
+#ifdef RUNNER_GPU_METAL
+    unsigned long qsa_disp = gpu_metal_qwen4_qsa_dispatches() - qsa_disp0;
+#endif
     const bool mamba2 = V.granite_hybrid || V.nemotron_h;
 #ifndef __APPLE__
     const bool dev_snap = mamba2 || (V.qwen35 && V.mtp_ready);
 #else
     const bool apple_q4 = V.hyper_conn && V.ple4_prev != NULL;
+    const bool apple_q4_keep = apple_q4 && V.ssm.state == 128 && V.ssm.v_heads > 0 &&
+                               (V.ssm.inner / V.ssm.v_heads) % 16 == 0;
 #endif
     // the host files a per-row checkpoint for these families on every
     // verify forward (model_recurrent_restore_row's CPU branch)
@@ -334,9 +372,15 @@ int main(int argc, char **argv) {
     }
 #ifdef __APPLE__
     char gname[64] = "";
-    if (!cpu && gpu_available(gname, (int)sizeof gname) && apple_q4 && (tiles == 0 || restored == 0)) {
-        printf("FAIL: qwen4exp Metal verify did not run exact tiles (%lu) or device row restores (%d)\n"
-               "spec-identity: FAILED\n", tiles, restored);
+    if (!cpu && gpu_available(gname, (int)sizeof gname) && apple_q4 &&
+        (tiles == 0 || (apple_q4_keep && restored == 0) || (!apple_q4_keep && restored != 0))) {
+        printf("FAIL: qwen4exp Metal verify tiles=%lu restored=%d (want_keep=%d)\n"
+               "spec-identity: FAILED\n", tiles, restored, (int)apple_q4_keep);
+        return 1;
+    }
+    if (!cpu && gpu_available(gname, (int)sizeof gname) && qsa_cross && qsa_disp == 0) {
+        printf("FAIL: qwen4exp Metal verify did not dispatch sparse QSA attention across boundary\n"
+               "spec-identity: FAILED\n");
         return 1;
     }
 #else

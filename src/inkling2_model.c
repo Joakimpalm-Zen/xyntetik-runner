@@ -86,6 +86,7 @@ typedef struct {
     // public decode route. No extra VRAM in the device slot's fit table.
     bool verify_enabled;
     bool verify_broken;
+    unsigned long verify_fast_commits;
     int verify_pos, verify_n;
     int32_t verify_ids[8];
     unsigned char *verify_save;
@@ -2700,6 +2701,10 @@ size_t model_inkling2_verify_journal_bytes(const model_t *m) {
     return model_inkling2_verify_enabled(m) ? ((const ink2_rt *)m->ink2)->verify_bytes : 0;
 }
 
+unsigned long model_inkling2_verify_fast_commits(const model_t *m) {
+    return model_inkling2_verify_enabled(m) ? ((const ink2_rt *)m->ink2)->verify_fast_commits : 0;
+}
+
 size_t model_inkling2_test_state_bytes(model_t *m) {
     return model_inkling2_verify_enabled(m) ? ink2_state(m, 0, 0, NULL, false) : 0;
 }
@@ -2798,6 +2803,7 @@ bool model_inkling2_verify_commit(model_t *m, int accepted) {
             for (int a = 0; a < r->c.n_app; a++) r->c.n_past[a] = pos + accepted;
             memcpy(m->logits, r->rows + (size_t)(accepted - 1) * (size_t)m->n_vocab,
                    sizeof(float) * (size_t)m->n_vocab);
+            r->verify_fast_commits++;
             r->last_ok = true;
             return true;
         }

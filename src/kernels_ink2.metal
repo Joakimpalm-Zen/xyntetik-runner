@@ -2940,8 +2940,9 @@ kernel void k_ink2_moe_build_eoff(device const int *slot_ex [[buffer(0)]],
                                   constant int     &ne      [[buffer(3)]],
                                   constant int     &nslots  [[buffer(4)]],
                                   uint tid [[thread_position_in_threadgroup]]) {
-    threadgroup atomic_int hist[512];
-    for (int e = (int)tid; e <= ne; e += 256)
+    if (ne <= 0 || ne > 512) return;
+    threadgroup atomic_int hist[513];
+    for (int e = (int)tid; e < ne; e += 256)
         atomic_store_explicit(&hist[e], 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int i = (int)tid; i < nslots; i += 256) {

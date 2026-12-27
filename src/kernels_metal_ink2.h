@@ -2942,8 +2942,9 @@ static const char *k_metal_ink2_src =
     "                                  constant int     &ne      [[buffer(3)]],\n"
     "                                  constant int     &nslots  [[buffer(4)]],\n"
     "                                  uint tid [[thread_position_in_threadgroup]]) {\n"
-    "    threadgroup atomic_int hist[512];\n"
-    "    for (int e = (int)tid; e <= ne; e += 256)\n"
+    "    if (ne <= 0 || ne > 512) return;\n"
+    "    threadgroup atomic_int hist[513];\n"
+    "    for (int e = (int)tid; e < ne; e += 256)\n"
     "        atomic_store_explicit(&hist[e], 0, memory_order_relaxed);\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    for (int i = (int)tid; i < nslots; i += 256) {\n"
@@ -3016,4 +3017,4 @@ static const char *k_metal_ink2_src =
     "\n"
 ;
 // SHA-256 of kernels_ink2.metal as embedded above.
-static const char *k_metal_ink2_sha = "9fb73338faa6121a8673ebb1062523293f97c1ceef9e49de36bf598e78ac1420";
+static const char *k_metal_ink2_sha = "f107ce5e586def88f1b866567955fb24a3ddc521ac6b7ff779ae68ac20210cc5";

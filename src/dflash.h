@@ -16,6 +16,8 @@ void       dflash_model_free(model_t *m);
 int        dflash_default_k(const dflash_rt *df);
 void       dflash_rewind(dflash_rt *df, int target_pos);
 void       dflash_reset(dflash_rt *df);
+void       dflash_get_bounds(const dflash_rt *df, int *kv_pos, int *ring_lo,
+                             int *feat_lo, int *feat_hi);
 int        dflash_propose(dflash_rt *df, model_t *target, int32_t cur_tok, int cur_pos,
                           int k_cap, int lim, const int *stop_ids, int n_stop,
                           const int *req_stop_ids, int n_req_stop, bool ignore_eos,
@@ -30,6 +32,14 @@ static inline void dflash_model_free(model_t *m) { (void)m; }
 static inline int  dflash_default_k(const dflash_rt *df) { (void)df; return 4; }
 static inline void dflash_rewind(dflash_rt *df, int target_pos) { (void)df; (void)target_pos; }
 static inline void dflash_reset(dflash_rt *df) { (void)df; }
+static inline void dflash_get_bounds(const dflash_rt *df, int *kv_pos, int *ring_lo,
+                                     int *feat_lo, int *feat_hi) {
+    (void)df;
+    if (kv_pos) *kv_pos = 0;
+    if (ring_lo) *ring_lo = 0;
+    if (feat_lo) *feat_lo = 0;
+    if (feat_hi) *feat_hi = 0;
+}
 static inline int  dflash_propose(dflash_rt *df, model_t *target, int32_t cur_tok, int cur_pos,
                                   int k_cap, int lim, const int *stop_ids, int n_stop,
                                   const int *req_stop_ids, int n_req_stop, bool ignore_eos,
