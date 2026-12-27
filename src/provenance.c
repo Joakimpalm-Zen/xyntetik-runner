@@ -421,7 +421,7 @@ void provenance_render(sbuf *b, const char *model_id) {
         sb_lit(b, ",\"sha256\":");
         if (adapter_oks[0]) sb_str(b, adapter_shas[0]);
         else                sb_lit(b, "null");
-        sb_fmt(b, ",\"scale\":%g,\"signature\":", (double)adapter_scales[0]);
+        sb_fmt(b, ",\"scale\":%.9g,\"signature\":", (double)adapter_scales[0]);
         if (asig_jsons[0][0]) sb_put(b, asig_jsons[0], strlen(asig_jsons[0]));
         else                  sb_lit(b, "null");
         sb_lit(b, "}");
@@ -434,7 +434,7 @@ void provenance_render(sbuf *b, const char *model_id) {
             sb_lit(b, ",\"sha256\":");
             if (adapter_oks[i]) sb_str(b, adapter_shas[i]);
             else                sb_lit(b, "null");
-            sb_fmt(b, ",\"scale\":%g,\"signature\":", (double)adapter_scales[i]);
+            sb_fmt(b, ",\"scale\":%.9g,\"signature\":", (double)adapter_scales[i]);
             if (asig_jsons[i][0]) sb_put(b, asig_jsons[i], strlen(asig_jsons[i]));
             else                  sb_lit(b, "null");
             sb_lit(b, "}");

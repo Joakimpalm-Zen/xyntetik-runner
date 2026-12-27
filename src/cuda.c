@@ -15237,7 +15237,7 @@ bool gpu_lora_bind(model_t *m) {
     if (cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
 
     static _Atomic int g_lora_bind_seq = 0;
-    int bind_seq = __atomic_add_fetch(&g_lora_bind_seq, 1, __ATOMIC_SEQ_CST);
+    int bind_seq = atomic_fetch_add(&g_lora_bind_seq, 1) + 1;
     const char *lora_oom = getenv("RUNNER_TEST_GPU_LORA_OOM");
     bool inject_oom = false;
     if (lora_oom && *lora_oom) {

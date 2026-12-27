@@ -27,7 +27,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -991,10 +993,12 @@ def test_stacked_multi_lora_merge_equivalence_and_refusals(
     )
     assert rc_m2 != 0 and "--lora-scale" in err_m2
 
-    # GET /v1/runner/provenance reports the full ordered stack with exact scales & digests
-    # on BOTH initial load AND POST /unload + registry reload!
+    # GET /v1/runner/provenance reports the full ordered stack with exact float32 round-trip
+    # scales & digests on BOTH initial load AND POST /unload + registry reload!
     sha1 = hashlib.sha256(a1.read_bytes()).hexdigest()
     sha2 = hashlib.sha256(a2.read_bytes()).hexdigest()
+    f32_s1 = struct.unpack("<f", struct.pack("<f", 0.81234567))[0]
+    f32_s2 = struct.unpack("<f", struct.pack("<f", 1.23456789))[0]
     prov_cmd = [
         str(runner_bin),
         "--gpu",
@@ -1008,19 +1012,21 @@ def test_stacked_multi_lora_merge_equivalence_and_refusals(
         "--lora",
         str(a1),
         "--lora-scale",
-        "0.75",
+        "0.81234567",
         "--lora",
         str(a2),
         "--lora-scale",
-        "1.25",
+        "1.23456789",
     ]
     with _Server(prov_cmd) as spv:
         with urllib.request.urlopen(spv.base + "/v1/runner/provenance", timeout=10) as rp:
             pv0 = json.loads(rp.read().decode("utf-8"))
         st0 = pv0["adapter"]
         assert isinstance(st0, list) and len(st0) == 2
-        assert st0[0]["path"] == str(a1) and st0[0]["sha256"] == sha1 and st0[0]["scale"] == 0.75
-        assert st0[1]["path"] == str(a2) and st0[1]["sha256"] == sha2 and st0[1]["scale"] == 1.25
+        assert st0[0]["path"] == str(a1) and st0[0]["sha256"] == sha1
+        assert st0[1]["path"] == str(a2) and st0[1]["sha256"] == sha2
+        assert struct.pack("<f", st0[0]["scale"]) == struct.pack("<f", f32_s1)
+        assert struct.pack("<f", st0[1]["scale"]) == struct.pack("<f", f32_s2)
 
         req_u = urllib.request.Request(spv.base + "/unload", data=b"", method="POST")
         with urllib.request.urlopen(req_u, timeout=15) as ru:
@@ -1033,8 +1039,79 @@ def test_stacked_multi_lora_merge_equivalence_and_refusals(
             pv1 = json.loads(rp2.read().decode("utf-8"))
         st1 = pv1["adapter"]
         assert isinstance(st1, list) and len(st1) == 2
-        assert st1[0]["path"] == str(a1) and st1[0]["sha256"] == sha1 and st1[0]["scale"] == 0.75
-        assert st1[1]["path"] == str(a2) and st1[1]["sha256"] == sha2 and st1[1]["scale"] == 1.25
+        assert st1[0]["path"] == str(a1) and st1[0]["sha256"] == sha1
+        assert st1[1]["path"] == str(a2) and st1[1]["sha256"] == sha2
+        assert struct.pack("<f", st1[0]["scale"]) == struct.pack("<f", f32_s1)
+        assert struct.pack("<f", st1[1]["scale"]) == struct.pack("<f", f32_s2)
+
+    # Post-parse single-adapter assignment (runner train --resume, where n_loras == 0)
+    # MUST still enforce oms_check_artifact under --require-signed-model!
+    from test_oms import OPENSSL, _openssl_bundle
+
+    if OPENSSL:
+        priv, pub = tmp_path / "oms_k.pem", tmp_path / "oms_k.pub.pem"
+        subprocess.check_call(
+            [OPENSSL, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv)],
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.check_call(
+            [OPENSSL, "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+            stderr=subprocess.DEVNULL,
+        )
+        signed_base = tmp_path / "signed_base.gguf"
+        shutil.copyfile(f32, signed_base)
+        _openssl_bundle(priv, signed_base, tmp_path / "signed_base.gguf.sig")
+
+        ckpt_out = tmp_path / "ck.gguf"
+        _run_cli(
+            runner_bin,
+            [
+                "train",
+                str(ds),
+                "-m",
+                str(signed_base),
+                "--gpu",
+                "off",
+                "-t",
+                "2",
+                "--ctx",
+                "128",
+                "--steps",
+                "1",
+                "--save-every",
+                "1",
+                "--out",
+                str(ckpt_out),
+            ],
+        )
+        ckpt_step = tmp_path / "ck.gguf.step-00001"
+        assert ckpt_step.is_file()
+        rc_res, _, err_res = _run_cli(
+            runner_bin,
+            [
+                "train",
+                str(ds),
+                "-m",
+                str(signed_base),
+                "--resume",
+                str(ckpt_step),
+                "--model-pubkey",
+                str(pub),
+                "--require-signed-model",
+                "--gpu",
+                "off",
+                "-t",
+                "2",
+                "--ctx",
+                "128",
+                "--steps",
+                "2",
+                "--out",
+                str(tmp_path / "ck2.gguf"),
+            ],
+            expect_ok=False,
+        )
+        assert rc_res != 0 and "adapter" in err_res.lower()
 
 
 def test_cuda_solospec_per_request_adapter_serving(

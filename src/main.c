@@ -6205,14 +6205,20 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
         if (osr.status[0])
             oms_result_json(&osr, rt->model_sig_json, sizeof rt->model_sig_json);
         // R1.2.3: an adapter changes what is served, so the same trusted key
-        // and the same "required" apply to it, with its own bundle
+        // and the same "required" apply to it, with its own bundle (including
+        // post-parse single-adapter assignments from --train-resume / replay).
+        int eff_n_loras = o->n_loras > 0 ? o->n_loras : (o->lora_path ? 1 : 0);
+        const char *single_lpath = o->lora_path;
+        float single_lscale = o->lora_scale;
+        const char *const *eff_lpaths = o->n_loras > 0 ? o->lora_paths : &single_lpath;
+        const float *eff_lscales = o->n_loras > 0 ? o->lora_scales : &single_lscale;
         oms_result asigs[MODEL_MAX_LORAS];
         memset(asigs, 0, sizeof asigs);
-        if (o->lora_path) {
-            for (int li = 0; li < o->n_loras; li++) {
+        if (eff_n_loras > 0) {
+            for (int li = 0; li < eff_n_loras; li++) {
                 oms_policy apol = { li == 0 ? o->lora_sig : NULL,
                                     o->model_pubkey, o->require_signed_model };
-                if (!oms_check_artifact(o->lora_paths[li], &apol, "adapter", &asigs[li])) {
+                if (!oms_check_artifact(eff_lpaths[li], &apol, "adapter", &asigs[li])) {
                     *rc = 1;
                     return true;
                 }
@@ -6294,9 +6300,9 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
                 provenance_note_load(&(provenance_load){
                     .model_path = load_path,
                     .signature = &osr,
-                    .n_adapters = o->n_loras,
-                    .adapter_paths = o->lora_paths,
-                    .adapter_scales = o->lora_scales,
+                    .n_adapters = eff_n_loras,
+                    .adapter_paths = eff_lpaths,
+                    .adapter_scales = eff_lscales,
                     .adapter_signatures = asigs,
                     .envelope_state = env_state, .envelope_detail = env_line });
         }
