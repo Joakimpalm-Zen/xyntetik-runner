@@ -3,8 +3,8 @@
    and opt-in unified Tensor-Core solo decode + verify (RUNNER_CUDA_TC_DECODE=1) parity
    across solo greedy, --draft self-speculation, and --draft-lookup variable-width bursts.
 2. 5-slot Fixed-Bucket Verify CUDA Graphs ({2, 3, 4, 5, 8}) vs RUNNER_CUDA_GRAPH_OFF=1
-   across dense SWA --kv-ring models, MoE models (moe_team4_exact + moe_tc_sb), and
-   recurrent DeltaNet hybrids (exact-width graph isolation on partial rejection rewinds).
+   with anti-vacuous vgraph replay-count assertions across dense Q4_K, SWA --kv-ring,
+   MoE (both E=32 and E=128 moe_team4_exact + moe_tc_sb), and recurrent DeltaNet hybrids.
 3. Tensor-Core GQA-16 grouped FlashDecoding (k_attn_dec_gqa16_tc_80 / _seq, hd=128,
    G=8 and G=16 across f16, q8, fp4, k8v4, and f32 fallback): tight float agreement with
    RUNNER_CUDA_ATTN_DEC_TC=0 and byte-exact parity across solo decode, speculative
@@ -12,12 +12,15 @@
 4. Qwen4 QSA zero-sync per-layer VRAM hot-slot demand paging (RUNNER_TEST_QSA_PAGED=1
    with RUNNER_TEST_QSA_HOT_CACHE=1 vs 0 and resident QSA, across f16/q8/fp4 KV, MTP
    and lookup speculative rewinds across group boundaries, server prefix-cache reuse,
-   and T=1 Decode CUDA Graph capture under RUNNER_REQUIRE_GRAPH_CAPTURE=1).
+   T=1 Decode CUDA Graph capture under RUNNER_REQUIRE_GRAPH_CAPTURE=1, and fault-injected
+   cuMemHostGetDevicePointer unwind safety on K and V pointer lookups).
 """
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -97,6 +100,12 @@ def _gpu_backend(runner_bin: Path) -> str:
     return ((caps.get("gpu") or {}).get("backend")) or "none"
 
 
+def _vgraph_count(stderr_text: str) -> int:
+    m = re.search(r"spec: [^\r\n]*\bvgraph (\d+)\b", stderr_text)
+    assert m is not None, f"missing vgraph telemetry in:\n{stderr_text[-800:]}"
+    return int(m.group(1))
+
+
 def _run_cli(runner_bin: Path, args: list[str], env: dict[str, str] | None = None) -> tuple[bytes, str]:
     full_env = dict(os.environ)
     if env:
@@ -138,7 +147,7 @@ def wave_b_fixtures(runner_bin, tmp_path_factory):
     )
     _run_cli(runner_bin, ["-m", str(swa_f32), "--quantize", str(swa_q8), "--quant", "q8_0"])
 
-    # 3. MoE Q8_0 model (tests k_moe_build_teams_4 / k_moe_mv_team4_* and k_moe_build_tiles_8 / k_gemm2_moe_sb_80_*).
+    # 3a. Narrow MoE Q8_0 model (E=32, FF=64 -> hits k_moe_build_teams_4 / k_moe_mv_team4_*).
     moe_prefix = d / "moe_src"
     moe_q8 = d / "moe_q8.gguf"
     subprocess.run(
@@ -146,6 +155,16 @@ def wave_b_fixtures(runner_bin, tmp_path_factory):
         check=True, cwd=ROOT, stdout=subprocess.DEVNULL,
     )
     _run_cli(runner_bin, ["-m", f"{moe_prefix}.moe4.gguf", "--quantize", str(moe_q8), "--quant", "q8_0"])
+
+    # 3b. 64-aligned MoE Q8_0 model (E=128, FF=256 -> hits BOTH moe_team4_exact AND moe_tc_sb).
+    moe256_prefix = d / "moe256_src"
+    moe256_q8 = d / "moe256_q8.gguf"
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "make-test-moe.py"), str(moe256_prefix)],
+        check=True, cwd=ROOT, stdout=subprocess.DEVNULL,
+        env={**os.environ, "MOE_TEST_DIMS": "128,256"},
+    )
+    _run_cli(runner_bin, ["-m", f"{moe256_prefix}.moe4.gguf", "--quantize", str(moe256_q8), "--quant", "q8_0"])
 
     # 4. Recurrent DeltaNet hybrid model (tests exact-width verify graph capture & rewind isolation).
     hybrid_prefix = d / "hybrid"
@@ -195,6 +214,7 @@ def wave_b_fixtures(runner_bin, tmp_path_factory):
         "wide_q4k": wide_q4k,
         "swa_q8": swa_q8,
         "moe_q8": moe_q8,
+        "moe256_q8": moe256_q8,
         "hybrid": hybrid,
         "gqa16_q8": gqa16_q8,
         "gqa8_q4k": gqa8_q4k,
@@ -206,6 +226,7 @@ def test_small_batch_tc_and_tc_decode_spec_parity(runner_bin, wave_b_fixtures):
     """Small-batch register-B Tensor-Core GEMM and opt-in RUNNER_CUDA_TC_DECODE=1 must preserve
     exact greedy equivalence across solo decode, self-draft verify, and variable-width lookup bursts."""
     m = str(wave_b_fixtures["wide_q4k"])
+    backend = _gpu_backend(runner_bin)
     prompt = ("struct item { int key; int val; }; " * 4) + "struct item "
 
     for tc_dec in ("0", "1"):
@@ -230,19 +251,25 @@ def test_small_batch_tc_and_tc_decode_spec_parity(runner_bin, wave_b_fixtures):
         )
         assert "spec:" in err_d, err_d
         assert "spec:" in err_l, err_l
+        if backend == "cuda":
+            assert _vgraph_count(err_d) > 0, f"expected verify graph launches under TC_DECODE={tc_dec}:\n{err_d}"
         assert drafted == solo, f"self-draft diverged under RUNNER_CUDA_TC_DECODE={tc_dec}"
         assert lookup == solo, f"lookup draft diverged under RUNNER_CUDA_TC_DECODE={tc_dec}"
 
 
 def test_fixed_bucket_verify_graphs_across_dense_ring_moe_and_hybrid(runner_bin, wave_b_fixtures):
-    """5-slot Fixed-Bucket Verify CUDA Graphs ({2, 3, 4, 5, 8}) must produce byte-for-byte identical
-    greedy tokens to RUNNER_CUDA_GRAPH_OFF=1 and solo greedy across SWA ring, MoE, and DeltaNet hybrids."""
+    """5-slot Fixed-Bucket Verify CUDA Graphs ({2, 3, 4, 5, 8}) must actually replay on CUDA and
+    produce byte-for-byte identical greedy tokens to RUNNER_CUDA_GRAPH_OFF=1 and solo greedy
+    across SWA ring, narrow & 64-aligned MoE (both exact team4 and TC decode), and DeltaNet hybrids."""
+    backend = _gpu_backend(runner_bin)
     prompt = ("alpha beta gamma delta epsilon " * 5) + "alpha beta "
 
     cases = [
         ("swa_ring", wave_b_fixtures["swa_q8"], ["--kv-ring", "on"], "0"),
-        ("moe_exact", wave_b_fixtures["moe_q8"], [], "0"),
-        ("moe_tc_decode", wave_b_fixtures["moe_q8"], [], "1"),
+        ("moe_exact_32", wave_b_fixtures["moe_q8"], [], "0"),
+        ("moe_tc_decode_32", wave_b_fixtures["moe_q8"], [], "1"),
+        ("moe_exact_128", wave_b_fixtures["moe256_q8"], [], "0"),
+        ("moe_tc_decode_128", wave_b_fixtures["moe256_q8"], [], "1"),
         ("hybrid_deltanet", wave_b_fixtures["hybrid"], [], "0"),
     ]
     for label, model_path, extra, tc_dec in cases:
@@ -254,13 +281,13 @@ def test_fixed_bucket_verify_graphs_across_dense_ring_moe_and_hybrid(runner_bin,
              "--ignore-eos", "-n", "20", "-p", prompt, *extra],
             env=base_env,
         )
-        vg_on_self, _ = _run_cli(
+        vg_on_self, err_on = _run_cli(
             runner_bin,
             ["-m", m, "--draft", m, "--draft-k", "4", "--gpu", "auto", "-c", "256", "-b", "64",
              "--temp", "0", "--ignore-eos", "-n", "20", "-p", prompt, *extra],
             env=base_env,
         )
-        vg_off_self, _ = _run_cli(
+        vg_off_self, err_off = _run_cli(
             runner_bin,
             ["-m", m, "--draft", m, "--draft-k", "4", "--gpu", "auto", "-c", "256", "-b", "64",
              "--temp", "0", "--ignore-eos", "-n", "20", "-p", prompt, *extra],
@@ -272,6 +299,9 @@ def test_fixed_bucket_verify_graphs_across_dense_ring_moe_and_hybrid(runner_bin,
              "--temp", "0", "--ignore-eos", "-n", "20", "-p", prompt, *extra],
             env=base_env,
         )
+        if backend == "cuda":
+            assert _vgraph_count(err_on) > 0, f"{label}: verify graph did not replay:\n{err_on}"
+            assert _vgraph_count(err_off) == 0, f"{label}: GRAPH_OFF replayed verify graph:\n{err_off}"
         assert vg_on_self == solo, f"{label}: verify graph self-draft != solo"
         assert vg_on_self == vg_off_self, f"{label}: verify graph ON != GRAPH_OFF"
         assert vg_on_lkp == solo, f"{label}: verify graph lookup != solo"
@@ -284,17 +314,21 @@ def test_gqa16_tc_flash_decoding_solo_spec_and_kv_formats(runner_bin, wave_b_fix
     tolerance of scalar k_attn_dec_gqa across multi-split prompts (>64 tokens) and maintain exact
     0-ULP parity between solo greedy decode and speculative verify."""
     m = str(wave_b_fixtures[fixture_key])
+    backend = _gpu_backend(runner_bin)
+    # Generic --kv f32 is supported on CUDA and CPU (--gpu off), and refused by option validation
+    # on CPU-stub / generic Metal when --gpu auto is requested.
+    gpu_arg = "auto" if (kv != "f32" or backend == "cuda") else "off"
     # > 64 byte tokens (~160 tokens) exercises 3 x 64-column KV splits + k_attn_merge32.
     long_prompt = " ".join(f"tok{i % 19}" for i in range(22))
 
     sc_tc_raw, _ = _run_cli(
         runner_bin,
-        ["-m", m, "--gpu", "auto", "--kv", kv, "-c", "512", "-b", "64", "--score", "-p", long_prompt],
+        ["-m", m, "--gpu", gpu_arg, "--kv", kv, "-c", "512", "-b", "64", "--score", "-p", long_prompt],
         env={"RUNNER_CUDA_ATTN_DEC_TC": "1", "RUNNER_SCORE_CHUNKED": "0"},
     )
     sc_ref_raw, _ = _run_cli(
         runner_bin,
-        ["-m", m, "--gpu", "auto", "--kv", kv, "-c", "512", "-b", "64", "--score", "-p", long_prompt],
+        ["-m", m, "--gpu", gpu_arg, "--kv", kv, "-c", "512", "-b", "64", "--score", "-p", long_prompt],
         env={"RUNNER_CUDA_ATTN_DEC_TC": "0", "RUNNER_SCORE_CHUNKED": "0"},
     )
     lp_tc = json.loads(sc_tc_raw)["logprobs"]
@@ -310,13 +344,13 @@ def test_gqa16_tc_flash_decoding_solo_spec_and_kv_formats(runner_bin, wave_b_fix
     env_tc = {"RUNNER_CUDA_ATTN_DEC_TC": "1", "RUNNER_SPEC_ALWAYS": "1"}
     solo, _ = _run_cli(
         runner_bin,
-        ["-m", m, "--gpu", "auto", "--kv", kv, "-c", "512", "-b", "64",
+        ["-m", m, "--gpu", gpu_arg, "--kv", kv, "-c", "512", "-b", "64",
          "--temp", "0", "--ignore-eos", "-n", "12", "-p", long_prompt],
         env=env_tc,
     )
     spec, _ = _run_cli(
         runner_bin,
-        ["-m", m, "--draft", m, "--draft-k", "4", "--gpu", "auto", "--kv", kv, "-c", "512", "-b", "64",
+        ["-m", m, "--draft", m, "--draft-k", "4", "--gpu", gpu_arg, "--kv", kv, "-c", "512", "-b", "64",
          "--temp", "0", "--ignore-eos", "-n", "12", "-p", long_prompt],
         env=env_tc,
     )
@@ -441,3 +475,132 @@ def test_qwen4_qsa_vram_hot_slot_demand_paging_and_graph_capture(runner_bin, wav
             )
             assert st3 == 200, r2_cold
             assert r2_cached["choices"][0]["text"] == r2_cold["choices"][0]["text"]
+
+
+def test_qsa_hot_host_pointer_lookup_fault_unwinds_registrations(runner_bin, wave_b_fixtures, tmp_path):
+    """If cuMemHostRegister succeeds on K (or K and V) and cuMemHostGetDevicePointer fails on the 1st
+    or 2nd lookup, QSA hot init must unregister every registered host buffer cleanly (reg == unreg)
+    and fall back to legacy paged QSA staging with identical logprobs."""
+    m = str(wave_b_fixtures["qsa_mtp"])
+    backend = _gpu_backend(runner_bin)
+    prompt = ("hello world one two three four five six seven eight nine ten " * 2) + "hello world"
+    base_env = {
+        "RUNNER_ALLOW_UNVERIFIED_QWEN4": "1",
+        "RUNNER_SCORE_CHUNKED": "0",
+        "RUNNER_TEST_QSA_PAGED": "1",
+    }
+
+    ref_raw, _ = _run_cli(
+        runner_bin,
+        ["-m", m, "--gpu", "auto", "--kv", "f16", "-c", "256", "-b", "32", "--score", "-p", prompt],
+        env={**base_env, "RUNNER_TEST_QSA_HOT_CACHE": "0"},
+    )
+    ref_lp = json.loads(ref_raw)["logprobs"]
+    if backend != "cuda" or sys.platform != "linux" or shutil.which("cc") is None:
+        assert len(ref_lp) > 20
+        return
+
+    c_src = tmp_path / "fault_hostptr.c"
+    so_path = tmp_path / "libfault_hostptr.so"
+    c_src.write_text(
+        r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int (*fn_reg_t)(void *, size_t, unsigned);
+typedef int (*fn_unreg_t)(void *);
+typedef int (*fn_get_t)(uint64_t *, void *, unsigned);
+
+static void *(*real_dlsym_fn)(void *, const char *);
+static fn_reg_t real_reg;
+static fn_unreg_t real_unreg;
+static fn_get_t real_get;
+static int g_reg_cnt, g_unreg_cnt, g_get_cnt;
+
+static void resolve_dlsym(void) {
+    if (real_dlsym_fn) return;
+    static const char *const vers[] = { "GLIBC_2.34", "GLIBC_2.17", "GLIBC_2.2.5" };
+    for (size_t i = 0; i < 3 && !real_dlsym_fn; i++)
+        real_dlsym_fn = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", vers[i]);
+}
+
+static int wrap_reg(void *p, size_t sz, unsigned fl) {
+    int r = real_reg(p, sz, fl);
+    if (r == 0) g_reg_cnt++;
+    return r;
+}
+
+static int wrap_unreg(void *p) {
+    int r = real_unreg(p);
+    if (r == 0) g_unreg_cnt++;
+    return r;
+}
+
+static int wrap_get(uint64_t *dp, void *p, unsigned fl) {
+    const char *f = getenv("FAULT_HOSTPTR_AT");
+    int target = (f && *f) ? atoi(f) : 0;
+    g_get_cnt++;
+    if (target > 0 && g_get_cnt == target) return 1;
+    return real_get(dp, p, fl);
+}
+
+void *dlsym(void *handle, const char *symbol) {
+    resolve_dlsym();
+    void *sym = real_dlsym_fn(handle, symbol);
+    if (!sym || !symbol) return sym;
+    if (!strcmp(symbol, "cuMemHostRegister_v2") || !strcmp(symbol, "cuMemHostRegister")) {
+        real_reg = (fn_reg_t)sym;
+        return (void *)wrap_reg;
+    }
+    if (!strcmp(symbol, "cuMemHostUnregister")) {
+        real_unreg = (fn_unreg_t)sym;
+        return (void *)wrap_unreg;
+    }
+    if (!strcmp(symbol, "cuMemHostGetDevicePointer_v2") || !strcmp(symbol, "cuMemHostGetDevicePointer")) {
+        real_get = (fn_get_t)sym;
+        return (void *)wrap_get;
+    }
+    return sym;
+}
+
+__attribute__((destructor)) static void dump_counts(void) {
+    const char *out = getenv("FAULT_HOSTPTR_LOG");
+    if (!out || !*out) return;
+    FILE *fp = fopen(out, "w");
+    if (fp) {
+        fprintf(fp, "%d %d %d\n", g_reg_cnt, g_unreg_cnt, g_get_cnt);
+        fclose(fp);
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", "-O2", str(c_src), "-o", str(so_path), "-ldl"],
+        check=True,
+    )
+
+    for fail_at, want_reg in ((1, 1), (2, 2)):
+        log_file = tmp_path / f"hostptr_{fail_at}.txt"
+        out_raw, _ = _run_cli(
+            runner_bin,
+            ["-m", m, "--gpu", "auto", "--kv", "f16", "-c", "256", "-b", "32", "--score", "-p", prompt],
+            env={
+                **base_env,
+                "RUNNER_GPU_FALLBACK": "fail",
+                "RUNNER_TEST_QSA_HOT_CACHE": "1",
+                "LD_PRELOAD": str(so_path),
+                "FAULT_HOSTPTR_AT": str(fail_at),
+                "FAULT_HOSTPTR_LOG": str(log_file),
+            },
+        )
+        assert json.loads(out_raw)["logprobs"] == ref_lp
+        reg_c, unreg_c, get_c = [int(x) for x in log_file.read_text(encoding="utf-8").strip().split()]
+        assert get_c == fail_at, (fail_at, reg_c, unreg_c, get_c)
+        assert reg_c == want_reg and unreg_c == want_reg, (
+            f"lookup #{fail_at} leaked host registration: reg={reg_c}, unreg={unreg_c}"
+        )

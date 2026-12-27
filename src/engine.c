@@ -3452,11 +3452,12 @@ static void spec_report(const engine *e, const spec_prof *pf) {
     if (e->dm || e->mtp_on || e->lookup_on || getenv("RUNNER_SPEC_STATS"))
         fprintf(stderr,
                 "spec: %d rounds, %d drafted, %d accepted (%.2f tok/round)"
-                ", grammar %d/%d, lookup %d/%d, draft catch-up %d\n",
+                ", grammar %d/%d, lookup %d/%d, draft catch-up %d, vgraph %lu\n",
                 e->spec_st.rounds, e->spec_st.drafted, e->spec_st.accepted,
                 e->spec_st.rounds ? (double)e->gen_count / e->spec_st.rounds : 0,
                 e->spec_st.gr_accepted, e->spec_st.gr_drafted,
-                e->spec_st.lk_accepted, e->spec_st.lk_drafted, e->spec_st.draft_fed);
+                e->spec_st.lk_accepted, e->spec_st.lk_drafted, e->spec_st.draft_fed,
+                e->m ? e->m->vgraph_launches : 0ul);
     if (e->mtp_on) model_mtp_route_report(e->m);
     if (pf->on)
         fprintf(stderr, "spec-prof: draft %.0f ms, verify %.0f ms, logits %.0f ms, "
@@ -3590,6 +3591,7 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
     double t0 = now_s();
     model_t *m = e->m, *dm = e->dm;
     memset(&e->spec_st, 0, sizeof(e->spec_st));
+    m->vgraph_launches = 0;
     // Draft window size. Bounded below by 1, above by the model's spec_batch
     // (rows = drafts + the pending token), and — defensively — by the fixed
     // stack buffer b[] so a future spec_batch bump can never overflow it

@@ -5103,24 +5103,27 @@ static bool cuda_fill_instance(model_t *m, gpu_t *g, const model_gpu_inst_shape 
                     int n_all = m->n_layer + (m->mtp_ready ? 1 : 0);
                     size_t hk_b = (size_t)model_k_boundary_bytes(m, n_all);
                     size_t hv_b = S->v_shared ? 0 : (size_t)model_v_boundary_bytes(m, n_all);
-                    if (cu.MemHostRegister(m->kcache, hk_b ? hk_b : 1, HOSTREGISTER_DEVICEMAP) == 0 &&
-                        cu.MemHostGetDevicePointer(&g->host_kc_dev, m->kcache, 0) == 0) {
-                        g->host_kc_registered = true;
-                        if (!S->v_shared && m->vcache != m->kcache) {
-                            if (cu.MemHostRegister(m->vcache, hv_b ? hv_b : 1, HOSTREGISTER_DEVICEMAP) == 0 &&
-                                cu.MemHostGetDevicePointer(&g->host_vc_dev, m->vcache, 0) == 0) {
-                                g->host_vc_registered = true;
+                    bool k_reg = cu.MemHostRegister(m->kcache, hk_b ? hk_b : 1, HOSTREGISTER_DEVICEMAP) == 0;
+                    bool v_need = !S->v_shared && m->vcache != m->kcache;
+                    bool v_reg = false;
+                    if (k_reg && cu.MemHostGetDevicePointer(&g->host_kc_dev, m->kcache, 0) == 0) {
+                        if (v_need) {
+                            v_reg = cu.MemHostRegister(m->vcache, hv_b ? hv_b : 1, HOSTREGISTER_DEVICEMAP) == 0;
+                            if (v_reg && cu.MemHostGetDevicePointer(&g->host_vc_dev, m->vcache, 0) == 0)
                                 mapped = true;
-                            } else {
-                                if (g->host_vc_registered) cu.MemHostUnregister(m->vcache);
-                                cu.MemHostUnregister(m->kcache);
-                                g->host_kc_registered = g->host_vc_registered = false;
-                                g->host_kc_dev = g->host_vc_dev = 0;
-                            }
                         } else {
                             g->host_vc_dev = g->host_kc_dev;
                             mapped = true;
                         }
+                    }
+                    if (mapped) {
+                        g->host_kc_registered = k_reg;
+                        g->host_vc_registered = v_reg;
+                    } else {
+                        if (v_reg) (void)cu.MemHostUnregister(m->vcache);
+                        if (k_reg) (void)cu.MemHostUnregister(m->kcache);
+                        g->host_kc_registered = g->host_vc_registered = false;
+                        g->host_kc_dev = g->host_vc_dev = 0;
                     }
                 }
                 if (mapped) {
@@ -9682,11 +9685,12 @@ static bool gpu_moe_ffn_tc_grouped(gpu_t *g, model_t *m, const layer_t *ly,
     }
 }
 
-static bool moe_tc_sb_ok(const gpu_t *g, const model_t *m, const layer_t *ly,
-                         int tn, int xdim, CUdeviceptr *mid_buf, CUdeviceptr *dout_buf) {
+static bool moe_tc_sb_eligible(const gpu_t *g, const model_t *m, const layer_t *ly,
+                               int tn, int xdim, CUdeviceptr *mid_buf,
+                               CUdeviceptr *dout_buf, bool for_exact_rows) {
     int min_tn = tc_decode_on() ? 1 : 2;
-    if (tn < min_tn || tn > g->win || (tn >= 16 && !g->exact_rows) ||
-        (g->exact_rows && !tc_decode_on()) || g->route_trace || g->replay_tab)
+    if (tn < min_tn || tn > g->win || (tn >= 16 && !for_exact_rows) ||
+        (for_exact_rows && !tc_decode_on()) || g->route_trace || g->replay_tab)
         return false;
     if (ly->moe_gemma || ly->moe_split ||
         ly->ffn_gate_exps_b || ly->ffn_up_exps_b || ly->ffn_down_exps_b) return false;
@@ -9746,6 +9750,11 @@ static bool moe_tc_sb_ok(const gpu_t *g, const model_t *m, const layer_t *ly,
     if (mid_buf) *mid_buf = mb;
     if (dout_buf) *dout_buf = db;
     return true;
+}
+
+static bool moe_tc_sb_ok(const gpu_t *g, const model_t *m, const layer_t *ly,
+                         int tn, int xdim, CUdeviceptr *mid_buf, CUdeviceptr *dout_buf) {
+    return moe_tc_sb_eligible(g, m, ly, tn, xdim, mid_buf, dout_buf, g->exact_rows);
 }
 
 static bool gpu_moe_ffn_tc_sb(gpu_t *g, model_t *m, const layer_t *ly,
@@ -9867,8 +9876,10 @@ static bool moe_team4_type_align_ok(int type, int n_in) {
     return (n_in % 32) == 0;
 }
 
-static bool moe_team4_exact_ok(const gpu_t *g, const model_t *m, const layer_t *ly, int tn) {
-    if (!g->exact_rows || tc_decode_on() || gpu_q8x_on() || g->route_trace || g->replay_tab)
+static bool moe_team4_exact_eligible(const gpu_t *g, const model_t *m,
+                                     const layer_t *ly, int tn, int xdim) {
+    if (gpu_q8x_on() || g->route_trace || g->replay_tab) return false;
+    if (tc_decode_on() && moe_tc_sb_eligible(g, m, ly, 1, xdim, NULL, NULL, true))
         return false;
     if (tn < 2 || tn > 16 || ly->moe_gemma || ly->moe_split) return false;
     if (!ly->ffn_gate_exps || !ly->ffn_up_exps || !ly->ffn_down_exps) return false;
@@ -9895,6 +9906,11 @@ static bool moe_team4_exact_ok(const gpu_t *g, const model_t *m, const layer_t *
     size_t desc_need = (size_t)(4 + 6 * total) * sizeof(int);
     size_t gath_cap  = sizeof(float) * (size_t)g->win * (size_t)n_embd;
     return desc_need <= gath_cap;
+}
+
+static bool moe_team4_exact_ok(const gpu_t *g, const model_t *m, const layer_t *ly,
+                               int tn, int xdim) {
+    return g->exact_rows && moe_team4_exact_eligible(g, m, ly, tn, xdim);
 }
 
 static bool enc_moe_mv_team4_one(gpu_t *g, model_t *m, gguf_tensor *w, uint64_t estride,
@@ -10014,15 +10030,18 @@ static bool gpu_moe_ffn_path(gpu_t *g, model_t *m, const layer_t *ly, int tn,
             }
             return true;
         }
-        if (moe_team4_exact_ok(g, m, ly, tn))
+        if (moe_team4_exact_ok(g, m, ly, tn, xdim))
             return gpu_moe_ffn_team4_exact(g, m, ly, tn, xdim);
         // grouped: tolerance arithmetic, never a verify round's rows
         if (tn > 1 && g->moe_grouped_ok && !g->exact_rows)
             return gpu_moe_ffn_grouped(g, m, ly, tn, xdim);
         // by expert once the tile averages four or more tokens an expert, the
         // fused path's own bits either way (the int8 activation route has no
-        // twins, so it keeps the fused path)
-        if (tn > 8 && g->moe_twin_ok && moe_twin_on(g, m) && !gpu_q8x_on() &&
+        // twins, so it keeps the fused path; under RUNNER_CUDA_TC_DECODE=1 on
+        // exact_rows, enc_mv/enc_mv_batch take TC whereas a solo layer that
+        // skipped moe_tc_sb took fused scalar k_moe_mv_*, so keep fused there)
+        if (tn > 8 && !(g->exact_rows && tc_decode_on()) &&
+            g->moe_twin_ok && moe_twin_on(g, m) && !gpu_q8x_on() &&
             (long)tn * m->n_expert_used >= 4L * ly->n_expert)
             return gpu_moe_ffn_twin(g, m, ly, tn, xdim, false);
         return gpu_moe_ffn_fused(g, m, ly, tn, xdim);
@@ -10862,7 +10881,8 @@ static bool gpu_gemma_moe_ffn_path(gpu_t *g, model_t *m, const layer_t *ly, int 
         // moe-limb is an identity route: the grouped prefill's tiles are not
         if (tn > 1 && g->moe_grouped_ok && !g->moe_limb_ok && !g->exact_rows)
             return gpu_gemma_moe_ffn_grouped(g, m, ly, l, tn, xdim);
-        if (tn > 8 && g->moe_twin_ok && moe_twin_on(g, m) && !gpu_q8x_on() &&
+        if (tn > 8 && !(g->exact_rows && tc_decode_on()) &&
+            g->moe_twin_ok && moe_twin_on(g, m) && !gpu_q8x_on() &&
             (long)tn * m->n_expert_used >= 4L * ly->n_expert)
             return gpu_gemma_moe_ffn_twin(g, m, ly, l, tn, xdim, false);
         return gpu_gemma_moe_ffn_fused(g, m, ly, l, tn, xdim);
@@ -10938,7 +10958,7 @@ static bool moe_micro_experts(gpu_t *g, model_t *m, const layer_t *ly, int l,
 
 static bool gemma_moe_micro(gpu_t *g, model_t *m, const layer_t *ly, int l,
                             int tn, int xdim, bool grouped) {
-    if (grouped) return gpu_gemma_moe_ffn_twin(g, m, ly, l, tn, xdim, true);
+    if (grouped && !tc_decode_on()) return gpu_gemma_moe_ffn_twin(g, m, ly, l, tn, xdim, true);
     int n = m->n_embd;
     CUdeviceptr xin = g->g_scr + (size_t)g->win * n * sizeof(float);
     CUdeviceptr mout = g->g_scr + (size_t)3 * g->win * n * sizeof(float);
@@ -13549,7 +13569,8 @@ static const char *batch_moe_check(const gpu_t *g, const model_t *m) {
 // banks use the existing by-expert GEMM twins instead. Decide at creation
 // because the grouped path reads routing back and cannot capture a graph.
 static bool batch_moe_groups(const gpu_t *g, const model_t *m) {
-    return m->n_expert > 0 && g->moe_twin_ok && moe_twin_on(g, m) && !gpu_q8x_on() &&
+    return !tc_decode_on() &&
+           m->n_expert > 0 && g->moe_twin_ok && moe_twin_on(g, m) && !gpu_q8x_on() &&
            g->moe_slots && g->moe_gpos && g->moe_gsel &&
            g->h_moe_gsel && g->h_moe_gpos && g->h_moe_sel && g->h_moe_selw &&
            g->h_moe_gw && g->moe_gw && g->moe_dout && g->sw->f_moe_place &&
@@ -16836,8 +16857,15 @@ static bool batch_sparse_ffn(gpu_t *g, model_t *m, layer_t *ly, int l,
             return false;
     }
     bool ok;
-    if (grouped) ok = gpu_moe_ffn_twin(g, m, ly, tn, xdim, true);
-    else {
+    CUdeviceptr mid_buf = 0, dout_buf = 0;
+    if (tc_decode_on() && moe_tc_sb_eligible(g, m, ly, 1, xdim, &mid_buf, &dout_buf, true)) {
+        bool prev_er = g->exact_rows;
+        g->exact_rows = true;
+        ok = gpu_moe_ffn_path(g, m, ly, tn, xdim);
+        g->exact_rows = prev_er;
+    } else if (grouped && !tc_decode_on()) {
+        ok = gpu_moe_ffn_twin(g, m, ly, tn, xdim, true);
+    } else {
         int n = m->n_embd, ne = ly->n_expert, used = m->n_expert_used;
         ok = enc_mv_batch(g, m, ly->ffn_gate_inp, g->xb, g->moe_logits,
                           n, ne, g->sw->gib[l], tn, xdim, ne)
@@ -17825,11 +17853,9 @@ static bool verify_graph_bucket(const gpu_t *g, const model_t *m, int n,
             if (moe_on_host(m, l) || (g->lend_layer_n && g->lend_layer_n[l] > 0) ||
                 moe_hot_on(m, l))
                 return false;
-            if (tc_decode_on()) {
-                if (!moe_tc_sb_ok(g, m, ly, wcap, xdim, NULL, NULL)) return false;
-            } else {
-                if (!moe_team4_exact_ok(g, m, ly, wcap)) return false;
-            }
+            if (!moe_tc_sb_eligible(g, m, ly, wcap, xdim, NULL, NULL, true) &&
+                !moe_team4_exact_eligible(g, m, ly, wcap, xdim))
+                return false;
         }
     }
     *vb_out = vb;
@@ -17931,6 +17957,7 @@ static int cuda_fwd_graph_verify(gpu_t *g, model_t *m, const int32_t *tokens,
         if (graph_capture_required()) graph_launch_failed("verify");
         return -1;
     }
+    m->vgraph_launches++;
 
     g->rec_tile0 = false;
     g_exact_verify_tiles++;

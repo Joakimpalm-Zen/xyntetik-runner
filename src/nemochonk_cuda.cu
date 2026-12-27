@@ -5750,7 +5750,8 @@ extern "C" __global__ void nc_mqa_cell_fill(unsigned char *hot_k, unsigned char 
                                             const int32_t *meta, const int32_t *room, const int32_t *miss) {
     __shared__ int sh_s, sh_tau;
     const int tid = (int)threadIdx.x;
-    const int n_miss = meta[1];
+    int n_miss = meta[1];
+    if (n_miss > cap_slots) n_miss = cap_slots;
     const int cmask = (1 << chunk_shift) - 1;
     for (int m = (int)blockIdx.x; m < n_miss; m += (int)gridDim.x) {
         if (tid == 0) {

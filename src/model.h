@@ -643,6 +643,7 @@ typedef struct {
     int32_t                 head_fast_argmax[16];
     model_head_cand         head_fast_topk[16][64];
     uint64_t                head_bytes_avoided; // net logit DtoH bytes saved by GPU head readout
+    unsigned long           vgraph_launches;    // fixed-bucket verify CUDA graph replays this turn
     int    xdim;             // row stride for xb and xb2, including DeltaNet output
     int    reserve_vram_pct; // VRAM cap for the GPU backend (0 = free VRAM)
     int    gpu_layers_override; // forced leading GPU layer count (0 = auto)

@@ -2017,7 +2017,108 @@ static void test_kv_to_moe_elastic_lending(void) {
                gpu_nc_sync_stream(g, 0) && gpu_nc_dtoh(g, b, o, sizeof b));
         assert(memcmp(a, b, sizeof a) == 0);
         gpu_nc_free_ptr(g, base); gpu_nc_free_ptr(g, pt); gpu_nc_free_ptr(g, q);
-        gpu_nc_free_ptr(g, o); gpu_nc_free_ptr(g, sel); gpu_nc_close(g);
+        gpu_nc_free_ptr(g, o); gpu_nc_free_ptr(g, sel);
+
+        // Deterministic disjoint T=4 key-set overflow parity: 4*top4 = 32 unique host keys > cap4 = 16 hot slots.
+        // Verifies nc_mqa_cell_fill clamps n_miss to cap_slots (sentinel canary intact), retains overflow keys
+        // on the paged host path, and matches both fast and slow paged attention at 0 ULP across 2 rounds!
+        {
+            int nh4 = 1, hd4 = 128, T4 = 4, pos4 = 60, top4 = 8, cap4 = 16, shift4 = 4, nctx4 = 64, t_sp0 = 0;
+            uint64_t c0 = 0, d_pt = 0, d_q = 0, d_oref = 0, d_ohot = 0, d_sel_ref = 0, d_sel_hot = 0;
+            uint64_t d_hk = 0, d_hv = 0, d_hs = 0, d_pl = 0, d_ow = 0, d_us = 0, d_mt = 0, d_rm = 0, d_ms = 0, d_cv = 0;
+            uint64_t loff = 0, k_cb = 16u * 128u, v_cb = 16u * 128u;
+            size_t chunk_sz = 16u * 128u * 2u + 16u * 16u;
+            assert(gpu_nc_alloc(g, &c0, 4u * chunk_sz) && gpu_nc_alloc(g, &d_pt, 32) &&
+                   gpu_nc_alloc(g, &d_q, 4u * 128u * sizeof(float)) &&
+                   gpu_nc_alloc(g, &d_oref, 4u * 128u * sizeof(float)) &&
+                   gpu_nc_alloc(g, &d_ohot, 4u * 128u * sizeof(float)) &&
+                   gpu_nc_alloc(g, &d_sel_ref, 32u * sizeof(int32_t)) &&
+                   gpu_nc_alloc(g, &d_sel_hot, 32u * sizeof(int32_t)) &&
+                   gpu_nc_alloc(g, &d_hk, 16u * 128u) && gpu_nc_alloc(g, &d_hv, 16u * 128u) &&
+                   gpu_nc_alloc(g, &d_hs, 16u * 16u) && gpu_nc_alloc(g, &d_pl, 64u * sizeof(int32_t)) &&
+                   gpu_nc_alloc(g, &d_ow, 16u * sizeof(int32_t)) && gpu_nc_alloc(g, &d_us, 16u * sizeof(int32_t)) &&
+                   gpu_nc_alloc(g, &d_mt, 16u) && gpu_nc_alloc(g, &d_rm, 16u * sizeof(int32_t)) &&
+                   gpu_nc_alloc(g, &d_ms, 20u * sizeof(int32_t)) && gpu_nc_alloc(g, &d_cv, 4u));
+            uint64_t h_pt[4] = { c0, c0 + chunk_sz, c0 + 2u * chunk_sz, c0 + 3u * chunk_sz };
+            assert(gpu_nc_htod(g, d_pt, h_pt, sizeof h_pt) && gpu_nc_memset_zero(g, d_cv, 4u));
+            for (int ci = 0; ci < 4; ci++) {
+                uint8_t kv_buf[16 * 128 * 2];
+                float sc_buf[16 * 4];
+                for (int r = 0; r < 16; r++) {
+                    int row_id = ci * 16 + r;
+                    for (int d = 0; d < 128; d++) {
+                        kv_buf[r * 128 + d] = (uint8_t)(0x30 + ((row_id + d) & 0x0f));
+                        kv_buf[16 * 128 + r * 128 + d] = (uint8_t)(0x28 + ((row_id * 3 + d) & 0x17));
+                    }
+                    for (int qg = 0; qg < 4; qg++) sc_buf[r * 4 + qg] = 0.25f + 0.01f * (float)(row_id + qg);
+                }
+                assert(gpu_nc_htod(g, h_pt[ci], kv_buf, sizeof kv_buf) &&
+                       gpu_nc_htod(g, h_pt[ci] + sizeof kv_buf, sc_buf, sizeof sc_buf));
+            }
+            float h_q[4 * 128];
+            for (int i = 0; i < 4 * 128; i++) h_q[i] = 0.05f * (float)((i % 19) - 9);
+            assert(gpu_nc_htod(g, d_q, h_q, sizeof h_q));
+            int32_t ff64[64];
+            for (int i = 0; i < 64; i++) ff64[i] = -1;
+            assert(gpu_nc_htod(g, d_pl, ff64, sizeof ff64) &&
+                   gpu_nc_htod(g, d_ow, ff64, 16u * sizeof(int32_t)) &&
+                   gpu_nc_memset_zero(g, d_us, 16u * sizeof(int32_t)) &&
+                   gpu_nc_memset_zero(g, d_mt, 16u));
+
+            for (int rnd = 0; rnd < 2; rnd++) {
+                int32_t h_sel[32], canary[4] = { 0x77777777, 0x77777777, 0x77777777, 0x77777777 };
+                for (int i = 0; i < 32; i++) h_sel[i] = rnd * 16 + i; // round 0: 0..31 (32 misses); round 1: 16..47
+                assert(gpu_nc_htod(g, d_sel_ref, h_sel, sizeof h_sel) &&
+                       gpu_nc_htod(g, d_sel_hot, h_sel, sizeof h_sel) &&
+                       gpu_nc_htod(g, d_ms + 16u * sizeof(int32_t), canary, sizeof canary));
+                void *amk[] = { &d_sel_hot, &d_cv, &t_sp0, &T4, &top4, &shift4, &nctx4, &d_pl, &d_us, &d_mt, &d_ms, &cap4 };
+                void *arm[] = { &d_us, &d_mt, &d_rm, &cap4 };
+                void *afl[] = { &d_hk, &d_hv, &d_hs, &d_pt, &loff, &k_cb, &v_cb, &hd4, &shift4, &nctx4, &cap4,
+                                &d_pl, &d_ow, &d_us, &d_mt, &d_rm, &d_ms };
+                void *asw[] = { &d_sel_hot, &d_pl, &t_sp0, &T4, &top4, &nctx4 };
+                void *anx[] = { &d_us, &d_mt, &cap4 };
+                assert(gpu_nc_launch(g, GPU_NC_K_MQA_CELL_MARK, 1, 1, 1, 256, 1, 1, 0, 0, amk) &&
+                       gpu_nc_launch(g, GPU_NC_K_MQA_CELL_ROOM, 1, 1, 1, 256, 1, 1, 0, 0, arm) &&
+                       gpu_nc_launch(g, GPU_NC_K_MQA_CELL_FILL, 16, 1, 1, 256, 1, 1, 0, 0, afl) &&
+                       gpu_nc_launch(g, GPU_NC_K_MQA_CELL_SWAP, 1, 1, 1, 256, 1, 1, 0, 0, asw) &&
+                       gpu_nc_launch(g, GPU_NC_K_MQA_CELL_NEXT, 1, 1, 1, 256, 1, 1, 0, 0, anx) &&
+                       gpu_nc_sync_stream(g, 0));
+                int32_t h_can_out[4] = { 0 }, h_swapped[32] = { 0 };
+                assert(gpu_nc_dtoh(g, h_can_out, d_ms + 16u * sizeof(int32_t), sizeof h_can_out) &&
+                       gpu_nc_dtoh(g, h_swapped, d_sel_hot, sizeof h_swapped));
+                assert(memcmp(h_can_out, canary, sizeof canary) == 0);
+                int n_hot_mapped = 0, n_paged_fallback = 0;
+                for (int i = 0; i < 32; i++) {
+                    if (h_swapped[i] >= nctx4) n_hot_mapped++;
+                    else { assert(h_swapped[i] == h_sel[i]); n_paged_fallback++; }
+                }
+                assert(n_hot_mapped == 16 && n_paged_fallback == 16);
+
+                for (int fast_k = 0; fast_k <= 1; fast_k++) {
+                    float o_ref[4 * 128], o_hot[4 * 128];
+                    void *ap_r[] = { &d_q, &d_pt, &loff, &k_cb, &v_cb, &d_sel_ref, &d_oref,
+                                     &nh4, &hd4, &top4, &shift4, &pos4, &T4 };
+                    void *ap_h[] = { &d_q, &d_pt, &loff, &k_cb, &v_cb, &d_hk, &d_hv, &d_hs, &d_sel_hot, &d_ohot,
+                                     &nh4, &hd4, &top4, &shift4, &nctx4, &pos4, &T4 };
+                    unsigned smem_b = fast_k ? 320u : (unsigned)((nh4 + 2 * hd4 + 64) * sizeof(float));
+                    assert(gpu_nc_launch(g, fast_k ? GPU_NC_K_MQA_SPARSE_FAST_PAGED : GPU_NC_K_MQA_SPARSE_PAGED,
+                                         1, 4, 1, 256, 1, 1, smem_b, 0, ap_r) &&
+                           gpu_nc_launch(g, fast_k ? GPU_NC_K_MQA_SPARSE_FAST_PAGED_HOT : GPU_NC_K_MQA_SPARSE_PAGED_HOT,
+                                         1, 4, 1, 256, 1, 1, smem_b, 0, ap_h) &&
+                           gpu_nc_sync_stream(g, 0) &&
+                           gpu_nc_dtoh(g, o_ref, d_oref, sizeof o_ref) &&
+                           gpu_nc_dtoh(g, o_hot, d_ohot, sizeof o_hot));
+                    assert(memcmp(o_ref, o_hot, sizeof o_ref) == 0);
+                }
+            }
+            gpu_nc_free_ptr(g, c0); gpu_nc_free_ptr(g, d_pt); gpu_nc_free_ptr(g, d_q);
+            gpu_nc_free_ptr(g, d_oref); gpu_nc_free_ptr(g, d_ohot); gpu_nc_free_ptr(g, d_sel_ref);
+            gpu_nc_free_ptr(g, d_sel_hot); gpu_nc_free_ptr(g, d_hk); gpu_nc_free_ptr(g, d_hv);
+            gpu_nc_free_ptr(g, d_hs); gpu_nc_free_ptr(g, d_pl); gpu_nc_free_ptr(g, d_ow);
+            gpu_nc_free_ptr(g, d_us); gpu_nc_free_ptr(g, d_mt); gpu_nc_free_ptr(g, d_rm);
+            gpu_nc_free_ptr(g, d_ms); gpu_nc_free_ptr(g, d_cv);
+        }
+        gpu_nc_close(g);
 
         // End-to-end E=64 fast TC route: RUNNER_NC_KV_LEND=0 vs RUNNER_NC_KV_LEND=1 across 64 solo tokens -> 0-ULP!
         gpu_tc_force(-1);

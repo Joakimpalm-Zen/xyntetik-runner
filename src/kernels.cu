@@ -15598,7 +15598,8 @@ extern "C" __global__ void k_qsa_cell_fill(unsigned char *hot_k, unsigned char *
                                            const int *room, const int *miss) {
     __shared__ int sh_s, sh_gi;
     const int tid = (int)threadIdx.x;
-    const int n_miss = meta[1];
+    int n_miss = meta[1];
+    if (n_miss > cap_g) n_miss = cap_g;
     for (int m = (int)blockIdx.x; m < n_miss; m += (int)gridDim.x) {
         if (tid == 0) {
             const int n_old = meta[2], n_rec = meta[3];
@@ -15769,10 +15770,10 @@ k_qsa_cell_map(const unsigned char *keep, const int *masked, const int *place,
     if (tail_start < t0) tail_start = t0;
     const int tail_n = p - tail_start + 1;
     const int out0 = s_running;
-    if (tid < tail_n && out0 + tid < max_attend) {
-        int t = tail_start + tid;
-        rm[out0 + tid] = cap_g * R + (t - t_lo);
-        rp[out0 + tid] = t;
+    for (int tr = tid; tr < tail_n && out0 + tr < max_attend; tr += (int)blockDim.x) {
+        int t = tail_start + tr;
+        rm[out0 + tr] = cap_g * R + (t - t_lo);
+        rp[out0 + tr] = t;
     }
     if (tid == 0) {
         int tot = out0 + (tail_n > 0 ? tail_n : 0);

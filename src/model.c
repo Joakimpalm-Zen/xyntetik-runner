@@ -2027,8 +2027,9 @@ uint64_t model_gpu_qsa_hot_fit(const model_t *m, model_gpu_inst_shape *shape,
     uint64_t gb = (uint64_t)(m->qsa_budget / m->qsa_ratio);
     if (gb < 1) gb = 1;
     uint64_t cap_g = 2 * gb;
+    // Two-query sub-batches require cap_g >= 2*gb <= 1024 and <= mvb reserved tail rows.
+    if (cap_g > 1024 || (uint64_t)m->qsa_ratio + 1ull > shape->mvb) return 0;
     if (cap_g < 4) cap_g = 4;
-    if (cap_g > 1024) cap_g = 1024;
     uint64_t hot_rows = cap_g * (uint64_t)m->qsa_ratio + shape->mvb;
     uint64_t base = model_gpu_inst_charge(shape, NULL, NULL);
     model_gpu_inst_shape cand = *shape;
@@ -3049,7 +3050,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
             if (Sfull.qsa_paged && budget > used) {
                 uint64_t hot_c = model_gpu_qsa_hot_fit(&pm, &Sfull, slots, budget - used);
                 used += hot_c;
-                if (hot_c) model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
+                if (Sfull.qsa_hot_slots > 0) model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
             }
         }
         if (k == 0) {
