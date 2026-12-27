@@ -287,11 +287,73 @@ def test_inkling2_512_experts_and_fast_partial_commits(runner_bin, ink2_verify_b
         assert rv.returncode == 0, rv.stdout + rv.stderr
         assert "44 accept cases" in rv.stdout
 
-    # T>=16 MPP prefill at E=512
-    prompt = "static int binary_search(const int *arr, int n, int key) { return n; }\n" * 3
-    rp = subprocess.run([runner_bin, "-m", str(ink_512), "-c", "256", "-p", prompt, "-n", "4", "--temp", "0"],
-                        capture_output=True)
-    assert rp.returncode == 0, rp.stderr.decode("utf-8", "replace")
+    # T>=16 MPP prefill at E=512: verify first-use vs repeat T=24 prefill takes identical route & bits
+    stamp = ROOT / ".build" / "config.stamp"
+    assert stamp.exists(), ".build/config.stamp missing"
+    objdir = ROOT / ".build" / stamp.read_text().strip()
+    objs = [str(p) for p in sorted(objdir.glob("*.o")) if p.name != "main.o"]
+    probe_c = tmp_path / "ink2_first_use.c"
+    probe_bin = tmp_path / "ink2_first_use"
+    probe_c.write_text(r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "runner.h"
+#include "model.h"
+#include "dflash.h"
+#include "quants.h"
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    f16_init();
+    model_params mp;
+    memset(&mp, 0, sizeof mp);
+    mp.gpu_mode = GPU_AUTO;
+    mp.n_ctx = 256;
+    mp.n_batch = 64;
+    model_t M;
+    memset(&M, 0, sizeof M);
+    assert(model_load(&M, argv[1], &mp));
+    int nv = M.n_vocab;
+    int32_t toks[24];
+    for (int i = 0; i < 24; i++) toks[i] = (int32_t)((3 + 5 * i) % nv);
+    float *r1 = malloc(sizeof(float) * (size_t)nv);
+    float *r2 = malloc(sizeof(float) * (size_t)nv);
+    assert(r1 && r2);
+
+    unsigned long d0 = gpu_ink2_mpp_moe_dispatches();
+    float *l1 = model_forward_batch(&M, toks, 24, 0, true);
+    assert(l1 && !model_forward_failed(&M));
+    memcpy(r1, l1, sizeof(float) * (size_t)nv);
+    unsigned long d1 = gpu_ink2_mpp_moe_dispatches() - d0;
+
+    // Exercise T=4 grouped Regime 1 in between, then re-run identical T=24 prefill at pos=0
+    float *lm = model_forward_batch(&M, toks, 4, 0, true);
+    assert(lm && !model_forward_failed(&M));
+
+    unsigned long dm = gpu_ink2_mpp_moe_dispatches();
+    float *l2 = model_forward_batch(&M, toks, 24, 0, true);
+    assert(l2 && !model_forward_failed(&M));
+    memcpy(r2, l2, sizeof(float) * (size_t)nv);
+    unsigned long d2 = gpu_ink2_mpp_moe_dispatches() - dm;
+
+    printf("mpp_moe_dispatches first=%lu second=%lu\n", d1, d2);
+    assert(d1 == d2);
+    assert(memcmp(r1, r2, sizeof(float) * (size_t)nv) == 0);
+    free(r1);
+    free(r2);
+    model_free(&M);
+    return 0;
+}
+""", encoding="utf-8")
+    subprocess.run(["cc", "-O2", "-std=gnu11", "-DRUNNER_GPU_METAL", "-I", str(ROOT / "src"),
+                    str(probe_c), *objs, "-o", str(probe_bin),
+                    "-lm", "-lpthread", "-framework", "Metal", "-framework", "Foundation"], check=True)
+    rp = subprocess.run([str(probe_bin), str(ink_512)], capture_output=True, text=True, check=True)
+    caps = json.loads(subprocess.run([runner_bin, "--caps"], capture_output=True, text=True, check=True).stdout)
+    if "Apple M5" in json.dumps(caps):
+        assert "first=0" not in rp.stdout, rp.stdout
 
 
 def test_dflash2_end_to_end_proposals_and_ineligible_qwen4_decline(runner_bin, tmp_path):

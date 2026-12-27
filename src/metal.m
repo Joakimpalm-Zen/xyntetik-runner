@@ -8355,6 +8355,8 @@ static void qwen4_fast_graph_free(struct qwen4_fast_graph *q4);
 static void ink2_mtl_step_free(gpu_ink2 *h);
 static void ink2_mtl_prompt_free(gpu_ink2 *h);
 static _Atomic unsigned long g_ink2_mtl_grows;
+static _Atomic unsigned long g_ink2_mpp_moe_dispatches;
+unsigned long gpu_ink2_mpp_moe_dispatches(void) { return g_ink2_mpp_moe_dispatches; }
 
 static void ink2_rset_add(gpu_ink2 *h, id<MTLBuffer> buf) {
     if (!h || !h->rset || !buf) return;
@@ -12820,11 +12822,15 @@ static bool ink2_mtl_block_core(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
     return ink2_mtl_lin(h, ce, b->vi[GI2_O], b->vtype[GI2_O], Q, H, T, h->aatt, 0, Q, dout, dout_off, H, 1.0f, fast_mode, -1);
 }
 
-static void ink2_ensure_moe_grp_locked(gpu_ink2 *h, int type13, int type2) {
+static void ink2_ensure_moe_eoff_locked(gpu_ink2 *h) {
     if (!h->moe_eoff_tried) {
         h->moe_eoff_tried = true;
         h->p_moe_eoff = mk_pipeline(h->dev, h->lib, @"k_ink2_moe_build_eoff");
     }
+}
+
+static void ink2_ensure_moe_grp_locked(gpu_ink2 *h, int type13, int type2) {
+    ink2_ensure_moe_eoff_locked(h);
     if (type13 >= 0 && type13 <= T_Q2_0 && !h->moe_grp_tried[0][type13]) {
         h->moe_grp_tried[0][type13] = true;
         for (size_t i = 0; i < sizeof(MOE_GUAG_GRP_KERNELS) / sizeof(*MOE_GUAG_GRP_KERNELS); i++)
@@ -12873,6 +12879,9 @@ static bool ink2_mtl_experts_slots(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
     const int bs13 = ggml_block_size(type13), bs2 = ggml_block_size(type2);
     const size_t max_tiles = (size_t)(nslots / 32 + E + 4);
     if (fast_mode && T >= 16 && E <= 512 && metal_moe_mm_on() && metal_mm_on() && h->mpp_lib &&
+        h->mpp_moe[type13] && h->mpp_moe[type2] && h->mpp_moe_tiles && h->mpp_pack_xh)
+        ink2_ensure_moe_eoff_locked(h);
+    if (fast_mode && T >= 16 && E <= 512 && metal_moe_mm_on() && metal_mm_on() && h->mpp_lib &&
         h->mpp_moe[type13] && h->mpp_moe[type2] && h->mpp_moe_tiles && h->mpp_pack_xh && h->p_moe_eoff &&
         (H % 64 == 0) && (F % 64 == 0) && bs13 > 0 && bs2 > 0 && (H % bs13 == 0) && (F % bs2 == 0) &&
         h->eact.length >= fb * (size_t)nslots * (size_t)(2 * F) &&
@@ -12881,6 +12890,7 @@ static bool ink2_mtl_experts_slots(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce,
         h->mpp_tiles.length >= sizeof(uint32_t) * (1 + 3 * max_tiles) &&
         h->mpp_xh.length >= sizeof(uint16_t) * (size_t)(T * H > nslots * F ? T * H : nslots * F) &&
         h->mpp_xsc.length >= fb * (size_t)nslots) {
+        atomic_fetch_add(&g_ink2_mpp_moe_dispatches, 1);
 
         [ce setComputePipelineState:h->p_moe_eoff];
         [ce setBuffer:h->slot_ex offset:0 atIndex:0];

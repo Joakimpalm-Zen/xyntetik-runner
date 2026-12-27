@@ -3195,14 +3195,17 @@ pairwise selector in one command buffer, and verifies proposals through the targ
 exact single-step-equivalent Metal batch verifier (including Inkling 2 `O(1)` KV/conv
 journal rollback and Qwen4 per-row DeltaNet + PLE checkpoints), defaulting to `--draft-k 5`
 on Qwen4 and `3` on Inkling 2 and wide dense targets (clamped to `block_size - 1`, and `7`
-on Inkling 2). A draft is refused at load on a vocabulary or hidden-width mismatch, on an
-ineligible target device graph, on a partial CUDA split
+on Inkling 2). Family vocabulary padding differences within tolerance (`512` for GGUF
+drafts, `2048` for `DFlash2DraftModel`, proposing over the smaller shared vocabulary) are
+admitted; a draft is refused at load on an incompatible vocabulary or hidden-width mismatch,
+on an ineligible target device graph, on a partial CUDA split
 that puts a recurrent layer on the device (the verify walk's rollback checkpoints the
 host fold), or out of memory, and is dropped in swap mode; the run continues without it.
 The output is the plain path's on every backend, bit for bit: the draft only proposes,
 and each row of the target's verify round is computed as a single decode step at that
-position computes it (on the CPU the step's own dot per column, on Metal the decode step
-itself row by row, on CUDA the decode kernels' multi-row twins, up to 16 rows a pass),
+position computes it (on the CPU the step's own dot per column, on Metal the multi-row
+exact decode-equivalent batch verifier where eligible or the decode step row by row
+elsewhere, on CUDA the decode kernels' multi-row twins, up to 16 rows a pass),
 as is the re-fold after a recurrent model rolls a round back. `test-spec-identity` (in
 `make test`) and `make test-cuda-spec-identity` hold every row of rounds 2 to 16 rows
 wide byte-identical to single steps on dense, mixture-of-experts and recurrent fixtures.
