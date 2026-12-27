@@ -6100,6 +6100,11 @@ void run_completion(slot_t *s, sock_t fd, const char *prompt, int api,
     if (!logits) return;
     if (!turn_open(&t)) return;
     turn_generate(&t, logits);
+    if (!g.dead && s->wake_ready && SV.n_reg == 0 && SV.n_slots > 1) {
+        pthread_mutex_lock(&SV.q.mu);
+        if (!SV.q.shutdown) s->finishing = true;
+        pthread_mutex_unlock(&SV.q.mu);
+    }
     // The socket probe and the streaming write path share g.dead: no
     // terminal frame is owed to a peer already proven gone, and a buffered
     // response must not build a body only to rediscover the failed socket.

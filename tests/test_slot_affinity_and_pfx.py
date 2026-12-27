@@ -159,44 +159,49 @@ def test_interleaved_two_slot_turn2_affinity(fam_models, family):
 
         # Two-slot server with prefix cache disabled (RUNNER_PREFIX_CACHE_MB=0) so ONLY slot affinity + turn marks
         # can rescue Turn-2 prefixes when requests arrive in opposite slot order!
-        env_no_pfx = {**env, "RUNNER_PREFIX_CACHE_MB": "0"}
+        # RUNNER_TEST_STEP_DELAY_MS guarantees Turn-1 overlap is directly observable on /health across both slots,
+        # and RUNNER_TEST_REQUEST_TAIL_MS forces p_beta's slot to still be inside its post-reply finishing->draining
+        # epilogue when p_beta_t2 immediately lands on the already-parked p_alpha slot.
+        env_no_pfx = {
+            **env,
+            "RUNNER_PREFIX_CACHE_MB": "0",
+            "RUNNER_TEST_STEP_DELAY_MS": "15",
+            "RUNNER_TEST_REQUEST_TAIL_MS": "40",
+        }
         with RunnerServer(
             str(fam_models["exe"]),
             model=str(model_path),
             extra_args=["--gpu", gpu_mode, "-c", "256", "-b", "32", "-t", "2", "--parallel", "2"],
             env=env_no_pfx,
         ) as srv:
-            def send_t1(prompt_text: str) -> dict:
+            def send_t1(prompt_text: str, max_toks: int) -> dict:
                 return _http_json(
                     srv.base_url,
                     "POST",
                     "/v1/completions",
-                    {"prompt": prompt_text, "max_tokens": 4, "temperature": 0, "seed": 7},
+                    {
+                        "prompt": prompt_text,
+                        "max_tokens": max_toks,
+                        "temperature": 0,
+                        "seed": 7,
+                        "ignore_eos": True,
+                    },
                 )
 
-            # Deterministically pin p_alpha on one slot via open SSE stream while p_beta runs on the other slot,
-            # avoiding thread-scheduling races where a fast 4-token Turn-1 finishes before the second connects.
-            req_a1 = urllib.request.Request(
-                srv.base_url + "/v1/completions",
-                data=json.dumps(
-                    {"prompt": p_alpha, "max_tokens": 8, "temperature": 0, "seed": 7, "stream": True}
-                ).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            got_first_chunk = False
-            with urllib.request.urlopen(req_a1, timeout=60) as resp_a1:
-                for raw_line in resp_a1:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if line.startswith("data: ") and line != "data: [DONE]":
-                        got_first_chunk = True
+            seen_both_slots = False
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fa1 = pool.submit(send_t1, p_alpha, 2)
+                fb1 = pool.submit(send_t1, p_beta, 5)
+                while not (fa1.done() or fb1.done()):
+                    h = _http_json(srv.base_url, "GET", "/health")
+                    active_slots = {r.get("slot") for r in (h.get("requests") or [])}
+                    if active_slots == {0, 1}:
+                        seen_both_slots = True
                         break
-                assert got_first_chunk, f"{family} ({gpu_mode}) alpha Turn-1 SSE emitted no chunk"
-                # While resp_a1 keeps its slot occupied mid-stream, p_beta MUST land on the other slot:
-                rb1 = send_t1(p_beta)
-                # Drain the remainder of resp_a1 so both slots hold one distinct Turn-1 conversation:
-                _ = resp_a1.read()
-            assert rb1["usage"]["prompt_tokens"] >= 18
+                ra1 = fa1.result()
+                rb1 = fb1.result()
+            assert seen_both_slots, f"{family} ({gpu_mode}) Turn-1 requests did not overlap across slots 0 and 1"
+            assert ra1["usage"]["prompt_tokens"] >= 18 and rb1["usage"]["prompt_tokens"] >= 18
 
             # Now send Turn 2 in both orders sequentially while both slots are idle: whichever slot pops from
             # SV.q.fds, idle-slot affinity must route each Turn 2 straight to the slot holding its Turn-1 state!

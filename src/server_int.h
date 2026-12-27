@@ -84,9 +84,11 @@ struct slot_s {
     // Idle-slot prefix affinity (guarded by SV.q.mu): when parked or draining
     // (closing the previous client socket after request completion) is true,
     // another worker may inspect this slot's read-only engine history/mark and
-    // transfer one pre-parsed request.
+    // transfer one pre-parsed request. finishing marks the brief post-generate
+    // response/cleanup window so a fast follow-up Turn 2 waits for draining.
     bool            parked;
     bool            draining;
+    bool            finishing;
     bool            wake_ready;
     pthread_cond_t  wake_cv;
     bool            has_handoff;

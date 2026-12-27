@@ -3438,11 +3438,20 @@ static bool chat_msgs_have_image(const jv *msgs) {
     return false;
 }
 
+static void affinity_ts_in(struct timespec *ts, double secs) {
+    timespec_get(ts, TIME_UTC);
+    long long ns = (long long)ts->tv_nsec + (long long)(secs * 1e9);
+    ts->tv_sec  += (time_t)(ns / 1000000000LL);
+    ts->tv_nsec  = (long)(ns % 1000000000LL);
+}
+
 // Non-blocking 1-hop idle-slot prefix affinity: when an incoming single-model
-// completion lands on slot `s`, check if any currently parked (asleep) peer
+// completion lands on slot `s`, check if any currently parked or draining peer
 // slot holds a strictly longer valid KV / recurrent turn-mark prefix for this
-// request's prompt. If so, transfer the already-read request directly to that
-// idle peer and wake it. Never blocks on busy slots; at most one hop.
+// request's prompt. A peer in `finishing` has already ended token generation
+// and is writing its reply / cleaning up, so wait briefly for it to publish
+// `draining` under SV.q.mu before scoring. Never waits on busy prefill/decode
+// slots; at most one hop.
 static bool try_affinity_handoff(slot_t *s, sock_t fd, const char *method,
                                  const char *path, char *body,
                                  size_t content_length, jv *req, int adapter) {
@@ -3461,8 +3470,8 @@ static bool try_affinity_handoff(slot_t *s, sock_t fd, const char *method,
     if (!SV.q.shutdown && SV.slots) {
         for (int i = 0; i < SV.n_slots; i++) {
             slot_t *p = &SV.slots[i];
-            if (p != s && (p->parked || p->draining) && !p->has_handoff &&
-                p->adapter == adapter && p->e.pos >= 16) {
+            if (p != s && !p->has_handoff && p->adapter == adapter &&
+                (p->finishing || ((p->parked || p->draining) && p->e.pos >= 16))) {
                 any_peer = true;
                 break;
             }
@@ -3507,6 +3516,21 @@ static bool try_affinity_handoff(slot_t *s, sock_t fd, const char *method,
     uint64_t want_route = (s->adapter == adapter) ? engine_prompt_route(&s->e) : 0;
     bool handed = false;
     pthread_mutex_lock(&SV.q.mu);
+    struct timespec dl;
+    bool have_dl = false;
+    while (!SV.q.shutdown && SV.slots) {
+        bool wait_finishing = false;
+        for (int i = 0; i < SV.n_slots; i++) {
+            slot_t *p = &SV.slots[i];
+            if (p != s && p->finishing && !p->has_handoff && p->adapter == adapter) {
+                wait_finishing = true;
+                break;
+            }
+        }
+        if (!wait_finishing) break;
+        if (!have_dl) { affinity_ts_in(&dl, 0.25); have_dl = true; }
+        if (pthread_cond_timedwait(&SV.q.cv, &SV.q.mu, &dl) == ETIMEDOUT) break;
+    }
     if (!SV.q.shutdown && SV.slots) {
         int self_score = (s->adapter == adapter)
                        ? engine_affinity_score(&s->e, ptoks, n_ptoks, want_route)
@@ -3515,7 +3539,8 @@ static bool try_affinity_handoff(slot_t *s, sock_t fd, const char *method,
         int best_score = self_score;
         for (int i = 0; i < SV.n_slots; i++) {
             slot_t *p = &SV.slots[i];
-            if (p == s || !(p->parked || p->draining) || p->has_handoff || p->adapter != adapter)
+            if (p == s || p->finishing || !(p->parked || p->draining) ||
+                p->has_handoff || p->adapter != adapter)
                 continue;
             int sc = engine_affinity_score(&p->e, ptoks, n_ptoks, want_route);
             if (sc > best_score) {
@@ -3946,6 +3971,14 @@ static void handle_parsed_post(slot_t *s, sock_t fd, const char *method,
             // an /unload that saw this request active left pending_unload for
             // us, and the count must already be zero when we honour it.
             if (test_request_tail_ms()) plat_sleep_ms(test_request_tail_ms());
+            if (s->wake_ready && SV.n_reg == 0 && SV.n_slots > 1) {
+                pthread_mutex_lock(&SV.q.mu);
+                bool was_fin = s->finishing;
+                s->finishing = false;
+                if (!SV.q.shutdown) s->draining = true;
+                if (was_fin) pthread_cond_broadcast(&SV.q.cv);
+                pthread_mutex_unlock(&SV.q.mu);
+            }
             atomic_fetch_sub(&SV.active_requests, 1);
             if (SV.n_reg > 0) {
                 bool unloaded = false;
@@ -3988,7 +4021,10 @@ static void *slot_worker(void *arg) {
             free(h.body);
             if (s->wake_ready && SV.n_reg == 0 && SV.n_slots > 1) {
                 pthread_mutex_lock(&SV.q.mu);
-                if (!SV.q.shutdown) s->draining = true;
+                bool was_fin = s->finishing;
+                s->finishing = false;
+                if (!SV.q.shutdown && !s->has_handoff) s->draining = true;
+                if (was_fin) pthread_cond_broadcast(&SV.q.cv);
                 pthread_mutex_unlock(&SV.q.mu);
             }
             sock_close_drained(h.fd);
@@ -4001,7 +4037,10 @@ static void *slot_worker(void *arg) {
         if (!handed_off) {
             if (s->wake_ready && SV.n_reg == 0 && SV.n_slots > 1) {
                 pthread_mutex_lock(&SV.q.mu);
-                if (!SV.q.shutdown) s->draining = true;
+                bool was_fin = s->finishing;
+                s->finishing = false;
+                if (!SV.q.shutdown && !s->has_handoff) s->draining = true;
+                if (was_fin) pthread_cond_broadcast(&SV.q.cv);
                 pthread_mutex_unlock(&SV.q.mu);
             }
             // a refusal before the body was read leaves bytes in the receive
