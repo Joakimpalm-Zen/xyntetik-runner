@@ -930,6 +930,8 @@ typedef struct {
                              // accounted and never refused)
     struct runner_vision_model *vision;  // shared vision encoder (--mmproj), not owned by model_t
     struct runner_mm_turn      *mm_turn; // active turn's image embeddings & M-RoPE table, owned per instance
+    struct dflash_rt           *dflash;     // owned DFlash2 runtime when this model_t is a DFlash2 draft handle
+    struct dflash_rt           *dflash_tap; // weak tap on a target model_t while a DFlash2 draft is attached
     // The immutable half above is not owned by this instance: it belongs to a
     // refcounted record holding the mmap, the parsed metadata, the layer array
     // and every f32 conversion, shared by every model_t loaded from the same

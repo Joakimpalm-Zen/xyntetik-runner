@@ -86,6 +86,7 @@ typedef struct {
     // public decode route. No extra VRAM in the device slot's fit table.
     bool verify_enabled;
     bool verify_broken;
+    unsigned long verify_fast_commits;
     int verify_pos, verify_n;
     int32_t verify_ids[8];
     unsigned char *verify_save;
@@ -2691,12 +2692,17 @@ bool model_inkling2_verify_enable(model_t *m) {
     // including solo rows. The C gate reads those rows itself.
     pthread_once(&rows_dump_once, rows_dump_read);
     if (rows_dump && *rows_dump) return false;
+    if (r->kv) (void)gpu_ink2_kv_verify_enable(r->kv, r->s.hidden);
     r->verify_enabled = true;
     return true;
 }
 
 size_t model_inkling2_verify_journal_bytes(const model_t *m) {
     return model_inkling2_verify_enabled(m) ? ((const ink2_rt *)m->ink2)->verify_bytes : 0;
+}
+
+unsigned long model_inkling2_verify_fast_commits(const model_t *m) {
+    return model_inkling2_verify_enabled(m) ? ((const ink2_rt *)m->ink2)->verify_fast_commits : 0;
 }
 
 size_t model_inkling2_test_state_bytes(model_t *m) {
@@ -2788,6 +2794,20 @@ bool model_inkling2_verify_commit(model_t *m, int accepted) {
     r->verify_n = 0;
     r->kept_n = 0;
     if (accepted == n) return true;
+    if (accepted > 0 && pos > 0 && r->prompt_on && r->step_on && r->seq_block &&
+        r->kv && !r->c.k[0] && r->rows) {
+        const size_t dev_b = gpu_ink2_kv_journal_bytes(r->kv, n);
+        if (dev_b > 0 && dev_b <= r->verify_used &&
+            gpu_ink2_kv_verify_commit(r->kv, pos, n, accepted,
+                                      r->verify_save + (r->verify_used - dev_b))) {
+            for (int a = 0; a < r->c.n_app; a++) r->c.n_past[a] = pos + accepted;
+            memcpy(m->logits, r->rows + (size_t)(accepted - 1) * (size_t)m->n_vocab,
+                   sizeof(float) * (size_t)m->n_vocab);
+            r->verify_fast_commits++;
+            r->last_ok = true;
+            return true;
+        }
+    }
     // Restore the pre-round state (including rejected tail bytes), then
     // refold only the accepted rows with ordinary solo arithmetic. Never
     // advance a cursor without restoring the associated histories and rows.
@@ -2802,6 +2822,42 @@ bool model_inkling2_verify_commit(model_t *m, int accepted) {
         }
     }
     r->last_ok = true;
+    return true;
+}
+
+bool model_inkling2_dflash_bind(model_t *m, void **gpu_out, void **kv_out,
+                                int *n_app_out, int *vocab_full_out, float *eps_out) {
+    ink2_rt *r = m ? rt_of(m) : NULL;
+    if (!r || !r->gpu || !r->kv || !r->step_on || !r->prompt_on) return false;
+    const ink2_tensor *emb = r->w.get(r->w.ctx, "model.embed_tokens.weight");
+    if (!emb || emb->ne[0] != r->s.hidden) return false;
+    if (gpu_out) *gpu_out = r->gpu;
+    if (kv_out) *kv_out = r->kv;
+    if (n_app_out) *n_app_out = r->s.n_app;
+    if (vocab_full_out) *vocab_full_out = (int)emb->ne[1];
+    if (eps_out) *eps_out = r->s.eps;
+    return true;
+}
+
+bool model_inkling2_dflash_embed(const model_t *m, int32_t id, float *dst) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    if (!r || !dst) return false;
+    const int H = r->s.hidden;
+    const ink2_tensor *emb = r->w.get(r->w.ctx, "model.embed_tokens.weight");
+    const ink2_tensor *en  = r->w.get(r->w.ctx, "model.embed_tokens.embed_norm.weight");
+    if (!emb || !en || !en->data || emb->ne[0] != H || id < 0 || id >= emb->ne[1]) return false;
+    if (emb->q)
+        dequant_row(emb->qtype, (const unsigned char *)emb->q + (size_t)id * emb->q_row_bytes, dst, H);
+    else if (emb->data)
+        memcpy(dst, emb->data + (size_t)id * (size_t)H, sizeof(float) * (size_t)H);
+    else
+        return false;
+    if (en && en->data) {
+        double ss = 0.0;
+        for (int i = 0; i < H; i++) ss += (double)dst[i] * (double)dst[i];
+        float inv = 1.0f / sqrtf((float)(ss / (double)H) + r->s.eps);
+        for (int i = 0; i < H; i++) dst[i] = dst[i] * inv * en->data[i];
+    }
     return true;
 }
 

@@ -1,6 +1,7 @@
 // Generation engine shared by the CLI and the server: prompt feeding,
 // stop-token handling, optional JSON-constrained sampling.
 #include "engine.h"
+#include "dflash.h"
 #include "inkling2_model.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 #include "fpclass.h"   // cl_capture: a probed row that is not finite
@@ -168,6 +169,7 @@ void engine_reset(engine *e) {
     cdoc_release(e);
     e->dpos = 0;
     e->dsnap = -1;
+    if (e->dm && e->dm->dflash) dflash_reset(e->dm->dflash);
     if (e->mtp_on) model_mtp_reset(e->m, 0);
 }
 
@@ -215,6 +217,11 @@ void engine_think_started(engine *e) {
 // is the fallback when the snapshot is past `target` or the backend cannot
 // restore it; model_forward_batch's pos==0 reset rebuilds the fold.
 static void dpos_rewind(engine *e, int target) {
+    if (e->dm && e->dm->dflash) {
+        dflash_rewind(e->dm->dflash, target);
+        if (e->dpos > target) e->dpos = target;
+        return;
+    }
     if (e->dpos <= target) return;
     if (!e->dm || !model_has_recurrent(e->dm)) { e->dpos = target; return; }
     if (e->dsnap >= 0 && e->dsnap <= target && model_recurrent_restore(e->dm, e->dsnap))
@@ -234,6 +241,10 @@ static void dpos_rewind(engine *e, int target) {
 static void spec_fold_sync(engine *e, const int32_t *d, int acc, int nd,
                            int round_pos) {
     model_t *m = e->m;
+    if (nd > 1 && m->ink2 && model_inkling2_verify_enabled(m)) {
+        if (!model_inkling2_verify_commit(m, acc)) e->fwd_failed = true;
+        return;
+    }
     if (nd <= 0 || acc >= nd || !model_has_recurrent(m)) return;
     // a backend with per-row checkpoints restores the fold after the last
     // kept row outright: `acc` rows are kept (row 0 the pending token, then
@@ -1825,6 +1836,21 @@ bool prefix_context_origin(const char *name, char *out, size_t cap) {
 // must match modulo family padding. NULL (with a stderr note) = run plain.
 model_t *spec_draft_load(const char *path, const model_t *target,
                          const model_params *mp) {
+    if (path && target && dflash_is_checkpoint_path(path)) {
+        dflash_rt *df = dflash_load(path, (model_t *)target, mp);
+        if (!df) return NULL;
+        model_t *dm = calloc(1, sizeof(model_t));
+        if (!dm) {
+            dflash_model_free((model_t *)target);
+            fprintf(stderr, "draft: out of memory — ignoring --draft\n");
+            return NULL;
+        }
+        dm->dflash  = df;
+        dm->n_vocab = target->n_vocab;
+        dm->n_ctx   = target->n_ctx;
+        dm->n_batch = target->n_batch;
+        return dm;
+    }
     if (!model_spec_verify_ok(target)) {
         // One capability question for the refusals: a partial CUDA split with
         // a recurrent layer on the device (no host-visible fold rollback), or
@@ -3813,6 +3839,7 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
     if (K > rb_cap) K = rb_cap;
     if (K > SPEC_DRAFT_MAX - 1) K = SPEC_DRAFT_MAX - 1;
     if (K > m->n_batch - 1) K = m->n_batch - 1; // activation buffers hold n_batch rows
+    if (m->ink2 && K > 7) K = 7;                // Inkling-2 verify max width is 8 (1 + 7 drafts)
     if (K < 1) K = 1;
     int32_t b[SPEC_DRAFT_MAX];   // b[0] = pending token, b[1..nd] = drafts
     int32_t *d = b + 1;
@@ -3826,6 +3853,7 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
     int GK = rb_cap;
     if (GK > SPEC_DRAFT_MAX - 1) GK = SPEC_DRAFT_MAX - 1;
     if (GK > m->n_batch - 1) GK = m->n_batch - 1; // same activation-buffer bound
+    if (m->ink2 && GK > 7) GK = 7;
     spec_prof pf = { .on = getenv("RUNNER_SPEC_PROF") != NULL, .t0 = t0 };
     spec_worth_t worth = {0};
     worth.enabled = !(e->spec_governor_off || engine_spec_always_env()) &&
@@ -3892,7 +3920,7 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         if (tree_w_cap > m->n_ctx - e->pos) tree_w_cap = m->n_ctx - e->pos;
         int tree_depth_cap = k_cap;
         if (tree_depth_cap > lim - e->pos - 1) tree_depth_cap = lim - e->pos - 1;
-        bool want_tree = !nd && !worth_paused && engine_spec_tree_env() &&
+        bool want_tree = !nd && !worth_paused && !(dm && dm->dflash) && engine_spec_tree_env() &&
                          model_spec_tree_ok(m) && tree_w_cap >= 3 && tree_depth_cap >= 1 &&
                          (dm != NULL || e->mtp_on || e->lookup_on);
         spec_tree_t tr;
@@ -4190,9 +4218,16 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
                 h = model_mtp_hidden(m);
             }
         }
+        if (!want_tree && !nd && !worth_paused && dm && dm->dflash && k_cap > 0) {
+            nd = dflash_propose(dm->dflash, m, cur, e->pos, k_cap, lim,
+                                e->stop_ids, e->n_stop, e->req_stop_ids, e->n_req_stop,
+                                e->ignore_eos, d);
+            e->dpos = e->pos;
+            e->spec_st.drafted += nd;
+        }
         // catch the draft model up on hist[dpos..pos], the pending token
         // included, so its drafts start at pos+1
-        while (!want_tree && !nd && !worth_paused && dm && k_cap > 0 && e->dpos <= e->pos) {
+        while (!want_tree && !nd && !worth_paused && dm && !dm->dflash && k_cap > 0 && e->dpos <= e->pos) {
             int want = e->pos + 1 - e->dpos;
             int chunk = want < dm->n_batch ? want : dm->n_batch;
             if (e->dpos + chunk > dm->n_ctx) { dl = NULL; break; }
@@ -4203,10 +4238,10 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         }
         // a recurrent draft's fold now covers hist[0..pos], the pending token
         // included: the point a rejection returns to (dpos_rewind)
-        if (!want_tree && !nd && !worth_paused && dl && dm && k_cap > 0 && model_has_recurrent(dm))
+        if (!want_tree && !nd && !worth_paused && dl && dm && !dm->dflash && k_cap > 0 && model_has_recurrent(dm))
             e->dsnap = model_recurrent_snapshot(dm, e->dpos) ? e->dpos : -1;
         // draft up to k_cap tokens greedily (nd == 0 degrades to plain decoding)
-        while (!want_tree && !gr && !worth_paused && dl && nd < k_cap && e->pos + nd + 1 < lim &&
+        while (!want_tree && !gr && !worth_paused && dl && dm && !dm->dflash && nd < k_cap && e->pos + nd + 1 < lim &&
                e->dpos + 1 < dm->n_ctx) {
             int best = sample_argmax(dl, dm->n_vocab);
             if (best >= m->n_vocab) break; // padding id the target can't embed
@@ -4289,6 +4324,8 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
                       : ((i == 0 && row0) ? row0 : model_spec_row_logits(m, i));
             if (pf.on) pf.logits += now_s() - pf.tp;
             if (!ti) {
+                if (!solo && m->ink2 && model_inkling2_verify_enabled(m))
+                    (void)model_inkling2_verify_commit(m, 0);
                 if (model_forward_failed(m)) e->fwd_failed = true;
                 else e->oom = true;
                 goto out;
@@ -4656,6 +4693,11 @@ int engine_draft_k(const engine *e) {
         if (cap < 1) cap = 1;
         if (e->draft_k > 0) return e->draft_k < cap ? e->draft_k : cap;
         return cap; // Depth-3 MTP / 5-slot GDP ring -> W <= 4 (1 + 3) verify
+    }
+    if (e->dm && e->dm->dflash) {
+        int max_k = dflash_max_k(e->dm->dflash);
+        int k = e->draft_k > 0 ? e->draft_k : dflash_default_k(e->dm->dflash);
+        return k > max_k ? max_k : k;
     }
     if (e->draft_k > 0) return e->draft_k;
     if (engine_cuda_full(e) && !e->dm) {

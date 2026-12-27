@@ -3041,8 +3041,8 @@ instance instead.
 | `--pcie-frac F` | On NemoChonk with a device (CUDA or Metal), stream a fraction of the expert groups held in host memory to the GPU while CPU workers handle the rest. The fraction ranges from 0 (default, off) to 1 (all), rounded up to whole groups per layer. |
 | `--mtp-vocab N` | Limit the NemoChonk draft head to the first N token IDs. Zero (default) or a value at least as large as the vocabulary uses the full set. A smaller value reduces draft computation and can lower acceptance. Verification always uses the full vocabulary. |
 | `--no-mtp` | Leave the NemoChonk drafter disabled. The fit estimate includes its weights and buffers only when `--draft mtp` or `--mtp` activates it. |
-| `--draft SOURCE` | Speculative decoding from one source per run, named by its spelling. `PATH`: a same-vocabulary draft GGUF ([details](#cli-draft)). `mtp`: the model's own NextN/MTP predictor block ([details](#cli-mtp)). `mtp:FILE`: that block from a companion GGUF when the model file was exported without one ([details](#cli-mtp)). `lookup`: n-gram matches in the context itself, no weights and no draft forward ([details](#cli-draft-lookup)). `off`: no source, not even a default ([defaults](#draft-defaults)). A second source on the line is refused, not ignored. A server given a swap registry (`-m a=...,b=...`) refuses to start with a draft, which needs a single served model. |
-| `--draft-k N` | Draft tokens per speculative round, `1` to `15`, for every draft source (a round verifies the drafts plus the correction, at most 16 rows). NemoChonk MTP defaults to three drafts and verifies four rows together. For other models the default is `4`, except on CUDA with every layer on the device, where it is `7` for `--draft lookup` and `2` for `--draft mtp`. A partial offload keeps `4`, since its CPU layers pay most of a step for each verify row. The startup line prints the width a run takes. Measured on an RTX 3070 (2026-11-03, 256 greedy tokens): lookup on an in-context edit reads 2.86x plain at 7 against 2.43x at 4, since a verify row costs about 0.2 of a step up to eight rows. Qwen3.5-4B's NextN head reads 1.13x on code and on tool calls at 2 (tool reaches 1.20x at 3). On prose the head loses at every width: 0.88x plain at 2, and 0.68x at the old default of 4. Leave it off for prose. A width that follows each turn's acceptance was measured against these fixed widths and lost (0.97x), so there is no automatic width ([report](docs/compat-reports/r3.3.7-draft-width-defaults-2026-11-03/README.md)). All sources stop at the context boundary, including with `-n -1`; a final verify row cannot emit a bonus beyond the context or transcript token buffer. |
+| `--draft SOURCE` | Speculative decoding from one source per run, named by its spelling. `PATH`: a same-vocabulary draft GGUF, or on Metal a `DFlash2DraftModel` checkpoint directory (or its `model.safetensors`, paired with `config.json`) ([details](#cli-draft)). `mtp`: the model's own NextN/MTP predictor block ([details](#cli-mtp)). `mtp:FILE`: that block from a companion GGUF when the model file was exported without one ([details](#cli-mtp)). `lookup`: n-gram matches in the context itself, no weights and no draft forward ([details](#cli-draft-lookup)). `off`: no source, not even a default ([defaults](#draft-defaults)). A second source on the line is refused, not ignored. A server given a swap registry (`-m a=...,b=...`) refuses to start with a draft, which needs a single served model. |
+| `--draft-k N` | Draft tokens per speculative round, `1` to `15`, for every draft source (a round verifies the drafts plus the correction, at most 16 rows). NemoChonk MTP defaults to three drafts and verifies four rows together. On Metal, `DFlash2DraftModel` checkpoints default to `5` on Qwen4 and `3` on Inkling 2 and wide dense targets, and clamp `--draft-k` to `block_size - 1` (and `7` on Inkling 2, where verify rounds span up to eight rows). For other models the default is `4`, except on CUDA with every layer on the device, where it is `7` for `--draft lookup` and `2` for `--draft mtp`. A partial offload keeps `4`, since its CPU layers pay most of a step for each verify row. The startup line prints the width a run takes. Measured on an RTX 3070 (2026-11-03, 256 greedy tokens): lookup on an in-context edit reads 2.86x plain at 7 against 2.43x at 4, since a verify row costs about 0.2 of a step up to eight rows. Qwen3.5-4B's NextN head reads 1.13x on code and on tool calls at 2 (tool reaches 1.20x at 3). On prose the head loses at every width: 0.88x plain at 2, and 0.68x at the old default of 4. Leave it off for prose. A width that follows each turn's acceptance was measured against these fixed widths and lost (0.97x), so there is no automatic width ([report](docs/compat-reports/r3.3.7-draft-width-defaults-2026-11-03/README.md)). All sources stop at the context boundary, including with `-n -1`; a final verify row cannot emit a bonus beyond the context or transcript token buffer. |
 | `--draft-required` | Fail instead of falling back to plain decoding when a requested draft model is refused. [Details](#cli-draft-required). |
 
 <a id="metal-kv-grows"></a>
@@ -3186,14 +3186,26 @@ sliding layers ignore it.
 <a id="cli-draft"></a>
 #### `--draft PATH`
 
-Same-vocabulary draft GGUF for speculative decoding in one-shot, chat, or single-model
-serve mode. A draft is refused at load on a vocabulary mismatch, on a partial CUDA split
+Same-vocabulary draft GGUF — or on Metal a `DFlash2DraftModel` checkpoint directory (or
+its `model.safetensors`, paired with `config.json`) — for speculative decoding in
+one-shot, chat, or single-model serve mode. On Metal, a `DFlash2DraftModel` checkpoint
+captures the target's post-residual hidden states at its configured tap layers into a
+modulo-2048 device ring, runs a parallel block-diffusion draft forward and top-16
+pairwise selector in one command buffer, and verifies proposals through the target's
+exact single-step-equivalent Metal batch verifier (including Inkling 2 `O(1)` KV/conv
+journal rollback and Qwen4 per-row DeltaNet + PLE checkpoints), defaulting to `--draft-k 5`
+on Qwen4 and `3` on Inkling 2 and wide dense targets (clamped to `block_size - 1`, and `7`
+on Inkling 2). Family vocabulary padding differences within tolerance (`512` for GGUF
+drafts, `2048` for `DFlash2DraftModel`, proposing over the smaller shared vocabulary) are
+admitted; a draft is refused at load on an incompatible vocabulary or hidden-width mismatch,
+on an ineligible target device graph, on a partial CUDA split
 that puts a recurrent layer on the device (the verify walk's rollback checkpoints the
 host fold), or out of memory, and is dropped in swap mode; the run continues without it.
 The output is the plain path's on every backend, bit for bit: the draft only proposes,
 and each row of the target's verify round is computed as a single decode step at that
-position computes it (on the CPU the step's own dot per column, on Metal the decode step
-itself row by row, on CUDA the decode kernels' multi-row twins, up to 16 rows a pass),
+position computes it (on the CPU the step's own dot per column, on Metal the multi-row
+exact decode-equivalent batch verifier where eligible or the decode step row by row
+elsewhere, on CUDA the decode kernels' multi-row twins, up to 16 rows a pass),
 as is the re-fold after a recurrent model rolls a round back. `test-spec-identity` (in
 `make test`) and `make test-cuda-spec-identity` hold every row of rounds 2 to 16 rows
 wide byte-identical to single steps on dense, mixture-of-experts and recurrent fixtures.
