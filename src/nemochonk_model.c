@@ -2062,6 +2062,19 @@ typedef struct {
 #ifdef RUNNER_GPU_CUDA
     nc_warm_pool   *wpool;
     bool            owns_opt_pool;
+    bool            mqa_hot_on;
+    int             mqa_hot_cap;
+    uint64_t        d_mqa_hot_buf;
+    uint64_t        d_mqa_hot_k;
+    uint64_t        d_mqa_hot_v;
+    uint64_t        d_mqa_hot_sc;
+    uint64_t        d_mqa_hot_place;
+    uint64_t        d_mqa_hot_owner;
+    uint64_t        d_mqa_hot_used;
+    uint64_t        d_mqa_hot_meta;
+    uint64_t        d_mqa_hot_room;
+    uint64_t        d_mqa_hot_miss;
+    uint64_t        d_kv_chunk_in_vram;
 #endif
     bool            mqa_paged;
     int             mqa_chunk_shift;
@@ -3234,6 +3247,44 @@ static size_t nc_vram_floor_bytes(void) {
     return (size_t)640u << 20; // 640 MiB desktop compositor & driver headroom
 }
 
+#ifdef RUNNER_GPU_CUDA
+static bool nc_gpu_fill_ff(gpu_nc *g, uint64_t dst, size_t nbytes) {
+    uint8_t ff[4096];
+    memset(ff, 0xFF, sizeof ff);
+    size_t off = 0;
+    while (off < nbytes) {
+        size_t chunk = (nbytes - off) < sizeof ff ? (nbytes - off) : sizeof ff;
+        if (!gpu_nc_htod(g, dst + (uint64_t)off, ff, chunk)) return false;
+        off += chunk;
+    }
+    return true;
+}
+
+static bool nc_mqa_hot_reset_cuda(nc_rt *rt) {
+    if (!rt || !rt->mqa_hot_on || !rt->gpu || rt->mqa_hot_cap <= 0 || rt->s.n_mqa_blocks <= 0)
+        return true;
+    const size_t nmqa  = (size_t)rt->s.n_mqa_blocks;
+    const size_t cap   = (size_t)rt->mqa_hot_cap;
+    const size_t n_ctx = (size_t)rt->n_ctx;
+    const size_t place_b = nmqa * n_ctx * sizeof(int32_t);
+    const size_t owner_b = nmqa * cap * sizeof(int32_t);
+    const size_t used_b  = nmqa * cap * sizeof(int32_t);
+    const size_t meta_b  = nmqa * 4u * sizeof(int32_t);
+    return nc_gpu_fill_ff(rt->gpu, rt->d_mqa_hot_place, place_b) &&
+           nc_gpu_fill_ff(rt->gpu, rt->d_mqa_hot_owner, owner_b) &&
+           gpu_nc_memset_zero(rt->gpu, rt->d_mqa_hot_used, used_b) &&
+           gpu_nc_memset_zero(rt->gpu, rt->d_mqa_hot_meta, meta_b);
+}
+
+static bool nc_mqa_hot_sync_chunks_cuda(nc_rt *rt) {
+    if (!rt || !rt->mqa_hot_on || !rt->gpu || !rt->d_kv_chunk_in_vram ||
+        !rt->kv_chunk_in_vram || rt->mqa_n_chunks <= 0)
+        return true;
+    return gpu_nc_htod(rt->gpu, rt->d_kv_chunk_in_vram, rt->kv_chunk_in_vram,
+                       (size_t)rt->mqa_n_chunks * sizeof(uint8_t));
+}
+#endif
+
 static inline int nc_mtp_live_end(const nc_rt *rt) {
     if (!rt || !rt->mtp_bound) return 0;
     int q_end = rt->mtp_kv_pos + rt->mtp_qn;
@@ -3385,6 +3436,10 @@ static bool nc_kv_lend_step(nc_rt *rt, const model_t *m, int protect_end_pos,
     }
 
 done:
+    if (ok && rt->mqa_hot_on) {
+        ok = nc_mqa_hot_sync_chunks_cuda(rt) &&
+             (!do_reclaim || nc_mqa_hot_reset_cuda(rt));
+    }
     nc_wpool_sync_rt_mirror(rt);
     nc_wpool_wrunlock(wp);
     return ok;
@@ -4025,6 +4080,66 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
                 return false;
         }
     }
+
+    // Zero-sync per-layer Sparse-MQA VRAM hot-slot demand paging cache (Regime 2:
+    // active only when paged MQA KV can spill chunks to host RAM, keeping <5% PCIe
+    // misses/token across T = 1..4 with 0-ULP bit-exact parity).
+    if (rt->mqa_paged && rt->mqa_kv_host_bytes > 0 && sh->n_mqa_blocks > 0 && sh->idx_topk > 0) {
+        const char *mhot_env = getenv("RUNNER_TEST_NC_MQA_HOT");
+        bool want_mhot = !(mhot_env && *mhot_env && strcmp(mhot_env, "0") == 0);
+        if (want_mhot) {
+            int cap = 2 * sh->idx_topk;
+            if (cap < 16)   cap = 16;
+            if (cap > 4096) cap = 4096;
+            const size_t nmqa_h = (size_t)sh->n_mqa_blocks;
+            const size_t hd_h   = (size_t)sh->head_dim;
+            const size_t nctx_h = (size_t)rt->n_ctx;
+            const size_t cap_h  = (size_t)cap;
+            size_t off_k = 0;
+            size_t off_v = nc_align256(off_k + nmqa_h * cap_h * hd_h);
+            size_t off_sc = nc_align256(off_v + nmqa_h * cap_h * hd_h);
+            size_t off_pl = nc_align256(off_sc + nmqa_h * cap_h * 4u * sizeof(float));
+            size_t off_ow = nc_align256(off_pl + nmqa_h * nctx_h * sizeof(int32_t));
+            size_t off_us = nc_align256(off_ow + nmqa_h * cap_h * sizeof(int32_t));
+            size_t off_mt = nc_align256(off_us + nmqa_h * cap_h * sizeof(int32_t));
+            size_t off_rm = nc_align256(off_mt + nmqa_h * 4u * sizeof(int32_t));
+            size_t off_ms = nc_align256(off_rm + cap_h * sizeof(int32_t));
+            size_t off_cv = nc_align256(off_ms + cap_h * sizeof(int32_t));
+            size_t mhot_b = nc_align256(off_cv + (size_t)rt->mqa_n_chunks * sizeof(uint8_t));
+
+            model_gpu_budget_info hbi;
+            memset(&hbi, 0, sizeof hbi);
+            size_t fv = 0, tv = 0, avail_h = 0;
+            uint64_t held_now = rt->dev_bytes + rt->opt_pool_bytes;
+            if (gpu_device_budget(rt->reserve_vram_pct, held_now, false, &hbi))
+                avail_h = (size_t)hbi.budget;
+            else if (gpu_mem_info(&fv, &tv))
+                avail_h = fv;
+            size_t floor_h = nc_vram_floor_bytes();
+            if (avail_h >= mhot_b + floor_h && gpu_nc_alloc(g, &rt->d_mqa_hot_buf, mhot_b)) {
+                rt->mqa_hot_on         = true;
+                rt->mqa_hot_cap        = cap;
+                rt->d_mqa_hot_k        = rt->d_mqa_hot_buf + (uint64_t)off_k;
+                rt->d_mqa_hot_v        = rt->d_mqa_hot_buf + (uint64_t)off_v;
+                rt->d_mqa_hot_sc       = rt->d_mqa_hot_buf + (uint64_t)off_sc;
+                rt->d_mqa_hot_place    = rt->d_mqa_hot_buf + (uint64_t)off_pl;
+                rt->d_mqa_hot_owner    = rt->d_mqa_hot_buf + (uint64_t)off_ow;
+                rt->d_mqa_hot_used     = rt->d_mqa_hot_buf + (uint64_t)off_us;
+                rt->d_mqa_hot_meta     = rt->d_mqa_hot_buf + (uint64_t)off_mt;
+                rt->d_mqa_hot_room     = rt->d_mqa_hot_buf + (uint64_t)off_rm;
+                rt->d_mqa_hot_miss     = rt->d_mqa_hot_buf + (uint64_t)off_ms;
+                rt->d_kv_chunk_in_vram = rt->d_mqa_hot_buf + (uint64_t)off_cv;
+                if (nc_mqa_hot_reset_cuda(rt) && nc_mqa_hot_sync_chunks_cuda(rt)) {
+                    rt->opt_pool_bytes += (uint64_t)mhot_b;
+                } else {
+                    gpu_nc_free_ptr(g, rt->d_mqa_hot_buf);
+                    rt->d_mqa_hot_buf = 0;
+                    rt->mqa_hot_on = false;
+                    rt->mqa_hot_cap = 0;
+                }
+            }
+        }
+    }
 #endif
 
 #ifdef RUNNER_GPU_METAL
@@ -4224,6 +4339,12 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
                 rt->blks[b].d_w1_extra = rt->blks[b].d_w2_extra = 0;
                 rt->blks[b].n_extra_hot = 0;
             }
+#ifdef RUNNER_GPU_CUDA
+            gpu_nc_free_ptr(rt->gpu, rt->d_mqa_hot_buf);
+            rt->d_mqa_hot_buf = 0;
+            rt->mqa_hot_on = false;
+            rt->mqa_hot_cap = 0;
+#endif
             gpu_nc_free_ptr(rt->gpu, rt->d_kv_slab_buf);
             gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
             gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
@@ -4494,12 +4615,28 @@ static inline int nc_ref_w2_kid(int exp_type) {
 static bool nc_launch_hot_bank_cuda(nc_rt *rt, int exp_type, uint64_t d_w1, uint64_t d_w2,
                                     uint64_t d_tasks, uint64_t d_tiles,
                                     uint64_t d_h, uint64_t d_hq,
-                                    int n_tasks, int n_tiles, bool use_tc,
+                                    int n_tasks, int n_tiles, int tc_mode,
                                     int lat, int n_ff_e, int K_u) {
     if (n_tasks <= 0) return true;
     gpu_nc *g = rt->gpu;
     int qblks = n_tasks * (n_ff_e >> 5);
-    if (use_tc) {
+#ifdef RUNNER_GPU_CUDA
+    if (tc_mode == 2) {
+        int ktc1 = (exp_type == T_IQ3_XXS) ? GPU_NC_K_IQ3XXS_TEAM_TC_W1Q8_EXACT
+                 : (exp_type == T_IQ3_S)   ? GPU_NC_K_IQ3S_TEAM_TC_W1Q8_EXACT
+                                           : GPU_NC_K_MXFP4_TEAM_TC_W1Q8_EXACT;
+        int ktc2 = (exp_type == T_IQ3_XXS) ? GPU_NC_K_IQ3XXS_TEAM_TC_W2_EXACT
+                 : (exp_type == T_IQ3_S)   ? GPU_NC_K_IQ3S_TEAM_TC_W2_EXACT
+                                           : GPU_NC_K_MXFP4_TEAM_TC_W2_EXACT;
+        void *aw1[] = { &d_w1, &rt->d_moe_zq, &d_tasks, &d_tiles, &d_hq, &lat, &n_ff_e, &n_tiles };
+        void *aw2[] = { &d_w2, &d_hq, &d_tasks, &d_tiles, &rt->d_exp_out, &n_ff_e, &lat, &K_u, &n_tiles };
+        return gpu_nc_launch(g, ktc1,
+                             (unsigned)(n_ff_e >> 5), (unsigned)n_tiles, 1, 256, 1, 1, 0, 0, aw1) &&
+               gpu_nc_launch(g, ktc2,
+                             (unsigned)((lat + 31) / 32), (unsigned)n_tiles, 1, 256, 1, 1, 0, 0, aw2);
+    }
+#endif
+    if (tc_mode == 1) {
         int ktc1 = (exp_type == T_IQ3_XXS) ? GPU_NC_K_IQ3XXS_TC_W1
                  : (exp_type == T_IQ3_S)   ? GPU_NC_K_IQ3S_TC_W1
                                            : GPU_NC_K_MXFP4_TC_W1;
@@ -4726,6 +4863,17 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
 
 #ifdef RUNNER_GPU_CUDA
         if (rt->mqa_paged) {
+            if (rt->mqa_hot_on) {
+                if (pos == 0 && bix == 0 && !nc_mqa_hot_reset_cuda(rt))
+                    return false;
+                uint64_t d_pl = rt->d_mqa_hot_place + (uint64_t)(mi * (size_t)rt->n_ctx * sizeof(int32_t));
+                uint64_t d_ow = rt->d_mqa_hot_owner + (uint64_t)(mi * (size_t)rt->mqa_hot_cap * sizeof(int32_t));
+                uint64_t d_us = rt->d_mqa_hot_used  + (uint64_t)(mi * (size_t)rt->mqa_hot_cap * sizeof(int32_t));
+                void *afg[] = { &d_pl, &d_ow, &d_us, &pos, &T, &rt->n_ctx, &rt->mqa_hot_cap };
+                if (!gpu_nc_launch(rt->gpu, GPU_NC_K_MQA_CELL_FORGET,
+                                   (unsigned)((T + 63) / 64), 1, 1, 64, 1, 1, 0, 0, afg))
+                    return false;
+            }
             uint64_t p_layer_off = (uint64_t)(mi * (size_t)rt->mqa_layer_chunk_b);
             void *asp[] = { &rt->d_k, &rt->d_v, &rt->d_idx_k_ln,
                             &rt->d_kv_chunks, &p_layer_off,
@@ -4808,13 +4956,56 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
 #ifdef RUNNER_GPU_CUDA
         if (rt->mqa_paged) {
             uint64_t p_layer_off = (uint64_t)(mi * (size_t)rt->mqa_layer_chunk_b);
-            void *amp[] = { &rt->d_q, &rt->d_kv_chunks, &p_layer_off,
-                            &rt->mqa_k_chunk_layer_b, &rt->mqa_v_chunk_layer_b,
-                            &rt->d_sel_keys, &rt->d_ff_mid,
-                            &nh, &hd, &itop, &rt->mqa_chunk_shift, &pos, &T };
-            int k_mqap = rt->fast_cuda ? GPU_NC_K_MQA_SPARSE_FAST_PAGED : GPU_NC_K_MQA_SPARSE_PAGED;
-            if (!gpu_nc_launch(rt->gpu, k_mqap, (unsigned)nh, (unsigned)T, 1, 256, 1, 1, smem_b, 0, amp))
-                return false;
+            if (rt->mqa_hot_on && !rt->tap_on && T <= 4 && t_sp0 < T &&
+                rt->kv_vram_chunks < rt->kv_mapped_chunks) {
+                int cap = rt->mqa_hot_cap;
+                const int n_sp_keys = (T - t_sp0) * itop;
+                uint64_t d_hk = rt->d_mqa_hot_k     + (uint64_t)(mi * (size_t)cap * (size_t)hd);
+                uint64_t d_hv = rt->d_mqa_hot_v     + (uint64_t)(mi * (size_t)cap * (size_t)hd);
+                uint64_t d_hs = rt->d_mqa_hot_sc    + (uint64_t)(mi * (size_t)cap * 4u * sizeof(float));
+                uint64_t d_pl = rt->d_mqa_hot_place + (uint64_t)(mi * (size_t)rt->n_ctx * sizeof(int32_t));
+                uint64_t d_ow = rt->d_mqa_hot_owner + (uint64_t)(mi * (size_t)cap * sizeof(int32_t));
+                uint64_t d_us = rt->d_mqa_hot_used  + (uint64_t)(mi * (size_t)cap * sizeof(int32_t));
+                uint64_t d_mt = rt->d_mqa_hot_meta  + (uint64_t)(mi * 4u * sizeof(int32_t));
+                void *amk[] = { &rt->d_sel_keys, &rt->d_kv_chunk_in_vram,
+                                &t_sp0, &T, &itop, &rt->mqa_chunk_shift, &rt->n_ctx,
+                                &d_pl, &d_us, &d_mt, &rt->d_mqa_hot_miss, &cap };
+                void *arm[] = { &d_us, &d_mt, &rt->d_mqa_hot_room, &cap };
+                void *afl[] = { &d_hk, &d_hv, &d_hs, &rt->d_kv_chunks, &p_layer_off,
+                                &rt->mqa_k_chunk_layer_b, &rt->mqa_v_chunk_layer_b,
+                                &hd, &rt->mqa_chunk_shift, &rt->n_ctx, &cap,
+                                &d_pl, &d_ow, &d_us, &d_mt,
+                                &rt->d_mqa_hot_room, &rt->d_mqa_hot_miss };
+                void *asw[] = { &rt->d_sel_keys, &d_pl, &t_sp0, &T, &itop, &rt->n_ctx };
+                void *anx[] = { &d_us, &d_mt, &cap };
+                void *amph[] = { &rt->d_q, &rt->d_kv_chunks, &p_layer_off,
+                                 &rt->mqa_k_chunk_layer_b, &rt->mqa_v_chunk_layer_b,
+                                 &d_hk, &d_hv, &d_hs, &rt->d_sel_keys, &rt->d_ff_mid,
+                                 &nh, &hd, &itop, &rt->mqa_chunk_shift, &rt->n_ctx, &pos, &T };
+                unsigned fill_grid = (unsigned)(cap < 64 ? cap : 64);
+                int k_mqaph = rt->fast_cuda ? GPU_NC_K_MQA_SPARSE_FAST_PAGED_HOT
+                                            : GPU_NC_K_MQA_SPARSE_PAGED_HOT;
+                if (!gpu_nc_launch(rt->gpu, GPU_NC_K_MQA_CELL_MARK,
+                                   (unsigned)((n_sp_keys + 255) / 256), 1, 1, 256, 1, 1, 0, 0, amk) ||
+                    !gpu_nc_launch(rt->gpu, GPU_NC_K_MQA_CELL_ROOM,
+                                   (unsigned)((cap + 255) / 256), 1, 1, 256, 1, 1, 0, 0, arm) ||
+                    !gpu_nc_launch(rt->gpu, GPU_NC_K_MQA_CELL_FILL,
+                                   fill_grid, 1, 1, 256, 1, 1, 0, 0, afl) ||
+                    !gpu_nc_launch(rt->gpu, GPU_NC_K_MQA_CELL_SWAP,
+                                   (unsigned)((n_sp_keys + 255) / 256), 1, 1, 256, 1, 1, 0, 0, asw) ||
+                    !gpu_nc_launch(rt->gpu, GPU_NC_K_MQA_CELL_NEXT,
+                                   (unsigned)((cap + 255) / 256), 1, 1, 256, 1, 1, 0, 0, anx) ||
+                    !gpu_nc_launch(rt->gpu, k_mqaph, (unsigned)nh, (unsigned)T, 1, 256, 1, 1, smem_b, 0, amph))
+                    return false;
+            } else {
+                void *amp[] = { &rt->d_q, &rt->d_kv_chunks, &p_layer_off,
+                                &rt->mqa_k_chunk_layer_b, &rt->mqa_v_chunk_layer_b,
+                                &rt->d_sel_keys, &rt->d_ff_mid,
+                                &nh, &hd, &itop, &rt->mqa_chunk_shift, &pos, &T };
+                int k_mqap = rt->fast_cuda ? GPU_NC_K_MQA_SPARSE_FAST_PAGED : GPU_NC_K_MQA_SPARSE_PAGED;
+                if (!gpu_nc_launch(rt->gpu, k_mqap, (unsigned)nh, (unsigned)T, 1, 256, 1, 1, smem_b, 0, amp))
+                    return false;
+            }
         } else
 #endif
         {
@@ -4949,9 +5140,16 @@ static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tok
             int max_tiles = (total_picks + 15 * max_active_e) / 16;
             bool dim_ok = (hot_et == T_MXFP4) ? ((lat & 63) == 0 && (n_ff_e & 63) == 0)
                                               : ((lat & 255) == 0 && (n_ff_e & 255) == 0);
-            bool use_tc = (T >= 64 && dim_ok && max_tiles > 0 &&
-                           (size_t)max_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes);
-            int tile_arg = use_tc ? max_tiles : 0;
+            int tc_mode = (T >= 64 && dim_ok && max_tiles > 0 &&
+                           (size_t)max_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes) ? 1 : 0;
+#ifdef RUNNER_GPU_CUDA
+            bool exact_dim = (hot_et == T_MXFP4) ? ((lat & 31) == 0 && (n_ff_e & 31) == 0)
+                                                 : ((lat & 255) == 0 && (n_ff_e & 255) == 0);
+            if (tc_mode == 0 && T >= 2 && exact_dim && max_tiles > 0 &&
+                (size_t)max_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes)
+                tc_mode = 2;
+#endif
+            int tile_arg = tc_mode ? max_tiles : 0;
             void *atd[] = { &rt->d_moe_slots, &rt->d_hot_tasks, &rt->d_moe_logits, &E, &K_u, &T, &tile_arg };
             if (!gpu_nc_launch(g, GPU_NC_K_MOE_TILE_DEV, 1, 1, 1, 256, 1, 1, 0, 0, atd))
                 return false;
@@ -4970,7 +5168,7 @@ static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tok
             if (!nc_launch_hot_bank_cuda(rt, hot_et, blk->d_w1_hot, blk->d_w2_hot,
                                          rt->d_hot_tasks, rt->d_moe_logits,
                                          rt->d_hot_h, rt->d_hot_hq,
-                                         total_picks, max_tiles, use_tc, lat, n_ff_e, K_u))
+                                         total_picks, max_tiles, tc_mode, lat, n_ff_e, K_u))
                 return false;
         } else {
         const bool async2 = extra_ok && rt->fast_cuda && !rt->tap_on && gpu_nc_has_async_streams(g);
@@ -5119,19 +5317,17 @@ static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tok
             }
             int n_tiles0 = nc_sort_and_tile_hot_tasks(rt->h_extra_tasks, rt->h_hot_tasks,
                                                       n_hot0, eh, rt->h_hot_tiles);
-#ifdef RUNNER_GPU_CUDA
-            nc_hot_tile_host *tiles1_dst = wp ? NULL : (rt->h_hot_tiles + n_tiles0);
-#else
-            nc_hot_tile_host *tiles1_dst = rt->h_hot_tiles + n_tiles0;
-#endif
+            nc_hot_tile_host *tiles1_dst = rt->h_hot_tiles ? (rt->h_hot_tiles + n_tiles0) : NULL;
             int n_tiles1 = nc_sort_and_tile_hot_tasks(rt->h_extra_tasks + n_hot0, rt->h_hot_tasks + n_hot0,
                                                       n_hot1, ex, tiles1_dst);
             if (n_hot1 > 0 && rt->warm_slot_mul > 1) {
                 const int32_t smul32 = (int32_t)rt->warm_slot_mul;
                 for (int i = 0; i < n_hot1; i++)
                     rt->h_hot_tasks[n_hot0 + i].slot *= smul32;
-                for (int ti = 0; ti < n_tiles1; ti++)
-                    rt->h_hot_tiles[n_tiles0 + ti].slot *= smul32;
+                if (tiles1_dst) {
+                    for (int ti = 0; ti < n_tiles1; ti++)
+                        rt->h_hot_tiles[n_tiles0 + ti].slot *= smul32;
+                }
             }
             int n_hot_tot = n_hot0 + n_hot1;
             int n_tiles_tot = n_tiles0 + n_tiles1;
@@ -5140,18 +5336,28 @@ static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tok
 #else
             const int tc_min_t = 16;
 #endif
-            bool geom_tc = (rt->fast_cuda && T >= tc_min_t && (lat & 63) == 0 && (n_ff_e & 63) == 0 &&
-                            (size_t)n_tiles_tot * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes);
-            bool tc0 = geom_tc && (hot_et == T_MXFP4 || ((lat & 255) == 0 && (n_ff_e & 255) == 0)) &&
-                       n_tiles0 > 0 && n_hot0 >= 2 * n_tiles0;
+            bool tiles_fit = rt->h_hot_tiles &&
+                             (size_t)n_tiles_tot * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes;
+            bool geom_tc = (rt->fast_cuda && T >= tc_min_t && (lat & 63) == 0 && (n_ff_e & 63) == 0 && tiles_fit);
+            int tc0 = (geom_tc && (hot_et == T_MXFP4 || ((lat & 255) == 0 && (n_ff_e & 255) == 0)) &&
+                       n_tiles0 > 0 && n_hot0 >= 2 * n_tiles0) ? 1 : 0;
 #ifdef RUNNER_GPU_CUDA
-            // Keep the elastic warm pool (wp != NULL) on canonical 0-ULP W1_FAST/W2_FAST so dynamic
-            // promotion, KV watermark eviction, and refill stay bit-identical to CPU VNNI at all T.
-            bool tc1 = !wp && geom_tc && (warm_et == T_MXFP4 || ((lat & 255) == 0 && (n_ff_e & 255) == 0)) &&
-                       n_tiles1 > 0 && n_hot1 >= 2 * n_tiles1;
+            // For T = 2..15 (e.g. W = 4 MTP verify & draft) and for the elastic warm pool (wp != NULL
+            // at all T >= 2), run the 8-warp split-K 0-ULP exact INT8 Tensor-Core team kernels
+            // (TEAM_TC_W1Q8_EXACT / TEAM_TC_W2_EXACT), preserving bit-identity with W1Q8_FAST/CPU VNNI.
+            int tc1 = (!wp && geom_tc && (warm_et == T_MXFP4 || ((lat & 255) == 0 && (n_ff_e & 255) == 0)) &&
+                       n_tiles1 > 0 && n_hot1 >= 2 * n_tiles1) ? 1 : 0;
+            if (rt->fast_cuda && T >= 2 && tiles_fit) {
+                bool ex0 = (hot_et == T_MXFP4) ? ((lat & 31) == 0 && (n_ff_e & 31) == 0)
+                                               : ((lat & 255) == 0 && (n_ff_e & 255) == 0);
+                bool ex1 = (warm_et == T_MXFP4) ? ((lat & 31) == 0 && (n_ff_e & 31) == 0)
+                                                : ((lat & 255) == 0 && (n_ff_e & 255) == 0);
+                if (tc0 == 0 && ex0 && n_tiles0 > 0 && n_hot0 > n_tiles0) tc0 = 2;
+                if (tc1 == 0 && ex1 && n_tiles1 > 0 && n_hot1 > n_tiles1) tc1 = 2;
+            }
 #else
-            bool tc1 = geom_tc && (warm_et == T_MXFP4 || ((lat & 255) == 0 && (n_ff_e & 255) == 0)) &&
-                       n_tiles1 > 0 && n_hot1 >= 2 * n_tiles1;
+            int tc1 = (geom_tc && (warm_et == T_MXFP4 || ((lat & 255) == 0 && (n_ff_e & 255) == 0)) &&
+                       n_tiles1 > 0 && n_hot1 >= 2 * n_tiles1) ? 1 : 0;
 #endif
 
             if (async2) {
@@ -6150,7 +6356,7 @@ static bool nc_mtp_forward_cuda_body(nc_rt *rt, model_t *m, const int32_t *toks,
 
     int mtp_et = sh->hot_exp_type[bm] ? (int)sh->hot_exp_type[bm] : T_MXFP4;
     int n_hot_tasks = 0, n_warm_picks = 0, n_mtp_tiles = 0;
-    bool mtp_tc = false;
+    int mtp_tc = 0;
     nc_warm_pick *warm_picks = (nc_warm_pick *)rt->warm_picks_buf;
     nc_warm_group warm_groups[NEMOCHONK_MAX_EXPERTS];
     if (rt->fast_cuda && eh == E && E <= 512 && rt->pcie_frac <= 0.0f) {
@@ -6159,8 +6365,16 @@ static bool nc_mtp_forward_cuda_body(nc_rt *rt, model_t *m, const int32_t *toks,
         n_mtp_tiles = (total_picks + 15 * max_active_e) / 16;
         bool dim_ok = (mtp_et == T_MXFP4) ? ((lat & 63) == 0 && (n_ff_e & 63) == 0)
                                           : ((lat & 255) == 0 && (n_ff_e & 255) == 0);
-        mtp_tc = (T >= 64 && dim_ok && n_mtp_tiles > 0 &&
-                  (size_t)n_mtp_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes);
+        if (T >= 64 && dim_ok && n_mtp_tiles > 0 &&
+            (size_t)n_mtp_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes)
+            mtp_tc = 1;
+#ifdef RUNNER_GPU_CUDA
+        bool exact_dim = (mtp_et == T_MXFP4) ? ((lat & 31) == 0 && (n_ff_e & 31) == 0)
+                                             : ((lat & 255) == 0 && (n_ff_e & 255) == 0);
+        if (mtp_tc == 0 && T >= 2 && exact_dim && n_mtp_tiles > 0 &&
+            (size_t)n_mtp_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes)
+            mtp_tc = 2;
+#endif
         int tile_arg = mtp_tc ? n_mtp_tiles : 0;
         void *atd[] = { &rt->d_moe_slots, &rt->d_hot_tasks, &rt->d_moe_logits, &E, &K_u, &T, &tile_arg };
         if (!gpu_nc_launch(g, GPU_NC_K_MOE_TILE_DEV, 1, 1, 1, 256, 1, 1, 0, 0, atd))
@@ -6185,8 +6399,16 @@ static bool nc_mtp_forward_cuda_body(nc_rt *rt, model_t *m, const int32_t *toks,
         n_mtp_tiles = nc_sort_and_tile_hot_tasks(raw_hot, rt->h_hot_tasks, n_hot_tasks, eh, rt->h_hot_tiles);
         bool dim_ok = (mtp_et == T_MXFP4) ? ((lat & 63) == 0 && (n_ff_e & 63) == 0)
                                           : ((lat & 255) == 0 && (n_ff_e & 255) == 0);
-        mtp_tc = (T >= 16 && dim_ok && n_mtp_tiles > 0 && n_hot_tasks >= 2 * n_mtp_tiles &&
-                  (size_t)n_mtp_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes);
+        if (T >= 16 && dim_ok && n_mtp_tiles > 0 && n_hot_tasks >= 2 * n_mtp_tiles &&
+            (size_t)n_mtp_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes)
+            mtp_tc = 1;
+#ifdef RUNNER_GPU_CUDA
+        bool exact_dim = (mtp_et == T_MXFP4) ? ((lat & 31) == 0 && (n_ff_e & 31) == 0)
+                                             : ((lat & 255) == 0 && (n_ff_e & 255) == 0);
+        if (mtp_tc == 0 && T >= 2 && exact_dim && n_mtp_tiles > 0 && n_hot_tasks > n_mtp_tiles &&
+            (size_t)n_mtp_tiles * sizeof(nc_hot_tile_host) <= rt->moe_logits_cap_bytes)
+            mtp_tc = 2;
+#endif
         if (mtp_tc && !gpu_nc_htod_async(g, rt->d_moe_logits, rt->h_hot_tiles,
                                          sizeof(nc_hot_tile_host) * (size_t)n_mtp_tiles, 0))
             return false;
@@ -6911,6 +7133,11 @@ void model_nemochonk_free(model_t *m) {
         nc_dev_lora_drop(rt);
 #ifndef RUNNER_GPU_CUDA
         gpu_nc_free_ptr(rt->gpu, rt->d_warm_cache);
+#else
+        gpu_nc_free_ptr(rt->gpu, rt->d_mqa_hot_buf);
+        rt->d_mqa_hot_buf = 0;
+        rt->mqa_hot_on = false;
+        rt->mqa_hot_cap = 0;
 #endif
         gpu_nc_free_ptr(rt->gpu, rt->d_kv_slab_buf);
         gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
@@ -8536,7 +8763,10 @@ void model_nemochonk_recurrent_reset(model_t *m) {
         memset(rt->wpool->slot_clock, 0, sizeof rt->wpool->slot_clock);
         nc_wpool_wrunlock(rt->wpool);
     }
-    if (rt->on_cuda && !nc_kv_lend_step(rt, m, 0, 0, true)) rt->dev_err = true;
+    if (rt->on_cuda) {
+        if (!nc_kv_lend_step(rt, m, 0, 0, true) || !nc_mqa_hot_reset_cuda(rt))
+            rt->dev_err = true;
+    }
 #endif
 }
 
@@ -8569,7 +8799,7 @@ bool model_nemochonk_recurrent_mark(model_t *m, int pos, bool restore) {
         rt->cur_pos = pos;
         rt->kept_n = 0;
 #ifdef RUNNER_GPU_CUDA
-        if (rt->on_cuda && !nc_kv_lend_step(rt, m, pos, pos, true)) {
+        if (rt->on_cuda && (!nc_kv_lend_step(rt, m, pos, pos, true) || !nc_mqa_hot_reset_cuda(rt))) {
             rt->dev_err = true;
             return false;
         }
@@ -8594,7 +8824,8 @@ bool model_nemochonk_recurrent_restore(model_t *m, int pos) {
     rt->cur_pos       = pos;
     rt->gdp_verify_n  = 0;
 #ifdef RUNNER_GPU_CUDA
-    if (rt->on_cuda && !rt->in_verify && !nc_kv_lend_step(rt, m, pos, pos, true)) {
+    if (rt->on_cuda && !rt->in_verify &&
+        (!nc_kv_lend_step(rt, m, pos, pos, true) || !nc_mqa_hot_reset_cuda(rt))) {
         rt->dev_err = true;
         return false;
     }
@@ -8609,7 +8840,8 @@ bool model_nemochonk_recurrent_restore_row(model_t *m, int r) {
     rt->cur_pos       = rt->gdp_verify_pos + r + 1;
     rt->gdp_verify_n  = 0;
 #ifdef RUNNER_GPU_CUDA
-    if (rt->on_cuda && !rt->in_verify && !nc_kv_lend_step(rt, m, rt->cur_pos, rt->cur_pos, true)) {
+    if (rt->on_cuda && !rt->in_verify &&
+        (!nc_kv_lend_step(rt, m, rt->cur_pos, rt->cur_pos, true) || !nc_mqa_hot_reset_cuda(rt))) {
         rt->dev_err = true;
         return false;
     }

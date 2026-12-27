@@ -2042,6 +2042,53 @@ static void test_kv_to_moe_elastic_lending(void) {
         run_mixed_arm(e64_path, 3, false, true, toks, 64, e64_page, V);
         assert(memcmp(e64_flat, e64_page, sizeof(float) * 64 * (size_t)V) == 0);
         plat_setenv("RUNNER_NC_KV_LEND", "");
+
+        // Wave B: E=64 fast_cuda T=4 & T=8 exact INT8 Tensor-Core MoE teams (tc_mode == 2, hot + lent banks)
+        // AND Regime 2 Sparse-MQA VRAM hot-slot demand paging (RUNNER_TEST_NC_MQA_HOT=1 vs 0) -> 0-ULP!
+        char e64_eb[64];
+        snprintf(e64_eb, sizeof e64_eb, "%llu", (unsigned long long)(2 * rung_bytes + 4 * chunk_bytes));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", e64_eb);
+        for (int w_step = 4; w_step <= 8; w_step += 4) {
+            model_t mt = { 0 };
+            model_params mpt = { .n_ctx = N_CTX, .n_batch = 16, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+            assert(model_load(&mt, e64_path, &mpt));
+            assert(model_nemochonk_extra_hot_count(&mt) >= 1);
+            for (int p0 = 0; p0 < 64; p0 += w_step) {
+                assert(model_forward_batch_keep(&mt, toks + p0, w_step, p0));
+                for (int r = 0; r < w_step; r++)
+                    memcpy(e64_page + (size_t)(p0 + r) * V, model_spec_row_logits(&mt, r), sizeof(float) * V);
+            }
+            assert(memcmp(e64_flat, e64_page, sizeof(float) * 64 * (size_t)V) == 0);
+            model_free(&mt);
+        }
+
+        plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "1");
+        snprintf(e64_eb, sizeof e64_eb, "%llu", (unsigned long long)(1 * rung_bytes + 1 * chunk_bytes));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", e64_eb);
+        for (int hot_on = 0; hot_on <= 1; hot_on++) {
+            plat_setenv("RUNNER_TEST_NC_MQA_HOT", hot_on ? "1" : "0");
+            model_t mh = { 0 };
+            model_params mph = { .n_ctx = N_CTX, .n_batch = 16, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+            assert(model_load(&mh, e64_path, &mph));
+            for (int t = 0; t < 32; t++) {
+                float *lg = model_forward(&mh, toks[t], t);
+                assert(lg != NULL);
+                memcpy(e64_page + (size_t)t * V, lg, sizeof(float) * V);
+            }
+            for (int p0 = 32; p0 < 64; p0 += 4) {
+                assert(model_forward_batch_keep(&mh, toks + p0, 4, p0));
+                for (int r = 0; r < 4; r++)
+                    memcpy(e64_page + (size_t)(p0 + r) * V, model_spec_row_logits(&mh, r), sizeof(float) * V);
+            }
+            assert(memcmp(e64_flat, e64_page, sizeof(float) * 64 * (size_t)V) == 0);
+            // Reset to pos=0 after spilled hot-slot population and verify clean invalidation!
+            float *lg0 = model_forward(&mh, toks[0], 0);
+            assert(lg0 && memcmp(lg0, e64_flat, sizeof(float) * V) == 0);
+            model_free(&mh);
+        }
+        plat_setenv("RUNNER_TEST_NC_MQA_HOT", "");
+        plat_setenv("RUNNER_TEST_NC_MQA_PAGED_HOST", "");
+
         free(e64_flat); free(e64_page);
         char erm[600];
         snprintf(erm, sizeof erm, "%s.derive.json", e64_path); unlink(erm);

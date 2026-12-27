@@ -6271,6 +6271,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_vision_multimodal.py \
     tests/test_watermark.py \
     tests/test_wave_a_frontier.py \
+    tests/test_wave_b_frontier.py \
     tests/test_weight_io_bench.py \
     tests/test_worktree_identity_hook.py \
     tests/test_write_stall_experiment.py \

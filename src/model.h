@@ -2240,6 +2240,7 @@ typedef enum {
     MGB_QSA_ROW_MAP, MGB_QSA_ROW_POS, MGB_QSA_ROW_LEN, MGB_QSA_POS0,
     // the gate batch (gpu_batch_create), once per batch of slots
     MGB_PLE4_WORK, MGB_PLE4_HIST,
+    MGB_QSA_HOT_K, MGB_QSA_HOT_V, MGB_QSA_HOT_PLACE, MGB_QSA_HOT_TAGS,
     MGB_BATCH_LOGITS, MGB_BATCH_POS, MGB_BATCH_KCP, MGB_BATCH_VCP,
     MGB_COUNT
 } model_gpu_buf;
@@ -2282,11 +2283,15 @@ typedef struct {
     uint64_t qsa_dev_att_bytes, qsa_stage_rows, qsa_stage_k_row, qsa_stage_v_row, qsa_max_attend;
     bool     att_unused, kv_host_mapped;
     uint64_t ple4_work, ple4_hist;
+    uint64_t qsa_hot_slots, qsa_hot_groups, qsa_hot_rows;
 } model_gpu_inst_shape;
 // Price the option after the full trunk has fit. Only a successful plan
 // updates the instance allocation table and reports its shared weight charge.
 uint64_t model_gpu_ple4_fit(const model_t *m, model_gpu_inst_shape *shape,
                             uint64_t slots, uint64_t spare, uint64_t *shared);
+// Admit the per-layer zero-sync QSA VRAM hot-slot cache after full placement.
+uint64_t model_gpu_qsa_hot_fit(const model_t *m, model_gpu_inst_shape *shape,
+                               uint64_t slots, uint64_t spare);
 // Admit the measured Qwen4 default after full placement. Charge all slots
 // from the remaining budget and update the instance shape only on admission.
 uint64_t model_gpu_qwen4_twin_fit(const model_t *m, model_gpu_inst_shape *shape,

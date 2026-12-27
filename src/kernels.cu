@@ -14603,3 +14603,1199 @@ extern "C" __global__ void k_head_topk64_final_f32(
                                            : (unsigned int)(w & 0xffffffffULL));
     }
 }
+
+// ============================================================================
+// Frontier Wave B: Fixed-Bucket Verify Graph Kernels, Zero-Sync MoE Team Twins,
+// and QSA Per-Layer VRAM Hot-Slot Demand Paging
+// ============================================================================
+
+extern "C" __global__ void k_store_kv_vbucket(const float *k, const float *v,
+                                              unsigned char *kc, unsigned char *vc,
+                                              int kv_dim, ulong64 l_off,
+                                              const int *posp, const int *vnp,
+                                              int q8, int ring,
+                                              ulong64 v_off, int vq8,
+                                              float *tap, int tap_npos, int tap_stride,
+                                              ulong64 tap_base) {
+    if ((int)blockIdx.y >= *vnp) return;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int p = *posp + (int)blockIdx.y;
+    ulong64 slot = kv_slot(p, ring);
+    const float *ks = k + (ulong64)blockIdx.y * kv_dim;
+    const float *vs = v + (ulong64)blockIdx.y * kv_dim;
+    float *tk = tap && p < tap_npos ? tap + tap_base + (ulong64)p * 2 * tap_stride : NULL;
+    if (i < kv_units(kv_dim, q8)) {
+        kv_store_row(kc + l_off + slot * KV_ROW_BYTES(kv_dim, q8), ks, kv_dim, q8, i);
+        if (tk) kv_tap_unit(tk, ks, q8, i);
+    }
+    if (i < kv_units(kv_dim, vq8)) {
+        kv_store_row(vc + v_off + slot * KV_ROW_BYTES(kv_dim, vq8), vs, kv_dim, vq8, i);
+        if (tk) kv_tap_unit(tk + tap_stride, vs, vq8, i);
+    }
+}
+
+// Grid: (n_layers, 2, w_cap), Block: 256. Gathers active [pos, pos + *vnp) KV rows in 1 launch.
+extern "C" __global__ void k_kv_gather_rows_vbucket(const unsigned char *kc, const unsigned char *vc,
+                                                    const kvg_entry *tab, const int *posp,
+                                                    const int *vnp, ulong64 row_stride,
+                                                    unsigned char *out) {
+    const int r = (int)blockIdx.z;
+    if (r >= *vnp) return;
+    const kvg_entry e = tab[blockIdx.x];
+    const bool v = blockIdx.y == 1;
+    const unsigned n = v ? e.vrow : e.krow;
+    const ulong64 slot = kv_slot(*posp + r, e.ring);
+    const unsigned char *src = (v ? vc + e.voff : kc + e.koff) + slot * n;
+    unsigned char *dst = out + (ulong64)r * row_stride + e.stage + (v ? e.krow : 0u);
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
+// Deterministic zero-sync MoE tile compaction for BN = 8 Tensor Core team GEMM
+// (grid = (1, 1, 1), block = 512, ne <= 512, tn * used <= 4096, vnp-aware).
+extern "C" __global__ void __launch_bounds__(512)
+k_moe_build_tiles_8(const int *sel, const int *vnp, int tn_max, int used, int ne,
+                    int *tiles, int *knd, int *d_idx, int *d_col) {
+    __shared__ unsigned short s_sel[4096];
+    __shared__ int s_ws1[16], s_ws2[16];
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int tn = vnp ? *vnp : tn_max;
+    if (tn < 0) tn = 0;
+    if (tn > tn_max) tn = tn_max;
+    const int total = tn * used;
+    for (int i = tid; i < total; i += 512)
+        s_sel[i] = (unsigned short)sel[i];
+    __syncthreads();
+
+    int my_cnt = 0;
+    if (tid < ne) {
+        const unsigned short me = (unsigned short)tid;
+        for (int i = 0; i < total; i++)
+            if (s_sel[i] == me) my_cnt++;
+    }
+    const int my_nt = (my_cnt + 7) >> 3;
+
+    int ic = my_cnt, it = my_nt;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int nc = __shfl_up_sync(0xffffffffu, ic, d);
+        int nt = __shfl_up_sync(0xffffffffu, it, d);
+        if (lane >= d) { ic += nc; it += nt; }
+    }
+    if (lane == 31) { s_ws1[warp] = ic; s_ws2[warp] = it; }
+    __syncthreads();
+    if (warp == 0) {
+        int w1 = (lane < 16) ? s_ws1[lane] : 0;
+        int w2 = (lane < 16) ? s_ws2[lane] : 0;
+        int iw1 = w1, iw2 = w2;
+        #pragma unroll
+        for (int d = 1; d < 16; d <<= 1) {
+            int n1 = __shfl_up_sync(0xffffffffu, iw1, d);
+            int n2 = __shfl_up_sync(0xffffffffu, iw2, d);
+            if (lane >= d) { iw1 += n1; iw2 += n2; }
+        }
+        if (lane < 16) { s_ws1[lane] = iw1 - w1; s_ws2[lane] = iw2 - w2; }
+        if (lane == 15) knd[0] = iw2;
+    }
+    __syncthreads();
+
+    if (tid < ne && my_cnt > 0) {
+        const int my_off  = (ic - my_cnt) + s_ws1[warp];
+        const int my_toff = (it - my_nt)  + s_ws2[warp];
+        for (int k = 0; k < my_nt; k++) {
+            int c0  = my_off + k * 8;
+            int rem = my_cnt - k * 8;
+            int ti  = my_toff + k;
+            tiles[3 * ti + 0] = c0;
+            tiles[3 * ti + 1] = rem < 8 ? rem : 8;
+            tiles[3 * ti + 2] = tid;
+        }
+        int pos = my_off;
+        const unsigned short me = (unsigned short)tid;
+        for (int i = 0; i < total; i++) {
+            if (s_sel[i] == me) {
+                d_idx[pos] = i / used;
+                d_col[i]   = pos;
+                pos++;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+k_moe_sum_cols_vbucket(float *xb, const float *dout, const int *d_col, const float *selw,
+                       const int *vnp, int n_embd, int used, int xdim) {
+    const int t = (int)blockIdx.y;
+    if (vnp && t >= *vnp) return;
+    const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n_embd) return;
+    const int base = t * used;
+    float sum = 0.0f;
+    for (int s = 0; s < used; s++) {
+        int c = d_col[base + s];
+        sum += selw[base + s] * dout[(ulong64)c * (ulong64)n_embd + i];
+    }
+    xb[(ulong64)t * (ulong64)xdim + i] = sum;
+}
+
+// Deterministic zero-sync 1..4-pair MoE team compaction for 0-ULP exact verify twins
+// (grid = (1, 1, 1), block = 512, ne <= 512, tn_max * used <= 512, vnp-aware).
+// Emits team_meta[2*ti + 0..1] = {expert, cnt (1..4)} and team_p[4*ti + 0..3] = {p0,p1,p2,p3}.
+extern "C" __global__ void __launch_bounds__(512)
+k_moe_build_teams_4(const int *sel, const int *vnp, int tn_max, int used, int ne,
+                    int *team_meta, int *team_p, int *out_n_teams) {
+    __shared__ unsigned short s_sel[512];
+    __shared__ int s_ws[16];
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int tn = vnp ? *vnp : tn_max;
+    if (tn < 0) tn = 0;
+    if (tn > tn_max) tn = tn_max;
+    const int total = tn * used;
+    for (int i = tid; i < total; i += 512)
+        s_sel[i] = (unsigned short)sel[i];
+    __syncthreads();
+
+    int my_cnt = 0;
+    if (tid < ne) {
+        const unsigned short me = (unsigned short)tid;
+        for (int i = 0; i < total; i++)
+            if (s_sel[i] == me) my_cnt++;
+    }
+    const int my_nt = (my_cnt + 3) >> 2;
+
+    int it = my_nt;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int nt = __shfl_up_sync(0xffffffffu, it, d);
+        if (lane >= d) it += nt;
+    }
+    if (lane == 31) s_ws[warp] = it;
+    __syncthreads();
+    if (warp == 0) {
+        int w2 = (lane < 16) ? s_ws[lane] : 0;
+        int iw2 = w2;
+        #pragma unroll
+        for (int d = 1; d < 16; d <<= 1) {
+            int n2 = __shfl_up_sync(0xffffffffu, iw2, d);
+            if (lane >= d) iw2 += n2;
+        }
+        if (lane < 16) s_ws[lane] = iw2 - w2;
+        if (lane == 15) out_n_teams[0] = iw2;
+    }
+    __syncthreads();
+
+    if (tid < ne && my_cnt > 0) {
+        int ti = (it - my_nt) + s_ws[warp];
+        int buf[4] = { -1, -1, -1, -1 };
+        int c = 0;
+        const unsigned short me = (unsigned short)tid;
+        for (int i = 0; i < total; i++) {
+            if (s_sel[i] == me) {
+                buf[c++] = i;
+                if (c == 4) {
+                    team_meta[2 * ti + 0] = tid;
+                    team_meta[2 * ti + 1] = 4;
+                    team_p[4 * ti + 0] = buf[0];
+                    team_p[4 * ti + 1] = buf[1];
+                    team_p[4 * ti + 2] = buf[2];
+                    team_p[4 * ti + 3] = buf[3];
+                    ti++;
+                    c = 0;
+                    buf[0] = buf[1] = buf[2] = buf[3] = -1;
+                }
+            }
+        }
+        if (c > 0) {
+            team_meta[2 * ti + 0] = tid;
+            team_meta[2 * ti + 1] = c;
+            team_p[4 * ti + 0] = buf[0];
+            team_p[4 * ti + 1] = buf[1];
+            team_p[4 * ti + 2] = buf[2];
+            team_p[4 * ti + 3] = buf[3];
+        }
+    }
+}
+
+extern "C" __global__ void k_moe_actmul_vbucket(float *gbuf, const float *ubuf,
+                                                int nff, int gss, int uss, int act,
+                                                const float *selw, const float *dscale,
+                                                const int *sel, const float *gb,
+                                                const float *ub, const int *vnp, int used) {
+    const int p = (int)blockIdx.y;
+    if (vnp && p >= (*vnp) * used) return;
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= nff) return;
+    float *gp = gbuf + (ulong64)p * (ulong64)gss;
+    const float *up = ubuf + (ulong64)p * (ulong64)uss;
+    float xg = gp[i], xu = up[i], v;
+    if (gb) xg += gb[(ulong64)sel[p] * nff + i];
+    if (ub) xu += ub[(ulong64)sel[p] * nff + i];
+    if (act == 2) {
+        v = swiglu_oai(xg, xu);
+    } else if (act == 1) {
+        float t = tanhf(0.7978845608f * (xg + 0.044715f * xg * xg * xg));
+        v = 0.5f * xg * (1.0f + t) * xu;
+    } else {
+        v = (xg / (1.0f + expf(-xg))) * xu;
+    }
+    float w = selw[p] * dscale[sel[p]];
+    gp[i] = v * w;
+}
+
+extern "C" __global__ void k_moe_sum_tile_vbucket(float *out, const float *eout, int n,
+                                                  int nslots, int es, const float *db,
+                                                  const int *sel, const float *selw,
+                                                  int os, const int *vnp) {
+    const int t = (int)blockIdx.y;
+    if (vnp && t >= *vnp) return;
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    moe_sum_body(out + (ulong64)t * os, eout + (ulong64)t * (ulong64)nslots * es, n, nslots, es, db,
+                 sel + (ulong64)t * nslots, selw + (ulong64)t * nslots, i);
+}
+
+#define MOE_TEAM4_PARAMS \
+    const uchar *wb, const float *x, float *y, moe_args a, \
+    const int *team_meta, const int *team_p, const int *n_teams, int x_div
+
+#define MOE_TEAM4_HEAD(ROWS_PER_CTA)                                           \
+    const int ti = (int)blockIdx.y;                                            \
+    if (ti >= n_teams[0]) return;                                              \
+    const unsigned row = blockIdx.x * (ROWS_PER_CTA) + (threadIdx.x >> 5);     \
+    const unsigned lane = threadIdx.x & 31u;                                   \
+    if (row >= (unsigned)a.n_out) return;                                      \
+    const int ex = team_meta[2 * ti + 0], cnt = team_meta[2 * ti + 1];         \
+    const int pv[4] = { team_p[4 * ti + 0], team_p[4 * ti + 1],                \
+                        team_p[4 * ti + 2], team_p[4 * ti + 3] };              \
+    const float *xc[4] = {                                                     \
+        x + (ulong64)(pv[0] / x_div) * (ulong64)a.xs,                          \
+        x + (ulong64)((cnt > 1 ? pv[1] : pv[0]) / x_div) * (ulong64)a.xs,      \
+        x + (ulong64)((cnt > 2 ? pv[2] : pv[0]) / x_div) * (ulong64)a.xs,      \
+        x + (ulong64)((cnt > 3 ? pv[3] : pv[0]) / x_div) * (ulong64)a.xs       \
+    };                                                                         \
+    const uchar *wbase = wb + a.w_off + (ulong64)ex * a.estride;               \
+    float s[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+#define MOE_TEAM4_TAIL                                                         \
+    for (int c = 0; c < cnt; c++) {                                            \
+        float v = warp_sum(s[c]);                                              \
+        if (lane == 0) y[(ulong64)pv[c] * (ulong64)a.ys + row] = v;            \
+    }
+
+extern "C" __global__ void __launch_bounds__(128) k_moe_mv_team4_q8_0(MOE_TEAM4_PARAMS) {
+    MOE_TEAM4_HEAD(4)
+    const int nb = a.n_in / 32;
+    const uchar *rw = wbase + (ulong64)row * nb * 34;
+    const int bsub = (int)(lane >> 3), boff = ((int)lane & 7) * 4, b4 = nb & ~3;
+    for (int b0 = 0; b0 < b4; b0 += 4) {
+        const uchar *blk = rw + (ulong64)(b0 + bsub) * 34;
+        float d = f16f(blk);
+        const uchar *qp = blk + 2 + boff;
+        ushort16 u0 = *(const ushort16 *)qp, u1 = *(const ushort16 *)(qp + 2);
+        float q0 = (float)(int)(signed char)(u0 & 0xFF), q1 = (float)(int)(signed char)(u0 >> 8);
+        float q2 = (float)(int)(signed char)(u1 & 0xFF), q3 = (float)(int)(signed char)(u1 >> 8);
+        const ulong64 xoff = (ulong64)(b0 + bsub) * 32 + boff;
+        for (int c = 0; c < cnt; c++) {
+            const float4 xv = *(const float4 *)(xc[c] + xoff);
+            s[c] += d * (q0 * xv.x + q1 * xv.y + q2 * xv.z + q3 * xv.w);
+        }
+    }
+    for (int b = b4; b < nb; b++) {
+        const uchar *blk = rw + (ulong64)b * 34;
+        float d = f16f(blk);
+        float q = (float)((const signed char *)(blk + 2))[lane];
+        for (int c = 0; c < cnt; c++)
+            s[c] += d * (q * xc[c][(ulong64)b * 32 + lane]);
+    }
+    MOE_TEAM4_TAIL
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_moe_mv_team4_q4_0(MOE_TEAM4_PARAMS) {
+    MOE_TEAM4_HEAD(8)
+    const int nb = a.n_in / 32;
+    const uchar *rw = wbase + (ulong64)row * nb * 18;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        int b = b0 + (int)lane;
+        if (b < nb) {
+            const uchar *blk = rw + (ulong64)b * 18;
+            float d = f16f(blk);
+            const uchar *q = blk + 2;
+            for (int c = 0; c < cnt; c++) {
+                const float *xp = xc[c] + (ulong64)b * 32;
+                float t = 0.0f;
+                for (int j = 0; j < 16; j++)
+                    t += ((int)(q[j] & 0xF) - 8) * xp[j] + ((int)(q[j] >> 4) - 8) * xp[j + 16];
+                s[c] += d * t;
+            }
+        }
+    }
+    MOE_TEAM4_TAIL
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_moe_mv_team4_mxfp4(MOE_TEAM4_PARAMS) {
+    __shared__ float kv[16];
+    if (threadIdx.x < 16) kv[threadIdx.x] = kv_mxfp4[threadIdx.x];
+    __syncthreads();
+    MOE_TEAM4_HEAD(8)
+    const int nb = a.n_in / 32;
+    const uchar *rw = wbase + (ulong64)row * nb * 17;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        int b = b0 + (int)lane;
+        if (b < nb) {
+            const uchar *blk = rw + (ulong64)b * 17;
+            float d = ldexpf(1.0f, (int)blk[0] - 127);
+            const uchar *q = blk + 1;
+            for (int c = 0; c < cnt; c++) {
+                const float *xp = xc[c] + (ulong64)b * 32;
+                float t = 0.0f;
+                for (int j = 0; j < 16; j++) {
+                    t += kv[q[j] & 0xF] * xp[j];
+                    t += kv[q[j] >> 4]  * xp[j + 16];
+                }
+                s[c] += d * t;
+            }
+        }
+    }
+    MOE_TEAM4_TAIL
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_moe_mv_team4_nvfp4(MOE_TEAM4_PARAMS, float scale) {
+    __shared__ float kv[16];
+    if (threadIdx.x < 16) kv[threadIdx.x] = kv_mxfp4[threadIdx.x];
+    __syncthreads();
+    MOE_TEAM4_HEAD(8)
+    const int nb = a.n_in / 64;
+    const uchar *rw = wbase + (ulong64)row * nb * 36;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        int b = b0 + (int)lane;
+        if (b < nb) {
+            const uchar *blk = rw + (ulong64)b * 36;
+            for (int sub = 0; sub < 4; sub++) {
+                float d = ue4m3f(blk[sub]);
+                const uchar *q = blk + 4 + sub * 8;
+                for (int c = 0; c < cnt; c++) {
+                    const float *xp = xc[c] + (ulong64)b * 64 + sub * 16;
+                    float t = 0.0f;
+                    for (int j = 0; j < 8; j++) {
+                        t += kv[q[j] & 0xF] * xp[j];
+                        t += kv[q[j] >> 4]  * xp[j + 8];
+                    }
+                    s[c] += d * t;
+                }
+            }
+        }
+    }
+    for (int c = 0; c < cnt; c++) {
+        float v = warp_sum(s[c]) * scale;
+        if (lane == 0) y[(ulong64)pv[c] * (ulong64)a.ys + row] = v;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_moe_mv_team4_iq4_nl(MOE_TEAM4_PARAMS) {
+    MOE_TEAM4_HEAD(8)
+    const int nb = a.n_in / 32;
+    const uchar *rw = wbase + (ulong64)row * nb * 18;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        int b = b0 + (int)lane;
+        if (b < nb) {
+            const uchar *blk = rw + (ulong64)b * 18;
+            float d = f16f(blk);
+            const uchar *q = blk + 2;
+            for (int c = 0; c < cnt; c++) {
+                const float *xp = xc[c] + (ulong64)b * 32;
+                float t = 0.0f;
+                for (int j = 0; j < 16; j++) {
+                    t += (float)kv_iq4[q[j] & 0xF] * xp[j];
+                    t += (float)kv_iq4[q[j] >> 4]  * xp[j + 16];
+                }
+                s[c] += d * t;
+            }
+        }
+    }
+    MOE_TEAM4_TAIL
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_moe_mv_team4_iq4_xs(MOE_TEAM4_PARAMS) {
+    MOE_TEAM4_HEAD(8)
+    const int nb = a.n_in / 256;
+    const uchar *rw = wbase + (ulong64)row * nb * 136;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        int b = b0 + (int)lane;
+        if (b < nb) {
+            const uchar *blk = rw + (ulong64)b * 136;
+            float d = f16f(blk);
+            unsigned sh = (unsigned)blk[2] | ((unsigned)blk[3] << 8);
+            const uchar *sl = blk + 4;
+            const uchar *q0 = blk + 8;
+            for (int ib = 0; ib < 8; ib++) {
+                int ls = ((sl[ib / 2] >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+                float dl = d * (ls - 32);
+                const uchar *q = q0 + ib * 16;
+                for (int c = 0; c < cnt; c++) {
+                    const float *xp = xc[c] + (ulong64)b * 256 + ib * 32;
+                    float t = 0.0f;
+                    for (int j = 0; j < 16; j++) {
+                        t += (float)kv_iq4[q[j] & 0xF] * xp[j];
+                        t += (float)kv_iq4[q[j] >> 4]  * xp[j + 16];
+                    }
+                    s[c] += dl * t;
+                }
+            }
+        }
+    }
+    MOE_TEAM4_TAIL
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_moe_mv_team4_q4_K(MOE_TEAM4_PARAMS) {
+    MOE_TEAM4_HEAD(4)
+    const int nb = a.n_in / 256;
+    const uchar *rw = wbase + (ulong64)row * nb * 144;
+    const int g = (int)(lane >> 2), ji = (int)(lane >> 3);
+    const int sh = ((((int)lane >> 2) & 1) == 0) ? 0 : 4, bbase = ((int)lane & 3) * 8;
+    for (int b = 0; b < nb; b++) {
+        const uchar *blk = rw + (ulong64)b * 144;
+        float dd = f16f(blk), dmin = f16f(blk + 2);
+        uchar sg, mg;
+        get_scale_min_k4(g, blk + 4, &sg, &mg);
+        float dg = dd * (float)sg, mmg = dmin * (float)mg;
+        uint2 qv = *(const uint2 *)(blk + 16 + ji * 32 + bbase);
+        uint v0 = (qv.x >> sh) & 0x0F0F0F0Fu, v1 = (qv.y >> sh) & 0x0F0F0F0Fu;
+        const ulong64 xoff = (ulong64)b * 256 + (int)lane * 8;
+        for (int c = 0; c < cnt; c++) {
+            float4 x0 = *(const float4 *)(xc[c] + xoff), x1 = *(const float4 *)(xc[c] + xoff + 4);
+            float t = (float)(v0 & 0xFF)         * x0.x
+                    + (float)((v0 >>  8) & 0xFF) * x0.y
+                    + (float)((v0 >> 16) & 0xFF) * x0.z
+                    + (float)((v0 >> 24)       ) * x0.w
+                    + (float)(v1 & 0xFF)         * x1.x
+                    + (float)((v1 >>  8) & 0xFF) * x1.y
+                    + (float)((v1 >> 16) & 0xFF) * x1.z
+                    + (float)((v1 >> 24)       ) * x1.w;
+            float sx = x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w;
+            s[c] += dg * t - mmg * sx;
+        }
+    }
+    MOE_TEAM4_TAIL
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_moe_mv_team4_q5_K(MOE_TEAM4_PARAMS) {
+    MOE_TEAM4_HEAD(4)
+    const int nb = a.n_in / 256;
+    const uchar *rw = wbase + (ulong64)row * nb * 176;
+    const int g = (int)(lane >> 2), ji = (int)(lane >> 3);
+    const int sh = ((((int)lane >> 2) & 1) == 0) ? 0 : 4, bbase = ((int)lane & 3) * 8;
+    const int hshift = g;
+    for (int b = 0; b < nb; b++) {
+        const uchar *blk = rw + (ulong64)b * 176;
+        uint2 h01 = *(const uint2 *)blk, h23 = *(const uint2 *)(blk + 8);
+        unsigned short hd = (unsigned short)(h01.x & 0xFFFFu), hm = (unsigned short)(h01.x >> 16);
+        float dd = __half2float(*(const __half *)&hd), dmin = __half2float(*(const __half *)&hm);
+        int i4 = 8 * (g & 3);
+        uint sg = (g < 4) ? ((h01.y >> i4) & 63u)
+                          : (((h23.y >> i4) & 0xFu) | ((((h01.y >> i4) >> 6) & 3u) << 4));
+        uint mg = (g < 4) ? ((h23.x >> i4) & 63u)
+                          : ((((h23.y >> i4) >> 4) & 0xFu) | ((((h23.x >> i4) >> 6) & 3u) << 4));
+        float dg = dd * (float)sg, mmg = dmin * (float)mg;
+        uint2 qv = *(const uint2 *)(blk + 48 + ji * 32 + bbase);
+        uint2 hv = *(const uint2 *)(blk + 16 + bbase);
+        uint v0 = ((qv.x >> sh) & 0x0F0F0F0Fu) + (((hv.x >> hshift) & 0x01010101u) << 4);
+        uint v1 = ((qv.y >> sh) & 0x0F0F0F0Fu) + (((hv.y >> hshift) & 0x01010101u) << 4);
+        const ulong64 xoff = (ulong64)b * 256 + (int)lane * 8;
+        for (int c = 0; c < cnt; c++) {
+            float4 x0 = *(const float4 *)(xc[c] + xoff), x1 = *(const float4 *)(xc[c] + xoff + 4);
+            float t = (float)(v0 & 0xFF)         * x0.x
+                    + (float)((v0 >>  8) & 0xFF) * x0.y
+                    + (float)((v0 >> 16) & 0xFF) * x0.z
+                    + (float)((v0 >> 24)       ) * x0.w
+                    + (float)(v1 & 0xFF)         * x1.x
+                    + (float)((v1 >>  8) & 0xFF) * x1.y
+                    + (float)((v1 >> 16) & 0xFF) * x1.z
+                    + (float)((v1 >> 24)       ) * x1.w;
+            float sx = x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w;
+            s[c] += dg * t - mmg * sx;
+        }
+    }
+    MOE_TEAM4_TAIL
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_moe_mv_team4_q6_K(MOE_TEAM4_PARAMS) {
+    MOE_TEAM4_HEAD(4)
+    const int nb = a.n_in / 256;
+    const uchar *rw = wbase + (ulong64)row * nb * 210;
+    const int is = (int)(lane >> 4), b2 = nb & ~1;
+    float s0[4] = {0,0,0,0}, s1[4] = {0,0,0,0};
+    for (int b = 0; b < b2; b += 2) {
+        for (int c = 0; c < cnt; c++) {
+            s0[c] += q6k_block_dot(rw + (ulong64)b * 210,       xc[c] + (ulong64)b * 256, (int)lane, is);
+            s1[c] += q6k_block_dot(rw + (ulong64)(b + 1) * 210, xc[c] + (ulong64)(b + 1) * 256, (int)lane, is);
+        }
+    }
+    if (b2 < nb) {
+        for (int c = 0; c < cnt; c++)
+            s0[c] += q6k_block_dot(rw + (ulong64)b2 * 210, xc[c] + (ulong64)b2 * 256, (int)lane, is);
+    }
+    for (int c = 0; c < cnt; c++) s[c] = s0[c] + s1[c];
+    MOE_TEAM4_TAIL
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_moe_mv_team4_iq3_xxs(MOE_TEAM4_PARAMS) {
+    __shared__ unsigned s_grid[256];
+    for (unsigned gi = threadIdx.x; gi < 256u; gi += 128u) s_grid[gi] = kiq3xxs_grid[gi];
+    __syncthreads();
+    const int ti = (int)blockIdx.y;
+    if (ti >= n_teams[0]) return;
+    const unsigned row0 = (blockIdx.x * 4u + (threadIdx.x >> 5)) * 2u;
+    const unsigned lane = threadIdx.x & 31u;
+    if (row0 >= (unsigned)a.n_out) return;
+    const int ex = team_meta[2 * ti + 0], cnt = team_meta[2 * ti + 1];
+    const int pv[4] = { team_p[4 * ti + 0], team_p[4 * ti + 1], team_p[4 * ti + 2], team_p[4 * ti + 3] };
+    const float *xc[4] = {
+        x + (ulong64)(pv[0] / x_div) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 1 ? pv[1] : pv[0]) / x_div) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 2 ? pv[2] : pv[0]) / x_div) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 3 ? pv[3] : pv[0]) / x_div) * (ulong64)a.xs
+    };
+    const uchar *wbase = wb + a.w_off + (ulong64)ex * a.estride;
+    const int nb = a.n_in / 256;
+    float acc[2][4] = { {0,0,0,0}, {0,0,0,0} };
+    for (int b = 0; b < nb; b++) {
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            if (row0 + (unsigned)r < (unsigned)a.n_out) {
+                const uchar *blk = wbase + ((ulong64)(row0 + (unsigned)r) * (ulong64)nb + (ulong64)b) * 98u;
+                for (int c = 0; c < cnt; c++)
+                    ink2_iq3xxs_lane_1(blk, xc[c] + (ulong64)b * 256, (int)lane, s_grid, &acc[r][c]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+        unsigned row = row0 + (unsigned)r;
+        if (row < (unsigned)a.n_out) {
+            for (int c = 0; c < cnt; c++) {
+                float v = warp_sum(acc[r][c]);
+                if (lane == 0) y[(ulong64)pv[c] * (ulong64)a.ys + row] = v;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_moe_mv_team4_iq3_s(MOE_TEAM4_PARAMS) {
+    __shared__ unsigned s_grid[512];
+    for (unsigned gi = threadIdx.x; gi < 512u; gi += 128u) s_grid[gi] = kiq3s_grid[gi];
+    __syncthreads();
+    const int ti = (int)blockIdx.y;
+    if (ti >= n_teams[0]) return;
+    const unsigned row0 = (blockIdx.x * 4u + (threadIdx.x >> 5)) * 2u;
+    const unsigned lane = threadIdx.x & 31u;
+    if (row0 >= (unsigned)a.n_out) return;
+    const int ex = team_meta[2 * ti + 0], cnt = team_meta[2 * ti + 1];
+    const int pv[4] = { team_p[4 * ti + 0], team_p[4 * ti + 1], team_p[4 * ti + 2], team_p[4 * ti + 3] };
+    const float *xc[4] = {
+        x + (ulong64)(pv[0] / x_div) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 1 ? pv[1] : pv[0]) / x_div) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 2 ? pv[2] : pv[0]) / x_div) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 3 ? pv[3] : pv[0]) / x_div) * (ulong64)a.xs
+    };
+    const uchar *wbase = wb + a.w_off + (ulong64)ex * a.estride;
+    const int nb = a.n_in / 256;
+    const int ib = (int)(lane >> 2), l = (int)(lane & 3u), pair = ib >> 1, h = ib & 1;
+    float acc[2][4] = { {0,0,0,0}, {0,0,0,0} };
+    for (int b = 0; b < nb; b++) {
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            if (row0 + (unsigned)r < (unsigned)a.n_out) {
+                const uchar *blk = wbase + ((ulong64)(row0 + (unsigned)r) * (ulong64)nb + (ulong64)b) * 110u;
+                const float d = f16f(blk);
+                const uchar *qs = blk + 2 + ib * 8, *qh = blk + 66, *sg = blk + 74 + ib * 4, *sc = blk + 106;
+                const float db = d * (float)(1 + 2 * (h ? (sc[pair] >> 4) : (sc[pair] & 0xF)));
+                const unsigned hb = qh[ib];
+                const unsigned g1 = s_grid[qs[2 * l + 0] | ((hb << (8 - 2 * l)) & 256u)];
+                const unsigned g2 = s_grid[qs[2 * l + 1] | ((hb << (7 - 2 * l)) & 256u)];
+                const unsigned signs = sg[l];
+                float w0 = iq_w4(g1, 0, signs), w1 = iq_w4(g1, 1, signs), w2 = iq_w4(g1, 2, signs), w3 = iq_w4(g1, 3, signs);
+                float w4 = iq_w4(g2, 0, signs >> 4), w5 = iq_w4(g2, 1, signs >> 4), w6 = iq_w4(g2, 2, signs >> 4), w7 = iq_w4(g2, 3, signs >> 4);
+                for (int c = 0; c < cnt; c++) {
+                    const float *xp = xc[c] + (ulong64)b * 256 + ib * 32 + l * 8;
+                    float t = 0.0f;
+                    t += w0 * xp[0]; t += w4 * xp[4];
+                    t += w1 * xp[1]; t += w5 * xp[5];
+                    t += w2 * xp[2]; t += w6 * xp[6];
+                    t += w3 * xp[3]; t += w7 * xp[7];
+                    acc[r][c] += db * t;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+        unsigned row = row0 + (unsigned)r;
+        if (row < (unsigned)a.n_out) {
+            for (int c = 0; c < cnt; c++) {
+                float v = warp_sum(acc[r][c]);
+                if (lane == 0) y[(ulong64)pv[c] * (ulong64)a.ys + row] = v;
+            }
+        }
+    }
+}
+
+// Fused 0-ULP gate + up + actmul 1..4-token team twins for IQ3_XXS and IQ3_S.
+extern "C" __global__ void __launch_bounds__(128)
+k_moe_gu_act_team4_iq3_xxs(const uchar *wb_g, const uchar *wb_u, const float *x, float *y,
+                           moe_gu_args a, const int *team_meta, const int *team_p,
+                           const int *n_teams, const int *sel, const float *selw,
+                           const float *dscale, int used) {
+    __shared__ unsigned s_grid[256];
+    for (unsigned gi = threadIdx.x; gi < 256u; gi += 128u) s_grid[gi] = kiq3xxs_grid[gi];
+    __syncthreads();
+    const int ti = (int)blockIdx.y;
+    if (ti >= n_teams[0]) return;
+    const unsigned row = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const unsigned lane = threadIdx.x & 31u;
+    if (row >= (unsigned)a.n_out) return;
+    const int ex = team_meta[2 * ti + 0], cnt = team_meta[2 * ti + 1];
+    const int pv[4] = { team_p[4 * ti + 0], team_p[4 * ti + 1], team_p[4 * ti + 2], team_p[4 * ti + 3] };
+    const float *xc[4] = {
+        x + (ulong64)(pv[0] / used) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 1 ? pv[1] : pv[0]) / used) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 2 ? pv[2] : pv[0]) / used) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 3 ? pv[3] : pv[0]) / used) * (ulong64)a.xs
+    };
+    const uchar *gbase = wb_g + a.g_off + (ulong64)ex * a.g_estride;
+    const uchar *ubase = wb_u + a.u_off + (ulong64)ex * a.u_estride;
+    const int nb = a.n_in / 256;
+    float acc_g[4] = {0,0,0,0}, acc_u[4] = {0,0,0,0};
+    for (int b = 0; b < nb; b++) {
+        const ulong64 boff = ((ulong64)row * (ulong64)nb + (ulong64)b) * 98u;
+        const uchar *gblk = gbase + boff, *ublk = ubase + boff;
+        for (int c = 0; c < cnt; c++) {
+            const float *xblk = xc[c] + (ulong64)b * 256;
+            ink2_iq3xxs_lane_1(gblk, xblk, (int)lane, s_grid, &acc_g[c]);
+            ink2_iq3xxs_lane_1(ublk, xblk, (int)lane, s_grid, &acc_u[c]);
+        }
+    }
+    for (int c = 0; c < cnt; c++) {
+        float xg = warp_sum(acc_g[c]);
+        float xu = warp_sum(acc_u[c]);
+        if (lane == 0) {
+            int p = pv[c];
+            float w = selw[p] * dscale[sel[p]];
+            y[(ulong64)p * (ulong64)a.ys + row] = moe_act_eval_f32(xg, xu, a.act) * w;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+k_moe_gu_act_team4_iq3_s(const uchar *wb_g, const uchar *wb_u, const float *x, float *y,
+                         moe_gu_args a, const int *team_meta, const int *team_p,
+                         const int *n_teams, const int *sel, const float *selw,
+                         const float *dscale, int used) {
+    __shared__ unsigned s_grid[512];
+    for (unsigned gi = threadIdx.x; gi < 512u; gi += 128u) s_grid[gi] = kiq3s_grid[gi];
+    __syncthreads();
+    const int ti = (int)blockIdx.y;
+    if (ti >= n_teams[0]) return;
+    const unsigned row = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const unsigned lane = threadIdx.x & 31u;
+    if (row >= (unsigned)a.n_out) return;
+    const int ex = team_meta[2 * ti + 0], cnt = team_meta[2 * ti + 1];
+    const int pv[4] = { team_p[4 * ti + 0], team_p[4 * ti + 1], team_p[4 * ti + 2], team_p[4 * ti + 3] };
+    const float *xc[4] = {
+        x + (ulong64)(pv[0] / used) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 1 ? pv[1] : pv[0]) / used) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 2 ? pv[2] : pv[0]) / used) * (ulong64)a.xs,
+        x + (ulong64)((cnt > 3 ? pv[3] : pv[0]) / used) * (ulong64)a.xs
+    };
+    const uchar *gbase = wb_g + a.g_off + (ulong64)ex * a.g_estride;
+    const uchar *ubase = wb_u + a.u_off + (ulong64)ex * a.u_estride;
+    const int nb = a.n_in / 256;
+    const int ib = (int)(lane >> 2), l = (int)(lane & 3u), pair = ib >> 1, h = ib & 1;
+    float acc_g[4] = {0,0,0,0}, acc_u[4] = {0,0,0,0};
+    for (int b = 0; b < nb; b++) {
+        const ulong64 boff = ((ulong64)row * (ulong64)nb + (ulong64)b) * 110u;
+        const uchar *gblk = gbase + boff, *ublk = ubase + boff;
+        const float dg = f16f(gblk), du = f16f(ublk);
+        const uchar *gqs = gblk + 2 + ib * 8, *gqh = gblk + 66, *gsg = gblk + 74 + ib * 4, *gsc = gblk + 106;
+        const uchar *uqs = ublk + 2 + ib * 8, *uqh = ublk + 66, *usg = ublk + 74 + ib * 4, *usc = ublk + 106;
+        const float gdb = dg * (float)(1 + 2 * (h ? (gsc[pair] >> 4) : (gsc[pair] & 0xF)));
+        const float udb = du * (float)(1 + 2 * (h ? (usc[pair] >> 4) : (usc[pair] & 0xF)));
+        const unsigned ghb = gqh[ib], uhb = uqh[ib];
+        const unsigned gg1 = s_grid[gqs[2 * l + 0] | ((ghb << (8 - 2 * l)) & 256u)];
+        const unsigned gg2 = s_grid[gqs[2 * l + 1] | ((ghb << (7 - 2 * l)) & 256u)];
+        const unsigned ug1 = s_grid[uqs[2 * l + 0] | ((uhb << (8 - 2 * l)) & 256u)];
+        const unsigned ug2 = s_grid[uqs[2 * l + 1] | ((uhb << (7 - 2 * l)) & 256u)];
+        const unsigned gsigns = gsg[l], usigns = usg[l];
+        for (int c = 0; c < cnt; c++) {
+            const float *xp = xc[c] + (ulong64)b * 256 + ib * 32 + l * 8;
+            float tg = 0.0f, tu = 0.0f;
+            tg += iq_w4(gg1, 0, gsigns) * xp[0]; tg += iq_w4(gg2, 0, gsigns >> 4) * xp[4];
+            tg += iq_w4(gg1, 1, gsigns) * xp[1]; tg += iq_w4(gg2, 1, gsigns >> 4) * xp[5];
+            tg += iq_w4(gg1, 2, gsigns) * xp[2]; tg += iq_w4(gg2, 2, gsigns >> 4) * xp[6];
+            tg += iq_w4(gg1, 3, gsigns) * xp[3]; tg += iq_w4(gg2, 3, gsigns >> 4) * xp[7];
+            tu += iq_w4(ug1, 0, usigns) * xp[0]; tu += iq_w4(ug2, 0, usigns >> 4) * xp[4];
+            tu += iq_w4(ug1, 1, usigns) * xp[1]; tu += iq_w4(ug2, 1, usigns >> 4) * xp[5];
+            tu += iq_w4(ug1, 2, usigns) * xp[2]; tu += iq_w4(ug2, 2, usigns >> 4) * xp[6];
+            tu += iq_w4(ug1, 3, usigns) * xp[3]; tu += iq_w4(ug2, 3, usigns >> 4) * xp[7];
+            acc_g[c] += gdb * tg;
+            acc_u[c] += udb * tu;
+        }
+    }
+    for (int c = 0; c < cnt; c++) {
+        float xg = warp_sum(acc_g[c]);
+        float xu = warp_sum(acc_u[c]);
+        if (lane == 0) {
+            int p = pv[c];
+            float w = selw[p] * dscale[sel[p]];
+            y[(ulong64)p * (ulong64)a.ys + row] = moe_act_eval_f32(xg, xu, a.act) * w;
+        }
+    }
+}
+
+// ============================================================================
+// Position-Invariant QSA Verify Prep + Per-Layer VRAM Hot-Slot Demand Paging
+// ============================================================================
+
+// Grid = (w_cap, 1, 1), Block = 64. Position-invariant multi-row QSA kraw write + kgrp fold.
+// NOTE: CTA t first writes kraw[(pos + t) % kraw_cap], so a second launch or CTA-0 serialized
+// pass folds completed groups after ALL active rows' kraw writes complete!
+// Here Grid = (1, 1, 1), Block = 64 loops sequentially t = 0 .. (*vnp) - 1 (<= 8 rows!),
+// guaranteeing kraw[pos + 0 .. pos + t] are all visible before folding group (pos + t) / R!
+extern "C" __global__ void k_qsa_prep_vbucket(const float *qsa_k, float *kraw, float *kgrp,
+                                              const float *knorm, const float *fr, rope_args a,
+                                              float eps, const int *pos_dev, const int *vnp,
+                                              int tn_max, int R, int D, int kraw_cap) {
+    __shared__ float red[128];
+    const int tid = (int)threadIdx.x, tpg = (int)blockDim.x;
+    const int pos0 = pos_dev[0];
+    int tn = vnp ? *vnp : tn_max;
+    if (tn < 0) tn = 0;
+    if (tn > tn_max) tn = tn_max;
+    for (int t = 0; t < tn; t++) {
+        const int p = pos0 + t;
+        const int p_slot = p % kraw_cap;
+        const float *src = qsa_k + (ulong64)t * (ulong64)D;
+        float *dst = kraw + (ulong64)p_slot * (ulong64)D;
+        for (int i = tid; i < D; i += tpg) dst[i] = src[i];
+        __syncthreads();
+        if (((p + 1) % R) == 0) {
+            const int g = p / R;
+            const int rbase = (int)(((ulong64)g * (ulong64)R) % (ulong64)kraw_cap);
+            const float *r0 = kraw + (ulong64)rbase * (ulong64)D;
+            float *kg = kgrp + (ulong64)g * (ulong64)D;
+            float ss = 0.0f;
+            for (int i = tid; i < D; i += tpg) {
+                float sum = r0[i];
+                for (int r = 1; r < R; r++) sum += r0[(ulong64)r * (ulong64)D + i];
+                float v = sum / (float)R;
+                kg[i] = v;
+                ss += v * v;
+            }
+            red[tid] = ss;
+            __syncthreads();
+            for (int off = tpg / 2; off > 0; off >>= 1) {
+                if (tid < off) red[tid] += red[tid + off];
+                __syncthreads();
+            }
+            float inv = rsqrtf(red[0] / (float)D + eps);
+            for (int i = tid; i < D; i += tpg) kg[i] = kg[i] * inv * knorm[i];
+            __syncthreads();
+            int rpos = g * R;
+            for (int j = tid; j < a.half_dim; j += tpg) {
+                float ang = (float)rpos * fr[j];
+                float c = cosf(ang) * a.mscale, s = sinf(ang) * a.mscale;
+                int i0 = a.neox ? j : 2 * j;
+                int i1 = a.neox ? j + a.half_dim : i0 + 1;
+                float x0 = kg[i0], x1 = kg[i1];
+                kg[i0] = x0 * c - x1 * s;
+                kg[i1] = x0 * s + x1 * c;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Grid = (1, 1, 1), Block = 32. Position-invariant sub-batch cg[] and sub_pos setup.
+extern "C" __global__ void k_qsa_cg_sub(const int *pos_base, const int *vnp,
+                                        int q_off, int bn, int R,
+                                        int *cg_out, int *sub_pos_out) {
+    const int tid = (int)threadIdx.x;
+    const int pos0 = pos_base[0];
+    if (tid == 0) sub_pos_out[0] = pos0 + q_off;
+    if (tid < bn) {
+        bool live = !vnp || (q_off + tid < *vnp);
+        cg_out[tid] = live ? ((pos0 + q_off + tid + 1) / R) : 0;
+    }
+}
+
+// Multi-row QSA radix select accumulating faults into fault_acc on device (zero mid-layer sync).
+extern "C" __global__ void k_qsa_select_vb(const float *sc, const int *cg_rows, int gb, int G,
+                                           unsigned char *keep, float *cut_out, float *gap_out,
+                                           int *masked, int *fault, int *fault_acc) {
+    __shared__ unsigned hist[256];
+    __shared__ int warp_sums[32];
+    __shared__ unsigned sh_prefix, sh_k, sh_bad, sh_drop;
+    __shared__ int sh_above, sh_base;
+    const int row = (int)blockIdx.x, tid = (int)threadIdx.x, nt = (int)blockDim.x, nw = nt >> 5;
+    const int cg = cg_rows[row];
+    const float *s = sc + (size_t)row * (size_t)G;
+    unsigned char *kp = keep + (size_t)row * (size_t)G;
+    if (cg <= gb) {
+        if (tid == 0) { masked[row] = 0; fault[row] = 0; }
+        return;
+    }
+    if (tid == 0) { sh_bad = 0u; sh_prefix = 0u; sh_k = (unsigned)gb; sh_above = 0; sh_drop = 0u; sh_base = 0; }
+    __syncthreads();
+    for (int g = tid; g < cg; g += nt) {
+        unsigned u = __float_as_uint(s[g]);
+        if ((u & 0x80000000u) || (u & 0x7fffffffu) > 0x7f800000u) atomicOr(&sh_bad, 1u);
+    }
+    __syncthreads();
+    if (sh_bad) {
+        if (tid == 0) {
+            masked[row] = 1;
+            fault[row] = 1;
+            if (fault_acc) atomicOr(fault_acc, 1);
+        }
+        return;
+    }
+    unsigned mask = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += nt) hist[i] = 0u;
+        __syncthreads();
+        const unsigned prefix = sh_prefix;
+        for (int g = tid; g < cg; g += nt) {
+            unsigned u = __float_as_uint(s[g]);
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned k = sh_k;
+            int b = 255;
+            for (; b > 0; b--) {
+                if (hist[b] >= k) break;
+                k -= hist[b];
+            }
+            sh_k = k;
+            sh_prefix = prefix | ((unsigned)b << shift);
+        }
+        __syncthreads();
+        mask |= 255u << shift;
+    }
+    const float cut = __uint_as_float(sh_prefix);
+    int above = 0;
+    for (int g = tid; g < cg; g += nt) above += s[g] > cut;
+    atomicAdd(&sh_above, above);
+    __syncthreads();
+    const int at_cut = gb - sh_above;
+    for (int base = 0; base < cg; base += nt) {
+        const int g = base + tid;
+        const float v = g < cg ? s[g] : 0.0f;
+        const int tie = g < cg && v == cut;
+        int x = tie;
+        for (int o = 1; o < 32; o <<= 1) {
+            int y = __shfl_up_sync(0xffffffffu, x, o);
+            if ((tid & 31) >= o) x += y;
+        }
+        if ((tid & 31) == 31) warp_sums[tid >> 5] = x;
+        __syncthreads();
+        if (tid < 32) {
+            int w = tid < nw ? warp_sums[tid] : 0;
+            for (int o = 1; o < 32; o <<= 1) {
+                int y = __shfl_up_sync(0xffffffffu, w, o);
+                if (tid >= o) w += y;
+            }
+            if (tid < nw) warp_sums[tid] = w;
+        }
+        __syncthreads();
+        const int rank = sh_base + (tid >> 5 ? warp_sums[(tid >> 5) - 1] : 0) + x - tie;
+        if (g < cg) {
+            const int kept = v > cut || (tie && rank < at_cut);
+            kp[g] = (unsigned char)kept;
+            if (!kept) atomicMax(&sh_drop, __float_as_uint(v));
+        }
+        __syncthreads();
+        if (tid == 0) sh_base += warp_sums[nw - 1];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        cut_out[row] = cut;
+        gap_out[row] = __fsub_rn(cut, __uint_as_float(sh_drop));
+        masked[row] = 1;
+        fault[row] = 0;
+    }
+}
+
+// Invalidate hot-slot mappings for groups touched by newly stored KV rows [pos, pos + tn).
+extern "C" __global__ void k_qsa_cell_forget(int *place, int *owner, int *used,
+                                             const int *posp, const int *vnp,
+                                             int tn_max, int R, int G_max, int cap_g) {
+    int tn = vnp ? *vnp : tn_max;
+    if (tn <= 0) return;
+    int pos = *posp;
+    if (pos < 0) return;
+    int g0 = pos / R, g1 = (pos + tn - 1) / R;
+    int idx = g0 + (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int step = (int)(gridDim.x * blockDim.x);
+    for (int gi = idx; gi <= g1 && gi < G_max; gi += step) {
+        int s = place[gi];
+        if (s >= 0 && s < cap_g) {
+            place[gi] = -1;
+            owner[s] = -1;
+            used[s] = 0;
+        }
+    }
+}
+
+// Stamp hits and collect unique missed groups for bn (1 or 2) queries.
+extern "C" __global__ void k_qsa_cell_mark(const unsigned char *keep, const int *masked,
+                                           const int *sub_pos, const int *vnp,
+                                           int q_off, int bn, int stride, int R, int window,
+                                           int *place, int *used, int *meta, int *miss, int cap_g) {
+    const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int q = idx / stride, gi = idx - q * stride;
+    if (q >= bn) return;
+    if (vnp && (q_off + q) >= *vnp) return;
+    const int p = sub_pos[0] + q;
+    const int t0 = (window > 0 && p - window + 1 > 0) ? (p - window + 1) : 0;
+    const int cg = (p + 1) / R;
+    if (gi >= cg || (gi * R + R - 1) < t0) return;
+    const bool take = (masked[q] == 0) || (keep[(ulong64)q * (ulong64)stride + (ulong64)gi] != 0);
+    if (!take) return;
+    const int round = meta[0] + 1;
+    const int old = atomicCAS(&place[gi], -1, -2);
+    if (old >= 0) {
+        used[old] = round;
+    } else if (old == -1) {
+        int m = atomicAdd(&meta[1], 1);
+        if (m < cap_g) miss[m] = gi;
+        else place[gi] = -1;
+    }
+}
+
+// Partition evictable hot group slots into 2 priority buckets: older (< round-1) at front, recent (== round-1) at back.
+extern "C" __global__ void k_qsa_cell_room(const int *used, int *meta, int *room, int cap_g) {
+    if (meta[1] == 0) return;
+    const int s = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (s >= cap_g) return;
+    const int round = meta[0] + 1;
+    const int u = used[s];
+    if (u == round) return;
+    if (u < round - 1) {
+        int i = atomicAdd(&meta[2], 1);
+        room[i] = s;
+    } else {
+        int i = atomicAdd(&meta[3], 1);
+        room[cap_g - 1 - i] = s;
+    }
+}
+
+// Claim hot slots, update owner/place, and DMA missed groups + uncached tail rows from device-mapped host KV.
+extern "C" __global__ void k_qsa_cell_fill(unsigned char *hot_k, unsigned char *hot_v,
+                                           const unsigned char *host_kc, const unsigned char *host_vc,
+                                           ulong64 k_off, ulong64 v_off, unsigned k_row, unsigned v_row,
+                                           const int *sub_pos, const int *vnp, int q_off, int bn,
+                                           int R, int G_max, int cap_g,
+                                           int *place, int *owner, int *used, const int *meta,
+                                           const int *room, const int *miss) {
+    __shared__ int sh_s, sh_gi;
+    const int tid = (int)threadIdx.x;
+    const int n_miss = meta[1];
+    for (int m = (int)blockIdx.x; m < n_miss; m += (int)gridDim.x) {
+        if (tid == 0) {
+            const int n_old = meta[2], n_rec = meta[3];
+            const int gi = miss[m];
+            const int s = (m < n_old) ? room[m]
+                        : ((m - n_old < n_rec) ? room[cap_g - 1 - (m - n_old)] : -1);
+            sh_gi = gi;
+            sh_s = s;
+            if (s >= 0) {
+                int prev = owner[s];
+                if (prev >= 0 && prev < G_max) place[prev] = -1;
+                owner[s] = gi;
+                used[s] = meta[0] + 1;
+                place[gi] = s;
+            } else if (gi >= 0 && gi < G_max) {
+                place[gi] = -1;
+            }
+        }
+        __syncthreads();
+        if (sh_s >= 0) {
+            const ulong64 kb = (ulong64)R * (ulong64)k_row;
+            unsigned char *dk = hot_k + (ulong64)(sh_s * R) * (ulong64)k_row;
+            const unsigned char *sk = host_kc + k_off + (ulong64)(sh_gi * R) * (ulong64)k_row;
+            if ((((ulong64)dk | (ulong64)sk | kb) & 3ULL) == 0ULL) {
+                ulong64 nw = kb >> 2;
+                for (ulong64 i = (ulong64)tid; i < nw; i += (ulong64)blockDim.x)
+                    ((unsigned *)dk)[i] = ((const unsigned *)sk)[i];
+            } else {
+                for (ulong64 i = (ulong64)tid; i < kb; i += (ulong64)blockDim.x)
+                    dk[i] = sk[i];
+            }
+            if (v_row > 0) {
+                const ulong64 vb = (ulong64)R * (ulong64)v_row;
+                unsigned char *dv = hot_v + (ulong64)(sh_s * R) * (ulong64)v_row;
+                const unsigned char *sv = host_vc + v_off + (ulong64)(sh_gi * R) * (ulong64)v_row;
+                if ((((ulong64)dv | (ulong64)sv | vb) & 3ULL) == 0ULL) {
+                    ulong64 nw = vb >> 2;
+                    for (ulong64 i = (ulong64)tid; i < nw; i += (ulong64)blockDim.x)
+                        ((unsigned *)dv)[i] = ((const unsigned *)sv)[i];
+                } else {
+                    for (ulong64 i = (ulong64)tid; i < vb; i += (ulong64)blockDim.x)
+                        dv[i] = sv[i];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    // CTA 0 copies uncached tail rows [t_lo .. p_last] into reserved tail slots [cap_g*R .. +).
+    if (blockIdx.x == 0) {
+        int bn_live = bn;
+        if (vnp) {
+            int rem = *vnp - q_off;
+            if (rem < 0) rem = 0;
+            if (rem < bn_live) bn_live = rem;
+        }
+        if (bn_live > 0) {
+            const int p0 = sub_pos[0];
+            const int t_lo = (p0 / R) * R;
+            const int n_tail = (p0 + bn_live - 1) - t_lo + 1;
+            if (n_tail > 0) {
+                const int dst_row0 = cap_g * R;
+                const ulong64 kb = (ulong64)n_tail * (ulong64)k_row;
+                unsigned char *dk = hot_k + (ulong64)dst_row0 * (ulong64)k_row;
+                const unsigned char *sk = host_kc + k_off + (ulong64)t_lo * (ulong64)k_row;
+                if ((((ulong64)dk | (ulong64)sk | kb) & 3ULL) == 0ULL) {
+                    ulong64 nw = kb >> 2;
+                    for (ulong64 i = (ulong64)tid; i < nw; i += (ulong64)blockDim.x)
+                        ((unsigned *)dk)[i] = ((const unsigned *)sk)[i];
+                } else {
+                    for (ulong64 i = (ulong64)tid; i < kb; i += (ulong64)blockDim.x)
+                        dk[i] = sk[i];
+                }
+                if (v_row > 0) {
+                    const ulong64 vb = (ulong64)n_tail * (ulong64)v_row;
+                    unsigned char *dv = hot_v + (ulong64)dst_row0 * (ulong64)v_row;
+                    const unsigned char *sv = host_vc + v_off + (ulong64)t_lo * (ulong64)v_row;
+                    if ((((ulong64)dv | (ulong64)sv | vb) & 3ULL) == 0ULL) {
+                        ulong64 nw = vb >> 2;
+                        for (ulong64 i = (ulong64)tid; i < nw; i += (ulong64)blockDim.x)
+                            ((unsigned *)dv)[i] = ((const unsigned *)sv)[i];
+                    } else {
+                        for (ulong64 i = (ulong64)tid; i < vb; i += (ulong64)blockDim.x)
+                            dv[i] = sv[i];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Build ascending (row_map, row_pos, row_len) on device for k_attn_qsa_paged (grid = bn, block = 256).
+extern "C" __global__ void __launch_bounds__(256)
+k_qsa_cell_map(const unsigned char *keep, const int *masked, const int *place,
+               const int *sub_pos, const int *vnp, int q_off, int stride,
+               int R, int window, int cap_g, int max_attend,
+               int *row_map, int *row_pos, int *row_len) {
+    __shared__ int s_ws[8];
+    __shared__ int s_running;
+    const int q = (int)blockIdx.x, tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int *rm = row_map + (ulong64)q * (ulong64)max_attend;
+    int *rp = row_pos + (ulong64)q * (ulong64)max_attend;
+    if (vnp && (q_off + q) >= *vnp) {
+        if (tid == 0) {
+            rm[0] = cap_g * R;
+            rp[0] = sub_pos[0] + q;
+            row_len[q] = 1;
+        }
+        return;
+    }
+    const int p0 = sub_pos[0];
+    const int p = p0 + q;
+    const int t_lo = (p0 / R) * R;
+    const int t0 = (window > 0 && p - window + 1 > 0) ? (p - window + 1) : 0;
+    const int cg = (p + 1) / R;
+    const int g_first = t0 / R;
+    const bool is_masked = (masked[q] != 0);
+    if (tid == 0) s_running = 0;
+    __syncthreads();
+
+    for (int base = g_first; base < cg; base += 256) {
+        const int gi = base + tid;
+        int cnt = 0, r_start = 0, hs = -1;
+        if (gi < cg) {
+            bool take = !is_masked || (keep[(ulong64)q * (ulong64)stride + (ulong64)gi] != 0);
+            if (take) {
+                hs = place[gi];
+                if (hs >= 0) {
+                    int row0 = gi * R;
+                    r_start = (t0 > row0) ? (t0 - row0) : 0;
+                    if (r_start < R) cnt = R - r_start;
+                }
+            }
+        }
+        int inc = cnt;
+        #pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            int y = __shfl_up_sync(0xffffffffu, inc, o);
+            if (lane >= o) inc += y;
+        }
+        if (lane == 31) s_ws[warp] = inc;
+        __syncthreads();
+        if (warp == 0) {
+            int w = (lane < 8) ? s_ws[lane] : 0;
+            int iw = w;
+            #pragma unroll
+            for (int o = 1; o < 8; o <<= 1) {
+                int y = __shfl_up_sync(0xffffffffu, iw, o);
+                if (lane >= o) iw += y;
+            }
+            if (lane < 8) s_ws[lane] = iw - w;
+        }
+        __syncthreads();
+        const int off = s_running + s_ws[warp] + (inc - cnt);
+        if (cnt > 0 && off + cnt <= max_attend) {
+            int base_slot = hs * R;
+            int base_pos  = gi * R;
+            for (int k = 0; k < cnt; k++) {
+                int r = r_start + k;
+                rm[off + k] = base_slot + r;
+                rp[off + k] = base_pos + r;
+            }
+        }
+        __syncthreads();
+        if (tid == 255) s_running += s_ws[7] + inc;
+        __syncthreads();
+    }
+    int tail_start = cg * R;
+    if (tail_start < t0) tail_start = t0;
+    const int tail_n = p - tail_start + 1;
+    const int out0 = s_running;
+    if (tid < tail_n && out0 + tid < max_attend) {
+        int t = tail_start + tid;
+        rm[out0 + tid] = cap_g * R + (t - t_lo);
+        rp[out0 + tid] = t;
+    }
+    if (tid == 0) {
+        int tot = out0 + (tail_n > 0 ? tail_n : 0);
+        if (tot > max_attend) tot = max_attend;
+        row_len[q] = tot;
+    }
+}
+
+extern "C" __global__ void k_qsa_cell_next(int *used, int *meta, int cap_g) {
+    const int round = meta[0];
+    if (round >= 0x3fffffff) {
+        int s = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+        if (s < cap_g) used[s] = (used[s] >= round) ? 1 : 0;
+        __syncthreads();
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            meta[0] = 1; meta[1] = 0; meta[2] = 0; meta[3] = 0;
+        }
+        return;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        meta[0] = round + 1;
+        meta[1] = 0;
+        meta[2] = 0;
+        meta[3] = 0;
+    }
+}

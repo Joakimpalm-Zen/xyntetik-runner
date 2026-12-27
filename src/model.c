@@ -1528,6 +1528,7 @@ static const char *const MGB_NAMES[MGB_COUNT] = {
     "qsa_stage_k", "qsa_stage_v", "qsa_kv_new_k", "qsa_kv_new_v",
     "qsa_row_map", "qsa_row_pos", "qsa_row_len", "qsa_pos0",
     "ple4_work", "ple4_hist",
+    "qsa_hot_k", "qsa_hot_v", "qsa_hot_place", "qsa_hot_tags",
     "batch_logits", "batch_pos", "batch_kcp", "batch_vcp",
 };
 
@@ -1721,6 +1722,16 @@ int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
     if (S->ple4_work) {
         ROW(MGB_PLE4_WORK, S->ple4_work);
         ROW(MGB_PLE4_HIST, 2 * S->ple4_hist);
+    }
+    if (S->qsa_hot_slots > 0 && S->qsa_hot_groups > 0 && S->qsa_hot_rows > 0) {
+        const uint64_t hk_b = S->qsa_hot_slots * S->qsa_hot_rows * S->qsa_stage_k_row;
+        const uint64_t hv_b = S->v_shared ? 0 : (S->qsa_hot_slots * S->qsa_hot_rows * S->qsa_stage_v_row);
+        const uint64_t hp_b = I * S->qsa_hot_slots * S->qsa_groups;
+        const uint64_t ht_b = I * (S->qsa_hot_slots * (2 * S->qsa_hot_groups + 4) + 2 * S->qsa_hot_groups);
+        ROW(MGB_QSA_HOT_K,     hk_b ? hk_b : 1);
+        ROW(MGB_QSA_HOT_V,     hv_b ? hv_b : 1);
+        ROW(MGB_QSA_HOT_PLACE, hp_b ? hp_b : 1);
+        ROW(MGB_QSA_HOT_TAGS,  ht_b ? ht_b : 1);
     }
 #undef ROW
     return n;
@@ -1981,6 +1992,54 @@ static bool moe_twin_default_bank(const gguf_tensor *bank) {
             bank->type == T_Q4_K || bank->type == T_Q5_K ||
             bank->type == T_Q6_K || bank->type == T_Q8_0) &&
            moe_twin_plan_bank_ok(bank, true);
+}
+
+uint64_t model_gpu_qsa_hot_fit(const model_t *m, model_gpu_inst_shape *shape,
+                               uint64_t slots, uint64_t spare) {
+    if (!m || !shape || !shape->qsa_paged || shape->qsa_dev_slots == 0 ||
+        shape->qsa_hot_slots > 0 || m->qsa_ratio <= 0 || m->qsa_budget <= 0)
+        return 0;
+    if (slots < 1) slots = 1;
+    // Keep RUNNER_TEST_QSA_PAGED=small (stage_rows == max_attend) on the wrap-test slab.
+    if (model_qsa_paged_env() == 2) return 0;
+    const char *hot_env = getenv("RUNNER_TEST_QSA_HOT_CACHE");
+    if (hot_env && *hot_env && strcmp(hot_env, "0") == 0) return 0;
+    // Uniform KV width (and non-ring, non-shared ownership) across offloaded
+    // QSA layers is required for the shared hot-slot stride; works identically
+    // on both fit_plan_ex's dry model_t and a loaded model_t.
+    bool mtp = shape->mtp || m->mtp_ready;
+    uint64_t seen_slots = 0;
+    int first_kv_dim = -1;
+    for (int l = 0; l < m->n_layer + (mtp ? 1 : 0); l++) {
+        if (!model_qsa_indexed_layer(m, l, mtp)) continue;
+        uint64_t sl = m->qsa_slot ? (uint64_t)m->qsa_slot[l] : seen_slots;
+        seen_slots++;
+        if (m->qsa_slot && m->qsa_slot[l] < 0) continue;
+        if (sl >= shape->qsa_dev_slots) continue;
+        if (l < m->n_layer && model_kv_owner(m, l) != l) return 0;
+        if (l < m->n_layer && m->l_is_swa && m->l_is_swa[l]) return 0;
+        int kd = model_kv_dim(m, l);
+        if (kd <= 0) return 0;
+        if (first_kv_dim < 0) first_kv_dim = kd;
+        else if (kd != first_kv_dim) return 0;
+    }
+    if (first_kv_dim < 0) return 0;
+    uint64_t gb = (uint64_t)(m->qsa_budget / m->qsa_ratio);
+    if (gb < 1) gb = 1;
+    uint64_t cap_g = 2 * gb;
+    if (cap_g < 4) cap_g = 4;
+    if (cap_g > 1024) cap_g = 1024;
+    uint64_t hot_rows = cap_g * (uint64_t)m->qsa_ratio + shape->mvb;
+    uint64_t base = model_gpu_inst_charge(shape, NULL, NULL);
+    model_gpu_inst_shape cand = *shape;
+    cand.qsa_hot_slots  = shape->qsa_dev_slots;
+    cand.qsa_hot_groups = cap_g;
+    cand.qsa_hot_rows   = hot_rows;
+    uint64_t cand_c = model_gpu_inst_charge(&cand, NULL, NULL);
+    uint64_t charge = cand_c > base ? (cand_c - base) : 0;
+    if (charge > spare / slots) return 0;
+    *shape = cand;
+    return charge * slots;
 }
 
 uint64_t model_gpu_qwen4_twin_fit(const model_t *m, model_gpu_inst_shape *shape,
@@ -2986,6 +3045,11 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
             if (!host_experts && !eager && !Sfull.twin) {
                 used += model_gpu_qwen4_twin_fit(&pm, &Sfull, slots, budget - used);
                 if (k == 0 && Sfull.twin) model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
+            }
+            if (Sfull.qsa_paged && budget > used) {
+                uint64_t hot_c = model_gpu_qsa_hot_fit(&pm, &Sfull, slots, budget - used);
+                used += hot_c;
+                if (hot_c) model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
             }
         }
         if (k == 0) {

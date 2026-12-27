@@ -558,7 +558,11 @@ typedef struct gpu_weights {
     CUfunction  f_qsa_stage_scatter, f_qsa_pack_hdr_keep;
     CUfunction  f_qsa_prep_d1, f_qsa_score_d1, f_qsa_select_d1, f_qsa_gather_d1;
     CUfunction  f_rope_mrope, f_qsa_kgroup_mrope, f_qsa_prep_d1_mrope;
+    CUfunction  f_qsa_prep_vbucket, f_qsa_cg_sub, f_qsa_select_vb;
+    CUfunction  f_qsa_cell_forget, f_qsa_cell_mark, f_qsa_cell_room;
+    CUfunction  f_qsa_cell_fill, f_qsa_cell_map, f_qsa_cell_next;
     CUfunction  f_kv_gather;                // one-copy decode KV write-back (X3)
+    CUfunction  f_store_vbucket, f_kv_gather_vbucket;
     CUfunction  f_head_argmax_part, f_head_argmax_final;
     CUfunction  f_head_topk64_part, f_head_topk64_final;
     // Kernel tables indexed by ggml type id, sized past the highest type the
@@ -577,6 +581,10 @@ typedef struct gpu_weights {
     CUfunction  f_gemm_i8[KT_N], f_quant_i8;
     CUfunction  f_gemm2_80w[KT_N];      // the same at a 128-column tile
     CUfunction  f_gemm2_moe_80[KT_N];   // device-compacted grouped MoE TC2 (m16n8k16)
+    CUfunction  f_stage_xh_sb;          // fused 1-launch colabsmax + x_half_scaled (batch <= 8)
+    CUfunction  f_gemm2_sb_80[KT_N];    // small-batch (batch <= 8) register-B TC2 (m16n8k16)
+    CUfunction  f_gemm2_moe_sb_80[KT_N];// small-batch (cnt <= 8) register-B MoE TC2 (m16n8k16)
+    CUfunction  f_attn_dec_gqa16_tc_80, f_attn_dec_gqa16_tc_80_seq; // Tensor-Core GQA-16 FlashDecoding
     CUfunction  f_x_half;               // its scaled fp16 activations (k_x_half_scaled)
     CUfunction  f_gemv[KT_N];           // decode coalesced GEMV variants (Q8_0/Q4_K)
     CUfunction  f_gemv_q6k_mr4;         // 4-row-per-warp coalesced Q6_K decode GEMV
@@ -599,8 +607,11 @@ typedef struct gpu_weights {
     CUfunction  f_moe_route_replay;     // RUNNER_MOE_REPLAY's router (R3.21.2)
     CUfunction  f_moe_sum_tile, f_moe_place;   // the by-expert prefill (moe_twin)
     CUfunction  f_moe_build_tiles_16, f_moe_swiglu_half, f_moe_sum_cols;
+    CUfunction  f_moe_build_tiles_8, f_moe_sum_cols_vbucket;
+    CUfunction  f_moe_build_teams_4, f_moe_actmul_vbucket, f_moe_sum_tile_vbucket;
     CUfunction  f_moe_mv[KT_N], f_moe_mv_fast[KT_N]; // indexed by expert tensor type
     CUfunction  f_moe_gu_act[KT_N]; // fused 0-ULP gate + up + actmul indirect IQ3 MoE GEMV
+    CUfunction  f_moe_mv_team4[KT_N], f_moe_gu_act_team4[KT_N]; // zero-sync 0-ULP 1..4-pair team twins
     // moe-limb (R3.81): the limb quantizer and the Q4_0 decode (compute_75),
     // the Q4_0 prefill tile (compute_80; absent, the decode runs a column at
     // a time, the same bits)
@@ -642,6 +653,7 @@ typedef struct gpu_weights {
     int         qsa_paged_req;          // RUNNER_TEST_QSA_PAGED override (share key)
     bool        kv_lend_req;            // RUNNER_MOE_KV_LEND opt-in (share key)
     qsa_kv_plan qsa_plan;               // unified QSA K/V placement (model_qsa_kv_plan)
+    int         qsa_hot_groups;         // admitted per-layer QSA VRAM hot group slots (0: off)
     bool        qsa_all_attn;           // every offloaded attention layer is QSA (compacts g->att)
     bool        kv_host_mapped;         // non-ring global KV rows live in registered host kcache/vcache
     CUdeviceptr mtp_enorm, mtp_hnorm, mtp_head_norm;
@@ -827,6 +839,10 @@ typedef struct {
     int         qsa_delta_quota;
     size_t      qsa_pack_dev_bytes;
     bool        qsa_pack_pending;
+    CUdeviceptr qsa_hot_k, qsa_hot_v, qsa_hot_place, qsa_hot_tags;
+    bool        qsa_hot_on;
+    int         qsa_hot_groups, qsa_hot_rows;
+    uint64_t    qsa_hot_calls;
     uint64_t    qsa_decode_queries, qsa_decode_hits, qsa_decode_rows, qsa_decode_h2d;
     uint64_t    qsa_decode_index_bytes, qsa_decode_runs, qsa_decode_scatters;
     CUdeviceptr q35_mix, q35_cv, q35_z, q35_beta, q35_alpha, q35_gate;
@@ -911,6 +927,16 @@ typedef struct {
     int          graph_set[2];
     int          graph_readout[2];
     uint64_t     graph_mrope_epoch[2];
+    // Fixed-bucket speculative verify CUDA graphs: [slot 0..4 -> {2,3,4,5,8}][parity 0..1]
+    CUgraph      vgraph[5][2];
+    CUgraphExec  vgexec[5][2];
+    float        vgraph_temp[5][2];
+    int          vgraph_set[5][2];
+    int          vgraph_readout[5][2];
+    uint64_t     vgraph_mrope_epoch[5][2];
+    bool         vgraph_bad, vgraph_mode;
+    int          vgraph_wcap;
+    CUdeviceptr  vcol_vn;               // aliases g->vcol_pos + (MVB - 1) * sizeof(int)
     CUdeviceptr  mrope_dev;
     size_t       mrope_dev_cap;
     uint64_t     mrope_epoch;
@@ -3002,6 +3028,10 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
         final_used += model_gpu_qwen4_twin_fit(m, &P->shape_min, P->instances, vram_budget - final_used);
         w->qwen4_twin_default = P->shape_min.twin;
     }
+    if (full && P->shape_min.qsa_paged && final_used < vram_budget) {
+        final_used += model_gpu_qsa_hot_fit(m, &P->shape_min, P->instances, vram_budget - final_used);
+        w->qsa_hot_groups = (int)P->shape_min.qsa_hot_groups;
+    }
     free(c_inst);
     fprintf(stderr, "gpu-split: budget=%.2fGB fixed=%.2fGB G=%d/%d full=%d used=%.2fGB\n",
             vram_budget/1e9, fixed/1e9, G, m->n_layer, (int)full, final_used/1e9);
@@ -3326,6 +3356,17 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_rope_mrope, "k_rope_mrope" },
         { &w->f_qsa_kgroup_mrope, "k_qsa_kgroup_mrope" },
         { &w->f_qsa_prep_d1_mrope, "k_qsa_prep_d1_mrope" },
+        { &w->f_qsa_prep_vbucket, "k_qsa_prep_vbucket" },
+        { &w->f_qsa_cg_sub, "k_qsa_cg_sub" },
+        { &w->f_qsa_select_vb, "k_qsa_select_vb" },
+        { &w->f_qsa_cell_forget, "k_qsa_cell_forget" },
+        { &w->f_qsa_cell_mark, "k_qsa_cell_mark" },
+        { &w->f_qsa_cell_room, "k_qsa_cell_room" },
+        { &w->f_qsa_cell_fill, "k_qsa_cell_fill" },
+        { &w->f_qsa_cell_map, "k_qsa_cell_map" },
+        { &w->f_qsa_cell_next, "k_qsa_cell_next" },
+        { &w->f_store_vbucket, "k_store_kv_vbucket" },
+        { &w->f_kv_gather_vbucket, "k_kv_gather_rows_vbucket" },
         { &w->f_head_argmax_part,   "k_head_argmax_part_f32" },
         { &w->f_head_argmax_final,  "k_head_argmax_final_f32" },
         { &w->f_head_topk64_part,   "k_head_topk64_part_f32" },
@@ -3499,8 +3540,26 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_moe_sum_tile,     "k_moe_sum_tile" },
         { &w->f_moe_place,        "k_moe_place" },
         { &w->f_moe_build_tiles_16, "k_moe_build_tiles_16" },
+        { &w->f_moe_build_tiles_8, "k_moe_build_tiles_8" },
         { &w->f_moe_swiglu_half,  "k_moe_swiglu_half" },
         { &w->f_moe_sum_cols,     "k_moe_sum_cols" },
+        { &w->f_moe_sum_cols_vbucket, "k_moe_sum_cols_vbucket" },
+        { &w->f_moe_build_teams_4, "k_moe_build_teams_4" },
+        { &w->f_moe_actmul_vbucket, "k_moe_actmul_vbucket" },
+        { &w->f_moe_sum_tile_vbucket, "k_moe_sum_tile_vbucket" },
+        { &w->f_moe_mv_team4[T_Q8_0],   "k_moe_mv_team4_q8_0" },
+        { &w->f_moe_mv_team4[T_Q4_0],   "k_moe_mv_team4_q4_0" },
+        { &w->f_moe_mv_team4[T_MXFP4],  "k_moe_mv_team4_mxfp4" },
+        { &w->f_moe_mv_team4[T_NVFP4],  "k_moe_mv_team4_nvfp4" },
+        { &w->f_moe_mv_team4[T_IQ4_NL], "k_moe_mv_team4_iq4_nl" },
+        { &w->f_moe_mv_team4[T_IQ4_XS], "k_moe_mv_team4_iq4_xs" },
+        { &w->f_moe_mv_team4[T_Q4_K],   "k_moe_mv_team4_q4_K" },
+        { &w->f_moe_mv_team4[T_Q5_K],   "k_moe_mv_team4_q5_K" },
+        { &w->f_moe_mv_team4[T_Q6_K],   "k_moe_mv_team4_q6_K" },
+        { &w->f_moe_mv_team4[T_IQ3_XXS],"k_moe_mv_team4_iq3_xxs" },
+        { &w->f_moe_mv_team4[T_IQ3_S],  "k_moe_mv_team4_iq3_s" },
+        { &w->f_moe_gu_act_team4[T_IQ3_XXS], "k_moe_gu_act_team4_iq3_xxs" },
+        { &w->f_moe_gu_act_team4[T_IQ3_S],   "k_moe_gu_act_team4_iq3_s" },
         { &w->f_moe_mv_fast[T_Q2_K],    "k_moe_gemv_q2_K_mr4" },
         { &w->f_moe_mv_fast[T_IQ3_XXS], "k_moe_mv_iq3_xxs_mr4" },
         { &w->f_moe_mv_fast[T_IQ3_S],   "k_moe_mv_iq3_s_mr4" },
@@ -3659,6 +3718,50 @@ static bool shared_load_module(gpu_weights *w) {
                     CUfunction f = NULL;
                     if (cu.ModuleGetFunction(&f, w->mod80, TC2_MOE_80[i].name) != 0) f = NULL;
                     w->f_gemm2_moe_80[TC2_MOE_80[i].type] = f;
+                }
+                if (cu.ModuleGetFunction(&w->f_stage_xh_sb, w->mod80, "k_stage_xh_sb") != 0)
+                    w->f_stage_xh_sb = NULL;
+                static const struct { int type; const char *name; } TC2_SB_80[] = {
+                    { T_Q4_K, "k_gemm2_sb_80_q4_K" }, { T_Q6_K, "k_gemm2_sb_80_q6_K" },
+                    { T_Q8_0, "k_gemm2_sb_80_q8_0" }, { T_Q4_0, "k_gemm2_sb_80_q4_0" },
+                    { T_IQ3_S, "k_gemm2_sb_80_iq3_s" }, { T_IQ3_XXS, "k_gemm2_sb_80_iq3_xxs" },
+                    { T_IQ2_S, "k_gemm2_sb_80_iq2_s" }, { T_IQ2_XS, "k_gemm2_sb_80_iq2_xs" },
+                    { T_IQ2_XXS, "k_gemm2_sb_80_iq2_xxs" }, { T_IQ1_S, "k_gemm2_sb_80_iq1_s" },
+                    { T_IQ1_M, "k_gemm2_sb_80_iq1_m" }, { T_IQ4_XS, "k_gemm2_sb_80_iq4_xs" },
+                    { T_IQ4_NL, "k_gemm2_sb_80_iq4_nl" },
+                    { T_Q5_K, "k_gemm2_sb_80_q5_K" }, { T_Q3_K, "k_gemm2_sb_80_q3_K" },
+                    { T_Q2_K, "k_gemm2_sb_80_q2_K" }, { T_Q4_1, "k_gemm2_sb_80_q4_1" },
+                    { T_Q5_0, "k_gemm2_sb_80_q5_0" }, { T_Q5_1, "k_gemm2_sb_80_q5_1" },
+                    { T_NVFP4, "k_gemm2_sb_80_nvfp4" },
+                };
+                for (size_t i = 0; w->f_stage_xh_sb && i < sizeof TC2_SB_80 / sizeof *TC2_SB_80; i++) {
+                    CUfunction f = NULL;
+                    if (cu.ModuleGetFunction(&f, w->mod80, TC2_SB_80[i].name) != 0) f = NULL;
+                    w->f_gemm2_sb_80[TC2_SB_80[i].type] = f;
+                }
+                static const struct { int type; const char *name; } TC2_MOE_SB_80[] = {
+                    { T_NVFP4,   "k_gemm2_moe_sb_80_nvfp4" },
+                    { T_IQ3_XXS, "k_gemm2_moe_sb_80_iq3_xxs" },
+                    { T_IQ4_NL,  "k_gemm2_moe_sb_80_iq4_nl" },
+                    { T_IQ3_S,   "k_gemm2_moe_sb_80_iq3_s" },
+                    { T_IQ4_XS,  "k_gemm2_moe_sb_80_iq4_xs" },
+                    { T_IQ2_S,   "k_gemm2_moe_sb_80_iq2_s" },
+                    { T_Q8_0,    "k_gemm2_moe_sb_80_q8_0" },
+                    { T_Q4_0,    "k_gemm2_moe_sb_80_q4_0" },
+                    { T_Q4_K,    "k_gemm2_moe_sb_80_q4_K" },
+                    { T_Q5_K,    "k_gemm2_moe_sb_80_q5_K" },
+                    { T_Q6_K,    "k_gemm2_moe_sb_80_q6_K" },
+                    { T_Q3_K,    "k_gemm2_moe_sb_80_q3_K" },
+                    { T_Q2_K,    "k_gemm2_moe_sb_80_q2_K" },
+                };
+                for (size_t i = 0; w->f_stage_xh_sb && i < sizeof TC2_MOE_SB_80 / sizeof *TC2_MOE_SB_80; i++) {
+                    CUfunction f = NULL;
+                    if (cu.ModuleGetFunction(&f, w->mod80, TC2_MOE_SB_80[i].name) != 0) f = NULL;
+                    w->f_gemm2_moe_sb_80[TC2_MOE_SB_80[i].type] = f;
+                }
+                if (cu.ModuleGetFunction(&w->f_attn_dec_gqa16_tc_80, w->mod80, "k_attn_dec_gqa16_tc_80") != 0 ||
+                    cu.ModuleGetFunction(&w->f_attn_dec_gqa16_tc_80_seq, w->mod80, "k_attn_dec_gqa16_tc_80_seq") != 0) {
+                    w->f_attn_dec_gqa16_tc_80 = w->f_attn_dec_gqa16_tc_80_seq = NULL;
                 }
                 // the int8 GEMMs (R3.14): resolved like the TC2 kernels, so a
                 // module without them leaves the route off
@@ -4471,12 +4574,65 @@ static inline CUdeviceptr qsa_kgrp_slot_ptr(const gpu_t *g, int slot, size_t G, 
 }
 // Bulk staging and the per-layer decode tags reuse both host and device
 // staging buffers. An untagged device row is never eligible for a hit.
+static void qsa_hot_reset_dev(gpu_t *g) {
+    if (!g || !g->qsa_hot_on || g->qsa_dev_slots <= 0 || g->qsa_hot_groups <= 0 ||
+        g->h_qsa_grp_cap <= 0 || !g->qsa_hot_place || !g->qsa_hot_tags ||
+        !g->sw || !g->sw->ctx || cu.CtxSetCurrent(g->sw->ctx) != 0)
+        return;
+    const size_t slots = (size_t)g->qsa_dev_slots;
+    const size_t cap_g = (size_t)g->qsa_hot_groups;
+    const size_t Gq    = (size_t)g->h_qsa_grp_cap;
+    const size_t place_b = slots * Gq * sizeof(int);
+    const size_t owner_b = slots * cap_g * sizeof(int);
+    const size_t rest_b  = (slots * (cap_g + 4u) + 2u * cap_g) * sizeof(int);
+    if (g->stream && cu.MemsetD8Async) {
+        (void)cu.MemsetD8Async(g->qsa_hot_place, 0xFF, place_b, g->stream);
+        (void)cu.MemsetD8Async(g->qsa_hot_tags,  0xFF, owner_b, g->stream);
+        (void)cu.MemsetD8Async(g->qsa_hot_tags + owner_b, 0x00, rest_b, g->stream);
+    } else {
+        (void)cu.MemsetD8(g->qsa_hot_place, 0xFF, place_b);
+        (void)cu.MemsetD8(g->qsa_hot_tags,  0xFF, owner_b);
+        (void)cu.MemsetD8(g->qsa_hot_tags + owner_b, 0x00, rest_b);
+    }
+}
+
 static void qsa_delta_reset(gpu_t *g) {
     if (g->qsa_delta_quota)
         memset(g->h_qsa_touched, 0xFF, sizeof(int) * (size_t)g->qsa_delta_quota * g->qsa_dev_slots);
 }
 
+static bool launch(gpu_t *g, CUfunction f, unsigned gx, unsigned gy, unsigned gz,
+                   unsigned bx, void **params);
+
 static void qsa_delta_rewind(gpu_t *g, const model_t *m, int pos) {
+    if (g->qsa_hot_on) {
+        if (pos <= 0 || g->kv_rows - pos > 16 || m->qsa_ratio <= 0 || !g->sw->f_qsa_cell_forget) {
+            qsa_hot_reset_dev(g);
+        } else if (pos < g->kv_rows) {
+            const size_t slots = (size_t)g->qsa_dev_slots;
+            const size_t cap_g = (size_t)g->qsa_hot_groups;
+            const size_t Gq    = (size_t)m->qsa_groups;
+            int tn_rw = g->kv_rows - pos;
+            int R = m->qsa_ratio, G_max = m->qsa_groups, cap_gi = g->qsa_hot_groups;
+            CUdeviceptr pos_rw = g->qsa_pos0 + sizeof(int);
+            CUdeviceptr null_vnp = 0;
+            bool ok = g->sw && g->sw->ctx && cu.CtxSetCurrent(g->sw->ctx) == 0;
+            if (ok) {
+                ok = (g->stream && cu.MemcpyHtoDAsync)
+                   ? (cu.MemcpyHtoDAsync(pos_rw, &pos, sizeof(int), g->stream) == 0)
+                   : (cu.MemcpyHtoD(pos_rw, &pos, sizeof(int)) == 0);
+            }
+            for (size_t sl = 0; ok && sl < slots; sl++) {
+                CUdeviceptr pl = g->qsa_hot_place + sl * Gq * sizeof(int);
+                CUdeviceptr ow = g->qsa_hot_tags  + sl * cap_g * sizeof(int);
+                CUdeviceptr us = g->qsa_hot_tags  + (slots + sl) * cap_g * sizeof(int);
+                void *pf[] = { &pl, &ow, &us, &pos_rw, &null_vnp, &tn_rw, &R, &G_max, &cap_gi };
+                KPARAMS_CHECK(k_qsa_cell_forget, pf);
+                if (!launch(g, g->sw->f_qsa_cell_forget, 1, 1, 1, 64, pf)) ok = false;
+            }
+            if (!ok) qsa_hot_reset_dev(g);
+        }
+    }
     if (!g->qsa_delta_quota) return;
     if (pos <= 0) qsa_delta_reset(g);
     else qsa_stage_invalidate(g->h_qsa_touched, g->qsa_delta_quota * g->qsa_dev_slots,
@@ -4546,6 +4702,8 @@ static const size_t MGB_OFF[MGB_BATCH_LOGITS] = {
     MGB_F(MGB_QSA_ROW_MAP, qsa_row_map), MGB_F(MGB_QSA_ROW_POS, qsa_row_pos),
     MGB_F(MGB_QSA_ROW_LEN, qsa_row_len), MGB_F(MGB_QSA_POS0, qsa_pos0),
     MGB_F(MGB_PLE4_WORK, ple4_work), MGB_F(MGB_PLE4_HIST, ple4_hist),
+    MGB_F(MGB_QSA_HOT_K, qsa_hot_k), MGB_F(MGB_QSA_HOT_V, qsa_hot_v),
+    MGB_F(MGB_QSA_HOT_PLACE, qsa_hot_place), MGB_F(MGB_QSA_HOT_TAGS, qsa_hot_tags),
 };
 #undef MGB_F
 static inline CUdeviceptr *mgb_field(gpu_t *g, model_gpu_buf id) {
@@ -4716,6 +4874,12 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
     if (g->sw->ple4_weights) {
         uint64_t shared;
         model_gpu_ple4_fit(m, S, 1, UINT64_MAX, &shared);
+    }
+    if (S->qsa_paged && g->sw->qsa_hot_groups > 0 &&
+        g->sw->f_qsa_cg_sub && g->sw->f_qsa_select_vb &&
+        g->sw->f_qsa_cell_forget && g->sw->f_qsa_cell_mark && g->sw->f_qsa_cell_room &&
+        g->sw->f_qsa_cell_fill && g->sw->f_qsa_cell_map && g->sw->f_qsa_cell_next) {
+        model_gpu_qsa_hot_fit(m, S, 1, UINT64_MAX);
     }
     // Mirror shape widths back into gpu_t runtime fields.
     if (S->moe_hot) g->hot_xdim = (int)S->xdim;
@@ -4932,8 +5096,44 @@ static bool cuda_fill_instance(model_t *m, gpu_t *g, const model_gpu_inst_shape 
             }
             if (Gq) memset(g->h_qsa_grp_slot, 0xFF, sizeof(int) * Gq);
             qsa_delta_reset(g);
+            if (S->qsa_hot_slots > 0 && S->qsa_hot_groups > 0 && S->qsa_hot_rows > 0) {
+                bool mapped = S->kv_host_mapped;
+                if (!mapped && cu.MemHostRegister && cu.MemHostGetDevicePointer && cu.MemHostUnregister) {
+                    enum { HOSTREGISTER_DEVICEMAP = 0x02 };
+                    int n_all = m->n_layer + (m->mtp_ready ? 1 : 0);
+                    size_t hk_b = (size_t)model_k_boundary_bytes(m, n_all);
+                    size_t hv_b = S->v_shared ? 0 : (size_t)model_v_boundary_bytes(m, n_all);
+                    if (cu.MemHostRegister(m->kcache, hk_b ? hk_b : 1, HOSTREGISTER_DEVICEMAP) == 0 &&
+                        cu.MemHostGetDevicePointer(&g->host_kc_dev, m->kcache, 0) == 0) {
+                        g->host_kc_registered = true;
+                        if (!S->v_shared && m->vcache != m->kcache) {
+                            if (cu.MemHostRegister(m->vcache, hv_b ? hv_b : 1, HOSTREGISTER_DEVICEMAP) == 0 &&
+                                cu.MemHostGetDevicePointer(&g->host_vc_dev, m->vcache, 0) == 0) {
+                                g->host_vc_registered = true;
+                                mapped = true;
+                            } else {
+                                if (g->host_vc_registered) cu.MemHostUnregister(m->vcache);
+                                cu.MemHostUnregister(m->kcache);
+                                g->host_kc_registered = g->host_vc_registered = false;
+                                g->host_kc_dev = g->host_vc_dev = 0;
+                            }
+                        } else {
+                            g->host_vc_dev = g->host_kc_dev;
+                            mapped = true;
+                        }
+                    }
+                }
+                if (mapped) {
+                    if (S->v_shared) g->qsa_hot_v = g->qsa_hot_k;
+                    g->qsa_hot_on = true;
+                    g->qsa_hot_groups = (int)S->qsa_hot_groups;
+                    g->qsa_hot_rows = (int)S->qsa_hot_rows;
+                    qsa_hot_reset_dev(g);
+                }
+            }
         }
     }
+    g->vcol_vn = g->vcol_pos ? (g->vcol_pos + (size_t)(MVB - 1) * sizeof(int)) : 0;
     if (S->qwen35) {
         const size_t hist = sizeof(float) * (size_t)(S->q35_hist ? S->q35_hist : 1);
         const size_t state = sizeof(float) * (size_t)S->q35_state;
@@ -5273,8 +5473,8 @@ static void cuda_plan_graphs(model_t *m, gpu_t *g) {
     bool qwen4_ple_graph = m->ple4_layer < 0 ||
                            (g->ple4_work && g->sw->ple4_weights && ple4_p.bf16_lanes == 0 && !ple4_p.trace);
     bool qwen4_qsa_graph = !m->qsa ||
-                           (!g->qsa_paged && !model_qsa_replay_on() && !model_qsa_trace_on() &&
-                            !(g->qsa_plan.score_sub > 0 && g->qsa_plan.score_sub < ATT_COLS));
+                           ((!g->qsa_paged || g->qsa_hot_on) && !model_qsa_replay_on() && !model_qsa_trace_on() &&
+                            (g->qsa_plan.score_sub <= 0 || g->qsa_plan.score_sub >= 1));
     bool hc_graph = !m->hyper_conn || (qwen4_ple_graph && qwen4_qsa_graph);
     bool recur_graph = (m->qwen35 || mamba_dense) && hc_graph && cuda_graph_recur_on();
     // each rule names itself (graph_why), so a gate that requires the graph
@@ -6408,16 +6608,49 @@ static bool stream_enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
     }
     return true;
 }
+// RUNNER_CUDA_TC_DECODE=1: opt-in unified Tensor-Core solo decode + small-batch
+// verify route (k_stage_xh_sb + k_gemm2_sb_80_* + k_gemm2_moe_sb_80_*), keeping
+// column c at W = 2..8 0-ULP bit-identical to column 0 at W = 1.
+static bool tc_decode_on(void) {
+    if (g_tc_state == 0) return false;
+    static _Atomic int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RUNNER_CUDA_TC_DECODE");
+        on = (e && *e && (strcmp(e, "1") == 0 || strcmp(e, "on") == 0)) ? 1 : 0;
+    }
+    return on == 1;
+}
+
 static bool enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
                    CUdeviceptr y, int n_in, int n_out, CUdeviceptr bias,
                    int batch, int xs, int ys) {
     unsigned long seq = ++g->mv_seq;
+    bool tc_scale_ok = w->scale == 1.0f || (w->type == T_NVFP4 && !bias);
+    bool sb_tc_geom_ok = tc_scale_ok && tc_on(m, w->type) && tc2_can_run(g) &&
+                         g->xh && g->xsc && g->sw->mod80 && g->sw->f_stage_xh_sb &&
+                         g->sw->f_gemm2_sb_80[w->type] && (n_in % G2_BK) == 0 &&
+                         n_in <= g->xh_cap && g->win >= 1;
+    bool sb_tc_ok = batch >= (tc_decode_on() ? 1 : 2) && batch <= GPU_SMALL_BATCH &&
+                    sb_tc_geom_ok && batch <= g->win;
     // Exact rows (a speculative verify round, model_forward_verify): every
     // column the batch-1 call's bits. Up to sixteen columns a pass through
     // the width-classed twins where the batch-1 route is the GEMV they twin
     // (the decode microbatch's contract; eight where a type has no 16-wide
-    // twin), else the batch-1 call a column.
-    if (batch > 1 && g->exact_rows) {
+    // twin), else the batch-1 call a column. Under RUNNER_CUDA_TC_DECODE=1,
+    // both batch==1 solo decode and batch<=8 exact_rows verify take sb_tc_ok,
+    // and wider exact_rows batches chunk in <=8-column sb_tc_ok steps.
+    if (batch > 1 && g->exact_rows && !(tc_decode_on() && sb_tc_ok)) {
+        if (tc_decode_on() && sb_tc_geom_ok) {
+            int step = g->win < GPU_SMALL_BATCH ? g->win : GPU_SMALL_BATCH;
+            for (int c0 = 0; c0 < batch; c0 += step) {
+                int cn = batch - c0 < step ? batch - c0 : step;
+                CUdeviceptr xc = x + (size_t)c0 * xs * sizeof(float);
+                CUdeviceptr yc = y + (size_t)c0 * ys * sizeof(float);
+                if (!enc_mv(g, m, w, xc, yc, n_in, n_out, bias, cn, xs, ys))
+                    return false;
+            }
+            return true;
+        }
         bool twin = mv_twin_route(g, w, n_in, n_out);
         int step = g->sw->f_gemvb[BW_16][w->type] ? 16 : GPU_SMALL_BATCH;
         for (int c0 = 0; c0 < batch; c0 += step) {
@@ -6500,11 +6733,17 @@ static bool enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
         return true;
     }
     // Small batch (1 < batch <= GPU_SMALL_BATCH): a speculative verify tile, a
-    // short prompt, a few rows of one expert. The tile kernels are shaped for
-    // 64-row tiles and barely get cheaper with fewer rows. The width-classed
-    // twins stream each weight once and reproduce the batch-1 bits per column; a
-    // type without a twin takes the batch-1 kernel once per column.
-    if (batch > 1 && batch <= GPU_SMALL_BATCH && w->scale == 1.0f && mv_twin_route(g, w, n_in, n_out)) {
+    // short prompt, a few rows of one expert. When Tensor Cores are active for
+    // this type (either TC2 register-B k_gemm2_sb_80_* or TC1 k_gemm_tc_*),
+    // route non-exact_rows small batches through TC so NextN/MTP draft tiles,
+    // short prompts, and tail tiles execute on Tensor Cores while preserving
+    // 0-ULP parity between TC1 and TC2 (test-cuda-tc2-bytes).
+    bool tc_sb_route = tc_scale_ok && tc_on(m, w->type) &&
+                       (n_in % G2_BK) == 0 && batch <= g->win &&
+                       ((g->xh && n_in <= g->xh_cap && tc2_fn(g, w->type) != NULL) ||
+                        g->sw->f_gemm_tc[w->type] != NULL);
+    if (batch > 1 && batch <= GPU_SMALL_BATCH && w->scale == 1.0f &&
+        !tc_sb_route && mv_twin_route(g, w, n_in, n_out)) {
         if (g->sw->f_gemvb[batch_width_class(batch)][w->type])
             return enc_mv_batch(g, m, w, x, y, n_in, n_out, bias, batch, xs, ys);
         for (int c = 0; c < batch; c++)
@@ -6534,19 +6773,23 @@ static bool enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
         return launch_smem(g, g->sw->f_gemm_i8[w->type], (unsigned)((n_out + I8_BM - 1) / I8_BM),
                            (unsigned)((batch + I8_BN - 1) / I8_BN), 1, 256, I8_SMEM, pg);
     }
-    // Prefill (batch>1) on the tensor-core route, the pipelined TC2 GEMM where
-    // it has a kernel for the type: the window's column maxima and its fp16
-    // activations once, then one launch over every column (kernels.cu TC2).
-    // NVFP4's two-level files carry a per-tensor scale (the X.scale companion):
-    // the tensor-core GEMMs read the blocks alone, so their output takes the
-    // scale after, where no bias has to be ordered against it (R4.9.5)
-    bool tc_scale_ok = w->scale == 1.0f || (w->type == T_NVFP4 && !bias);
-    CUfunction f2 = batch > 1 && tc_scale_ok && g->xh ? tc2_fn(g, w->type) : NULL;
+    // Prefill (batch>1, or batch>=1 under RUNNER_CUDA_TC_DECODE=1) on the
+    // tensor-core route: for batch <= 8 on compute_80+, run fused 1-launch
+    // k_stage_xh_sb + register-B k_gemm2_sb_80_* (BM=64, BN=8, 0 sB smem,
+    // 0-ULP identical to k_gemm2_80_*); for wider batches run k_gemm2_80[w].
+    CUfunction f2 = (batch > 1 || sb_tc_ok) && tc_scale_ok && g->xh ? tc2_fn(g, w->type) : NULL;
     if (f2 && tc_on(m, w->type) && n_in % G2_BK == 0 &&
         n_in <= g->xh_cap && batch <= g->win) {
+        bool use_sb = sb_tc_ok && f2 == g->sw->f_gemm2_80[w->type];
         if (g->xh_reuse && xh_reuse_on() && g->xh_seq == seq - 1 && g->xh_src == x &&
             g->xh_n == n_in && g->xh_xs == xs && g->xh_batch == batch) {
             g_tc2_reused++;
+        } else if (use_sb) {
+            void *psb[] = { &x, &g->xsc, &g->xh, &n_in, &xs, &batch };
+            KPARAMS_CHECK(k_stage_xh_sb, psb);
+            if (!launch(g, g->sw->f_stage_xh_sb, (unsigned)batch, 1, 1, 256, psb))
+                return false;
+            g->xh_src = x; g->xh_n = n_in; g->xh_xs = xs; g->xh_batch = batch;
         } else {
             void *pm[] = { &x, &g->xsc, &n_in, &xs, &batch };
             KPARAMS_CHECK(k_colabsmax, pm);
@@ -6562,6 +6805,15 @@ static bool enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
         g_tc_dispatches++;
         g_tc_dispatches_type[w->type]++;
         g_tc2_dispatches++;
+        if (use_sb) {
+            g_tc2_80_dispatches++;
+            void *pg[] = { &weights, &g->xh, &y, &a, &b, &g->xsc };
+            KPARAMS_CHECK(k_gemm2_sb_80_q4_K, pg);
+            if (!launch(g, g->sw->f_gemm2_sb_80[w->type],
+                        (unsigned)((n_out + 63) / 64), 1, 1, 64, pg))
+                return false;
+            return w->scale == 1.0f || enc_scale(g, y, w->scale, n_out, batch, ys);
+        }
         int bn = G2_BN;
         unsigned smem = G2_SMEM;
         unsigned gx = (unsigned)((n_out + G2_BM - 1) / G2_BM);
@@ -6938,6 +7190,11 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
         if (g->gexec[i] && cu.GraphExecDestroy) cu.GraphExecDestroy(g->gexec[i]);
         if (g->graph[i] && cu.GraphDestroy) cu.GraphDestroy(g->graph[i]);
     }
+    for (int b = 0; b < 5; b++)
+        for (int i = 0; i < 2; i++) {
+            if (g->vgexec[b][i] && cu.GraphExecDestroy) cu.GraphExecDestroy(g->vgexec[b][i]);
+            if (g->vgraph[b][i] && cu.GraphDestroy) cu.GraphDestroy(g->vgraph[b][i]);
+        }
     if (g->qsa_pack_pending) cu.StreamSynchronize(g->stream);
     cuda_stream_free(g);
     if (g->stream && cu.StreamDestroy) cu.StreamDestroy(g->stream);
@@ -6954,7 +7211,9 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
     // hand-kept list until 2026-10-20 (tests/test_cuda_teardown.c).
     for (int id = 0; id < MGB_BATCH_LOGITS; id++) {
         const CUdeviceptr p = *mgb_field(g, (model_gpu_buf)id);
-        if (p && !(id == MGB_VC && p == g->kc)) cu.MemFree(p);
+        if (p && !(id == MGB_VC && p == g->kc) &&
+            !(id == MGB_QSA_HOT_V && p == g->qsa_hot_k))
+            cu.MemFree(p);
     }
     free(g->dev_koff); free(g->dev_voff);
     if (g->mrope_dev) cu.MemFree(g->mrope_dev);
@@ -7394,6 +7653,7 @@ bool gpu_recurrent_upload(model_t *m) {
     if (!g) return true;
     g->ple4_live = false;
     qsa_delta_reset(g);
+    qsa_hot_reset_dev(g);
     if (!g->sw || !g->sw->ctx || cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
     return recurrent_xfer(g, m, false, false);
 }
@@ -7436,6 +7696,10 @@ static bool mtp_save_rows(gpu_t *g, model_t *m, int i, int tn) {
     if (!g->mtp_rows) return true;
     size_t hcd = (size_t)mtp_streams(m) * m->n_embd * sizeof(float);
     if (i + tn > m->n_batch) return true;
+    if (g->stream && cu.MemcpyDtoDAsync)
+        return cu.MemcpyDtoDAsync(g->mtp_rows + (size_t)i * hcd,
+                                  m->hyper_conn ? g->x_hc : g->x,
+                                  (size_t)tn * hcd, g->stream) == 0;
     if (cu.StreamSynchronize(g->stream) != 0) return false;   // the tile's kernels first
     return cu.MemcpyDtoD(g->mtp_rows + (size_t)i * hcd, m->hyper_conn ? g->x_hc : g->x,
                          (size_t)tn * hcd) == 0;
@@ -9299,6 +9563,9 @@ static bool moe_tc_grouped_ok(const gpu_t *g, const model_t *m, const layer_t *l
     } else if (g->hb && m->n_ff > 0 &&
                mid_need <= sizeof(float) * (size_t)g->win * (size_t)m->n_ff) {
         mb = g->hb;
+    } else if (g->moe_hb &&
+               mid_need <= sizeof(float) * (size_t)(used > g->win ? used : g->win) * (size_t)nff) {
+        mb = g->moe_hb;
     }
     if (!mb) return false;
     CUdeviceptr db = 0;
@@ -9415,12 +9682,340 @@ static bool gpu_moe_ffn_tc_grouped(gpu_t *g, model_t *m, const layer_t *ly,
     }
 }
 
+static bool moe_tc_sb_ok(const gpu_t *g, const model_t *m, const layer_t *ly,
+                         int tn, int xdim, CUdeviceptr *mid_buf, CUdeviceptr *dout_buf) {
+    int min_tn = tc_decode_on() ? 1 : 2;
+    if (tn < min_tn || tn > g->win || (tn >= 16 && !g->exact_rows) ||
+        (g->exact_rows && !tc_decode_on()) || g->route_trace || g->replay_tab)
+        return false;
+    if (ly->moe_gemma || ly->moe_split ||
+        ly->ffn_gate_exps_b || ly->ffn_up_exps_b || ly->ffn_down_exps_b) return false;
+    if (!ly->ffn_gate_exps || !ly->ffn_up_exps || !ly->ffn_down_exps) return false;
+    if (ly->ffn_gate_exps->scale != 1.0f || ly->ffn_up_exps->scale != 1.0f ||
+        ly->ffn_down_exps->scale != 1.0f) return false;
+    if (!tc2_can_run(g) || !g->sw->mod80 || !g->xh || !g->xsc) return false;
+    if (!g->sw->f_moe_build_tiles_8 || !g->sw->f_moe_swiglu_half ||
+        !g->sw->f_moe_sum_cols_vbucket || !g->sw->f_stage_xh_sb)
+        return false;
+    int gt = ly->ffn_gate_exps->type, ut = ly->ffn_up_exps->type, dt = ly->ffn_down_exps->type;
+    if (!tc_on(m, gt) || !tc_on(m, ut) || !tc_on(m, dt)) return false;
+    if (!g->sw->f_gemm2_moe_sb_80[gt] || !g->sw->f_gemm2_moe_sb_80[ut] || !g->sw->f_gemm2_moe_sb_80[dt])
+        return false;
+    int n_embd = m->n_embd, nff = m->n_ff_exp, ne = ly->n_expert, used = m->n_expert_used;
+    if (ne <= 0 || ne > 512 || used <= 0 || used > MOE_MAX_USED) return false;
+    if ((n_embd % G2_BK) != 0 || (nff % G2_BK) != 0 || n_embd > g->xh_cap) return false;
+    if (m->ffn_act < 0 || m->ffn_act > 2) return false;
+    int total = tn * used;
+    if (total <= 0 || total > 4096) return false;
+    int q_dim = 0;
+    for (int l = 0; l < m->n_layer; l++)
+        if (model_q_dim(m, l) > q_dim) q_dim = model_q_dim(m, l);
+    if (!g->q || !g->xb2) return false;
+    if ((size_t)total * (size_t)nff > (size_t)g->win * (size_t)q_dim) return false;
+    if ((size_t)total * (size_t)nff > (size_t)g->win * (size_t)xdim) return false;
+    int max_tiles = total; // every emitted tile has >= 1 pick, so knd <= total
+    size_t mid_need = ((size_t)total * (size_t)nff * sizeof(uint16_t) + 255u) & ~255u;
+    mid_need += ((size_t)total * sizeof(float) + 255u) & ~255u;
+    mid_need += ((size_t)(3 * max_tiles + 4) * sizeof(int) + 255u) & ~255u;
+    mid_need += (size_t)(2 * total) * sizeof(int);
+    CUdeviceptr mb = 0;
+    if (m->qwen35 && g->q35_z &&
+        mid_need <= sizeof(float) * (size_t)g->win * (size_t)m->ssm.inner) {
+        mb = g->q35_z;
+    } else if (g->hb && m->n_ff > 0 &&
+               mid_need <= sizeof(float) * (size_t)g->win * (size_t)m->n_ff) {
+        mb = g->hb;
+    } else if (g->moe_hb &&
+               mid_need <= sizeof(float) * (size_t)(used > g->win ? used : g->win) * (size_t)nff) {
+        mb = g->moe_hb;
+    }
+    if (!mb) return false;
+    CUdeviceptr db = 0;
+    int eout_rows = used > g->win ? used : g->win;
+    if (g->moe_eout && total <= eout_rows) {
+        db = g->moe_eout;
+    } else if (g->moe_slots && (size_t)total <= (size_t)g->win * (size_t)used) {
+        db = g->moe_slots;
+    } else if (m->qwen35 && g->q35_mix) {
+        int q35_cd = 2 * m->ssm.state * m->ssm.groups + m->ssm.inner;
+        int mixd = q35_cd > 2 * q_dim ? q35_cd : 2 * q_dim;
+        if ((size_t)total * (size_t)n_embd <= (size_t)g->win * (size_t)mixd)
+            db = g->q35_mix;
+    }
+    if (!db) return false;
+    if (mid_buf) *mid_buf = mb;
+    if (dout_buf) *dout_buf = db;
+    return true;
+}
+
+static bool gpu_moe_ffn_tc_sb(gpu_t *g, model_t *m, const layer_t *ly,
+                              CUdeviceptr xb_ptr, int tn, int xdim,
+                              CUdeviceptr mid_buf, CUdeviceptr dout_buf, int r_row0) {
+    int n_embd = m->n_embd, ne = ly->n_expert, used = m->n_expert_used, nff = m->n_ff_exp;
+    int l = (int)(ly - m->layers);
+    int total = tn * used;
+    int max_tiles = total;
+    CUdeviceptr vnp_arg = g->vgraph_mode ? g->vcol_vn : 0;
+
+    if (!enc_router(g, m, ly->ffn_gate_inp, xb_ptr, xdim, g->moe_logits, n_embd, ne,
+                    g->sw->gib[l], tn))
+        return false;
+    if (!enc_moe_route(g, g->moe_logits, g->moe_sel, g->moe_selw, ne, used, tn, ne, l, r_row0))
+        return false;
+
+    size_t off_xsc   = ((size_t)total * (size_t)nff * sizeof(uint16_t) + 255u) & ~255u;
+    size_t off_tiles = off_xsc + (((size_t)total * sizeof(float) + 255u) & ~255u);
+    size_t off_knd   = off_tiles + (size_t)(3 * max_tiles) * sizeof(int);
+    size_t off_idx   = off_tiles + (((size_t)(3 * max_tiles + 4) * sizeof(int) + 255u) & ~255u);
+    size_t off_col   = off_idx + (size_t)total * sizeof(int);
+
+    CUdeviceptr xh_mid  = mid_buf;
+    CUdeviceptr xsc_mid = mid_buf + off_xsc;
+    CUdeviceptr tiles_d = mid_buf + off_tiles;
+    CUdeviceptr knd_d   = mid_buf + off_knd;
+    CUdeviceptr d_idx   = mid_buf + off_idx;
+    CUdeviceptr d_col   = mid_buf + off_col;
+
+    {
+        void *pt[] = { &g->moe_sel, &vnp_arg, &tn, &used, &ne, &tiles_d, &knd_d, &d_idx, &d_col };
+        KPARAMS_CHECK(k_moe_build_tiles_8, pt);
+        if (!launch(g, g->sw->f_moe_build_tiles_8, 1, 1, 1, 512, pt)) return false;
+    }
+    {
+        void *psb[] = { &xb_ptr, &g->xsc, &g->xh, &n_embd, &xdim, &tn };
+        KPARAMS_CHECK(k_stage_xh_sb, psb);
+        if (!launch(g, g->sw->f_stage_xh_sb, (unsigned)tn, 1, 1, 256, psb)) return false;
+        g->xh_src = 0;
+    }
+
+    CUdeviceptr gw_base = 0, uw_base = 0, dw_base = 0, zero_ptr = 0;
+    uint64_t gw_off = 0, uw_off = 0, dw_off = 0;
+    if (!binding_find(g->sw, m, ly->ffn_gate_exps, &gw_base, &gw_off) ||
+        !binding_find(g->sw, m, ly->ffn_up_exps,   &uw_base, &uw_off) ||
+        !binding_find(g->sw, m, ly->ffn_down_exps, &dw_base, &dw_off)) {
+        gpu_first_error("MoE expert stack not resident on device");
+        return false;
+    }
+    uint64_t g_es = (uint64_t)nff * ggml_row_size(ly->ffn_gate_exps->type, n_embd);
+    uint64_t u_es = (uint64_t)nff * ggml_row_size(ly->ffn_up_exps->type, n_embd);
+    uint64_t d_es = (uint64_t)n_embd * ggml_row_size(ly->ffn_down_exps->type, nff);
+    int k0 = 0;
+
+    {
+        void *pg[] = { &gw_base, &gw_off, &n_embd, &nff, &g->xh, &g->q,
+                       &tiles_d, &g_es, &nff, &k0, &zero_ptr, &g->xsc, &d_idx, &knd_d };
+        KPARAMS_CHECK(k_gemm2_moe_sb_80_q4_K, pg);
+        if (!launch(g, g->sw->f_gemm2_moe_sb_80[ly->ffn_gate_exps->type],
+                    (unsigned)((nff + 63) / 64), (unsigned)max_tiles, 1, 64, pg))
+            return false;
+        g_tc_dispatches++; g_tc2_dispatches++; g_tc2_80_dispatches++;
+        g_tc_dispatches_type[ly->ffn_gate_exps->type]++;
+    }
+    {
+        void *pu[] = { &uw_base, &uw_off, &n_embd, &nff, &g->xh, &g->xb2,
+                       &tiles_d, &u_es, &nff, &k0, &zero_ptr, &g->xsc, &d_idx, &knd_d };
+        KPARAMS_CHECK(k_gemm2_moe_sb_80_q4_K, pu);
+        if (!launch(g, g->sw->f_gemm2_moe_sb_80[ly->ffn_up_exps->type],
+                    (unsigned)((nff + 63) / 64), (unsigned)max_tiles, 1, 64, pu))
+            return false;
+        g_tc_dispatches++; g_tc2_dispatches++; g_tc2_80_dispatches++;
+        g_tc_dispatches_type[ly->ffn_up_exps->type]++;
+    }
+    {
+        int act = m->ffn_act;
+        void *pa[] = { &g->q, &g->xb2, &xh_mid, &xsc_mid, &nff, &total, &act };
+        KPARAMS_CHECK(k_moe_swiglu_half, pa);
+        if (!launch(g, g->sw->f_moe_swiglu_half, (unsigned)total, 1, 1, 128, pa))
+            return false;
+    }
+    {
+        void *pd[] = { &dw_base, &dw_off, &nff, &n_embd, &xh_mid, &dout_buf,
+                       &tiles_d, &d_es, &n_embd, &k0, &zero_ptr, &xsc_mid, &zero_ptr, &knd_d };
+        KPARAMS_CHECK(k_gemm2_moe_sb_80_q4_K, pd);
+        if (!launch(g, g->sw->f_gemm2_moe_sb_80[ly->ffn_down_exps->type],
+                    (unsigned)((n_embd + 63) / 64), (unsigned)max_tiles, 1, 64, pd))
+            return false;
+        g_tc_dispatches++; g_tc2_dispatches++; g_tc2_80_dispatches++;
+        g_tc_dispatches_type[ly->ffn_down_exps->type]++;
+    }
+    {
+        void *ps[] = { &xb_ptr, &dout_buf, &d_col, &g->moe_selw, &vnp_arg, &n_embd, &used, &xdim };
+        KPARAMS_CHECK(k_moe_sum_cols_vbucket, ps);
+        return launch(g, g->sw->f_moe_sum_cols_vbucket,
+                      (unsigned)((n_embd + 255) / 256), (unsigned)tn, 1, 256, ps);
+    }
+}
+
+static inline void moe_team4_launch_geom(int type, int n_out, unsigned *gx, unsigned *blk) {
+    if (type == T_Q8_0 || type == T_Q4_K || type == T_Q5_K || type == T_Q6_K) {
+        *gx = (unsigned)((n_out + 3) / 4);
+        *blk = 128;
+    } else if (type == T_IQ3_XXS || type == T_IQ3_S) {
+        *gx = (unsigned)((n_out + 7) / 8);
+        *blk = 128;
+    } else {
+        *gx = (unsigned)((n_out + 7) / 8);
+        *blk = 256;
+    }
+}
+
+static bool moe_team4_type_align_ok(int type, int n_in) {
+    if (type == T_NVFP4) return (n_in % 64) == 0;
+    if (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K ||
+        type == T_IQ4_XS || type == T_IQ3_XXS || type == T_IQ3_S)
+        return (n_in % 256) == 0;
+    return (n_in % 32) == 0;
+}
+
+static bool moe_team4_exact_ok(const gpu_t *g, const model_t *m, const layer_t *ly, int tn) {
+    if (!g->exact_rows || tc_decode_on() || gpu_q8x_on() || g->route_trace || g->replay_tab)
+        return false;
+    if (tn < 2 || tn > 16 || ly->moe_gemma || ly->moe_split) return false;
+    if (!ly->ffn_gate_exps || !ly->ffn_up_exps || !ly->ffn_down_exps) return false;
+    if (!g->sw->f_moe_build_teams_4 || !g->sw->f_moe_actmul_vbucket ||
+        !g->sw->f_moe_sum_tile_vbucket || !g->moe_gath || !g->moe_hb || !g->moe_hb2 || !g->moe_eout)
+        return false;
+    int gt = ly->ffn_gate_exps->type, ut = ly->ffn_up_exps->type, dt = ly->ffn_down_exps->type;
+    if (g->moe_limb_ok && (gt == T_Q4_0 || ut == T_Q4_0 || dt == T_Q4_0)) return false;
+    if (!g->sw->f_moe_mv_team4[gt] || !g->sw->f_moe_mv_team4[ut] || !g->sw->f_moe_mv_team4[dt])
+        return false;
+    if ((gt != T_NVFP4 && ly->ffn_gate_exps->scale != 1.0f) ||
+        (ut != T_NVFP4 && ly->ffn_up_exps->scale != 1.0f) ||
+        (dt != T_NVFP4 && ly->ffn_down_exps->scale != 1.0f))
+        return false;
+    int n_embd = m->n_embd, nff = m->n_ff_exp, ne = ly->n_expert, used = m->n_expert_used;
+    if (ne <= 0 || ne > 512 || used <= 0 || used > MOE_MAX_USED) return false;
+    if (!moe_team4_type_align_ok(gt, n_embd) || !moe_team4_type_align_ok(ut, n_embd) ||
+        !moe_team4_type_align_ok(dt, nff))
+        return false;
+    if (m->ffn_act < 0 || m->ffn_act > 2) return false;
+    int total = tn * used;
+    int rows_cap = used > g->win ? used : g->win;
+    if (total <= 0 || total > 512 || total > rows_cap) return false;
+    size_t desc_need = (size_t)(4 + 6 * total) * sizeof(int);
+    size_t gath_cap  = sizeof(float) * (size_t)g->win * (size_t)n_embd;
+    return desc_need <= gath_cap;
+}
+
+static bool enc_moe_mv_team4_one(gpu_t *g, model_t *m, gguf_tensor *w, uint64_t estride,
+                                 CUdeviceptr x, int xs, CUdeviceptr y, int ys,
+                                 int n_in, int n_out, int max_teams, int x_div,
+                                 CUdeviceptr d_meta, CUdeviceptr d_p, CUdeviceptr d_nt) {
+    CUdeviceptr wb = 0;
+    uint64_t w_off = 0;
+    if (!binding_find(g->sw, m, w, &wb, &w_off)) {
+        gpu_first_error("MoE expert stack '%s' not resident on device", w->name);
+        return false;
+    }
+    moe_args a = { n_in, n_out, w_off, estride, xs, ys };
+    unsigned gx = 0, blk = 0;
+    moe_team4_launch_geom(w->type, n_out, &gx, &blk);
+    if (w->type == T_NVFP4) {
+        float sc = w->scale;
+        void *pn[] = { &wb, &x, &y, &a, &d_meta, &d_p, &d_nt, &x_div, &sc };
+        KPARAMS_CHECK(k_moe_mv_team4_nvfp4, pn);
+        return launch(g, g->sw->f_moe_mv_team4[T_NVFP4], gx, (unsigned)max_teams, 1, blk, pn);
+    }
+    void *p[] = { &wb, &x, &y, &a, &d_meta, &d_p, &d_nt, &x_div };
+    KPARAMS_CHECK(k_moe_mv_team4_q4_K, p);
+    return launch(g, g->sw->f_moe_mv_team4[w->type], gx, (unsigned)max_teams, 1, blk, p);
+}
+
+static bool gpu_moe_ffn_team4_exact(gpu_t *g, model_t *m, const layer_t *ly, int tn, int xdim) {
+    int n_embd = m->n_embd, ne = ly->n_expert, used = m->n_expert_used, nff = m->n_ff_exp;
+    int l = (int)(ly - m->layers);
+    int total = tn * used;
+    CUdeviceptr vnp_arg = g->vgraph_mode ? g->vcol_vn : 0;
+
+    if (!enc_router(g, m, ly->ffn_gate_inp, g->xb, xdim, g->moe_logits, n_embd, ne,
+                    g->sw->gib[l], tn) ||
+        !enc_moe_route(g, g->moe_logits, g->moe_sel, g->moe_selw, ne, used, tn, ne, l, 0))
+        return false;
+
+    CUdeviceptr d_nt   = g->moe_gath;
+    CUdeviceptr d_meta = g->moe_gath + 4u * sizeof(int);
+    CUdeviceptr d_p    = d_meta + (size_t)(2 * total) * sizeof(int);
+    {
+        void *pt[] = { &g->moe_sel, &vnp_arg, &tn, &used, &ne, &d_meta, &d_p, &d_nt };
+        KPARAMS_CHECK(k_moe_build_teams_4, pt);
+        if (!launch(g, g->sw->f_moe_build_teams_4, 1, 1, 1, 512, pt)) return false;
+    }
+
+    int gt = ly->ffn_gate_exps->type, ut = ly->ffn_up_exps->type;
+    uint64_t g_es = (uint64_t)nff * ggml_row_size(gt, n_embd);
+    uint64_t u_es = (uint64_t)nff * ggml_row_size(ut, n_embd);
+    uint64_t d_es = (uint64_t)n_embd * ggml_row_size(ly->ffn_down_exps->type, nff);
+
+    if (gt == ut && (gt == T_IQ3_XXS || gt == T_IQ3_S) && g->sw->f_moe_gu_act_team4[gt] &&
+        !g->sw->geb[l] && !g->sw->ueb[l] &&
+        ly->ffn_gate_exps->scale == 1.0f && ly->ffn_up_exps->scale == 1.0f) {
+        CUdeviceptr gw_b = 0, uw_b = 0;
+        uint64_t gw_o = 0, uw_o = 0;
+        if (!binding_find(g->sw, m, ly->ffn_gate_exps, &gw_b, &gw_o) ||
+            !binding_find(g->sw, m, ly->ffn_up_exps,   &uw_b, &uw_o)) {
+            gpu_first_error("MoE expert stack not resident on device");
+            return false;
+        }
+        moe_gu_args ga = { n_embd, nff, gw_o, g_es, uw_o, u_es, xdim, nff, m->ffn_act, 0 };
+        void *pgu[] = { &gw_b, &uw_b, &g->xb, &g->moe_hb, &ga, &d_meta, &d_p, &d_nt,
+                        &g->moe_sel, &g->moe_selw, &g->sw->moe_ones, &used };
+        KPARAMS_CHECK(k_moe_gu_act_team4_iq3_xxs, pgu);
+        if (!launch(g, g->sw->f_moe_gu_act_team4[gt],
+                    (unsigned)((nff + 3) / 4), (unsigned)total, 1, 128, pgu))
+            return false;
+    } else {
+        if (!enc_moe_mv_team4_one(g, m, ly->ffn_gate_exps, g_es, g->xb, xdim, g->moe_hb, nff,
+                                  n_embd, nff, total, used, d_meta, d_p, d_nt) ||
+            !enc_moe_mv_team4_one(g, m, ly->ffn_up_exps, u_es, g->xb, xdim, g->moe_hb2, nff,
+                                  n_embd, nff, total, used, d_meta, d_p, d_nt))
+            return false;
+        int act = m->ffn_act;
+        void *pa[] = { &g->moe_hb, &g->moe_hb2, &nff, &nff, &nff, &act,
+                       &g->moe_selw, &g->sw->moe_ones, &g->moe_sel,
+                       &g->sw->geb[l], &g->sw->ueb[l], &vnp_arg, &used };
+        KPARAMS_CHECK(k_moe_actmul_vbucket, pa);
+        if (!launch(g, g->sw->f_moe_actmul_vbucket,
+                    (unsigned)((nff + 255) / 256), (unsigned)total, 1, 256, pa))
+            return false;
+    }
+
+    int one_div = 1;
+    if (!enc_moe_mv_team4_one(g, m, ly->ffn_down_exps, d_es, g->moe_hb, nff, g->moe_eout, n_embd,
+                              nff, n_embd, total, one_div, d_meta, d_p, d_nt))
+        return false;
+
+    void *ps[] = { &g->xb, &g->moe_eout, &n_embd, &used, &n_embd, &g->sw->deb[l],
+                   &g->moe_sel, &g->moe_selw, &xdim, &vnp_arg };
+    KPARAMS_CHECK(k_moe_sum_tile_vbucket, ps);
+    return launch(g, g->sw->f_moe_sum_tile_vbucket,
+                  (unsigned)((n_embd + 255) / 256), (unsigned)tn, 1, 256, ps);
+}
+
 static bool gpu_moe_ffn_path(gpu_t *g, model_t *m, const layer_t *ly, int tn,
                              int xdim) {
     if (g->moe_fused_ok) {
         CUdeviceptr mid_buf = 0, dout_buf = 0;
         if (moe_tc_grouped_ok(g, m, ly, tn, xdim, &mid_buf, &dout_buf))
             return gpu_moe_ffn_tc_grouped(g, m, ly, tn, xdim, mid_buf, dout_buf);
+        if (moe_tc_sb_ok(g, m, ly, tn, xdim, &mid_buf, &dout_buf))
+            return gpu_moe_ffn_tc_sb(g, m, ly, g->xb, tn, xdim, mid_buf, dout_buf, 0);
+        if (tc_decode_on() && tn > 1 && !g->vgraph_mode &&
+            moe_tc_sb_ok(g, m, ly, 1, xdim, &mid_buf, &dout_buf)) {
+            int step = 8;
+            while (step > 1 && !moe_tc_sb_ok(g, m, ly, step, xdim, &mid_buf, &dout_buf))
+                step--;
+            for (int c0 = 0; c0 < tn; c0 += step) {
+                int cn = (tn - c0) < step ? (tn - c0) : step;
+                if (!moe_tc_sb_ok(g, m, ly, cn, xdim, &mid_buf, &dout_buf))
+                    return false;
+                CUdeviceptr xbc = g->xb + (size_t)c0 * (size_t)xdim * sizeof(float);
+                if (!gpu_moe_ffn_tc_sb(g, m, ly, xbc, cn, xdim, mid_buf, dout_buf, c0))
+                    return false;
+            }
+            return true;
+        }
+        if (moe_team4_exact_ok(g, m, ly, tn))
+            return gpu_moe_ffn_team4_exact(g, m, ly, tn, xdim);
         // grouped: tolerance arithmetic, never a verify round's rows
         if (tn > 1 && g->moe_grouped_ok && !g->exact_rows)
             return gpu_moe_ffn_grouped(g, m, ly, tn, xdim);
@@ -9735,6 +10330,11 @@ static bool moe_kv_lend_step(gpu_t *g, model_t *m, int protect_end, bool allow_r
             if (g->gexec[i] && cu.GraphExecDestroy) { cu.GraphExecDestroy(g->gexec[i]); g->gexec[i] = NULL; }
             if (g->graph[i] && cu.GraphDestroy)     { cu.GraphDestroy(g->graph[i]);     g->graph[i] = NULL; }
         }
+        for (int b = 0; b < 5; b++)
+            for (int i = 0; i < 2; i++) {
+                if (g->vgexec[b][i] && cu.GraphExecDestroy) { cu.GraphExecDestroy(g->vgexec[b][i]); g->vgexec[b][i] = NULL; }
+                if (g->vgraph[b][i] && cu.GraphDestroy)     { cu.GraphDestroy(g->vgraph[b][i]);     g->vgraph[b][i] = NULL; }
+            }
         while (g->lend_live > 0 && g->lend_slots[g->lend_live - 1].evict_row < need_end) {
             const moe_lend_slot *s = &g->lend_slots[g->lend_live - 1];
             g->lend_map[(size_t)s->moe_l * m->n_expert + s->exp_id] = -1;
@@ -10862,31 +11462,66 @@ static bool tile_kv_store(gpu_t *g, model_t *m, int l, int tn, int pos, int hd,
         // The optional KV tap is allocated for trunk layers only.
         CUdeviceptr tap = l < m->n_layer ? g->tapdev : 0;
         if (dev_kv_paged(g, m, l)) {
-            // Invalidate before the host store, including an overwrite that
-            // fails after writing only one of K/V.
-            qsa_delta_invalidate_layer(g, m, l, pos, tn);
-            // R22.16 PR 4: quantize through the same k_store_kv into the tiny
-            // per-tile staging buffer, then copy the bit-identical rows directly
-            // into canonical host m->kcache / m->vcache.
-            uint64_t l_off = 0, v_off = 0;
-            int kring = 0;
-            int tst = tap ? m->kv_tap->stride : 0;
-            int tnp = tap ? (m->kv_tap->n_pos > pos ? m->kv_tap->n_pos - pos : 0) : 0;
-            uint64_t tbase = tap
-                           ? ((uint64_t)l * (uint64_t)m->kv_tap->n_pos + (uint64_t)pos) * 2u * (uint64_t)tst
-                           : 0;
-            void *ps[] = { &g->kt, vsrc, &g->qsa_kv_new_k, &g->qsa_kv_new_v, &kv_dim, &l_off,
-                           &g->qsa_pos0, &q8, &kring, &v_off, &vq8, &tap, &tnp, &tst, &tbase };
-            KPARAMS_CHECK(k_store_kv, ps);
-            ok = ok && launch(g, g->sw->f_store, (units + 63) / 64, tn, 1, 64, ps);
-            if (ok && g->stream && cu.StreamSynchronize(g->stream) != 0) ok = false;
-            if (ok) {
-                size_t krow = model_k_row_bytes(m, l), vrow = model_v_row_bytes_own(m, l);
-                size_t hkoff = model_k_byte_off(m, l) + (size_t)pos * krow;
-                size_t hvoff = model_v_byte_off(m, l) + (size_t)pos * vrow;
-                if (cu.MemcpyDtoH((uint8_t *)m->kcache + hkoff, g->qsa_kv_new_k, (size_t)tn * krow) != 0 ||
-                    (vrow > 0 && cu.MemcpyDtoH((uint8_t *)m->vcache + hvoff, g->qsa_kv_new_v, (size_t)tn * vrow) != 0))
-                    ok = false;
+            int slot = m->qsa_slot ? m->qsa_slot[l] : -1;
+            if (g->qsa_hot_on && !tap && slot >= 0 && slot < g->qsa_dev_slots &&
+                !model_kv_is_ring(m, l)) {
+                const size_t slots_n = (size_t)g->qsa_dev_slots;
+                const size_t cap_g   = (size_t)g->qsa_hot_groups;
+                const size_t Gq      = (size_t)m->qsa_groups;
+                const size_t sl      = (size_t)slot;
+                CUdeviceptr pl = g->qsa_hot_place + sl * Gq * sizeof(int);
+                CUdeviceptr ow = g->qsa_hot_tags  + sl * cap_g * sizeof(int);
+                CUdeviceptr us = g->qsa_hot_tags  + (slots_n + sl) * cap_g * sizeof(int);
+                CUdeviceptr vnp_arg = g->vgraph_mode ? g->vcol_vn : 0;
+                int R = m->qsa_ratio, G_max = m->qsa_groups, cap_gi = g->qsa_hot_groups;
+                void *pf[] = { &pl, &ow, &us, &g->pos_dev, &vnp_arg, &tn, &R, &G_max, &cap_gi };
+                KPARAMS_CHECK(k_qsa_cell_forget, pf);
+                ok = ok && launch(g, g->sw->f_qsa_cell_forget, 1, 1, 1, 64, pf);
+
+                uint64_t l_off = model_k_byte_off(m, l), v_off = model_v_byte_off(m, l);
+                CUdeviceptr kc_dst = g->host_kc_dev, vc_dst = g->host_vc_dev;
+                int kring = 0, tnp = 0, tst = 0;
+                uint64_t tbase = 0;
+                if (g->vgraph_mode) {
+                    void *psv[] = { &g->kt, vsrc, &kc_dst, &vc_dst, &kv_dim, &l_off,
+                                    &g->pos_dev, &g->vcol_vn, &q8, &kring, &v_off, &vq8,
+                                    &tap, &tnp, &tst, &tbase };
+                    KPARAMS_CHECK(k_store_kv_vbucket, psv);
+                    ok = ok && launch(g, g->sw->f_store_vbucket, (units + 63) / 64, tn, 1, 64, psv);
+                } else {
+                    void *ps[] = { &g->kt, vsrc, &kc_dst, &vc_dst, &kv_dim, &l_off,
+                                   &g->pos_dev, &q8, &kring, &v_off, &vq8,
+                                   &tap, &tnp, &tst, &tbase };
+                    KPARAMS_CHECK(k_store_kv, ps);
+                    ok = ok && launch(g, g->sw->f_store, (units + 63) / 64, tn, 1, 64, ps);
+                }
+            } else {
+                // Invalidate before the host store, including an overwrite that
+                // fails after writing only one of K/V.
+                qsa_delta_invalidate_layer(g, m, l, pos, tn);
+                // R22.16 PR 4: quantize through the same k_store_kv into the tiny
+                // per-tile staging buffer, then copy the bit-identical rows directly
+                // into canonical host m->kcache / m->vcache.
+                uint64_t l_off = 0, v_off = 0;
+                int kring = 0;
+                int tst = tap ? m->kv_tap->stride : 0;
+                int tnp = tap ? (m->kv_tap->n_pos > pos ? m->kv_tap->n_pos - pos : 0) : 0;
+                uint64_t tbase = tap
+                               ? ((uint64_t)l * (uint64_t)m->kv_tap->n_pos + (uint64_t)pos) * 2u * (uint64_t)tst
+                               : 0;
+                void *ps[] = { &g->kt, vsrc, &g->qsa_kv_new_k, &g->qsa_kv_new_v, &kv_dim, &l_off,
+                               &g->qsa_pos0, &q8, &kring, &v_off, &vq8, &tap, &tnp, &tst, &tbase };
+                KPARAMS_CHECK(k_store_kv, ps);
+                ok = ok && launch(g, g->sw->f_store, (units + 63) / 64, tn, 1, 64, ps);
+                if (ok && g->stream && cu.StreamSynchronize(g->stream) != 0) ok = false;
+                if (ok) {
+                    size_t krow = model_k_row_bytes(m, l), vrow = model_v_row_bytes_own(m, l);
+                    size_t hkoff = model_k_byte_off(m, l) + (size_t)pos * krow;
+                    size_t hvoff = model_v_byte_off(m, l) + (size_t)pos * vrow;
+                    if (cu.MemcpyDtoH((uint8_t *)m->kcache + hkoff, g->qsa_kv_new_k, (size_t)tn * krow) != 0 ||
+                        (vrow > 0 && cu.MemcpyDtoH((uint8_t *)m->vcache + hvoff, g->qsa_kv_new_v, (size_t)tn * vrow) != 0))
+                        ok = false;
+                }
             }
         } else {
             // cache rows for consecutive positions are contiguous, so the
@@ -10897,10 +11532,18 @@ static bool tile_kv_store(gpu_t *g, model_t *m, int l, int tn, int pos, int hd,
             // R6.161.1: the tap (a test seam, off unless a harness set it)
             int tnp = tap ? m->kv_tap->n_pos : 0, tst = tap ? m->kv_tap->stride : 0;
             uint64_t tbase = tap ? (uint64_t)l * (uint64_t)tnp * 2u * (uint64_t)tst : 0;
-            void *ps[] = { &g->kt, vsrc, &kc_dst, &vc_dst, &kv_dim, &l_off,
-                           &g->pos_dev, &q8, &kring, &v_off, &vq8, &tap, &tnp, &tst, &tbase };
-            KPARAMS_CHECK(k_store_kv, ps);
-            ok = ok && launch(g, g->sw->f_store, (units + 63) / 64, tn, 1, 64, ps);
+            if (g->vgraph_mode) {
+                void *psv[] = { &g->kt, vsrc, &kc_dst, &vc_dst, &kv_dim, &l_off,
+                                &g->pos_dev, &g->vcol_vn, &q8, &kring, &v_off, &vq8,
+                                &tap, &tnp, &tst, &tbase };
+                KPARAMS_CHECK(k_store_kv_vbucket, psv);
+                ok = ok && launch(g, g->sw->f_store_vbucket, (units + 63) / 64, tn, 1, 64, psv);
+            } else {
+                void *ps[] = { &g->kt, vsrc, &kc_dst, &vc_dst, &kv_dim, &l_off,
+                               &g->pos_dev, &q8, &kring, &v_off, &vq8, &tap, &tnp, &tst, &tbase };
+                KPARAMS_CHECK(k_store_kv, ps);
+                ok = ok && launch(g, g->sw->f_store, (units + 63) / 64, tn, 1, 64, ps);
+            }
         }
     }
     return ok;
@@ -11141,6 +11784,62 @@ static inline unsigned attn_dec_gqa_grid_x(const model_t *m, int n_kv) {
     return (unsigned)(n_kv * ((G + 7) / 8));
 }
 
+static inline unsigned attn_dec_gqa16_grid_x(const model_t *m, int n_kv) {
+    int G = m->n_head / n_kv;
+    return (unsigned)(n_kv * ((G + 15) / 16));
+}
+
+// RUNNER_CUDA_ATTN_DEC_TC: Tensor-Core GQA-16 grouped FlashDecoding
+// (k_attn_dec_gqa16_tc_80 / _seq, mma.m16n8k16.f32 with ~22-bit dual-FP16 Q & P)
+// for hd == 128, G >= 8 across f16, q8_0, fp4, and k8v4 KV caches. Active by
+// default on quantized models when Tensor Cores and grouped decode attention are
+// enabled (0/off keeps scalar k_attn_dec_gqa; float reference models stay scalar
+// unless RUNNER_CUDA_TC=1 or RUNNER_CUDA_ATTN_DEC_TC=1).
+static bool attn_dec_tc_model_quant(const model_t *m) {
+    if (!m || m->n_layer <= 0) return false;
+    static const char *const fam[] = {
+        "muse-glimmer", "llama", "qwen2", "qwen3", "qwen3moe", "gemma4", "granite", "phi3"
+    };
+    bool fam_ok = false;
+    for (size_t i = 0; i < sizeof fam / sizeof *fam; i++) {
+        if (strcmp(m->arch, fam[i]) == 0) { fam_ok = true; break; }
+    }
+    if (!fam_ok) return false;
+    for (int l = 0; l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        const gguf_tensor *w = ly->wq ? ly->wq : (ly->w_up ? ly->w_up : ly->ffn_gate_exps);
+        if (w && w->type != T_F32 && w->type != T_F16 && w->type != T_BF16 && tc_on(m, w->type))
+            return true;
+    }
+    return false;
+}
+
+static bool attn_dec_tc_on(const model_t *m) {
+    if (!m || !attn_dec_on()) return false;
+    if (route_pinned(GR_ATTN_DEC) == 0 || route_pinned(GR_ATTN_TC) == 0) return false;
+    (void)tc_on(m, T_Q4_K);
+    if (g_tc_state == 0) return false;
+    static _Atomic int on = -1; // -1 unread, 2 default (quantized TC models), 0 off, 1 forced
+    if (on < 0) {
+        const char *e = getenv("RUNNER_CUDA_ATTN_DEC_TC");
+        on = (!e || !*e) ? 2 : (strcmp(e, "0") != 0 && strcmp(e, "off") != 0);
+    }
+    if (on == 0) return false;
+    if (on == 1) return true;
+    return attn_dec_tc_model_quant(m);
+}
+
+static bool attn_dec_gqa16_tc_ok(const gpu_t *g, const model_t *m, int hd, int n_kv) {
+    if (!g || !g->sw || !g->sw->mod80 || !tc2_can_run(g)) return false;
+    if (!g->sw->f_attn_dec_gqa16_tc_80 || !g->sw->f_attn_dec_gqa16_tc_80_seq ||
+        !g->sw->f_attn_merge32 || !g->sw->f_attn_merge32_seq)
+        return false;
+    if (hd != 128 || n_kv < 1 || (m->n_head % n_kv) != 0 || (m->n_head / n_kv) < 8)
+        return false;
+    if (model_kv_kind_k(m) > 2 || model_kv_kind_v(m) > 2) return false;
+    return attn_dec_tc_on(m);
+}
+
 // The grouped decode attention for the single query column, or false
 // (nothing launched) when it does not apply. 32 fixed slices, so the grid
 // and the graph that captures it do not depend on the position.
@@ -11148,6 +11847,17 @@ static bool tile_attn_dec_gqa(gpu_t *g, model_t *m, CUdeviceptr kc, CUdeviceptr 
                               int hd, int n_kv,
                               const attn_args *aa, CUdeviceptr sinks, bool *ok) {
     enum { SPLITS = 32 };
+    if (attn_dec_gqa16_tc_ok(g, m, hd, n_kv)) {
+        attn_args a = *aa;
+        void *pd[] = { &g->q, &kc, &vc, &g->attn_part, &a, &g->pos_dev };
+        KPARAMS_CHECK(k_attn_dec_gqa16_tc_80, pd);
+        void *pm[] = { &g->xb2, &g->attn_part, &a, &g->pos_dev, &sinks };
+        KPARAMS_CHECK(k_attn_merge32, pm);
+        *ok = launch(g, g->sw->f_attn_dec_gqa16_tc_80, attn_dec_gqa16_grid_x(m, n_kv), SPLITS, 1, 128, pd) &&
+              launch(g, g->sw->f_attn_merge32, (unsigned)m->n_head, 1, 1, 128, pm);
+        if (*ok) { g_attn_dec_gqa_dispatches++; g_attn_tc_dispatches++; }
+        return true;
+    }
     unsigned smem = attn_dec_gqa_smem(m, hd, n_kv);
     if (!smem || !g->sw->f_attn_dec_gqa || !g->sw->f_attn_merge32) return false;
     attn_args a = *aa;
@@ -11214,6 +11924,7 @@ static bool tile_attn_dec_mla(gpu_t *g, model_t *m, int hd, int n_kv,
 _Static_assert(MODEL_BATCH_MAX * 32 <= MVB * ATTN_SPLITS,
                "attn_part holds a full microbatch of grouped decode partials");
 static int batch_attn_gqa(const gpu_t *g, const model_t *m, int hd, int n_kv) {
+    if (attn_dec_gqa16_tc_ok(g, m, hd, n_kv)) return 2;
     if (!attn_dec_gqa_smem(m, hd, n_kv) || !g->sw->f_attn_dec_gqa || !g->sw->f_attn_merge32)
         return 0;
     return g->sw->f_attn_dec_gqa_seq && g->sw->f_attn_merge32_seq ? 1 : -1;
@@ -11261,6 +11972,11 @@ static bool tile_attn_rows(gpu_t *g, model_t *m, int tn, int hd, int n_kv,
             void *pg[] = { &q, &kcp, &g->attn_part, &a, &pos, &vlo };
             KPARAMS_CHECK(k_attn_dec_mla_seq, pg);
             ok = launch_smem(g, g->sw->f_attn_dec_mla_seq, (unsigned)n_kv, 32, cn, MD_THREADS, mla, pg) &&
+                 launch(g, g->sw->f_attn_merge32_seq, (unsigned)m->n_head, cn, 1, 128, pm);
+        } else if (gq == 2) {
+            void *pg[] = { &q, &kcp, &vcp, &g->attn_part, &a, &pos };
+            KPARAMS_CHECK(k_attn_dec_gqa16_tc_80_seq, pg);
+            ok = launch(g, g->sw->f_attn_dec_gqa16_tc_80_seq, attn_dec_gqa16_grid_x(m, n_kv), 32, cn, 128, pg) &&
                  launch(g, g->sw->f_attn_merge32_seq, (unsigned)m->n_head, cn, 1, 128, pm);
         } else if (gq) {
             void *pg[] = { &q, &kcp, &vcp, &g->attn_part, &a, &pos };
@@ -11380,6 +12096,15 @@ static bool tile_qsa_prep(gpu_t *g, model_t *m, layer_t *ly, int l, int tn, int 
         KPARAMS_CHECK(k_qsa_prep_d1, pk);
         return launch(g, g->sw->f_qsa_prep_d1, 1, 1, 1, 64, pk);
     }
+    if (ok && g->vgraph_mode && !g->mrope_epoch && !model_qsa_trace_on() && g->sw->f_qsa_prep_vbucket) {
+        CUdeviceptr kgrp_slot = qsa_kgrp_slot_ptr(g, slot, (size_t)G, (size_t)D);
+        rope_args ka = { D, 1, rd / 2, m->rope_neox, model_rope_mscale(m, l) };
+        float eps = m->rms_eps;
+        void *pkv[] = { &g->qsa_k, &kraw_slot, &kgrp_slot, &g->sw->idx_kn[l],
+                        &fr, &ka, &eps, &g->pos_dev, &g->vcol_vn, &tn, &R, &D, &kraw_cap };
+        KPARAMS_CHECK(k_qsa_prep_vbucket, pkv);
+        return launch(g, g->sw->f_qsa_prep_vbucket, 1, 1, 1, 64, pkv);
+    }
     if (ok) {
         int p0 = pos % kraw_cap;
         int n1 = kraw_cap - p0;
@@ -11460,8 +12185,9 @@ static bool tile_attn_qsa(gpu_t *g, model_t *m, int l, int tn, int pos,
     const bool replay = model_qsa_replay_on();
     const bool trace  = model_qsa_trace_on();
     CUdeviceptr kgrp_slot = qsa_kgrp_slot_ptr(g, slot, (size_t)G, (size_t)D);
+    CUdeviceptr kc_l = dev_kc_ptr(g, m, l), vc_l = dev_vc_ptr(g, m, l);
     attn_args a = *aa;
-    if (tn == 1 && !replay && !trace && !(sub < ATT_COLS) &&
+    if (tn == 1 && !replay && !trace && sub >= 1 &&
         g->sw->f_qsa_prep_d1 && g->sw->f_qsa_score_d1 && g->sw->f_qsa_select_d1) {
         unsigned long long threads = (unsigned long long)G * 8ull;
         unsigned sblocks = (unsigned)((threads + 255ull) / 256ull);
@@ -11474,10 +12200,32 @@ static bool tile_attn_qsa(gpu_t *g, model_t *m, int l, int tn, int pos,
                        &g->qsa_cut, &g->qsa_gap, &g->qsa_masked, &g->qsa_fault, &fault_acc };
         KPARAMS_CHECK(k_qsa_select_d1, p2);
         ok1 = ok1 && launch(g, g->sw->f_qsa_select_d1, 1, 1, 1, 1024, p2);
-        void *pa[] = { &g->q, &g->kc, &g->vc, &g->att, &g->xb2, &a, &g->pos_dev, &sinks,
+        void *pa[] = { &g->q, &kc_l, &vc_l, &g->att, &g->xb2, &a, &g->pos_dev, &sinks,
                        &g->qsa_keep, &g->qsa_masked, &Gi, &Ri };
         KPARAMS_CHECK(k_attn_qsa, pa);
         return ok1 && launch(g, g->sw->f_attn_qsa, (unsigned)m->n_head, 1, 1, 256, pa);
+    }
+    if (g->vgraph_mode && !replay && !trace && tn <= sub &&
+        g->sw->f_qsa_cg_sub && g->sw->f_qsa_select_vb) {
+        int q_off = 0, Hi = H, Di = D, Gi = G, gbi = gb, Ri = R, sni = tn;
+        CUdeviceptr sub_pos_dev = g->qsa_pos0 + sizeof(int);
+        CUdeviceptr fault_acc = g->qsa_fault + sizeof(int);
+        unsigned long long threads = (unsigned long long)tn * (unsigned long long)G * 8ull;
+        unsigned sblocks = (unsigned)((threads + 255ull) / 256ull);
+        void *pcg[] = { &g->pos_dev, &g->vcol_vn, &q_off, &sni, &Ri, &g->qsa_cg, &sub_pos_dev };
+        KPARAMS_CHECK(k_qsa_cg_sub, pcg);
+        void *p1[] = { &g->qsa_q, &kgrp_slot, &g->qsa_sc, &g->qsa_cg, &sni, &Hi, &Di, &Gi };
+        KPARAMS_CHECK(k_qsa_score, p1);
+        void *p2[] = { &g->qsa_sc, &g->qsa_cg, &gbi, &Gi, &g->qsa_keep,
+                       &g->qsa_cut, &g->qsa_gap, &g->qsa_masked, &g->qsa_fault, &fault_acc };
+        KPARAMS_CHECK(k_qsa_select_vb, p2);
+        void *pa[] = { &g->q, &kc_l, &vc_l, &g->att, &g->xb2, &a, &g->pos_dev, &sinks,
+                       &g->qsa_keep, &g->qsa_masked, &Gi, &Ri };
+        KPARAMS_CHECK(k_attn_qsa, pa);
+        return launch(g, g->sw->f_qsa_cg_sub, 1, 1, 1, 32, pcg) &&
+               launch(g, g->sw->f_qsa_score, sblocks, 1, 1, 256, p1) &&
+               launch(g, g->sw->f_qsa_select_vb, (unsigned)tn, 1, 1, 1024, p2) &&
+               launch(g, g->sw->f_attn_qsa, (unsigned)m->n_head, (unsigned)tn, 1, 256, pa);
     }
     uint8_t *h_keep = NULL;
     float *h_sc = NULL, *h_q = NULL;
@@ -11524,7 +12272,7 @@ static bool tile_attn_qsa(gpu_t *g, model_t *m, int l, int tn, int pos,
                 if (mr != 0) ok = false;
             }
             int Gi0 = 1, Ri0 = R;
-            void *pa[] = { &qs, &g->kc, &g->vc, &g->att, &os, &a, &ps, &sinks,
+            void *pa[] = { &qs, &kc_l, &vc_l, &g->att, &os, &a, &ps, &sinks,
                            &g->qsa_keep, &g->qsa_masked, &Gi0, &Ri0 };
             KPARAMS_CHECK(k_attn_qsa, pa);
             ok = ok && launch(g, g->sw->f_attn_qsa, (unsigned)m->n_head, (unsigned)sn, 1, 256, pa);
@@ -11579,7 +12327,7 @@ static bool tile_attn_qsa(gpu_t *g, model_t *m, int l, int tn, int pos,
         }
 
         int Ri = R;
-        void *pa[] = { &qs, &g->kc, &g->vc, &g->att, &os, &a, &ps, &sinks,
+        void *pa[] = { &qs, &kc_l, &vc_l, &g->att, &os, &a, &ps, &sinks,
                        &g->qsa_keep, &g->qsa_masked, &Gi, &Ri };
         KPARAMS_CHECK(k_attn_qsa, pa);
         ok = ok && launch(g, g->sw->f_attn_qsa, (unsigned)m->n_head, (unsigned)sn, 1, 256, pa);
@@ -11715,7 +12463,98 @@ static bool tile_attn_qsa_paged(gpu_t *g, model_t *m, int l, int tn, int pos,
     const bool sparse_decode = tn == 1 && (pos + 1) / R > gb;
     // A cached group must use the common physical row stride. Other shapes
     // and prefill use the original whole-stage batches and clear the tags.
-    const bool delta = sparse_decode && g->qsa_delta_quota > 0 && slot < g->qsa_dev_slots &&
+    const bool replay = model_qsa_replay_on();
+    const bool trace  = model_qsa_trace_on();
+    CUdeviceptr kgrp_slot = qsa_kgrp_slot_ptr(g, slot, (size_t)G, (size_t)D);
+    if (g->qsa_hot_on && !replay && !trace && !g->tapdev && tn <= 8 && score_sub >= 2 &&
+        slot < g->qsa_dev_slots && !model_kv_is_ring(m, l) &&
+        k_row == g->qsa_stage_k_row && v_row == g->qsa_stage_v_row) {
+        const size_t slots_n = (size_t)g->qsa_dev_slots;
+        const size_t cap_gsz = (size_t)g->qsa_hot_groups;
+        const size_t hot_rsz = (size_t)g->qsa_hot_rows;
+        const size_t sl      = (size_t)slot;
+        int cap_gi           = g->qsa_hot_groups;
+        CUdeviceptr hot_k_sl = g->qsa_hot_k + sl * hot_rsz * k_row;
+        CUdeviceptr hot_v_sl = model_kv_v_shared(m) ? hot_k_sl : (g->qsa_hot_v + sl * hot_rsz * v_row);
+        CUdeviceptr pl = g->qsa_hot_place + sl * (size_t)G * sizeof(int);
+        CUdeviceptr ow = g->qsa_hot_tags  + sl * cap_gsz * sizeof(int);
+        CUdeviceptr us = g->qsa_hot_tags  + (slots_n + sl) * cap_gsz * sizeof(int);
+        CUdeviceptr mt = g->qsa_hot_tags  + (2u * slots_n * cap_gsz + 4u * sl) * sizeof(int);
+        CUdeviceptr rm = g->qsa_hot_tags  + (2u * slots_n * cap_gsz + 4u * slots_n) * sizeof(int);
+        CUdeviceptr ms = rm + cap_gsz * sizeof(int);
+        CUdeviceptr sub_pos_dev = g->qsa_pos0 + sizeof(int);
+        CUdeviceptr fault_acc   = g->qsa_fault + sizeof(int);
+        CUdeviceptr vnp_arg     = g->vgraph_mode ? g->vcol_vn : 0;
+        uint64_t hk_off = model_k_byte_off(m, l), hv_off = model_v_byte_off(m, l);
+        unsigned uk_row = (unsigned)k_row, uv_row = (unsigned)v_row;
+        int Hi = H, Di = D, Gi = G, gbi = gb, Ri = R, win_w = aa->window;
+        int map_stride = max_attend, att_stride = max_attend;
+        attn_args a = *aa;
+        unsigned room_grid = (unsigned)((cap_gi + 255) / 256);
+        unsigned fill_grid = (unsigned)(cap_gi < 64 ? cap_gi : 64);
+
+        for (int q_off = 0; q_off < tn; q_off += 2) {
+            int bn = (tn - q_off) < 2 ? (tn - q_off) : 2;
+            CUdeviceptr q_sub = g->qsa_q + (size_t)q_off * (size_t)(H * D) * sizeof(float);
+            CUdeviceptr qs    = g->q     + (size_t)q_off * (size_t)q_dim * sizeof(float);
+            CUdeviceptr os    = g->xb2   + (size_t)q_off * (size_t)xdim * sizeof(float);
+            unsigned long long threads = (unsigned long long)bn * (unsigned long long)G * 8ull;
+            unsigned sblocks = (unsigned)((threads + 255ull) / 256ull);
+            unsigned mark_grid = (unsigned)(((size_t)bn * (size_t)G + 255u) / 256u);
+
+            void *pcg[] = { &g->pos_dev, &vnp_arg, &q_off, &bn, &Ri, &g->qsa_cg, &sub_pos_dev };
+            KPARAMS_CHECK(k_qsa_cg_sub, pcg);
+            void *p1[] = { &q_sub, &kgrp_slot, &g->qsa_sc, &g->qsa_cg, &bn, &Hi, &Di, &Gi };
+            KPARAMS_CHECK(k_qsa_score, p1);
+            void *p2[] = { &g->qsa_sc, &g->qsa_cg, &gbi, &Gi, &g->qsa_keep,
+                           &g->qsa_cut, &g->qsa_gap, &g->qsa_masked, &g->qsa_fault, &fault_acc };
+            KPARAMS_CHECK(k_qsa_select_vb, p2);
+            void *pmk[] = { &g->qsa_keep, &g->qsa_masked, &sub_pos_dev, &vnp_arg,
+                            &q_off, &bn, &Gi, &Ri, &win_w, &pl, &us, &mt, &ms, &cap_gi };
+            KPARAMS_CHECK(k_qsa_cell_mark, pmk);
+            void *prm[] = { &us, &mt, &rm, &cap_gi };
+            KPARAMS_CHECK(k_qsa_cell_room, prm);
+            void *pfl[] = { &hot_k_sl, &hot_v_sl, &g->host_kc_dev, &g->host_vc_dev,
+                            &hk_off, &hv_off, &uk_row, &uv_row, &sub_pos_dev, &vnp_arg,
+                            &q_off, &bn, &Ri, &Gi, &cap_gi, &pl, &ow, &us, &mt, &rm, &ms };
+            KPARAMS_CHECK(k_qsa_cell_fill, pfl);
+            void *pmp[] = { &g->qsa_keep, &g->qsa_masked, &pl, &sub_pos_dev, &vnp_arg,
+                            &q_off, &Gi, &Ri, &win_w, &cap_gi, &map_stride,
+                            &g->qsa_row_map, &g->qsa_row_pos, &g->qsa_row_len };
+            KPARAMS_CHECK(k_qsa_cell_map, pmp);
+            void *pnx[] = { &us, &mt, &cap_gi };
+            KPARAMS_CHECK(k_qsa_cell_next, pnx);
+            void *pa[] = { &qs, &hot_k_sl, &hot_v_sl, &g->att, &os, &a, &sub_pos_dev, &sinks,
+                           &g->qsa_row_map, &g->qsa_row_pos, &g->qsa_row_len,
+                           &map_stride, &att_stride };
+            KPARAMS_CHECK(k_attn_qsa_paged, pa);
+
+            if (!launch(g, g->sw->f_qsa_cg_sub, 1, 1, 1, 32, pcg) ||
+                !launch(g, g->sw->f_qsa_score, sblocks, 1, 1, 256, p1) ||
+                !launch(g, g->sw->f_qsa_select_vb, (unsigned)bn, 1, 1, 1024, p2) ||
+                !launch(g, g->sw->f_qsa_cell_mark, mark_grid, 1, 1, 256, pmk) ||
+                !launch(g, g->sw->f_qsa_cell_room, room_grid, 1, 1, 256, prm) ||
+                !launch(g, g->sw->f_qsa_cell_fill, fill_grid, 1, 1, 256, pfl) ||
+                !launch(g, g->sw->f_qsa_cell_map, (unsigned)bn, 1, 1, 256, pmp) ||
+                !launch(g, g->sw->f_qsa_cell_next, room_grid, 1, 1, 256, pnx) ||
+                !launch(g, g->sw->f_attn_qsa_paged, (unsigned)m->n_head, (unsigned)bn, 1, 256, pa))
+                return false;
+        }
+        g->qsa_hot_calls++;
+        if (!g->vgraph_mode && tn > 1 && (pos + tn) / R > gb) {
+            if (g->stream && cu.StreamSynchronize(g->stream) != 0) return false;
+            int h_fault_acc = 0;
+            if (cu.MemcpyDtoH(&h_fault_acc, fault_acc, sizeof(int)) != 0) return false;
+            if (h_fault_acc) {
+                gpu_first_error("QSA selection fault (negative or NaN score) at layer %d position %d",
+                                l, pos);
+                return false;
+            }
+        }
+        return true;
+    }
+    if (g->qsa_hot_on && g->stream && cu.StreamSynchronize(g->stream) != 0) return false;
+    const bool delta = !g->qsa_hot_on && sparse_decode && g->qsa_delta_quota > 0 && slot < g->qsa_dev_slots &&
                        !model_kv_is_ring(m, l) &&
                        k_row == g->qsa_stage_k_row && v_row == g->qsa_stage_v_row;
     if (!delta) {
@@ -11724,9 +12563,6 @@ static bool tile_attn_qsa_paged(gpu_t *g, model_t *m, int l, int tn, int pos,
         g->qsa_pack_pending = false;
         qsa_delta_reset(g);
     }
-    const bool replay = model_qsa_replay_on();
-    const bool trace  = model_qsa_trace_on();
-    CUdeviceptr kgrp_slot = qsa_kgrp_slot_ptr(g, slot, (size_t)G, (size_t)D);
     float *h_sc = NULL, *h_q = NULL;
     if (replay || trace) {
         h_sc = malloc(sizeof(float) * (size_t)score_sub * (size_t)G);
@@ -12135,9 +12971,10 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
         if (model_q_dim(m, l) > xdim) xdim = model_q_dim(m, l);
 
     bool ok = true;
-    if (tn == 1 && m->qsa && g->qsa_kraw && !g->qsa_paged &&
+    if ((tn == 1 || g->vgraph_mode || (g->qsa_hot_on && tn <= 8)) &&
+        m->qsa && g->qsa_kraw && (!g->qsa_paged || g->qsa_hot_on) &&
         !model_qsa_replay_on() && !model_qsa_trace_on() &&
-        !(g->qsa_plan.score_sub > 0 && g->qsa_plan.score_sub < ATT_COLS)) {
+        (g->qsa_plan.score_sub <= 0 || g->qsa_plan.score_sub >= 1)) {
         CUresult mr = cu.MemsetD8Async && g->stream
                     ? cu.MemsetD8Async(g->qsa_fault + sizeof(int), 0, sizeof(int), g->stream)
                     : cu.MemsetD8(g->qsa_fault + sizeof(int), 0, sizeof(int));
@@ -12335,7 +13172,7 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
         prof_mark(g, PH_ELEM);
     }
 
-    if (m->spec_want_all >= tn && tn <= m->spec_batch && l1 >= m->n_layer) {
+    if ((g->vgraph_mode || m->spec_want_all >= tn) && tn <= m->spec_batch && l1 >= m->n_layer) {
         // speculative verify (model_forward_batch_keep): every row's head,
         // row r's logits at g->logits + r * n_vocab (gpu_spec_logits)
         if (m->hyper_conn)
@@ -12924,6 +13761,11 @@ static void lora_graphs_drop(gpu_t *g) {
         if (g->gexec[i]) { cu.GraphExecDestroy(g->gexec[i]); g->gexec[i] = NULL; }
         if (g->graph[i]) { cu.GraphDestroy(g->graph[i]); g->graph[i] = NULL; }
     }
+    for (int b = 0; b < 5; b++)
+        for (int i = 0; i < 2; i++) {
+            if (g->vgexec[b][i]) { cu.GraphExecDestroy(g->vgexec[b][i]); g->vgexec[b][i] = NULL; }
+            if (g->vgraph[b][i]) { cu.GraphDestroy(g->vgraph[b][i]); g->vgraph[b][i] = NULL; }
+        }
 }
 
 bool gpu_lora_bind(model_t *m) {
@@ -13002,7 +13844,10 @@ bool gpu_lora_bind(model_t *m) {
 void gpu_lora_unbind(model_t *m) {
     gpu_t *g = m ? m->gpu : NULL;
     if (!g) return;
-    if (g->lora_a || g->lora_b || g->lora_t || g->gexec[0] || g->gexec[1])
+    if (g->lora_a || g->lora_b || g->lora_t || g->gexec[0] || g->gexec[1] ||
+        g->vgexec[0][0] || g->vgexec[0][1] || g->vgexec[1][0] || g->vgexec[1][1] ||
+        g->vgexec[2][0] || g->vgexec[2][1] || g->vgexec[3][0] || g->vgexec[3][1] ||
+        g->vgexec[4][0] || g->vgexec[4][1])
         cu.CtxSetCurrent(g->sw->ctx);
     lora_graphs_drop(g);       // a graph with the adapter's launches reads what is freed next
     lora_dev_release(g);
@@ -15582,7 +16427,12 @@ void gpu_kv_host_wrote(model_t *m, int lo) {
 
 bool gpu_kv_sync_host(model_t *m, int upto) {
     gpu_t *g = m ? m->gpu : NULL;
-    if (!g || g->kv_dirty_lo >= g->kv_dirty_hi) return true;
+    if (!g) return true;
+    if (g->qsa_hot_on && g->stream) {
+        if (!g->sw || !g->sw->ctx || cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
+        if (cu.StreamSynchronize(g->stream) != 0) return false;
+    }
+    if (g->kv_dirty_lo >= g->kv_dirty_hi) return true;
     int hi = (upto < 0 || upto > g->kv_dirty_hi) ? g->kv_dirty_hi : upto;
     if (hi <= g->kv_dirty_lo) return true;
     if (atomic_load(&g_test_fail_kv_sync)) return false;
@@ -15792,6 +16642,19 @@ bool gpu_batch_is_orphaned(const gpu_batch *b) {
 static bool enc_mv_batch(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
                          CUdeviceptr y, int n_in, int n_out, CUdeviceptr bias,
                          int batch, int xs, int ys) {
+    if (tc_decode_on()) {
+        bool tc_scale_ok = w->scale == 1.0f || (w->type == T_NVFP4 && !bias);
+        if (tc_scale_ok && tc_on(m, w->type) && tc2_can_run(g) &&
+            g->xh && g->xsc && g->sw->mod80 && g->sw->f_stage_xh_sb &&
+            g->sw->f_gemm2_sb_80[w->type] && (n_in % G2_BK) == 0 &&
+            n_in <= g->xh_cap && g->win >= 1) {
+            bool prev_er = g->exact_rows;
+            g->exact_rows = true;
+            bool ok = enc_mv(g, m, w, x, y, n_in, n_out, bias, batch, xs, ys);
+            g->exact_rows = prev_er;
+            return ok;
+        }
+    }
     CUdeviceptr weights = 0;
     uint64_t w_off = 0;
     if (!binding_find(g->sw, m, w, &weights, &w_off)) {
@@ -16065,7 +16928,14 @@ static bool fwd_batch(gpu_batch *B, model_t *m, int tn) {
             void *pm[] = { &g->xb2, &g->attn_part, &aa, &B->pos_d, &sinks };
             KPARAMS_CHECK(k_attn_merge32_seq, pm);
             KPARAMS_CHECK(k_attn_merge, pm);
-            if (batch_attn_gqa(g, m, hd, n_kv) > 0) {
+            int g_mode = batch_attn_gqa(g, m, hd, n_kv);
+            if (g_mode == 2) {
+                void *pg[] = { &g->q, &B->kcp_d, &B->vcp_d, &g->attn_part, &aa, &B->pos_d };
+                KPARAMS_CHECK(k_attn_dec_gqa16_tc_80_seq, pg);
+                ok = ok && launch(g, g->sw->f_attn_dec_gqa16_tc_80_seq, attn_dec_gqa16_grid_x(m, n_kv), 32,
+                                  (unsigned)tn, 128, pg);
+                ok = ok && launch(g, g->sw->f_attn_merge32_seq, m->n_head, tn, 1, 128, pm);
+            } else if (g_mode > 0) {
                 // the grouped decode attention, as tile_attn runs it alone
                 void *pg[] = { &g->q, &B->kcp_d, &B->vcp_d, &g->attn_part, &aa, &B->pos_d };
                 KPARAMS_CHECK(k_attn_dec_gqa_seq, pg);
@@ -16762,7 +17632,7 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
                 g->kv_rows = pos + 1;
                 if (rmode) head_fast_unpack_host(g, m, 1, rmode);
                 else g->last_logits_rows = partial ? 0 : 1;
-                if (!partial && m->qsa && g->qsa_kraw && !g->qsa_paged &&
+                if (!partial && m->qsa && g->qsa_kraw && (!g->qsa_paged || g->qsa_hot_on) &&
                     (pos + 1) / m->qsa_ratio > m->qsa_budget / m->qsa_ratio) {
                     int h_fault_acc = 0;
                     if (cu.MemcpyDtoH(&h_fault_acc, g->qsa_fault + sizeof(int), sizeof(int)) != 0)
@@ -16872,6 +17742,241 @@ static bool set_rows(gpu_t *g, int pos, int tn) {
     return cu.MemcpyHtoD(g->vcol_pos, hp, sizeof hp) == 0 &&
            cu.MemcpyHtoD(g->vcol_kcp, hk, sizeof hk) == 0 &&
            cu.MemcpyHtoD(g->vcol_vcp, hv, sizeof hv) == 0;
+}
+
+static bool set_rows_vbucket(gpu_t *g, int pos, int vn, int wcap) {
+    (void)wcap;
+    g->route_pos = pos;
+    int hp[MVB];
+    uint64_t hk[MVB], hv[MVB];
+    for (int c = 0; c < MVB - 1; c++) {
+        hp[c] = (c < vn) ? (pos + c) : -1;
+        hk[c] = (uint64_t)g->kc;
+        hv[c] = (uint64_t)g->vc;
+    }
+    hp[MVB - 1] = vn;
+    hk[MVB - 1] = (uint64_t)g->kc;
+    hv[MVB - 1] = (uint64_t)g->vc;
+    return cu.MemcpyHtoD(g->vcol_pos, hp, sizeof hp) == 0 &&
+           cu.MemcpyHtoD(g->vcol_kcp, hk, sizeof hk) == 0 &&
+           cu.MemcpyHtoD(g->vcol_vcp, hv, sizeof hv) == 0;
+}
+
+static bool verify_graph_bucket(const gpu_t *g, const model_t *m, int n,
+                                int pos, bool partial, bool stream_all,
+                                int *vb_out, int *wcap_out) {
+    if (!g || !m || partial || stream_all || !m->spec_exact || m->spec_want_all < n)
+        return false;
+    if (n < 2 || n > GPU_SMALL_BATCH || n > g->win || n > m->spec_batch)
+        return false;
+    if (g->graph_bad || g->vgraph_bad || !g->stream || !g->vcol_vn ||
+        !g->sw->f_store_vbucket || prof.on || getenv("RUNNER_CUDA_GRAPH_OFF"))
+        return false;
+    if (g->kv_host_mapped || m->want_hidden || m->ple4_layer >= 0 ||
+        g->tapdev != 0 || g->replay_tab || g->route_trace)
+        return false;
+    if (!kv_lazy_ok(g, m, false, false) && kv_gather_rows_ok(g, n, false) &&
+        !g->sw->f_kv_gather_vbucket)
+        return false;
+    if (m->qsa) {
+        if (g->mrope_epoch || model_qsa_replay_on() || model_qsa_trace_on() ||
+            !g->sw->f_qsa_prep_vbucket || !g->sw->f_qsa_cg_sub || !g->sw->f_qsa_select_vb)
+            return false;
+        if (g->qsa_paged && !g->qsa_hot_on) return false;
+        int sub = (g->qsa_plan.score_sub > 0 && g->qsa_plan.score_sub < ATT_COLS)
+                ? g->qsa_plan.score_sub : ATT_COLS;
+        if (sub < n) return false;
+    }
+    if (model_attn_temp(m, pos) != model_attn_temp(m, pos + n - 1))
+        return false;
+
+    int vb = -1, wcap = 0;
+    bool exact_width = m->qwen35 || m->granite_hybrid || m->nemotron_h || m->qsa;
+    if (exact_width) {
+        if      (n == 2) { vb = 0; wcap = 2; }
+        else if (n == 3) { vb = 1; wcap = 3; }
+        else if (n == 4) { vb = 2; wcap = 4; }
+        else if (n == 5) { vb = 3; wcap = 5; }
+        else if (n == 8) { vb = 4; wcap = 8; }
+        else return false;
+    } else {
+        if (n <= 4) {
+            if (4 <= m->spec_batch && 4 <= g->win) { vb = 2; wcap = 4; }
+            else if (n == 2) { vb = 0; wcap = 2; }
+            else if (n == 3) { vb = 1; wcap = 3; }
+            else return false;
+        } else if (n == 5 && (8 > m->spec_batch || 8 > g->win)) {
+            vb = 3; wcap = 5;
+        } else {
+            if (8 <= m->spec_batch && 8 <= g->win) { vb = 4; wcap = 8; }
+            else return false;
+        }
+    }
+    if (wcap > m->spec_batch || wcap > g->win) return false;
+
+    if (m->n_expert > 0) {
+        if (!g->moe_fused_ok) return false;
+        int xdim = model_xdim(m, 0);
+        for (int l = 0; l < m->n_layer; l++)
+            if (model_q_dim(m, l) > xdim) xdim = model_q_dim(m, l);
+        for (int l = 0; l < m->gpu_layers && l < m->n_layer; l++) {
+            const layer_t *ly = &m->layers[l];
+            if (!ly->is_moe) continue;
+            if (moe_on_host(m, l) || (g->lend_layer_n && g->lend_layer_n[l] > 0) ||
+                moe_hot_on(m, l))
+                return false;
+            if (tc_decode_on()) {
+                if (!moe_tc_sb_ok(g, m, ly, wcap, xdim, NULL, NULL)) return false;
+            } else {
+                if (!moe_team4_exact_ok(g, m, ly, wcap)) return false;
+            }
+        }
+    }
+    *vb_out = vb;
+    *wcap_out = wcap;
+    return true;
+}
+
+static bool kv_gather_vbucket_launch(gpu_t *g, model_t *m, int wcap) {
+    if (!g->kvg_dev || !g->sw->f_kv_gather_vbucket || wcap < 1 || wcap > KVG_ROWS)
+        return false;
+    uint64_t rstride = (uint64_t)g->kvg_bytes;
+    void *p[] = { &g->kc, &g->vc, &g->kvg_tab, &g->pos_dev, &g->vcol_vn, &rstride, &g->kvg_dev };
+    KPARAMS_CHECK(k_kv_gather_rows_vbucket, p);
+    return launch(g, g->sw->f_kv_gather_vbucket, (unsigned)m->gpu_layers, 2, (unsigned)wcap, 256, p);
+}
+
+// Multi-token speculative verify through a fixed-bucket captured CUDA graph:
+// 1 served, 0 not served (fall back to eager cuda_fwd_tiles), -1 failed.
+static int cuda_fwd_graph_verify(gpu_t *g, model_t *m, const int32_t *tokens,
+                                 int n, int pos, int vb, int wcap) {
+    int32_t pad_tok[GPU_SMALL_BATCH];
+    for (int i = 0; i < wcap; i++) pad_tok[i] = tokens[i < n ? i : (n - 1)];
+    if (!stage_x(g, m, pad_tok, wcap, pos) ||
+        !set_pos(g, pos, wcap) ||
+        !set_rows_vbucket(g, pos, n, wcap))
+        return -1;
+
+    int gi = ((m->granite_hybrid || m->nemotron_h) && g->mamba_state) ? g->rec_cur : 0;
+    float temp = model_attn_temp(m, pos);
+    bool lazy_kv = kv_lazy_ok(g, m, false, false);
+    int rmode = (m->head_readout_mode != HEAD_READOUT_FULL &&
+                 gpu_head_readout_ok(m) && head_fast_ensure(g, m) &&
+                 wcap <= HEAD_FAST_ROWS_MAX)
+              ? (int)m->head_readout_mode : 0;
+    if (rmode == HEAD_READOUT_TOPK64 && !head_fast_stage_temp(g, m->head_readout_temp))
+        rmode = 0;
+
+    bool set_moved = g->vgexec[vb][gi] && g->vgraph_set[vb][gi] != g->rope_set &&
+                     !getenv("RUNNER_TEST_ROPE_GRAPH_STALE");
+    bool mrope_moved = g->vgexec[vb][gi] && g->vgraph_mrope_epoch[vb][gi] != g->mrope_epoch;
+    bool readout_moved = g->vgexec[vb][gi] && g->vgraph_readout[vb][gi] != rmode;
+    if (g->vgexec[vb][gi] && (g->vgraph_temp[vb][gi] != temp || set_moved || mrope_moved || readout_moved)) {
+        cu.GraphExecDestroy(g->vgexec[vb][gi]);
+        cu.GraphDestroy(g->vgraph[vb][gi]);
+        g->vgexec[vb][gi] = NULL;
+        g->vgraph[vb][gi] = NULL;
+    }
+    if (!g->vgexec[vb][gi]) {
+        g->vgraph_temp[vb][gi] = temp;
+        g->vgraph_set[vb][gi] = g->rope_set;
+        g->vgraph_mrope_epoch[vb][gi] = g->mrope_epoch;
+        g->vgraph_readout[vb][gi] = rmode;
+        int saved_fwd_pos = m->fwd_pos;
+        m->fwd_pos = pos;
+        g->exact_rows = true;
+        g->vgraph_mode = true;
+        g->vgraph_wcap = wcap;
+        prof.capturing = 1;
+        CUresult r = 0;
+        const char *stage = NULL;
+        if ((r = capture_begin(g->stream)) != 0) stage = "the start";
+        else if (!fwd_tile(g, m, pad_tok, wcap, pos, false, 0, m->gpu_layers)) stage = "the forward";
+        else if (!mtp_save_rows(g, m, 0, wcap)) stage = "the MTP residual save";
+        else if (rmode != 0 && !enc_head_readout(g, m, g->logits, wcap, m->n_vocab, rmode))
+            stage = "the head readout";
+        else if (!lazy_kv && kv_gather_rows_ok(g, wcap, false) && !kv_gather_vbucket_launch(g, m, wcap))
+            stage = "the KV gather";
+        else if ((r = capture_end(g->stream, &g->vgraph[vb][gi])) != 0) stage = "the end";
+        else if ((r = cu.GraphInstantiateWithFlags(&g->vgexec[vb][gi], g->vgraph[vb][gi], 0)) != 0)
+            stage = "instantiation";
+        prof.capturing = 0;
+        g->vgraph_mode = false;
+        g->vgraph_wcap = 0;
+        g->exact_rows = false;
+        m->fwd_pos = saved_fwd_pos;
+        if (stage) {
+            CUgraph junk = NULL;
+            CUresult re = capture_end(g->stream, &junk);
+            if (junk && junk != g->vgraph[vb][gi]) cu.GraphDestroy(junk);
+            g->vgraph[vb][gi] = NULL;
+            g->vgexec[vb][gi] = NULL;
+            g->vgraph_bad = true;
+            if (graph_capture_required())
+                graph_capture_failed("verify", stage, r ? r : re);
+            return 0;
+        }
+    }
+    if (!g->vgexec[vb][gi]) return 0;
+
+    CUdeviceptr fast_src = (rmode == HEAD_READOUT_ARGMAX) ? (g->head_fast_dev + HEAD_OFF_ARGMAX)
+                         : (rmode == HEAD_READOUT_TOPK64) ? (g->head_fast_dev + HEAD_OFF_TOPK_OUT)
+                         : 0;
+    size_t fast_bytes = (rmode == HEAD_READOUT_ARGMAX) ? (sizeof(int32_t) * (size_t)n)
+                      : (rmode == HEAD_READOUT_TOPK64) ? ((size_t)n * 64u * 8u)
+                      : 0;
+    if (cu.GraphLaunch(g->vgexec[vb][gi], g->stream) != 0 ||
+        cu.StreamSynchronize(g->stream) != 0) {
+        g->vgraph_bad = true;
+        if (graph_capture_required()) graph_launch_failed("verify");
+        return -1;
+    }
+
+    g->rec_tile0 = false;
+    g_exact_verify_tiles++;
+    if (g->snap_on) { g->snap_valid = n; g->snap_on = 0; }
+    if (lazy_kv) {
+        kv_dirty_record(g, m, pos, n);
+    } else {
+        kv_dirty_clamp_below(g, m, pos);
+        if (kv_gather_rows_ok(g, wcap, false)) {
+            if (cu.MemcpyDtoH(g->kvg_host, g->kvg_dev, g->kvg_bytes * (size_t)n) != 0)
+                return -1;
+            kv_gather_unpack_host(g, m, pos, n);
+            if (!qsa_state_move(g, m, pos, pos + n, false)) return -1;
+        } else {
+            if (!kv_copyback(g, m, pos, pos + n)) return -1;
+        }
+    }
+    g->kv_rows = pos + n;
+
+    if (rmode) {
+        if (cu.MemcpyDtoH(g->h_head_fast, fast_src, fast_bytes) != 0) return -1;
+        head_fast_unpack_host(g, m, n, rmode);
+    } else {
+        g->last_logits_rows = n;
+        if (cu.MemcpyDtoH(g->h_logits, g->logits,
+                          sizeof(float) * (size_t)n * (size_t)m->n_vocab) != 0)
+            return -1;
+    }
+
+    if (m->qsa && g->qsa_kraw && (!g->qsa_paged || g->qsa_hot_on) &&
+        (pos + n) / m->qsa_ratio > m->qsa_budget / m->qsa_ratio) {
+        int h_fault_acc = 0;
+        if (cu.MemcpyDtoH(&h_fault_acc, g->qsa_fault + sizeof(int), sizeof(int)) != 0)
+            return -1;
+        if (h_fault_acc) {
+            gpu_first_error("QSA selection fault (negative or NaN score) at position %d", pos);
+            return -1;
+        }
+    }
+    int ginj = inject_fail_ordinal();
+    if (ginj) {
+        fprintf(stderr, "gpu: injected CUDA runtime failure at device forward %d — falling back to CPU\n",
+                ginj);
+        return -1;
+    }
+    return 1;
 }
 
 static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int n,
@@ -17064,9 +18169,9 @@ static bool cuda_fwd_finish(gpu_t *g, model_t *m, int n, int pos, bool want_logi
         g->last_logits_rows = 0;
     }
     if (prof.on) prof.wall_ms[m_] += prof_now() - t_fwd0;
-    if (n == 1 && m->qsa && g->qsa_kraw && !g->qsa_paged &&
+    if (n == 1 && m->qsa && g->qsa_kraw && (!g->qsa_paged || g->qsa_hot_on) &&
         !model_qsa_replay_on() && !model_qsa_trace_on() &&
-        !(g->qsa_plan.score_sub > 0 && g->qsa_plan.score_sub < ATT_COLS) &&
+        (g->qsa_plan.score_sub <= 0 || g->qsa_plan.score_sub >= 1) &&
         (pos + 1) / m->qsa_ratio > m->qsa_budget / m->qsa_ratio) {
         int h_fault_acc = 0;
         if (cu.MemcpyDtoH(&h_fault_acc, g->qsa_fault + sizeof(int), sizeof(int)) != 0)
@@ -17155,6 +18260,13 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
                         : prof.on ? "the profiler runs decode eagerly"
                         : "RUNNER_CUDA_GRAPH_OFF";
         graph_eager_note("decode", why, &g->graph_why_said);
+    }
+
+    int vb = -1, wcap = 0;
+    if (n > 1 && !want_logits &&
+        verify_graph_bucket(g, m, n, pos, partial, stream_all, &vb, &wcap)) {
+        int vserved = cuda_fwd_graph_verify(g, m, tokens, n, pos, vb, wcap);
+        if (vserved) return vserved > 0;
     }
 
     if (!cuda_fwd_tiles(g, m, tokens, n, pos, want_logits, partial, stream_all, m_)) return false;
@@ -21234,6 +22346,20 @@ gpu_nc *gpu_nc_open(void) {
         [GPU_NC_K_IQ3XXS_W1Q8_FAST]      = "nc_iq3_xxs_hot_w1q8_fast",
         [GPU_NC_K_IQ3S_W1Q8_FAST]        = "nc_iq3_s_hot_w1q8_fast",
         [GPU_NC_K_ARGMAX_F32]            = "nc_argmax_f32",
+        [GPU_NC_K_MXFP4_TEAM_TC_W1Q8_EXACT]  = "nc_mxfp4_team_tc_w1q8_exact",
+        [GPU_NC_K_MXFP4_TEAM_TC_W2_EXACT]    = "nc_mxfp4_team_tc_w2_exact",
+        [GPU_NC_K_IQ3XXS_TEAM_TC_W1Q8_EXACT] = "nc_iq3_xxs_team_tc_w1q8_exact",
+        [GPU_NC_K_IQ3XXS_TEAM_TC_W2_EXACT]   = "nc_iq3_xxs_team_tc_w2_exact",
+        [GPU_NC_K_IQ3S_TEAM_TC_W1Q8_EXACT]   = "nc_iq3_s_team_tc_w1q8_exact",
+        [GPU_NC_K_IQ3S_TEAM_TC_W2_EXACT]     = "nc_iq3_s_team_tc_w2_exact",
+        [GPU_NC_K_MQA_CELL_FORGET]           = "nc_mqa_cell_forget",
+        [GPU_NC_K_MQA_CELL_MARK]             = "nc_mqa_cell_mark",
+        [GPU_NC_K_MQA_CELL_ROOM]             = "nc_mqa_cell_room",
+        [GPU_NC_K_MQA_CELL_FILL]             = "nc_mqa_cell_fill",
+        [GPU_NC_K_MQA_CELL_SWAP]             = "nc_mqa_cell_swap",
+        [GPU_NC_K_MQA_CELL_NEXT]             = "nc_mqa_cell_next",
+        [GPU_NC_K_MQA_SPARSE_PAGED_HOT]      = "nc_mqa_sparse_attn_paged_hot",
+        [GPU_NC_K_MQA_SPARSE_FAST_PAGED_HOT] = "nc_mqa_sparse_attn_fast_paged_hot",
     };
     for (int i = 0; i < GPU_NC_K_CUDA_COUNT; i++) {
         if (!k_names[i]) continue;   // optional / Metal-only kernel slots
@@ -21243,8 +22369,10 @@ gpu_nc *gpu_nc_open(void) {
         }
     }
     if (cu.FuncSetAttribute) {
-        // Allow up to 64 KiB dynamic shared memory on MQA dense kernel (>48 KiB default)
+        // Allow up to 64 KiB dynamic shared memory on MQA dense/paged-hot kernels (>48 KiB default)
         (void)cu.FuncSetAttribute(g->fn[GPU_NC_K_MQA_DENSE], 8 /* MAX_DYNAMIC_SHARED_SIZE_BYTES */, 65536);
+        (void)cu.FuncSetAttribute(g->fn[GPU_NC_K_MQA_SPARSE_PAGED_HOT], 8, 65536);
+        (void)cu.FuncSetAttribute(g->fn[GPU_NC_K_MQA_SPARSE_FAST_PAGED_HOT], 8, 65536);
     }
     if (cu.StreamCreate) {
         for (int s = 0; s < 2; s++) {

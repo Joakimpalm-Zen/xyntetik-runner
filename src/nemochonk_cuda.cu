@@ -5232,3 +5232,887 @@ extern "C" __global__ void __launch_bounds__(256) nc_argmax_f32(
     }
     if (tid == 0) out_idx[0] = si[0];
 }
+
+// -----------------------------------------------------------------------------
+// 12. Frontier Wave B: 0-ULP Exact INT8 Tensor-Core MoE Team Kernels (T = 2..15 & wp != NULL)
+//     8-warp split-K register-direct mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+//     with exact ((P0+P4)+(P2+P6)) + ((P1+P5)+(P3+P7)) tree reduction matching
+//     nc_{mxfp4,iq3_xxs,iq3_s}_hot_{w1q8,w2}_fast and CPU AVX-512 VNNI bit-for-bit.
+// -----------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) nc_mxfp4_team_tc_w1q8_exact(
+    const unsigned char *w1_hot,
+    const nc_q8_block_dev *zq,
+    const nc_hot_task_dev *tasks,
+    const nc_hot_tile_dev *tiles,
+    nc_q8_block_dev *hot_hq_out,
+    int moe_latent,
+    int n_ff_exp,
+    int n_tiles)
+{
+    int n_qblks = n_ff_exp >> 5;
+    int tile_id = (int)blockIdx.y;
+    if ((int)blockIdx.x >= n_qblks || tile_id >= n_tiles) return;
+    nc_hot_tile_dev tl = tiles[tile_id];
+    if (tl.n_cols <= 0) return;
+
+    __shared__ float P[8][32][16];
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;   // 0..7 == lane8 in nc_mxfp4_hot_w1q8_fast!
+    const int lane = tid & 31;
+    const int gid  = lane >> 2;  // 0..7
+    const int tig  = lane & 3;   // 0..3
+    const int row0 = (int)blockIdx.x * 32;
+
+    const int n_blocks = moe_latent >> 5;
+    const size_t row_bytes   = (size_t)n_blocks * 17u;
+    const size_t slice_bytes = (size_t)n_ff_exp * row_bytes;
+    const unsigned char *wslice = w1_hot + (size_t)tl.slot * slice_bytes;
+    const int n_nt = (tl.n_cols > 8) ? 2 : 1;
+
+    float acc[2][2][4];
+    #pragma unroll
+    for (int mt = 0; mt < 2; mt++)
+        #pragma unroll
+        for (int nt = 0; nt < 2; nt++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) acc[mt][nt][e] = 0.0f;
+
+    for (int b = warp; b < n_blocks; b += 8) {
+        unsigned bf[2][2];
+        float xdv[2][2];
+        #pragma unroll
+        for (int nt = 0; nt < 2; nt++) {
+            bf[nt][0] = 0u; bf[nt][1] = 0u;
+            float xdg = 0.0f;
+            if (nt < n_nt) {
+                int col = nt * 8 + gid;
+                if (col < tl.n_cols) {
+                    int tok = tasks[tl.task0 + col].tok_idx;
+                    const nc_q8_block_dev *xb = zq + (size_t)tok * (size_t)n_blocks + (size_t)b;
+                    const uint32_t *x32 = (const uint32_t *)(xb->qs);
+                    bf[nt][0] = x32[tig];
+                    bf[nt][1] = x32[4 + tig];
+                    xdg = xb->d;
+                }
+            }
+            xdv[nt][0] = __shfl_sync(0xffffffffu, xdg, (2 * tig) << 2);
+            xdv[nt][1] = __shfl_sync(0xffffffffu, xdg, (2 * tig + 1) << 2);
+        }
+
+        #pragma unroll
+        for (int mt = 0; mt < 2; mt++) {
+            int r0 = row0 + mt * 16 + gid;
+            int r1 = r0 + 8;
+            const unsigned char *wb0 = wslice + (size_t)r0 * row_bytes + (size_t)b * 17u;
+            const unsigned char *wb1 = wslice + (size_t)r1 * row_bytes + (size_t)b * 17u;
+            float ws0 = nc_e8m0_half_to_f32(wb0[0]);
+            float ws1 = nc_e8m0_half_to_f32(wb1[0]);
+            uint32_t a0_b0 = wb0[1 + 4 * tig + 0], a0_b1 = wb0[1 + 4 * tig + 1];
+            uint32_t a0_b2 = wb0[1 + 4 * tig + 2], a0_b3 = wb0[1 + 4 * tig + 3];
+            uint32_t a1_b0 = wb1[1 + 4 * tig + 0], a1_b1 = wb1[1 + 4 * tig + 1];
+            uint32_t a1_b2 = wb1[1 + 4 * tig + 2], a1_b3 = wb1[1 + 4 * tig + 3];
+            unsigned af0 = nc_e2m1_s8_reg(a0_b0 & 0xFu) | (nc_e2m1_s8_reg(a0_b1 & 0xFu) << 8)
+                         | (nc_e2m1_s8_reg(a0_b2 & 0xFu) << 16) | (nc_e2m1_s8_reg(a0_b3 & 0xFu) << 24);
+            unsigned af2 = nc_e2m1_s8_reg(a0_b0 >> 4) | (nc_e2m1_s8_reg(a0_b1 >> 4) << 8)
+                         | (nc_e2m1_s8_reg(a0_b2 >> 4) << 16) | (nc_e2m1_s8_reg(a0_b3 >> 4) << 24);
+            unsigned af1 = nc_e2m1_s8_reg(a1_b0 & 0xFu) | (nc_e2m1_s8_reg(a1_b1 & 0xFu) << 8)
+                         | (nc_e2m1_s8_reg(a1_b2 & 0xFu) << 16) | (nc_e2m1_s8_reg(a1_b3 & 0xFu) << 24);
+            unsigned af3 = nc_e2m1_s8_reg(a1_b0 >> 4) | (nc_e2m1_s8_reg(a1_b1 >> 4) << 8)
+                         | (nc_e2m1_s8_reg(a1_b2 >> 4) << 16) | (nc_e2m1_s8_reg(a1_b3 >> 4) << 24);
+
+            #pragma unroll
+            for (int nt = 0; nt < 2; nt++) {
+                if (nt < n_nt) {
+                    int ci[4] = { 0, 0, 0, 0 };
+                    nc_i8_mma32(ci, af0, af1, af2, af3, bf[nt][0], bf[nt][1]);
+                    acc[mt][nt][0] = __fadd_rn(acc[mt][nt][0], __fmul_rn((float)ci[0], __fmul_rn(ws0, xdv[nt][0])));
+                    acc[mt][nt][1] = __fadd_rn(acc[mt][nt][1], __fmul_rn((float)ci[1], __fmul_rn(ws0, xdv[nt][1])));
+                    acc[mt][nt][2] = __fadd_rn(acc[mt][nt][2], __fmul_rn((float)ci[2], __fmul_rn(ws1, xdv[nt][0])));
+                    acc[mt][nt][3] = __fadd_rn(acc[mt][nt][3], __fmul_rn((float)ci[3], __fmul_rn(ws1, xdv[nt][1])));
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int mt = 0; mt < 2; mt++) {
+        #pragma unroll
+        for (int nt = 0; nt < 2; nt++) {
+            int c0 = nt * 8 + 2 * tig;
+            int r0 = mt * 16 + gid;
+            P[warp][r0 + 0][c0 + 0] = acc[mt][nt][0];
+            P[warp][r0 + 0][c0 + 1] = acc[mt][nt][1];
+            P[warp][r0 + 8][c0 + 0] = acc[mt][nt][2];
+            P[warp][r0 + 8][c0 + 1] = acc[mt][nt][3];
+        }
+    }
+    __syncthreads();
+
+    // Warp w reduces & quantizes column c = w (and c = w + 8 if n_cols > 8) in parallel!
+    #pragma unroll
+    for (int pass = 0; pass < 2; pass++) {
+        int col = pass * 8 + warp;
+        if (col < tl.n_cols) {
+            float p04 = __fadd_rn(P[0][lane][col], P[4][lane][col]);
+            float p26 = __fadd_rn(P[2][lane][col], P[6][lane][col]);
+            float p15 = __fadd_rn(P[1][lane][col], P[5][lane][col]);
+            float p37 = __fadd_rn(P[3][lane][col], P[7][lane][col]);
+            float hval = nc_clamped_relu2_val(__fadd_rn(__fadd_rn(p04, p26), __fadd_rn(p15, p37)));
+            // Quantize 32-element Q8 block in registers across the 32 lanes of this warp (0-ULP to nc_warp0_quant_q8_block!)
+            float amax = fabsf(hval);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            float d  = __fdiv_rn(amax, 127.0f);
+            float id = (d != 0.0f) ? __fdiv_rn(1.0f, d) : 0.0f;
+            float sc = __fmul_rn(hval, id);
+            int q = __float2int_rn(sc);
+            if (q > 127)  q = 127;
+            if (q < -127) q = -127;
+            int32_t sq = q;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                sq += __shfl_xor_sync(0xffffffffu, sq, off);
+            uint32_t qb = (uint32_t)(uint8_t)q;
+            uint32_t p4 = qb
+                        | (__shfl_down_sync(0xffffffffu, qb, 1) << 8)
+                        | (__shfl_down_sync(0xffffffffu, qb, 2) << 16)
+                        | (__shfl_down_sync(0xffffffffu, qb, 3) << 24);
+            nc_q8_block_dev *dst_blk = &hot_hq_out[(size_t)(tl.task0 + col) * (size_t)n_qblks + (size_t)blockIdx.x];
+            if ((lane & 3) == 0) ((uint32_t *)(dst_blk->qs))[lane >> 2] = p4;
+            if (lane == 0) {
+                dst_blk->d = d;
+                dst_blk->sum_q = sq;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) nc_mxfp4_team_tc_w2_exact(
+    const unsigned char *w2_hot,
+    const nc_q8_block_dev *hot_hq,
+    const nc_hot_task_dev *tasks,
+    const nc_hot_tile_dev *tiles,
+    float *exp_out,
+    int n_ff_exp,
+    int moe_latent,
+    int K_used,
+    int n_tiles)
+{
+    int tile_id = (int)blockIdx.y;
+    int row0    = (int)blockIdx.x * 32;
+    if (row0 >= moe_latent || tile_id >= n_tiles) return;
+    nc_hot_tile_dev tl = tiles[tile_id];
+    if (tl.n_cols <= 0) return;
+
+    __shared__ float P[8][32][16];
+    const int tid  = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid  = lane >> 2;
+    const int tig  = lane & 3;
+
+    const int n_blocks = n_ff_exp >> 5;
+    const size_t row_bytes   = (size_t)n_blocks * 17u;
+    const size_t slice_bytes = (size_t)moe_latent * row_bytes;
+    const unsigned char *wslice = w2_hot + (size_t)tl.slot * slice_bytes;
+    const int n_nt = (tl.n_cols > 8) ? 2 : 1;
+
+    float acc[2][2][4];
+    #pragma unroll
+    for (int mt = 0; mt < 2; mt++)
+        #pragma unroll
+        for (int nt = 0; nt < 2; nt++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) acc[mt][nt][e] = 0.0f;
+
+    for (int b = warp; b < n_blocks; b += 8) {
+        unsigned bf[2][2];
+        float xdv[2][2];
+        #pragma unroll
+        for (int nt = 0; nt < 2; nt++) {
+            bf[nt][0] = 0u; bf[nt][1] = 0u;
+            float xdg = 0.0f;
+            if (nt < n_nt) {
+                int col = nt * 8 + gid;
+                if (col < tl.n_cols) {
+                    const nc_q8_block_dev *xb = hot_hq + (size_t)(tl.task0 + col) * (size_t)n_blocks + (size_t)b;
+                    const uint32_t *x32 = (const uint32_t *)(xb->qs);
+                    bf[nt][0] = x32[tig];
+                    bf[nt][1] = x32[4 + tig];
+                    xdg = xb->d;
+                }
+            }
+            xdv[nt][0] = __shfl_sync(0xffffffffu, xdg, (2 * tig) << 2);
+            xdv[nt][1] = __shfl_sync(0xffffffffu, xdg, (2 * tig + 1) << 2);
+        }
+
+        #pragma unroll
+        for (int mt = 0; mt < 2; mt++) {
+            int r0 = row0 + mt * 16 + gid;
+            int r1 = r0 + 8;
+            bool v0 = (r0 < moe_latent), v1 = (r1 < moe_latent);
+            const unsigned char *wb0 = wslice + (size_t)(v0 ? r0 : 0) * row_bytes + (size_t)b * 17u;
+            const unsigned char *wb1 = wslice + (size_t)(v1 ? r1 : 0) * row_bytes + (size_t)b * 17u;
+            float ws0 = v0 ? nc_e8m0_half_to_f32(wb0[0]) : 0.0f;
+            float ws1 = v1 ? nc_e8m0_half_to_f32(wb1[0]) : 0.0f;
+            uint32_t a0_b0 = v0 ? wb0[1 + 4 * tig + 0] : 0u, a0_b1 = v0 ? wb0[1 + 4 * tig + 1] : 0u;
+            uint32_t a0_b2 = v0 ? wb0[1 + 4 * tig + 2] : 0u, a0_b3 = v0 ? wb0[1 + 4 * tig + 3] : 0u;
+            uint32_t a1_b0 = v1 ? wb1[1 + 4 * tig + 0] : 0u, a1_b1 = v1 ? wb1[1 + 4 * tig + 1] : 0u;
+            uint32_t a1_b2 = v1 ? wb1[1 + 4 * tig + 2] : 0u, a1_b3 = v1 ? wb1[1 + 4 * tig + 3] : 0u;
+            unsigned af0 = nc_e2m1_s8_reg(a0_b0 & 0xFu) | (nc_e2m1_s8_reg(a0_b1 & 0xFu) << 8)
+                         | (nc_e2m1_s8_reg(a0_b2 & 0xFu) << 16) | (nc_e2m1_s8_reg(a0_b3 & 0xFu) << 24);
+            unsigned af2 = nc_e2m1_s8_reg(a0_b0 >> 4) | (nc_e2m1_s8_reg(a0_b1 >> 4) << 8)
+                         | (nc_e2m1_s8_reg(a0_b2 >> 4) << 16) | (nc_e2m1_s8_reg(a0_b3 >> 4) << 24);
+            unsigned af1 = nc_e2m1_s8_reg(a1_b0 & 0xFu) | (nc_e2m1_s8_reg(a1_b1 & 0xFu) << 8)
+                         | (nc_e2m1_s8_reg(a1_b2 & 0xFu) << 16) | (nc_e2m1_s8_reg(a1_b3 & 0xFu) << 24);
+            unsigned af3 = nc_e2m1_s8_reg(a1_b0 >> 4) | (nc_e2m1_s8_reg(a1_b1 >> 4) << 8)
+                         | (nc_e2m1_s8_reg(a1_b2 >> 4) << 16) | (nc_e2m1_s8_reg(a1_b3 >> 4) << 24);
+
+            #pragma unroll
+            for (int nt = 0; nt < 2; nt++) {
+                if (nt < n_nt) {
+                    int ci[4] = { 0, 0, 0, 0 };
+                    nc_i8_mma32(ci, af0, af1, af2, af3, bf[nt][0], bf[nt][1]);
+                    acc[mt][nt][0] = __fadd_rn(acc[mt][nt][0], __fmul_rn((float)ci[0], __fmul_rn(ws0, xdv[nt][0])));
+                    acc[mt][nt][1] = __fadd_rn(acc[mt][nt][1], __fmul_rn((float)ci[1], __fmul_rn(ws0, xdv[nt][1])));
+                    acc[mt][nt][2] = __fadd_rn(acc[mt][nt][2], __fmul_rn((float)ci[2], __fmul_rn(ws1, xdv[nt][0])));
+                    acc[mt][nt][3] = __fadd_rn(acc[mt][nt][3], __fmul_rn((float)ci[3], __fmul_rn(ws1, xdv[nt][1])));
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int mt = 0; mt < 2; mt++) {
+        #pragma unroll
+        for (int nt = 0; nt < 2; nt++) {
+            int c0 = nt * 8 + 2 * tig;
+            int r0 = mt * 16 + gid;
+            P[warp][r0 + 0][c0 + 0] = acc[mt][nt][0];
+            P[warp][r0 + 0][c0 + 1] = acc[mt][nt][1];
+            P[warp][r0 + 8][c0 + 0] = acc[mt][nt][2];
+            P[warp][r0 + 8][c0 + 1] = acc[mt][nt][3];
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int pass = 0; pass < 2; pass++) {
+        int col = pass * 8 + warp;
+        int gr  = row0 + lane;
+        if (col < tl.n_cols && gr < moe_latent) {
+            float p04 = __fadd_rn(P[0][lane][col], P[4][lane][col]);
+            float p26 = __fadd_rn(P[2][lane][col], P[6][lane][col]);
+            float p15 = __fadd_rn(P[1][lane][col], P[5][lane][col]);
+            float p37 = __fadd_rn(P[3][lane][col], P[7][lane][col]);
+            float sum = __fadd_rn(__fadd_rn(p04, p26), __fadd_rn(p15, p37));
+            nc_hot_task_dev tk = tasks[tl.task0 + col];
+            size_t dst_idx = ((size_t)tk.tok_idx * (size_t)K_used + (size_t)tk.pick_k) * (size_t)moe_latent + (size_t)gr;
+            exp_out[dst_idx] = sum;
+        }
+    }
+}
+
+#define NC_DEF_IQ3_TEAM_TC_EXACT(TAG, SBB, GRID_N, CONST_GRID, UNPACK_GRID_FN) \
+extern "C" __global__ void __launch_bounds__(256) nc_##TAG##_team_tc_w1q8_exact( \
+    const unsigned char *w1_hot, const nc_q8_block_dev *zq, const nc_hot_task_dev *tasks, \
+    const nc_hot_tile_dev *tiles, nc_q8_block_dev *hot_hq_out, \
+    int moe_latent, int n_ff_exp, int n_tiles) \
+{ \
+    int n_qblks = n_ff_exp >> 5; \
+    int tile_id = (int)blockIdx.y; \
+    if ((int)blockIdx.x >= n_qblks || tile_id >= n_tiles) return; \
+    nc_hot_tile_dev tl = tiles[tile_id]; \
+    if (tl.n_cols <= 0) return; \
+    __shared__ uint32_t s_grid[GRID_N]; \
+    __shared__ float P[8][32][16]; \
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3; \
+    for (int gi = tid; gi < (GRID_N); gi += 256) s_grid[gi] = (CONST_GRID)[gi]; \
+    __syncthreads(); \
+    const int row0 = (int)blockIdx.x * 32, n_blocks = moe_latent >> 5; \
+    const size_t row_bytes = (size_t)(moe_latent >> 8) * (size_t)(SBB), slice_bytes = (size_t)n_ff_exp * row_bytes; \
+    const unsigned char *wslice = w1_hot + (size_t)tl.slot * slice_bytes; \
+    const int n_nt = (tl.n_cols > 8) ? 2 : 1; \
+    float acc[2][2][4]; \
+    _Pragma("unroll") for (int mt = 0; mt < 2; mt++) _Pragma("unroll") for (int nt = 0; nt < 2; nt++) \
+        _Pragma("unroll") for (int e = 0; e < 4; e++) acc[mt][nt][e] = 0.0f; \
+    for (int b = warp; b < n_blocks; b += 8) { \
+        unsigned bf[2][2]; float xdv[2][2]; \
+        _Pragma("unroll") for (int nt = 0; nt < 2; nt++) { \
+            bf[nt][0] = 0u; bf[nt][1] = 0u; float xdg = 0.0f; \
+            if (nt < n_nt) { \
+                int col = nt * 8 + gid; \
+                if (col < tl.n_cols) { \
+                    int tok = tasks[tl.task0 + col].tok_idx; \
+                    const nc_q8_block_dev *xb = zq + (size_t)tok * (size_t)n_blocks + (size_t)b; \
+                    const uint32_t *x32 = (const uint32_t *)(xb->qs); \
+                    bf[nt][0] = x32[tig]; bf[nt][1] = x32[4 + tig]; xdg = xb->d; \
+                } \
+            } \
+            xdv[nt][0] = __shfl_sync(0xffffffffu, xdg, (2 * tig) << 2); \
+            xdv[nt][1] = __shfl_sync(0xffffffffu, xdg, (2 * tig + 1) << 2); \
+        } \
+        _Pragma("unroll") for (int mt = 0; mt < 2; mt++) { \
+            int r0 = row0 + mt * 16 + gid, r1 = r0 + 8; \
+            float ws0 = 0.0f, ws1 = 0.0f; int32_t w0s8[8], w1s8[8]; \
+            UNPACK_GRID_FN(wslice + (size_t)r0 * row_bytes + (size_t)(b >> 3) * (size_t)(SBB), b & 7, s_grid, &ws0, w0s8); \
+            UNPACK_GRID_FN(wslice + (size_t)r1 * row_bytes + (size_t)(b >> 3) * (size_t)(SBB), b & 7, s_grid, &ws1, w1s8); \
+            unsigned af0 = (unsigned)w0s8[tig], af2 = (unsigned)w0s8[4 + tig]; \
+            unsigned af1 = (unsigned)w1s8[tig], af3 = (unsigned)w1s8[4 + tig]; \
+            _Pragma("unroll") for (int nt = 0; nt < 2; nt++) { \
+                if (nt < n_nt) { \
+                    int ci[4] = { 0, 0, 0, 0 }; \
+                    nc_i8_mma32(ci, af0, af1, af2, af3, bf[nt][0], bf[nt][1]); \
+                    acc[mt][nt][0] = __fadd_rn(acc[mt][nt][0], __fmul_rn((float)ci[0], __fmul_rn(ws0, xdv[nt][0]))); \
+                    acc[mt][nt][1] = __fadd_rn(acc[mt][nt][1], __fmul_rn((float)ci[1], __fmul_rn(ws0, xdv[nt][1]))); \
+                    acc[mt][nt][2] = __fadd_rn(acc[mt][nt][2], __fmul_rn((float)ci[2], __fmul_rn(ws1, xdv[nt][0]))); \
+                    acc[mt][nt][3] = __fadd_rn(acc[mt][nt][3], __fmul_rn((float)ci[3], __fmul_rn(ws1, xdv[nt][1]))); \
+                } \
+            } \
+        } \
+    } \
+    _Pragma("unroll") for (int mt = 0; mt < 2; mt++) _Pragma("unroll") for (int nt = 0; nt < 2; nt++) { \
+        int c0 = nt * 8 + 2 * tig, r0 = mt * 16 + gid; \
+        P[warp][r0 + 0][c0 + 0] = acc[mt][nt][0]; P[warp][r0 + 0][c0 + 1] = acc[mt][nt][1]; \
+        P[warp][r0 + 8][c0 + 0] = acc[mt][nt][2]; P[warp][r0 + 8][c0 + 1] = acc[mt][nt][3]; \
+    } \
+    __syncthreads(); \
+    _Pragma("unroll") for (int pass = 0; pass < 2; pass++) { \
+        int col = pass * 8 + warp; \
+        if (col < tl.n_cols) { \
+            float p04 = __fadd_rn(P[0][lane][col], P[4][lane][col]); \
+            float p26 = __fadd_rn(P[2][lane][col], P[6][lane][col]); \
+            float p15 = __fadd_rn(P[1][lane][col], P[5][lane][col]); \
+            float p37 = __fadd_rn(P[3][lane][col], P[7][lane][col]); \
+            float hval = nc_clamped_relu2_val(__fadd_rn(__fadd_rn(p04, p26), __fadd_rn(p15, p37))); \
+            float amax = fabsf(hval); \
+            _Pragma("unroll") for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off)); \
+            float d = __fdiv_rn(amax, 127.0f), id = (d != 0.0f) ? __fdiv_rn(1.0f, d) : 0.0f; \
+            int q = __float2int_rn(__fmul_rn(hval, id)); \
+            if (q > 127) q = 127; \
+            if (q < -127) q = -127; \
+            int32_t sq = q; \
+            _Pragma("unroll") for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off); \
+            uint32_t qb = (uint32_t)(uint8_t)q; \
+            uint32_t p4 = qb | (__shfl_down_sync(0xffffffffu, qb, 1) << 8) | (__shfl_down_sync(0xffffffffu, qb, 2) << 16) | (__shfl_down_sync(0xffffffffu, qb, 3) << 24); \
+            nc_q8_block_dev *dst_blk = &hot_hq_out[(size_t)(tl.task0 + col) * (size_t)n_qblks + (size_t)blockIdx.x]; \
+            if ((lane & 3) == 0) ((uint32_t *)(dst_blk->qs))[lane >> 2] = p4; \
+            if (lane == 0) { dst_blk->d = d; dst_blk->sum_q = sq; } \
+        } \
+    } \
+} \
+extern "C" __global__ void __launch_bounds__(256) nc_##TAG##_team_tc_w2_exact( \
+    const unsigned char *w2_hot, const nc_q8_block_dev *hot_hq, const nc_hot_task_dev *tasks, \
+    const nc_hot_tile_dev *tiles, float *exp_out, int n_ff_exp, int moe_latent, int K_used, int n_tiles) \
+{ \
+    int tile_id = (int)blockIdx.y, row0 = (int)blockIdx.x * 32; \
+    if (row0 >= moe_latent || tile_id >= n_tiles) return; \
+    nc_hot_tile_dev tl = tiles[tile_id]; \
+    if (tl.n_cols <= 0) return; \
+    __shared__ uint32_t s_grid[GRID_N]; \
+    __shared__ float P[8][32][16]; \
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3; \
+    for (int gi = tid; gi < (GRID_N); gi += 256) s_grid[gi] = (CONST_GRID)[gi]; \
+    __syncthreads(); \
+    const int n_blocks = n_ff_exp >> 5; \
+    const size_t row_bytes = (size_t)(n_ff_exp >> 8) * (size_t)(SBB), slice_bytes = (size_t)moe_latent * row_bytes; \
+    const unsigned char *wslice = w2_hot + (size_t)tl.slot * slice_bytes; \
+    const int n_nt = (tl.n_cols > 8) ? 2 : 1; \
+    float acc[2][2][4]; \
+    _Pragma("unroll") for (int mt = 0; mt < 2; mt++) _Pragma("unroll") for (int nt = 0; nt < 2; nt++) \
+        _Pragma("unroll") for (int e = 0; e < 4; e++) acc[mt][nt][e] = 0.0f; \
+    for (int b = warp; b < n_blocks; b += 8) { \
+        unsigned bf[2][2]; float xdv[2][2]; \
+        _Pragma("unroll") for (int nt = 0; nt < 2; nt++) { \
+            bf[nt][0] = 0u; bf[nt][1] = 0u; float xdg = 0.0f; \
+            if (nt < n_nt) { \
+                int col = nt * 8 + gid; \
+                if (col < tl.n_cols) { \
+                    const nc_q8_block_dev *xb = hot_hq + (size_t)(tl.task0 + col) * (size_t)n_blocks + (size_t)b; \
+                    const uint32_t *x32 = (const uint32_t *)(xb->qs); \
+                    bf[nt][0] = x32[tig]; bf[nt][1] = x32[4 + tig]; xdg = xb->d; \
+                } \
+            } \
+            xdv[nt][0] = __shfl_sync(0xffffffffu, xdg, (2 * tig) << 2); \
+            xdv[nt][1] = __shfl_sync(0xffffffffu, xdg, (2 * tig + 1) << 2); \
+        } \
+        _Pragma("unroll") for (int mt = 0; mt < 2; mt++) { \
+            int r0 = row0 + mt * 16 + gid, r1 = r0 + 8; \
+            bool v0 = (r0 < moe_latent), v1 = (r1 < moe_latent); \
+            float ws0 = 0.0f, ws1 = 0.0f; int32_t w0s8[8] = {0}, w1s8[8] = {0}; \
+            if (v0) UNPACK_GRID_FN(wslice + (size_t)r0 * row_bytes + (size_t)(b >> 3) * (size_t)(SBB), b & 7, s_grid, &ws0, w0s8); \
+            if (v1) UNPACK_GRID_FN(wslice + (size_t)r1 * row_bytes + (size_t)(b >> 3) * (size_t)(SBB), b & 7, s_grid, &ws1, w1s8); \
+            unsigned af0 = (unsigned)w0s8[tig], af2 = (unsigned)w0s8[4 + tig]; \
+            unsigned af1 = (unsigned)w1s8[tig], af3 = (unsigned)w1s8[4 + tig]; \
+            _Pragma("unroll") for (int nt = 0; nt < 2; nt++) { \
+                if (nt < n_nt) { \
+                    int ci[4] = { 0, 0, 0, 0 }; \
+                    nc_i8_mma32(ci, af0, af1, af2, af3, bf[nt][0], bf[nt][1]); \
+                    acc[mt][nt][0] = __fadd_rn(acc[mt][nt][0], __fmul_rn((float)ci[0], __fmul_rn(ws0, xdv[nt][0]))); \
+                    acc[mt][nt][1] = __fadd_rn(acc[mt][nt][1], __fmul_rn((float)ci[1], __fmul_rn(ws0, xdv[nt][1]))); \
+                    acc[mt][nt][2] = __fadd_rn(acc[mt][nt][2], __fmul_rn((float)ci[2], __fmul_rn(ws1, xdv[nt][0]))); \
+                    acc[mt][nt][3] = __fadd_rn(acc[mt][nt][3], __fmul_rn((float)ci[3], __fmul_rn(ws1, xdv[nt][1]))); \
+                } \
+            } \
+        } \
+    } \
+    _Pragma("unroll") for (int mt = 0; mt < 2; mt++) _Pragma("unroll") for (int nt = 0; nt < 2; nt++) { \
+        int c0 = nt * 8 + 2 * tig, r0 = mt * 16 + gid; \
+        P[warp][r0 + 0][c0 + 0] = acc[mt][nt][0]; P[warp][r0 + 0][c0 + 1] = acc[mt][nt][1]; \
+        P[warp][r0 + 8][c0 + 0] = acc[mt][nt][2]; P[warp][r0 + 8][c0 + 1] = acc[mt][nt][3]; \
+    } \
+    __syncthreads(); \
+    _Pragma("unroll") for (int pass = 0; pass < 2; pass++) { \
+        int col = pass * 8 + warp, gr = row0 + lane; \
+        if (col < tl.n_cols && gr < moe_latent) { \
+            float p04 = __fadd_rn(P[0][lane][col], P[4][lane][col]); \
+            float p26 = __fadd_rn(P[2][lane][col], P[6][lane][col]); \
+            float p15 = __fadd_rn(P[1][lane][col], P[5][lane][col]); \
+            float p37 = __fadd_rn(P[3][lane][col], P[7][lane][col]); \
+            float sum = __fadd_rn(__fadd_rn(p04, p26), __fadd_rn(p15, p37)); \
+            nc_hot_task_dev tk = tasks[tl.task0 + col]; \
+            size_t dst_idx = ((size_t)tk.tok_idx * (size_t)K_used + (size_t)tk.pick_k) * (size_t)moe_latent + (size_t)gr; \
+            exp_out[dst_idx] = sum; \
+        } \
+    } \
+}
+
+NC_DEF_IQ3_TEAM_TC_EXACT(iq3_xxs, 98u,  256, c_nc_iq3xxs_grid, nc_iq3xxs_unpack32_s8_grid)
+NC_DEF_IQ3_TEAM_TC_EXACT(iq3_s,   110u, 512, c_nc_iq3s_grid,   nc_iq3s_unpack32_s8_grid)
+#undef NC_DEF_IQ3_TEAM_TC_EXACT
+
+// -----------------------------------------------------------------------------
+// 13. Frontier Wave B: 0-ULP Zero-Sync Sparse-MQA VRAM Hot-Slot Demand Paging
+// -----------------------------------------------------------------------------
+extern "C" __global__ void nc_mqa_cell_forget(int32_t *place, int32_t *owner, int32_t *used,
+                                              int pos, int T, int n_ctx, int cap_slots) {
+    int idx = pos + (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int step = (int)(gridDim.x * blockDim.x);
+    int hi = pos + T;
+    if (hi > n_ctx) hi = n_ctx;
+    for (int tau = idx; tau < hi; tau += step) {
+        if (tau < 0) continue;
+        int s = place[tau];
+        if (s >= 0 && s < cap_slots) {
+            place[tau] = -1;
+            owner[s] = -1;
+            used[s] = 0;
+        }
+    }
+}
+
+extern "C" __global__ void nc_mqa_cell_mark(const int32_t *sel_keys, const uint8_t *chunk_in_vram,
+                                            int t_sp0, int T, int idx_topk, int chunk_shift, int n_ctx,
+                                            int32_t *place, int32_t *used, int32_t *meta,
+                                            int32_t *miss, int cap_slots) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = (T - t_sp0) * idx_topk;
+    if (i >= total) return;
+    int tau = sel_keys[(size_t)t_sp0 * (size_t)idx_topk + (size_t)i];
+    if (tau < 0 || tau >= n_ctx) return;
+    if (chunk_in_vram && chunk_in_vram[tau >> chunk_shift] != 0) return;
+    int round = meta[0] + 1;
+    int old = atomicCAS(&place[tau], -1, -2);
+    if (old >= 0) {
+        used[old] = round;
+    } else if (old == -1) {
+        int m = atomicAdd(&meta[1], 1);
+        if (m < cap_slots) miss[m] = tau;
+        else place[tau] = -1;
+    }
+}
+
+extern "C" __global__ void nc_mqa_cell_room(const int32_t *used, int32_t *meta,
+                                            int32_t *room, int cap_slots) {
+    if (meta[1] == 0) return;
+    int s = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (s >= cap_slots) return;
+    int round = meta[0] + 1;
+    int u = used[s];
+    if (u == round) return;
+    if (u < round - 1) {
+        int i = atomicAdd(&meta[2], 1);
+        room[i] = s;
+    } else {
+        int i = atomicAdd(&meta[3], 1);
+        room[cap_slots - 1 - i] = s;
+    }
+}
+
+extern "C" __global__ void nc_mqa_cell_fill(unsigned char *hot_k, unsigned char *hot_v, float *hot_sc,
+                                            const unsigned long long *chunk_bases,
+                                            unsigned long long layer_off,
+                                            unsigned long long k_layer_b,
+                                            unsigned long long v_layer_b,
+                                            int head_dim, int chunk_shift, int n_ctx, int cap_slots,
+                                            int32_t *place, int32_t *owner, int32_t *used,
+                                            const int32_t *meta, const int32_t *room, const int32_t *miss) {
+    __shared__ int sh_s, sh_tau;
+    const int tid = (int)threadIdx.x;
+    const int n_miss = meta[1];
+    const int cmask = (1 << chunk_shift) - 1;
+    for (int m = (int)blockIdx.x; m < n_miss; m += (int)gridDim.x) {
+        if (tid == 0) {
+            const int n_old = meta[2], n_rec = meta[3];
+            const int tau = miss[m];
+            const int s = (m < n_old) ? room[m]
+                        : ((m - n_old < n_rec) ? room[cap_slots - 1 - (m - n_old)] : -1);
+            sh_tau = tau;
+            sh_s = s;
+            if (s >= 0) {
+                int prev = owner[s];
+                if (prev >= 0 && prev < n_ctx) place[prev] = -1;
+                owner[s] = tau;
+                used[s] = meta[0] + 1;
+                place[tau] = s;
+            } else if (tau >= 0 && tau < n_ctx) {
+                place[tau] = -1;
+            }
+        }
+        __syncthreads();
+        if (sh_s >= 0) {
+            int cid = sh_tau >> chunk_shift;
+            size_t crow = (size_t)(sh_tau & cmask);
+            const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+            const unsigned char *sk = cbase + crow * (size_t)head_dim;
+            const unsigned char *sv = cbase + (size_t)k_layer_b + crow * (size_t)head_dim;
+            const float *ssc        = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+            unsigned char *dk = hot_k + (size_t)sh_s * (size_t)head_dim;
+            unsigned char *dv = hot_v + (size_t)sh_s * (size_t)head_dim;
+            float *dsc        = hot_sc + (size_t)sh_s * 4u;
+            if ((head_dim & 3) == 0) {
+                int nw = head_dim >> 2;
+                if (tid < nw) ((uint32_t *)dk)[tid] = ((const uint32_t *)sk)[tid];
+                else if (tid < 2 * nw) ((uint32_t *)dv)[tid - nw] = ((const uint32_t *)sv)[tid - nw];
+                else if (tid < 2 * nw + 4) dsc[tid - 2 * nw] = ssc[tid - 2 * nw];
+            } else {
+                for (int d = tid; d < head_dim; d += (int)blockDim.x) {
+                    dk[d] = sk[d];
+                    dv[d] = sv[d];
+                }
+                if (tid < 4) dsc[tid] = ssc[tid];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void nc_mqa_cell_swap(int32_t *sel_keys, const int32_t *place,
+                                            int t_sp0, int T, int idx_topk, int n_ctx) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = (T - t_sp0) * idx_topk;
+    if (i >= total) return;
+    size_t off = (size_t)t_sp0 * (size_t)idx_topk + (size_t)i;
+    int tau = sel_keys[off];
+    if (tau < 0 || tau >= n_ctx) return;
+    int s = place[tau];
+    if (s >= 0) sel_keys[off] = n_ctx + s;
+}
+
+extern "C" __global__ void nc_mqa_cell_next(int32_t *used, int32_t *meta, int cap_slots) {
+    int round = meta[0];
+    if (round >= 0x3fffffff) {
+        int s = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+        if (s < cap_slots) used[s] = (used[s] >= round) ? 1 : 0;
+        __syncthreads();
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            meta[0] = 1; meta[1] = 0; meta[2] = 0; meta[3] = 0;
+        }
+        return;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        meta[0] = round + 1;
+        meta[1] = 0;
+        meta[2] = 0;
+        meta[3] = 0;
+    }
+}
+
+extern "C" __global__ void nc_mqa_sparse_attn_paged_hot(
+    const float *q_in,
+    const unsigned long long *chunk_bases,
+    unsigned long long layer_off,
+    unsigned long long k_layer_b,
+    unsigned long long v_layer_b,
+    const unsigned char *hot_k,
+    const unsigned char *hot_v,
+    const float *hot_sc,
+    const int32_t *sel_keys,
+    float *attn_out,
+    int n_head,
+    int head_dim,
+    int idx_topk,
+    int chunk_shift,
+    int n_ctx,
+    int pos,
+    int T)
+{
+    extern __shared__ float sm_scores[];
+    __shared__ float sm_wmax[8];
+    __shared__ float sm_gmax;
+    __shared__ float sm_inv_sum;
+
+    int h    = (int)blockIdx.x;
+    int t    = (int)blockIdx.y;
+    int tid  = (int)threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    if (h >= n_head || t >= T) return;
+
+    int seq_len    = pos + t + 1;
+    bool is_sparse = (seq_len > idx_topk);
+    int n_keys     = is_sparse ? idx_topk : seq_len;
+    int gw         = head_dim < 128 ? head_dim : 128;
+    int cmask      = (1 << chunk_shift) - 1;
+    float scale    = __fdiv_rn(1.0f, __fsqrt_rn((float)head_dim));
+
+    const float *qh = q_in + ((size_t)t * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+    const int32_t *tkeys = sel_keys + (size_t)t * (size_t)idx_topk;
+
+    float local_max = -1e38f;
+    for (int i = warp; i < n_keys; i += 8) {
+        int raw = is_sparse ? tkeys[i] : i;
+        const unsigned char *kt;
+        const float *ksc;
+        if (raw >= n_ctx) {
+            size_t hs = (size_t)(raw - n_ctx);
+            kt  = hot_k + hs * (size_t)head_dim;
+            ksc = hot_sc + hs * 4u;
+        } else {
+            int cid = raw >> chunk_shift;
+            size_t crow = (size_t)(raw & cmask);
+            const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+            kt  = cbase + crow * (size_t)head_dim;
+            ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+        }
+        float ks0 = ksc[0], ks1 = ksc[1];
+        float dot = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) {
+            float kv = __fmul_rn(nc_e4m3fn_to_f32(kt[d]), (d >= gw) ? ks1 : ks0);
+            dot = __fadd_rn(dot, __fmul_rn(qh[d], kv));
+        }
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 16));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 8));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 4));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 2));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 1));
+        if (lane == 0) {
+            float sc = __fmul_rn(dot, scale);
+            sm_scores[i] = sc;
+            if (sc > local_max) local_max = sc;
+        }
+    }
+    if (lane == 0) sm_wmax[warp] = local_max;
+    __syncthreads();
+
+    if (tid == 0) {
+        float gm = sm_wmax[0];
+        for (int w = 1; w < 8; w++) if (sm_wmax[w] > gm) gm = sm_wmax[w];
+        sm_gmax = gm;
+    }
+    __syncthreads();
+
+    float gm = sm_gmax;
+    for (int i = tid; i < n_keys; i += 256)
+        sm_scores[i] = nc_p_expf(__fsub_rn(sm_scores[i], gm));
+    __syncthreads();
+
+    if (tid == 0) {
+        double zsum = 0.0;
+        for (int i = 0; i < n_keys; i++) zsum = __dadd_rn(zsum, (double)sm_scores[i]);
+        sm_inv_sum = __fdiv_rn(1.0f, __double2float_rn(zsum));
+    }
+    __syncthreads();
+
+    float inv_z = sm_inv_sum;
+    float *odst = attn_out + ((size_t)t * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+    for (int d = tid; d < head_dim; d += 256) {
+        int vg = (d >= gw) ? 3 : 2;
+        float acc = 0.0f;
+        for (int i = 0; i < n_keys; i++) {
+            int raw = is_sparse ? tkeys[i] : i;
+            const unsigned char *vt;
+            float vs;
+            if (raw >= n_ctx) {
+                size_t hs = (size_t)(raw - n_ctx);
+                vt = hot_v + hs * (size_t)head_dim;
+                vs = hot_sc[hs * 4u + (size_t)vg];
+            } else {
+                int cid = raw >> chunk_shift;
+                size_t crow = (size_t)(raw & cmask);
+                const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+                const float *ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+                vs = ksc[vg];
+                vt = cbase + (size_t)k_layer_b + crow * (size_t)head_dim;
+            }
+            float vv = __fmul_rn(nc_e4m3fn_to_f32(vt[d]), vs);
+            acc = __fadd_rn(acc, __fmul_rn(sm_scores[i], vv));
+        }
+        odst[d] = __fmul_rn(acc, inv_z);
+    }
+}
+
+extern "C" __global__ void nc_mqa_sparse_attn_fast_paged_hot(
+    const float *q_in,
+    const unsigned long long *chunk_bases,
+    unsigned long long layer_off,
+    unsigned long long k_layer_b,
+    unsigned long long v_layer_b,
+    const unsigned char *hot_k,
+    const unsigned char *hot_v,
+    const float *hot_sc,
+    const int32_t *sel_keys,
+    float *attn_out,
+    int n_head,
+    int head_dim,
+    int idx_topk,
+    int chunk_shift,
+    int n_ctx,
+    int pos,
+    int T)
+{
+    extern __shared__ float sm_scores[];
+    __shared__ float sm_wmax[8];
+    __shared__ float sm_wsum[8];
+    __shared__ float sm_gmax;
+    __shared__ float sm_inv_sum;
+
+    int h    = (int)blockIdx.x;
+    int t    = (int)blockIdx.y;
+    int tid  = (int)threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    if (h >= n_head || t >= T) return;
+
+    int seq_len    = pos + t + 1;
+    bool is_sparse = (seq_len > idx_topk);
+    int n_keys     = is_sparse ? idx_topk : seq_len;
+    int gw         = head_dim < 128 ? head_dim : 128;
+    int cmask      = (1 << chunk_shift) - 1;
+    float scale    = rsqrtf((float)head_dim);
+
+    const float *qh = q_in + ((size_t)t * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+    const int32_t *tkeys = sel_keys + (size_t)t * (size_t)idx_topk;
+
+    float local_max = -1e38f;
+    for (int i = warp; i < n_keys; i += 8) {
+        int raw = is_sparse ? tkeys[i] : i;
+        const unsigned char *kt;
+        const float *ksc;
+        if (raw >= n_ctx) {
+            size_t hs = (size_t)(raw - n_ctx);
+            kt  = hot_k + hs * (size_t)head_dim;
+            ksc = hot_sc + hs * 4u;
+        } else {
+            int cid = raw >> chunk_shift;
+            size_t crow = (size_t)(raw & cmask);
+            const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+            kt  = cbase + crow * (size_t)head_dim;
+            ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+        }
+        float ks0 = ksc[0], ks1 = ksc[1];
+        float dot = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) {
+            float kv = nc_e4m3fn_to_f32(kt[d]) * ((d >= gw) ? ks1 : ks0);
+            dot += qh[d] * kv;
+        }
+        for (int off = 16; off > 0; off >>= 1)
+            dot += __shfl_down_sync(0xffffffffu, dot, off);
+        if (lane == 0) {
+            float sc = dot * scale;
+            sm_scores[i] = sc;
+            if (sc > local_max) local_max = sc;
+        }
+    }
+    if (lane == 0) sm_wmax[warp] = local_max;
+    __syncthreads();
+
+    if (warp == 0) {
+        float gm = (lane < 8) ? sm_wmax[lane] : -1e38f;
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 4));
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 2));
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 1));
+        if (lane == 0) sm_gmax = gm;
+    }
+    __syncthreads();
+
+    float gm = sm_gmax;
+    float psum = 0.0f;
+    for (int i = tid; i < n_keys; i += 256) {
+        float p = nc_fast_expf(sm_scores[i] - gm);
+        sm_scores[i] = p;
+        psum += p;
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        psum += __shfl_xor_sync(0xffffffffu, psum, off);
+    if (lane == 0) sm_wsum[warp] = psum;
+    __syncthreads();
+
+    if (warp == 0) {
+        float zs = (lane < 8) ? sm_wsum[lane] : 0.0f;
+        zs += __shfl_xor_sync(0xffffffffu, zs, 4);
+        zs += __shfl_xor_sync(0xffffffffu, zs, 2);
+        zs += __shfl_xor_sync(0xffffffffu, zs, 1);
+        if (lane == 0) sm_inv_sum = 1.0f / zs;
+    }
+    __syncthreads();
+
+    float inv_z = sm_inv_sum;
+    float *odst = attn_out + ((size_t)t * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+    if (head_dim <= 128) {
+        __shared__ float sm_vhalf[128];
+        int d = tid & 127;
+        int half = tid >> 7;
+        float acc = 0.0f;
+        if (d < head_dim) {
+            int vg = (d >= gw) ? 3 : 2;
+            for (int i = half; i < n_keys; i += 2) {
+                int raw = is_sparse ? tkeys[i] : i;
+                const unsigned char *vt;
+                float vs;
+                if (raw >= n_ctx) {
+                    size_t hs = (size_t)(raw - n_ctx);
+                    vt = hot_v + hs * (size_t)head_dim;
+                    vs = hot_sc[hs * 4u + (size_t)vg];
+                } else {
+                    int cid = raw >> chunk_shift;
+                    size_t crow = (size_t)(raw & cmask);
+                    const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+                    const float *ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+                    vs = ksc[vg];
+                    vt = cbase + (size_t)k_layer_b + crow * (size_t)head_dim;
+                }
+                acc += sm_scores[i] * (nc_e4m3fn_to_f32(vt[d]) * vs);
+            }
+            if (half == 1) sm_vhalf[d] = acc;
+        }
+        __syncthreads();
+        if (half == 0 && d < head_dim)
+            odst[d] = (acc + sm_vhalf[d]) * inv_z;
+    } else {
+        for (int d = tid; d < head_dim; d += 256) {
+            int vg = (d >= gw) ? 3 : 2;
+            float acc = 0.0f;
+            for (int i = 0; i < n_keys; i++) {
+                int raw = is_sparse ? tkeys[i] : i;
+                const unsigned char *vt;
+                float vs;
+                if (raw >= n_ctx) {
+                    size_t hs = (size_t)(raw - n_ctx);
+                    vt = hot_v + hs * (size_t)head_dim;
+                    vs = hot_sc[hs * 4u + (size_t)vg];
+                } else {
+                    int cid = raw >> chunk_shift;
+                    size_t crow = (size_t)(raw & cmask);
+                    const unsigned char *cbase = (const unsigned char *)(uintptr_t)chunk_bases[cid] + (size_t)layer_off;
+                    const float *ksc = (const float *)(cbase + (size_t)k_layer_b + (size_t)v_layer_b) + crow * 4u;
+                    vs = ksc[vg];
+                    vt = cbase + (size_t)k_layer_b + crow * (size_t)head_dim;
+                }
+                acc += sm_scores[i] * (nc_e4m3fn_to_f32(vt[d]) * vs);
+            }
+            odst[d] = acc * inv_z;
+        }
+    }
+}
