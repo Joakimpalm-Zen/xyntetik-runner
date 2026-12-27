@@ -6129,6 +6129,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_pull.py \
     tests/test_qsa_score.py \
     tests/test_quant_fidelity.py \
+    tests/test_quant_surgery_switches.py \
     tests/test_queued_load_disconnect.py \
     tests/test_qwen35_kv_rows.py \
     tests/test_qwen35moe.py \
@@ -6191,6 +6192,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_session_images.py \
     tests/test_sign_model.py \
     tests/test_site_tiers.py \
+    tests/test_slot_affinity_and_pfx.py \
     tests/test_slot_device_state.py \
     tests/test_soak_serve.py \
     tests/test_spark2_5.py \

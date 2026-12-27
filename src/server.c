@@ -131,7 +131,8 @@ static size_t preamble_at(int tmpl, const chat_msg *msgs, int n_msgs,
     int k = 0;
     while (k < n_msgs && msgs[k].role && !strcmp(msgs[k].role, "system")) k++;
     *has_system = k > 0 && k < n_msgs;
-    if (!*has_system) return 0;
+    bool has_tools = (tools && tools->type == J_ARR && tools->n > 0) || response_schema != NULL;
+    if (!*has_system && !(k == 0 && n_msgs > 0 && has_tools)) return 0;
     return generation_prompt_at(tmpl, msgs, k, thinking, tools, response_schema,
                                 prompt);
 }
@@ -159,12 +160,12 @@ char *render_prompt_state_rf_alloc(int tmpl, const chat_msg *msgs, int n_msgs,
         // unnecessarily, which costs a render; the reverse mistake costs the
         // user's question.
         if (n < cap && strlen(p) + 1 < cap) {
-            if (st && add_assistant)
+            if (st && add_assistant) {
                 st->gen_at = generation_prompt_at(tmpl, msgs, n_msgs, thinking,
                                                   tools, response_schema, p);
-            if (st && add_assistant && kvsnap_auto_on())
                 st->pre_at = preamble_at(tmpl, msgs, n_msgs, thinking, tools,
                                          response_schema, p, &st->pre_sys);
+            }
             return p;
         }
         free(p);
@@ -917,8 +918,14 @@ bool template_kwarg_refused(slot_t *s, sock_t fd, jv *req, int surface) {
     return true;
 }
 
+static void handle_chat_render_ex(slot_t *s, sock_t fd, jv *req,
+                                  bool add_assistant, bool want_state,
+                                  chat_prompt_fn run);
+
 static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
-                               bool add_assistant, chat_prompt_fn run);
+                               bool add_assistant, chat_prompt_fn run) {
+    handle_chat_render_ex(s, fd, req, add_assistant, true, run);
+}
 
 static void chat_generate(slot_t *s, sock_t fd, const char *prompt, jv *req,
                           const tool_envelope *env, const render_state *rs) {
@@ -929,8 +936,9 @@ static void handle_chat(slot_t *s, sock_t fd, jv *req) {
     handle_chat_render(s, fd, req, true, chat_generate);
 }
 
-static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
-                               bool add_assistant, chat_prompt_fn run) {
+static void handle_chat_render_ex(slot_t *s, sock_t fd, jv *req,
+                                  bool add_assistant, bool want_state,
+                                  chat_prompt_fn run) {
     jv *msgs = jv_get(req, "messages");
     if (!msgs || msgs->type != J_ARR || msgs->n == 0) {
         send_error(fd, 400, "missing messages");
@@ -1325,15 +1333,15 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         thinking |= effort;
     }
     if (vision_ok) thinking |= THINK_VISION_OK;
-    render_state rs;
+    render_state rs = {0};
     prompt = render_prompt_state_rf_alloc(s->tmpl, cm, n_cm, add_assistant,
                                           thinking, native_tools, slot_prompt_schema(s, rf_schema),
-                                          total + 256, &rs);
+                                          total + 256, want_state ? &rs : NULL);
     if (!prompt) {
         send_error(fd, 500, "out of memory building chat prompt");
         goto out;
     }
-    run(s, fd, prompt, req, strict ? &env : NULL, &rs);
+    run(s, fd, prompt, req, strict ? &env : NULL, want_state ? &rs : NULL);
 out:
     free(prompt);
     for (int i = 0; i < n_own; i++) free(owned[i]);
@@ -1414,15 +1422,17 @@ static void context_pin_prompt(slot_t *s, sock_t fd, const char *prompt,
     }
     if (rc == PFX_CTX_UNSUPPORTED && s->m->ink2) {
         send_error_detail(fd, 409, "this model cannot fork a pinned prefix: inkling2_loop keeps its K/V and "
-                          "convolution histories in its own cache, which the shared prefix cache does not "
-                          "serve (a request repeating a prefix re-prefills it)", NULL, "context_unsupported");
+                          "convolution histories in its own cache, which named contexts and on-disk stores do "
+                          "not carry (automatic in-memory prefix reuse across slots still applies)",
+                          NULL, "context_unsupported");
         return;
     }
     if (rc == PFX_CTX_UNSUPPORTED && model_qsa_state_live(s->m)) {
         send_error_detail(fd, 409, "this model cannot fork a pinned prefix: its sparse-attention index "
                           "(Qwen4 at a context past the indexer's budget) lives beside "
-                          "the KV rows, and a snapshot does not carry it (a request repeating a prefix "
-                          "re-prefills it)", NULL, "context_unsupported");
+                          "the KV rows, which named contexts and on-disk stores do not carry "
+                          "(automatic in-memory prefix reuse across slots still applies)",
+                          NULL, "context_unsupported");
         return;
     }
     if (rc == PFX_CTX_UNSUPPORTED) {
@@ -1849,7 +1859,7 @@ static void handle_session_resume(slot_t *s, sock_t fd, jv *req,
     char keywhy[320];
     if (!why) why = session_key_mismatch(sm, e, keywhy, sizeof keywhy);
     if (!why && (img.n_vocab != s->m->n_vocab ||
-                 img.state_n != prefix_cache_entry_bytes(s->m, sm->n_tokens)))
+                 img.state_n != engine_state_bytes_at(s->m, sm->n_tokens)))
         why = "the image's state does not fit this model";
     if (!why && stop_at && (stop_at <= sm->generated || stop_at >= sm->max_new))
         why = "suspend_after must lie after the image's point and before its "
@@ -3402,7 +3412,177 @@ static int test_request_tail_ms(void) {
     return ms;
 }
 
-static void handle_conn(slot_t *s, sock_t fd) {
+static _Thread_local char *g_affinity_chat_prompt;
+
+static void chat_affinity_capture(slot_t *s, sock_t fd, const char *prompt,
+                                  jv *req, const tool_envelope *env,
+                                  const render_state *rs) {
+    (void)s; (void)fd; (void)req; (void)env; (void)rs;
+    free(g_affinity_chat_prompt);
+    g_affinity_chat_prompt = prompt ? strdup(prompt) : NULL;
+}
+
+static bool chat_msgs_have_image(const jv *msgs) {
+    if (!msgs || msgs->type != J_ARR) return false;
+    for (int i = 0; i < msgs->n; i++) {
+        const jv *c = jv_get(msgs->items[i], "content");
+        if (!c || c->type != J_ARR) continue;
+        for (int j = 0; j < c->n; j++) {
+            const char *t = jv_str(jv_get(c->items[j], "type"), "");
+            if (!strcmp(t, "image_url") || !strcmp(t, "input_image") ||
+                !strcmp(t, "image") || jv_get(c->items[j], "image_url") ||
+                jv_get(c->items[j], "image"))
+                return true;
+        }
+    }
+    return false;
+}
+
+static void affinity_ts_in(struct timespec *ts, double secs) {
+    timespec_get(ts, TIME_UTC);
+    long long ns = (long long)ts->tv_nsec + (long long)(secs * 1e9);
+    ts->tv_sec  += (time_t)(ns / 1000000000LL);
+    ts->tv_nsec  = (long)(ns % 1000000000LL);
+}
+
+// Non-blocking 1-hop idle-slot prefix affinity: when an incoming single-model
+// completion lands on slot `s`, check if any currently parked or draining peer
+// slot holds a strictly longer valid KV / recurrent turn-mark prefix for this
+// request's prompt. A peer in `finishing` has already ended token generation
+// and is writing its reply / cleaning up, so wait briefly for it to publish
+// `draining` under SV.q.mu before scoring. Never waits on busy prefill/decode
+// slots; at most one hop.
+static bool try_affinity_handoff(slot_t *s, sock_t fd, const char *method,
+                                 const char *path, char *body,
+                                 size_t content_length, jv *req, int adapter) {
+    if (!s || !s->m || !s->tok || SV.n_reg > 0 || SV.n_slots <= 1) return false;
+    bool is_chat = !strcmp(path, "/v1/chat/completions");
+    bool is_text = !strcmp(path, "/v1/completions");
+    if (!is_chat && !is_text) return false;
+    bool cache_prompt = true;
+    if (!request_bool(req, "cache_prompt", true, &cache_prompt) || !cache_prompt)
+        return false;
+    if (jv_get(req, "context_id")) return false;
+    if (!validate_single_model_request(SOCK_INVALID, req)) return false;
+
+    bool any_peer = false;
+    pthread_mutex_lock(&SV.q.mu);
+    if (!SV.q.shutdown && SV.slots) {
+        for (int i = 0; i < SV.n_slots; i++) {
+            slot_t *p = &SV.slots[i];
+            if (p != s && !p->has_handoff &&
+                (p->finishing || ((p->parked || p->draining) && p->e.pos >= 16)) &&
+                p->adapter == adapter) {
+                any_peer = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&SV.q.mu);
+    if (!any_peer) return false;
+
+    if (is_chat && chat_msgs_have_image(jv_get(req, "messages")))
+        return false;
+
+    int32_t *ptoks = NULL;
+    int n_ptoks = 0;
+    if (is_text) {
+        jv *p = jv_get(req, "prompt");
+        if (p && p->type == J_ARR) {
+            char why[160];
+            char *txt = prompt_ids_text(s, p, why, sizeof why);
+            if (txt) {
+                n_ptoks = tok_encode_fit(s->tok, txt, true, TOK_PROMPT, 0, &ptoks);
+                free(txt);
+            }
+        } else {
+            const char *txt = jv_str(p, NULL);
+            if (txt)
+                n_ptoks = tok_encode_fit(s->tok, txt, true, TOK_PROMPT, 0, &ptoks);
+        }
+    } else {
+        g_affinity_chat_prompt = NULL;
+        handle_chat_render_ex(s, SOCK_INVALID, req, true, false, chat_affinity_capture);
+        if (g_affinity_chat_prompt) {
+            n_ptoks = tok_encode_fit(s->tok, g_affinity_chat_prompt, true, TOK_PROMPT, 0, &ptoks);
+            free(g_affinity_chat_prompt);
+            g_affinity_chat_prompt = NULL;
+        }
+    }
+    if (!ptoks || n_ptoks < 17 || n_ptoks >= s->m->n_ctx) {
+        free(ptoks);
+        return false;
+    }
+
+    uint64_t want_route = (s->adapter == adapter) ? engine_prompt_route(&s->e) : 0;
+    bool handed = false;
+    pthread_mutex_lock(&SV.q.mu);
+    struct timespec dl;
+    bool have_dl = false;
+    while (!SV.q.shutdown && SV.slots) {
+        bool wait_finishing = false;
+        for (int i = 0; i < SV.n_slots; i++) {
+            slot_t *p = &SV.slots[i];
+            if (p != s && p->finishing && !p->has_handoff && p->adapter == adapter) {
+                wait_finishing = true;
+                break;
+            }
+        }
+        if (!wait_finishing) break;
+        if (!have_dl) { affinity_ts_in(&dl, 0.25); have_dl = true; }
+        if (pthread_cond_timedwait(&SV.q.cv, &SV.q.mu, &dl) == ETIMEDOUT) break;
+    }
+    if (!SV.q.shutdown && SV.slots) {
+        int self_score = (s->adapter == adapter)
+                       ? engine_affinity_score(&s->e, ptoks, n_ptoks, want_route)
+                       : 0;
+        slot_t *best_peer = NULL;
+        int best_score = self_score;
+        for (int i = 0; i < SV.n_slots; i++) {
+            slot_t *p = &SV.slots[i];
+            if (p == s || p->finishing || !(p->parked || p->draining) ||
+                p->has_handoff || p->adapter != adapter)
+                continue;
+            int sc = engine_affinity_score(&p->e, ptoks, n_ptoks, want_route);
+            if (sc > best_score) {
+                best_score = sc;
+                best_peer = p;
+            }
+        }
+        if (best_peer && best_score >= 16) {
+            slot_handoff h = {0};
+            h.fd = fd;
+            h.body = body;
+            h.content_length = content_length;
+            h.req = req;
+            snprintf(h.method, sizeof h.method, "%s", method);
+            snprintf(h.path, sizeof h.path, "%s", path);
+            memcpy(h.cid_next, s->cid_next, sizeof h.cid_next);
+            h.adapter = adapter;
+            h.queue_wait_s = s->queue_wait_s;
+            h.req_t0 = s->req_t0;
+            bool was_parked = best_peer->parked;
+            best_peer->handoff = h;
+            best_peer->has_handoff = true;
+            best_peer->parked = false;
+            best_peer->draining = false;
+            if (was_parked) pthread_cond_signal(&best_peer->wake_cv);
+            handed = true;
+        }
+    }
+    pthread_mutex_unlock(&SV.q.mu);
+    free(ptoks);
+    return handed;
+}
+
+static void handle_parsed_post(slot_t *s, sock_t fd, const char *method,
+                               const char *path, char *body,
+                               size_t content_length, jv *req,
+                               int pre_adapter, bool already_routed,
+                               bool *handed_off);
+
+static void handle_conn(slot_t *s, sock_t fd, bool *handed_off) {
+    if (handed_off) *handed_off = false;
     // A stalled or dead client must not pin a slot: the whole request must
     // arrive within this budget (generation itself is unbounded). Writes get
     // their own bound, since a client that stops reading would park the slot
@@ -3598,23 +3778,48 @@ static void handle_conn(slot_t *s, sock_t fd) {
                           sizeof("/v1/runner/sessions/") - 1) &&
                  strstr(path, "/resume")))) {
         req = body ? json_parse(body, content_length) : NULL;
+        bool handed = false;
+        handle_parsed_post(s, fd, method, path, body, content_length, req,
+                           -1, false, &handed);
+        if (handed) {
+            if (handed_off) *handed_off = true;
+            body = NULL;
+            req = NULL;
+        }
+    } else {
+        send_error(fd, 404, "not found");
+    }
+out:
+    jv_free(req);
+    free(body);
+}
+
+static void handle_parsed_post(slot_t *s, sock_t fd, const char *method,
+                               const char *path, char *body,
+                               size_t content_length, jv *req,
+                               int pre_adapter, bool already_routed,
+                               bool *handed_off) {
+    (void)body;
+    (void)content_length;
+    if (handed_off) *handed_off = false;
+    {
         if (!req) {
             send_error(fd, 400, "invalid JSON body");
         } else {
             jv *model = jv_get(req, "model");
             // R8.6: "<model>:<adapter>" names a per-request adapter; the base
             // is then validated like any request's model
-            int adapter = request_adapter(req);
+            int adapter = already_routed ? pre_adapter : request_adapter(req);
             if (model && model->type != J_NULL && model->type != J_STR) {
                 send_error_detail(fd, 400, "model must be a string", "model",
                                   "invalid_type");
-                goto out;
+                return;
             }
             bool has_keep_alive = false;
             int keep_alive = 0;
             if (!request_keep_alive(req, &has_keep_alive, &keep_alive)) {
                 send_error(fd, 400, "keep_alive out of range");
-                goto out;
+                return;
             }
             // Without a registry (one model under --parallel N > 1) there is no
             // idle or unload machinery, so keep_alive cannot be honoured: refused,
@@ -3632,11 +3837,17 @@ static void handle_conn(slot_t *s, sock_t fd) {
                          SV.n_slots);
                 send_error_detail(fd, 400, msg, "keep_alive",
                                   "keep_alive_unsupported");
-                goto out;
+                return;
             }
             resident_expect expect;
             if (!request_expect_resident(fd, req, &expect)) {
-                goto out;
+                return;
+            }
+            if (!already_routed &&
+                try_affinity_handoff(s, fd, method, path, body, content_length,
+                                     req, adapter)) {
+                if (handed_off) *handed_off = true;
+                return;
             }
             atomic_fetch_add(&SV.active_requests, 1);
             atomic_fetch_add(&SV.total_requests, 1);
@@ -3761,6 +3972,14 @@ static void handle_conn(slot_t *s, sock_t fd) {
             // an /unload that saw this request active left pending_unload for
             // us, and the count must already be zero when we honour it.
             if (test_request_tail_ms()) plat_sleep_ms(test_request_tail_ms());
+            if (s->wake_ready && SV.n_reg == 0 && SV.n_slots > 1) {
+                pthread_mutex_lock(&SV.q.mu);
+                bool was_fin = s->finishing;
+                s->finishing = false;
+                if (!SV.q.shutdown) s->draining = true;
+                if (was_fin) pthread_cond_broadcast(&SV.q.cv);
+                pthread_mutex_unlock(&SV.q.mu);
+            }
             atomic_fetch_sub(&SV.active_requests, 1);
             if (SV.n_reg > 0) {
                 bool unloaded = false;
@@ -3777,12 +3996,7 @@ static void handle_conn(slot_t *s, sock_t fd) {
                 if (unloaded) prefix_cache_clear();
             }
         }
-    } else {
-        send_error(fd, 404, "not found");
     }
-out:
-    jv_free(req);
-    free(body);
 }
 
 // the main thread's FP control state, which the slot threads take (fpenv.h)
@@ -3793,14 +4007,47 @@ static void *slot_worker(void *arg) {
     fpenv_set(slot_fpenv);
     for (;;) {
         double waited = 0;
-        sock_t fd = q_pop(&waited);
-        if (fd == SOCK_INVALID) return NULL;
+        slot_handoff h = {0};
+        h.fd = SOCK_INVALID;
+        bool got_handoff = false;
+        sock_t fd = q_pop_slot(s, &waited, &h, &got_handoff);
+        if (fd == SOCK_INVALID && !got_handoff) return NULL;
+        if (got_handoff) {
+            s->queue_wait_s = h.queue_wait_s;
+            s->req_t0 = h.req_t0;
+            memcpy(s->cid_next, h.cid_next, sizeof s->cid_next);
+            handle_parsed_post(s, h.fd, h.method, h.path, h.body,
+                               h.content_length, h.req, h.adapter, true, NULL);
+            jv_free(h.req);
+            free(h.body);
+            if (s->wake_ready && SV.n_reg == 0 && SV.n_slots > 1) {
+                pthread_mutex_lock(&SV.q.mu);
+                bool was_fin = s->finishing;
+                s->finishing = false;
+                if (!SV.q.shutdown && !s->has_handoff) s->draining = true;
+                if (was_fin) pthread_cond_broadcast(&SV.q.cv);
+                pthread_mutex_unlock(&SV.q.mu);
+            }
+            sock_close_drained(h.fd);
+            continue;
+        }
         s->queue_wait_s = waited;
         s->req_t0 = now_s();
-        handle_conn(s, fd);
-        // a refusal before the body was read leaves bytes in the receive
-        // buffer; drain them so the reply leaves as FIN, never RST
-        sock_close_drained(fd);
+        bool handed_off = false;
+        handle_conn(s, fd, &handed_off);
+        if (!handed_off) {
+            if (s->wake_ready && SV.n_reg == 0 && SV.n_slots > 1) {
+                pthread_mutex_lock(&SV.q.mu);
+                bool was_fin = s->finishing;
+                s->finishing = false;
+                if (!SV.q.shutdown && !s->has_handoff) s->draining = true;
+                if (was_fin) pthread_cond_broadcast(&SV.q.cv);
+                pthread_mutex_unlock(&SV.q.mu);
+            }
+            // a refusal before the body was read leaves bytes in the receive
+            // buffer; drain them so the reply leaves as FIN, never RST
+            sock_close_drained(fd);
+        }
     }
 }
 
@@ -4024,14 +4271,16 @@ static bool stop_was_requested(void) { return win_stop_requested != 0; }
 // process may serve again (tests/test_server_restart.c). Nothing after
 // server_run returns may block on output: the server writes only to unbuffered
 // stderr, so exit() has nothing left to flush. docs/server-notes.md.
-static double drain_grace_s = 2.0, drain_hard_s = 10.0, drain_late_s = 0;
+static atomic_llong drain_grace_us = 2000000LL,
+                    drain_hard_us  = 10000000LL,
+                    drain_late_us  = 0LL;
 static _Atomic(const char *) drain_stage;   // static strings, safe for the watchdog to read
 #define DRAIN_FIRING UINT_MAX     // drain_owner once a watchdog has claimed the exit
 static atomic_uint drain_owner, drain_runs;
 
 double server_drain_deadline(void) {
     long long t = atomic_load(&stop_at_us);
-    return t ? t / 1e6 + drain_grace_s : 0;
+    return t ? t / 1e6 + (double)atomic_load(&drain_grace_us) / 1e6 : 0;
 }
 
 // The test hooks shorten both bounds (RUNNER_TEST_DRAIN_GRACE_MS,
@@ -4041,10 +4290,10 @@ double server_drain_deadline(void) {
 static void drain_bounds_init(void) {
     const char *g = getenv("RUNNER_TEST_DRAIN_GRACE_MS");
     const char *h = getenv("RUNNER_TEST_DRAIN_HARD_MS");
-    drain_grace_s = g && *g ? atof(g) / 1000.0 : 2.0;
-    drain_hard_s = h && *h ? atof(h) / 1000.0 : 10.0;
+    atomic_store(&drain_grace_us, g && *g ? (long long)(atof(g) * 1000.0 + 0.5) : 2000000LL);
+    atomic_store(&drain_hard_us,  h && *h ? (long long)(atof(h) * 1000.0 + 0.5) : 10000000LL);
     const char *l = getenv("RUNNER_TEST_DRAIN_LATE_MS");
-    drain_late_s = l && *l ? atof(l) / 1000.0 : 0;
+    atomic_store(&drain_late_us,  l && *l ? (long long)(atof(l) * 1000.0 + 0.5) : 0LL);
     atomic_store(&stop_at_us, 0);
     atomic_store(&drain_stage, "admission");
 }
@@ -4077,7 +4326,9 @@ static void *drain_note(void *arg) {
 // arg: the number of the server_run whose stop this watchdog bounds
 static void *drain_watchdog(void *arg) {
     unsigned me = (unsigned)(uintptr_t)arg;
-    double hard = drain_hard_s;
+    if (atomic_load(&drain_owner) != me) return NULL;
+    double hard = (double)atomic_load(&drain_hard_us) / 1e6;
+    double late = (double)atomic_load(&drain_late_us) / 1e6;
     // Armed before serving: an accept-path handler, a full queue, or the
     // rejection of queued clients can block before the worker joins begin.
     long long t;
@@ -4103,7 +4354,7 @@ static void *drain_watchdog(void *arg) {
         if (left <= 0) break;
         plat_sleep_ms(left > 0.1 ? 100 : (int)(left * 1000) + 1);
     }
-    if (drain_late_s > 0) plat_sleep_ms((int)(drain_late_s * 1000));
+    if (late > 0) plat_sleep_ms((int)(late * 1000));
     // claim the exit, unless the run released its bound at this very moment
     unsigned owner = me;
     if (!atomic_compare_exchange_strong(&drain_owner, &owner, DRAIN_FIRING)) return NULL;
@@ -4295,6 +4546,17 @@ static void serve_release(model_t *base, tokenizer *tok) {
     // the caller's model sits in slot 0 once startup placed it there
     bool base_placed = n > 0 && base && SV.slots[0].m == base;
     for (int i = 0; i < n; i++) {
+        if (SV.slots[i].has_handoff) {
+            jv_free(SV.slots[i].handoff.req);
+            free(SV.slots[i].handoff.body);
+            if (SV.slots[i].handoff.fd != SOCK_INVALID)
+                sock_close_drained(SV.slots[i].handoff.fd);
+            SV.slots[i].has_handoff = false;
+        }
+        if (SV.slots[i].wake_ready) {
+            pthread_cond_destroy(&SV.slots[i].wake_cv);
+            SV.slots[i].wake_ready = false;
+        }
         engine_release(&SV.slots[i].e);
         free(SV.slots[i].hint_buf);
         SV.slots[i].hint_buf = NULL;
@@ -4602,6 +4864,14 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
         return serve_start_end(base, tok, 1);
     }
     SV.q_ready = true;
+    for (int i = 0; i < parallel; i++) {
+        SV.slots[i].handoff.fd = SOCK_INVALID;
+        if (pthread_cond_init(&SV.slots[i].wake_cv, NULL) != 0) {
+            fprintf(stderr, "error: cannot initialize slot wake condition\n");
+            return serve_start_end(base, tok, 1);
+        }
+        SV.slots[i].wake_ready = true;
+    }
 
     if (SV.n_reg > 0) {
         // swap mode: models are loaded on demand

@@ -647,6 +647,156 @@ static void test_eviction(void) {
     slot_close(&s);
 }
 
+#include <pthread.h>
+
+typedef struct {
+    slot *s;
+    const int32_t *toks;
+    int n;
+} conc_pub_arg;
+
+static pthread_mutex_t g_conc_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_conc_cv = PTHREAD_COND_INITIALIZER;
+static int  g_conc_target, g_conc_arrived, g_conc_epoch, g_conc_calls;
+static int  g_conc_inflight, g_conc_peak;
+static bool g_conc_hold;
+
+static void conc_stage_barrier(void) {
+    pthread_mutex_lock(&g_conc_mu);
+    g_conc_calls++;
+    g_conc_inflight++;
+    if (g_conc_inflight > g_conc_peak) g_conc_peak = g_conc_inflight;
+    pthread_cond_broadcast(&g_conc_cv);
+    if (g_conc_hold) {
+        while (g_conc_hold)
+            pthread_cond_wait(&g_conc_cv, &g_conc_mu);
+    } else if (g_conc_target > 0) {
+        int ep = g_conc_epoch;
+        if (++g_conc_arrived >= g_conc_target) {
+            g_conc_arrived = 0;
+            g_conc_epoch++;
+            pthread_cond_broadcast(&g_conc_cv);
+        } else {
+            while (g_conc_epoch == ep)
+                pthread_cond_wait(&g_conc_cv, &g_conc_mu);
+        }
+    }
+    g_conc_inflight--;
+    pthread_mutex_unlock(&g_conc_mu);
+}
+
+static void *conc_pub_worker(void *arg) {
+    conc_pub_arg *a = arg;
+    engine_prefix_publish(&a->s->e, a->toks, a->n, a->n, 0.01);
+    return NULL;
+}
+
+static void test_concurrent_publish_dedup_and_budget(void) {
+    model_params p = base_params();
+    slot s[4];
+    for (int i = 0; i < 4; i++) {
+        if (!slot_open(&s[i], &p)) return;
+    }
+    if (model_has_recurrent(&s[0].m) || model_kv_ring_active(&s[0].m)) {
+        for (int i = 0; i < 4; i++) slot_close(&s[i]);
+        return;
+    }
+    enum { N = 48 };
+    int32_t sib[2][N];
+    for (int i = 0; i < 2; i++) {
+        fill_tokens(sib[i], N, s[i].m.n_vocab, 7);
+        sib[i][32] = (sib[i][32] + i) % s[i].m.n_vocab;
+        engine_reset(&s[i].e);
+        if (!engine_feed(&s[i].e, sib[i], N)) {
+            for (int k = 0; k < 4; k++) slot_close(&s[k]);
+            return;
+        }
+    }
+
+    // 1. Concurrent diverging siblings (48 tokens sharing 32) must match serial (1 entry, not 2).
+    prefix_cache_clear();
+    prefix_cache_configure(64u * 1024 * 1024, 3600);
+    engine_prefix_publish(&s[0].e, sib[0], N, N, 0.01);
+    engine_prefix_publish(&s[1].e, sib[1], N, N, 0.01);
+    prefix_cache_stats serial_st;
+    prefix_cache_stats_get(&serial_st);
+
+    prefix_cache_clear();
+    prefix_cache_configure(64u * 1024 * 1024, 3600);
+    g_conc_target = 2; g_conc_arrived = 0; g_conc_epoch = 0; g_conc_calls = 0;
+    engine_test_pfx_stage_hook(conc_stage_barrier);
+    conc_pub_arg a0 = { &s[0], sib[0], N }, a1 = { &s[1], sib[1], N };
+    pthread_t th0;
+    pthread_create(&th0, NULL, conc_pub_worker, &a0);
+    conc_pub_worker(&a1);
+    pthread_join(th0, NULL);
+    engine_test_pfx_stage_hook(NULL);
+    prefix_cache_stats conc_st;
+    prefix_cache_stats_get(&conc_st);
+    ck(g_conc_calls == 2, "concurrent sibling publishers both reached unlocked staging");
+    ck(conc_st.entries == serial_st.entries && conc_st.bytes == serial_st.bytes,
+       "concurrent diverging-sibling publish matches serial entry count and bytes");
+
+    // 2. Fully pinned cache rejects new publish under lock BEFORE unlocked staging / pfx_save.
+    size_t entry_b = prefix_cache_entry_bytes(&s[0].m, N);
+    prefix_cache_clear();
+    prefix_cache_configure(entry_b * 2, 3600);
+    ck(prefix_context_pin(&s[0].e, "pin0", sib[0], N) == N, "pin0 fits");
+    ck(prefix_context_pin(&s[1].e, "pin1", sib[1], N) == N, "pin1 fills budget");
+    int32_t distinct[4][N];
+    for (int i = 0; i < 4; i++) {
+        fill_tokens(distinct[i], N, s[i].m.n_vocab, 100 + i * 31);
+        distinct[i][0] = (distinct[i][0] + i + 3) % s[i].m.n_vocab;
+        engine_reset(&s[i].e);
+        engine_feed(&s[i].e, distinct[i], N);
+    }
+    g_conc_target = 0; g_conc_calls = 0;
+    engine_test_pfx_stage_hook(conc_stage_barrier);
+    engine_prefix_publish(&s[2].e, distinct[2], N, N, 0.01);
+    engine_test_pfx_stage_hook(NULL);
+    prefix_cache_stats pin_st;
+    prefix_cache_stats_get(&pin_st);
+    ck(g_conc_calls == 0, "fully pinned cache declines publish before unlocked staging");
+    ck(pin_st.bytes == entry_b * 2 && pin_st.entries == 2, "pinned budget stays exact");
+
+    // 3. While 2 publishers hold the entire 2-entry budget in-flight, 2 additional publishers
+    //    decline immediately under lock before unlocked staging / pfx_save.
+    prefix_cache_clear();
+    prefix_cache_configure(entry_b * 2, 3600);
+    g_conc_target = 0; g_conc_calls = 0; g_conc_inflight = 0; g_conc_peak = 0; g_conc_hold = true;
+    engine_test_pfx_stage_hook(conc_stage_barrier);
+    conc_pub_arg da[2] = { { &s[0], distinct[0], N }, { &s[1], distinct[1], N } };
+    pthread_t dth[2];
+    pthread_create(&dth[0], NULL, conc_pub_worker, &da[0]);
+    pthread_create(&dth[1], NULL, conc_pub_worker, &da[1]);
+    pthread_mutex_lock(&g_conc_mu);
+    while (g_conc_inflight < 2)
+        pthread_cond_wait(&g_conc_cv, &g_conc_mu);
+    pthread_mutex_unlock(&g_conc_mu);
+
+    // Both slots 0 & 1 are now inside unlocked staging holding 2 * entry_b reserved bytes.
+    engine_prefix_publish(&s[2].e, distinct[2], N, N, 0.01);
+    engine_prefix_publish(&s[3].e, distinct[3], N, N, 0.01);
+    ck(g_conc_calls == 2 && g_conc_peak == 2,
+       "in-flight staging reservations block excess concurrent publishers before pfx_save");
+
+    pthread_mutex_lock(&g_conc_mu);
+    g_conc_hold = false;
+    pthread_cond_broadcast(&g_conc_cv);
+    pthread_mutex_unlock(&g_conc_mu);
+    pthread_join(dth[0], NULL);
+    pthread_join(dth[1], NULL);
+    engine_test_pfx_stage_hook(NULL);
+    prefix_cache_stats cap_st;
+    prefix_cache_stats_get(&cap_st);
+    ck(cap_st.bytes == entry_b * 2 && cap_st.entries == 2,
+       "concurrent publishers never exceed cache budget");
+
+    prefix_cache_clear();
+    prefix_cache_configure(64u * 1024 * 1024, 600);
+    for (int i = 0; i < 4; i++) slot_close(&s[i]);
+}
+
 #include "test_stdout.h"
 int main(int argc, char **argv) {
     test_stdout_by_line();
@@ -665,6 +815,7 @@ int main(int argc, char **argv) {
     test_default_budget_bounds();
     test_key_ignores_the_path_spelling();
     test_eviction();
+    test_concurrent_publish_dedup_and_budget();
     if (g_fail) { fprintf(stderr, "test-prefix FAILED\n"); return 1; }
     fprintf(stderr, "test-prefix: all checks passed\n");
     return 0;

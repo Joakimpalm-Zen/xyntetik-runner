@@ -643,6 +643,15 @@ void q_push(sock_t fd) {
         SV.q.at[SV.q.tail] = now_s();
         SV.q.tail = (SV.q.tail + 1) % (int)(sizeof(SV.q.fds) / sizeof(sock_t));
         SV.q.count++;
+        if (SV.slots) {
+            for (int i = 0; i < SV.n_slots; i++) {
+                if (SV.slots[i].parked && !SV.slots[i].has_handoff) {
+                    SV.slots[i].parked = false;
+                    pthread_cond_signal(&SV.slots[i].wake_cv);
+                    break;
+                }
+            }
+        }
         pthread_cond_signal(&SV.q.cv);
     }
     pthread_mutex_unlock(&SV.q.mu);
@@ -668,9 +677,67 @@ sock_t q_pop(double *waited) {
     return fd;
 }
 
+sock_t q_pop_slot(slot_t *s, double *waited, slot_handoff *hout, bool *got_handoff) {
+    if (waited) *waited = 0;
+    if (got_handoff) *got_handoff = false;
+    if (!s || !s->wake_ready) return q_pop(waited);
+    pthread_mutex_lock(&SV.q.mu);
+    s->draining = false;
+    s->finishing = false;
+    for (;;) {
+        if (s->has_handoff) {
+            if (hout) *hout = s->handoff;
+            memset(&s->handoff, 0, sizeof s->handoff);
+            s->handoff.fd = SOCK_INVALID;
+            s->has_handoff = false;
+            s->parked = false;
+            if (SV.q.count > 0 && SV.slots) {
+                for (int i = 0; i < SV.n_slots; i++) {
+                    if (SV.slots[i].parked && !SV.slots[i].has_handoff) {
+                        SV.slots[i].parked = false;
+                        pthread_cond_signal(&SV.slots[i].wake_cv);
+                        break;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&SV.q.mu);
+            if (got_handoff) *got_handoff = true;
+            return hout ? hout->fd : SOCK_INVALID;
+        }
+        if (SV.q.count > 0) {
+            sock_t fd = SV.q.fds[SV.q.head];
+            if (waited) *waited = now_s() - SV.q.at[SV.q.head];
+            SV.q.head = (SV.q.head + 1) % (int)(sizeof(SV.q.fds) / sizeof(sock_t));
+            SV.q.count--;
+            s->parked = false;
+            if (SV.q.count > 0 && SV.slots) {
+                for (int i = 0; i < SV.n_slots; i++) {
+                    if (SV.slots[i].parked && !SV.slots[i].has_handoff) {
+                        SV.slots[i].parked = false;
+                        pthread_cond_signal(&SV.slots[i].wake_cv);
+                        break;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&SV.q.mu);
+            return fd;
+        }
+        if (SV.q.shutdown) {
+            s->parked = false;
+            pthread_mutex_unlock(&SV.q.mu);
+            return SOCK_INVALID;
+        }
+        s->parked = true;
+        pthread_cond_wait(&s->wake_cv, &SV.q.mu);
+    }
+}
+
 void queue_shutdown(void) {
     sock_t pending[512];
     int n = 0;
+    int n_slots = SV.slots && SV.n_slots > 0 ? SV.n_slots : 0;
+    slot_handoff *dropped = n_slots > 0 ? calloc((size_t)n_slots, sizeof *dropped) : NULL;
+    int n_dropped = 0;
     pthread_mutex_lock(&SV.q.mu);
     SV.q.shutdown = true;
     while (SV.q.count > 0) {
@@ -678,10 +745,34 @@ void queue_shutdown(void) {
         SV.q.head = (SV.q.head + 1) % (int)(sizeof(SV.q.fds) / sizeof(sock_t));
         SV.q.count--;
     }
+    if (SV.slots) {
+        for (int i = 0; i < SV.n_slots; i++) {
+            if (SV.slots[i].has_handoff && dropped) {
+                dropped[n_dropped++] = SV.slots[i].handoff;
+                memset(&SV.slots[i].handoff, 0, sizeof SV.slots[i].handoff);
+                SV.slots[i].handoff.fd = SOCK_INVALID;
+                SV.slots[i].has_handoff = false;
+            }
+            SV.slots[i].parked = false;
+            SV.slots[i].draining = false;
+            SV.slots[i].finishing = false;
+            if (SV.slots[i].wake_ready)
+                pthread_cond_broadcast(&SV.slots[i].wake_cv);
+        }
+    }
     pthread_cond_broadcast(&SV.q.cv);
     pthread_mutex_unlock(&SV.q.mu);
     for (int i = 0; i < n; i++) {
         send_error(pending[i], 503, "server shutting down");
         sock_close_drained(pending[i]);
     }
+    for (int i = 0; i < n_dropped; i++) {
+        jv_free(dropped[i].req);
+        free(dropped[i].body);
+        if (dropped[i].fd != SOCK_INVALID) {
+            send_error(dropped[i].fd, 503, "server shutting down");
+            sock_close_drained(dropped[i].fd);
+        }
+    }
+    free(dropped);
 }

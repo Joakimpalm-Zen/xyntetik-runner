@@ -9865,7 +9865,19 @@ static void mv_rows(void *ctx, int i0, int i1) {
                 }
                 return;
             }
-            for (int r = i0; r < i1; r++) {
+            int r = i0;
+            if (type == T_Q6_K) {
+                for (; r + 2 <= i1; r += 2) {
+                    float o0, o1;
+                    if (!vec_dot_pair(type, base + (size_t)r * j->rsz,
+                                      base + (size_t)(r + 1) * j->rsz,
+                                      j->x, n_in, &o0, &o1))
+                        break;
+                    j->y[r]     = o0 * sc + (j->bias ? j->bias[r]     : 0.0f);
+                    j->y[r + 1] = o1 * sc + (j->bias ? j->bias[r + 1] : 0.0f);
+                }
+            }
+            for (; r < i1; r++) {
                 const void *row = base + (size_t)r * j->rsz;
                 j->y[r] = vec_dot(type, row, j->x, n_in) * sc + (j->bias ? j->bias[r] : 0.0f);
             }
@@ -9969,6 +9981,8 @@ static void mv_rows(void *ctx, int i0, int i1) {
 #if defined(__aarch64__) && defined(__ARM_NEON) && \
     !(defined(__AVX2__) && defined(__FMA__) && defined(__F16C__))
                 enum { TCOLS = 32 };
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+                enum { TCOLS = 24 };
 #else
                 enum { TCOLS = 16 };
 #endif
@@ -14395,6 +14409,69 @@ bool model_state_resumable(const model_t *m) {
 }
 
 bool model_qsa_state_live(const model_t *m) { return m && m->qsa_kraw; }
+
+size_t model_qsa_blob_bytes(const model_t *m, int n) {
+    if (!model_qsa_state_live(m) || !m->qsa_kgrp || n <= 0 || n > m->n_ctx ||
+        m->qsa_ratio <= 0 || m->qwen4_index_dim <= 0 || m->qsa_n_slots <= 0 ||
+        m->qsa_kraw_cap <= 0 || m->qsa_groups <= 0)
+        return 0;
+    const size_t ng  = (size_t)(n / m->qsa_ratio);
+    const size_t rem = (size_t)(n % m->qsa_ratio);
+    if (ng > (size_t)m->qsa_groups) return 0;
+    return (size_t)m->qsa_n_slots * (ng + rem) * (size_t)m->qwen4_index_dim * sizeof(float);
+}
+
+bool model_qsa_blob_save(const model_t *m, uint8_t *dst, int n) {
+    if (!dst || model_qsa_blob_bytes(m, n) == 0) return false;
+    const size_t R   = (size_t)m->qsa_ratio;
+    const size_t D   = (size_t)m->qwen4_index_dim;
+    const size_t G   = (size_t)m->qsa_groups;
+    const size_t cap = (size_t)m->qsa_kraw_cap;
+    const size_t ng  = (size_t)n / R;
+    const size_t rem = (size_t)n % R;
+    const size_t rb  = D * sizeof(float);
+    uint8_t *out = dst;
+    for (int s = 0; s < m->qsa_n_slots; s++) {
+        if (ng > 0) {
+            const float *gsrc = m->qsa_kgrp + (size_t)s * G * D;
+            memcpy(out, gsrc, ng * rb);
+            out += ng * rb;
+        }
+        const float *rbase = m->qsa_kraw + (size_t)s * cap * D;
+        for (size_t r = 0; r < rem; r++) {
+            const size_t slot = (ng * R + r) % cap;
+            memcpy(out, rbase + slot * D, rb);
+            out += rb;
+        }
+    }
+    return true;
+}
+
+bool model_qsa_blob_load(model_t *m, const uint8_t *src, int n) {
+    if (!src || model_qsa_blob_bytes(m, n) == 0) return false;
+    const size_t R   = (size_t)m->qsa_ratio;
+    const size_t D   = (size_t)m->qwen4_index_dim;
+    const size_t G   = (size_t)m->qsa_groups;
+    const size_t cap = (size_t)m->qsa_kraw_cap;
+    const size_t ng  = (size_t)n / R;
+    const size_t rem = (size_t)n % R;
+    const size_t rb  = D * sizeof(float);
+    const uint8_t *in = src;
+    for (int s = 0; s < m->qsa_n_slots; s++) {
+        if (ng > 0) {
+            float *gdst = m->qsa_kgrp + (size_t)s * G * D;
+            memcpy(gdst, in, ng * rb);
+            in += ng * rb;
+        }
+        float *rbase = m->qsa_kraw + (size_t)s * cap * D;
+        for (size_t r = 0; r < rem; r++) {
+            const size_t slot = (ng * R + r) % cap;
+            memcpy(rbase + slot * D, in, rb);
+            in += rb;
+        }
+    }
+    return true;
+}
 
 void model_recurrent_reset(model_t *m) {
     if (m && m->ink2) { m->ssm_mark_pos = -1; return; }
@@ -21537,18 +21614,53 @@ static void ple4_rows(const model_t *m, int32_t tok, int pos, int32_t *rows) {
     }
 }
 
-static void ple4_gather(model_t *m, int32_t token, int pos, float *out) {
+static void ple4_gather_recorded(const model_t *m, int32_t token, int pos, float *out,
+                                 int32_t pf_tok, int pf_pos) {
     const int D = m->ple4_head_dim;
     int32_t rows[64];
-    m->ple4_prev[pos] = token;
     ple4_rows(m, token, pos, rows);
     size_t ers = ggml_row_size(m->ple4_table->type, D);
+    const uint8_t *base = (const uint8_t *)m->ple4_table->data;
+#if defined(__GNUC__) || defined(__clang__)
+    if (pf_pos >= 0) {
+        int32_t pf_rows[64];
+        ple4_rows(m, pf_tok, pf_pos, pf_rows);
+        for (int h = 0; h < m->ple4_n_heads; h++)
+            __builtin_prefetch(base + (size_t)pf_rows[h] * ers, 0, 0);
+    }
+#else
+    (void)pf_tok; (void)pf_pos;
+#endif
     for (int h = 0; h < m->ple4_n_heads; h++) {
         float *row = out + (size_t)h * D;
-        dequant_row(m->ple4_table->type,
-                    (const uint8_t *)m->ple4_table->data + (size_t)rows[h] * ers, row, D);
+        dequant_row(m->ple4_table->type, base + (size_t)rows[h] * ers, row, D);
         if (m->ple4_table->scale != 1.0f)
             for (int j = 0; j < D; j++) row[j] *= m->ple4_table->scale;
+    }
+}
+
+static void ple4_gather(model_t *m, int32_t token, int pos, float *out) {
+    m->ple4_prev[pos] = token;
+    ple4_gather_recorded(m, token, pos, out, 0, -1);
+}
+
+typedef struct {
+    const model_t *m;
+    const int32_t *tokens;
+    int            n;
+    int            pos;
+    float         *out;
+} ple4_gather_job;
+
+static void ple4_gather_worker(void *ctx, int b0, int b1) {
+    const ple4_gather_job *j = (const ple4_gather_job *)ctx;
+    const int ed = j->m->ple4_n_heads * j->m->ple4_head_dim;
+    for (int b = b0; b < b1; b++) {
+        int pf = (b + 2 < j->n) ? (b + 2) : -1;
+        ple4_gather_recorded(j->m, j->tokens[b], j->pos + b,
+                             j->out + (size_t)b * (size_t)ed,
+                             pf >= 0 ? j->tokens[pf] : 0,
+                             pf >= 0 ? j->pos + pf : -1);
     }
 }
 
@@ -21565,8 +21677,7 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
     const int E = m->n_embd, hc = m->hc_count, hcd = hc * E;
     const int ed = m->ple4_n_heads * m->ple4_head_dim;
     const int K = m->ple4_conv_kernel, dil = m->ple4_ngram, hist = (K - 1) * dil;
-    for (int b = 0; b < n; b++)
-        ple4_gather(m, tokens[b], pos + b, m->ple4_emb + (size_t)b * ed);
+    model_ple4_gather_rows(m, tokens, n, pos, m->ple4_emb);
     float *key   = m->ple4_tmp;                          // [n][hcd]
     float *query = key + (size_t)n * hcd;                // [n][hcd]
     float *gated = query + (size_t)n * hcd;              // [n][hcd]
@@ -23084,9 +23195,13 @@ void model_ple4_stage(model_t *m, int32_t token, int pos, float *frame) {
 }
 
 void model_ple4_gather_rows(model_t *m, const int32_t *tokens, int n, int pos, float *out) {
-    const int ed = m->ple4_n_heads * m->ple4_head_dim;
-    for (int b = 0; b < n; b++)
-        ple4_gather(m, tokens[b], pos + b, out + (size_t)b * (size_t)ed);
+    if (n <= 0) return;
+    for (int b = 0; b < n; b++) m->ple4_prev[pos + b] = tokens[b];
+    ple4_gather_job job = { m, tokens, n, pos, out };
+    if (m->tp && n >= 4 && tpool_size(m->tp) > 1)
+        tpool_run(m->tp, ple4_gather_worker, &job, n);
+    else
+        ple4_gather_worker(&job, 0, n);
 }
 
 // The backbone's input rows in m->x: the token embeddings, transformed as the
@@ -24162,6 +24277,36 @@ float *model_mtp_step(model_t *m, const float *h, int32_t tok, int pos) {
     float *lg = mtp_step_run(m, h, tok, pos);
     if (lg) route_ran(m, RP_MTP, 1);
     return lg;
+}
+
+static int mtp_argmax_host(const float *x, int n) {
+    return fp_argmax_f32(x, n);
+}
+
+int model_mtp_draft_token(model_t *m) {
+    if (!m) return -1;
+    if (m->nemochonk) {
+        int tok = model_nemochonk_mtp_draft_token(m);
+        if (tok >= 0) route_ran(m, RP_MTP, 1);
+        return tok;
+    }
+    float *ml = model_mtp_draft_logits(m);
+    if (!ml) return -1;
+    int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
+    return mtp_argmax_host(ml, mv);
+}
+
+int model_mtp_step_token(model_t *m, const float *h, int32_t tok, int pos) {
+    if (!m) return -1;
+    if (m->nemochonk) {
+        int best = model_nemochonk_mtp_step_token(m, h, tok, pos);
+        if (best >= 0) route_ran(m, RP_MTP, 1);
+        return best;
+    }
+    float *ml = model_mtp_step(m, h, tok, pos);
+    if (!ml) return -1;
+    int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
+    return mtp_argmax_host(ml, mv);
 }
 
 // Where the head's work ran in this process, said once at the end of a drafting run (the engine's spec summary):

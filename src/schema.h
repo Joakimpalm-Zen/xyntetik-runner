@@ -30,6 +30,7 @@ typedef struct { pat_seg *seg; int n; } pattern;
 
 typedef struct snode snode;
 struct snode {
+    uint64_t uid;                                   // monotonic node identity (ABA-safe memo keys)
     int     kind;
     char  **lits; int n_lits;                       // enum literals (JSON text), never
                                                     //   empty: feed_byte matches them
@@ -290,6 +291,17 @@ bool sval_feed (sval *v, const char *s, int n);
 // not the whole 2 KB struct. See sval_trial() in schema.c for the invariant
 // that makes the short copy sound.
 bool sval_trial(const sval *v, sval *scratch, const char *s, int n);
+// Fast O(1) forced-byte inspector for grammar fast-forward:
+//   1..255 : exact single byte that keeps `v` alive
+//   -1     : SVAL_FORCED_NONE (no byte keeps `v` alive)
+//   -2     : SVAL_FORCED_UNKNOWN (caller should probe 1..255 via sval_trial)
+//   -3     : SVAL_FORCED_MULTI (provably >= 2 distinct bytes keep `v` alive)
+enum { SVAL_FORCED_NONE = -1, SVAL_FORCED_UNKNOWN = -2, SVAL_FORCED_MULTI = -3 };
+int    sval_forced_byte(const sval *v);
+// Pack the exact live state of `v` into `dst` (up to `cap` bytes) for collision-free
+// memcmp token-validity memoization. Returns byte count (> 0), or 0 when `v` holds
+// non-memoizable state (e.g. active pattern DFA or SN_ANY submachine or depth > 16).
+size_t sval_memo_pack(const sval *v, void *dst, size_t cap);
 // R2.18: why a pattern automaton under this validator refused to go on (it
 // hit a limit, not a byte the pattern forbids), written to msg; false when
 // none did. A request ends with this as its error rather than a narrower

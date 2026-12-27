@@ -829,6 +829,124 @@ static void test_synthetic_m5_unit_suite(void) {
             plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "");
             printf("ok: Wave 2 paged BF16 Depth-3 MTP across 16-tok chunk boundaries (Regime 1 GDDR7 + Regime 2 mixed GDDR7/host) 100%% token-identical to CPU W=1 (live_buffers: %ld)\n",
                    gpu_live_buffers());
+
+            // Sub-wave 3: Direct GPU_NC_K_ARGMAX_F32 tie-break / NaN / 131072-vocab parity +
+            // model_mtp_draft_token / model_mtp_step_token == model_mtp_draft_logits / model_mtp_step argmax
+            // (including lazy draft_logits DtoH after draft_token and un-fed startup -1 guard):
+            {
+                gpu_nc *ga = gpu_nc_open();
+                assert(ga);
+                const int NV = 131072;
+                float *hv = malloc(sizeof(float) * (size_t)NV);
+                assert(hv);
+                uint64_t dv = 0, dout = 0;
+                assert(gpu_nc_alloc(ga, &dv, sizeof(float) * (size_t)NV) &&
+                       gpu_nc_alloc(ga, &dout, sizeof(int32_t)));
+                // Case A: exact tie across multiple warps -> lowest index (317) must win!
+                for (int i = 0; i < NV; i++) hv[i] = -3.0f - (float)(i & 15) * 0.25f;
+                hv[317] = 42.5f;
+                hv[318] = 42.5f;
+                hv[65539] = 42.5f;
+                hv[131000] = 42.5f;
+                int32_t got_idx = -1, n_arg = NV;
+                void *aarg[] = { &dv, &dout, &n_arg };
+                assert(gpu_nc_htod(ga, dv, hv, sizeof(float) * (size_t)NV) &&
+                       gpu_nc_launch(ga, GPU_NC_K_ARGMAX_F32, 1, 1, 1, 256, 1, 1, 0, 0, aarg) &&
+                       gpu_nc_sync_stream(ga, 0) &&
+                       gpu_nc_dtoh(ga, &got_idx, dout, sizeof got_idx));
+                assert(got_idx == sample_argmax(hv, NV) && got_idx == 317);
+
+                // Case B: interior NaN + negative maximum -> matches sample_argmax!
+                for (int i = 0; i < NV; i++) hv[i] = -100.0f - (float)(i % 97);
+                hv[19] = NAN;
+                hv[81920] = -2.25f;
+                assert(gpu_nc_htod(ga, dv, hv, sizeof(float) * (size_t)NV) &&
+                       gpu_nc_launch(ga, GPU_NC_K_ARGMAX_F32, 1, 1, 1, 256, 1, 1, 0, 0, aarg) &&
+                       gpu_nc_sync_stream(ga, 0) &&
+                       gpu_nc_dtoh(ga, &got_idx, dout, sizeof got_idx));
+                assert(got_idx == sample_argmax(hv, NV) && got_idx == 81920);
+
+                // Case C: leading hv[0] = NaN -> both CUDA and sample_argmax return 0 across all 16 alignments mod 64!
+                hv[0] = NAN;
+                assert(gpu_nc_htod(ga, dv, hv, sizeof(float) * (size_t)NV) &&
+                       gpu_nc_launch(ga, GPU_NC_K_ARGMAX_F32, 1, 1, 1, 256, 1, 1, 0, 0, aarg) &&
+                       gpu_nc_sync_stream(ga, 0) &&
+                       gpu_nc_dtoh(ga, &got_idx, dout, sizeof got_idx));
+                assert(got_idx == sample_argmax(hv, NV) && got_idx == 0);
+                {
+                    void *al_raw = malloc(sizeof(float) * (size_t)(NV + 16) + 64u);
+                    assert(al_raw != NULL);
+                    float *al_buf = (float *)(((uintptr_t)al_raw + 63u) & ~(uintptr_t)63u);
+                    for (int off = 0; off < 16; off++) {
+                        float *p = al_buf + off;
+                        memcpy(p, hv, sizeof(float) * (size_t)NV);
+                        assert(sample_argmax(p, NV) == 0);
+                        p[0] = -100.0f;
+                        assert(sample_argmax(p, NV) == 81920);
+                    }
+                    free(al_raw);
+                }
+                gpu_nc_free_ptr(ga, dv);
+                gpu_nc_free_ptr(ga, dout);
+                gpu_nc_close(ga);
+                free(hv);
+
+                // End-to-end depth-3 token path vs full-logits path (full vocab + --mtp-vocab 48, CUDA + CPU):
+                for (int cpu_mode = 0; cpu_mode < 2; cpu_mode++) {
+                    for (int mv_cap = 0; mv_cap <= 48; mv_cap += 48) {
+                        int tok_ref[3] = { -1, -1, -1 }, tok_fast[3] = { -1, -1, -1 };
+                        for (int arm = 0; arm < 2; arm++) {
+                            model_t mm = { 0 };
+                            model_params mpm = { .n_ctx = 64, .n_batch = 32, .n_threads = 4, .mtp = true,
+                                                 .mtp_vocab = mv_cap,
+                                                 .gpu_mode = cpu_mode ? GPU_OFF : GPU_AUTO };
+                            assert(model_load(&mm, gguf_path, &mpm));
+                            assert(model_mtp_draft_token(&mm) == -1); // un-fed startup guard!
+                            tokenizer tk = { 0 };
+                            assert(tokenizer_init(&tk, &mm.gf));
+                            sampler sm = { .temp = 0.0f, .top_p = 1.0f, .repeat_penalty = 1.0f };
+                            engine eng = { 0 };
+                            assert(engine_init(&eng, &mm, &tk, &sm));
+                            eng.mtp_on = true;
+                            float *tlg = engine_feed(&eng, pr_p, np_p);
+                            assert(tlg != NULL);
+                            int eff_v = (mv_cap > 0 && mv_cap < mm.n_vocab) ? mv_cap : mm.n_vocab;
+                            int seed = sample_argmax(tlg, mm.n_vocab);
+                            assert(model_mtp_feed(&mm, seed));
+                            if (arm == 0) {
+                                float *l0 = model_mtp_draft_logits(&mm);
+                                assert(l0 != NULL);
+                                tok_ref[0] = sample_argmax(l0, eff_v);
+                                assert(model_mtp_draft_token(&mm) == tok_ref[0]);
+                                float *l1 = model_mtp_step(&mm, model_mtp_hidden(&mm), tok_ref[0], eng.pos + 1);
+                                assert(l1 != NULL);
+                                // Chained step overwrote mtp_logits scratch -> both draft_logits and draft_token invalidated!
+                                assert(model_mtp_draft_logits(&mm) == NULL && model_mtp_draft_token(&mm) == -1);
+                                tok_ref[1] = sample_argmax(l1, eff_v);
+                                float *l2 = model_mtp_step(&mm, model_mtp_hidden(&mm), tok_ref[1], eng.pos + 2);
+                                assert(l2 != NULL);
+                                tok_ref[2] = sample_argmax(l2, eff_v);
+                                assert(model_mtp_draft_logits(&mm) == NULL && model_mtp_draft_token(&mm) == -1);
+                            } else {
+                                tok_fast[0] = model_mtp_draft_token(&mm);
+                                assert(tok_fast[0] >= 0);
+                                // Lazy DtoH composability check: draft_logits right after draft_token works!
+                                float *l0_lazy = model_mtp_draft_logits(&mm);
+                                assert(l0_lazy != NULL && sample_argmax(l0_lazy, eff_v) == tok_fast[0]);
+                                tok_fast[1] = model_mtp_step_token(&mm, model_mtp_hidden(&mm), tok_fast[0], eng.pos + 1);
+                                assert(model_mtp_draft_logits(&mm) == NULL && model_mtp_draft_token(&mm) == -1);
+                                tok_fast[2] = model_mtp_step_token(&mm, model_mtp_hidden(&mm), tok_fast[1], eng.pos + 2);
+                                assert(model_mtp_draft_logits(&mm) == NULL && model_mtp_draft_token(&mm) == -1);
+                            }
+                            engine_release(&eng);
+                            tokenizer_free(&tk);
+                            nc_free_checked(&mm);
+                        }
+                        assert(memcmp(tok_ref, tok_fast, sizeof tok_ref) == 0);
+                    }
+                }
+                printf("ok: Sub-wave 3 GPU_NC_K_ARGMAX_F32 (ties, NaN, 131072-vocab) + 4B device MTP draft/step_token == full-logits 0-ULP\n");
+            }
         }
     }
 #endif

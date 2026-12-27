@@ -115,7 +115,7 @@ ENTRY_POINTS = ["gpu_available", "gpu_max_working_set", "gpu_metal_placement", "
                 "gpu_nc_max_buffer_bytes",
                 "gpu_nc_attach_weights", "gpu_nc_detach_weights",
                 "gpu_nc_open", "gpu_nc_close", "gpu_nc_alloc", "gpu_nc_free_ptr", "gpu_nc_launch", "gpu_nc_lora_apply",
-                "gpu_nc_htod", "gpu_nc_dtoh", "gpu_nc_dtod_async", "gpu_nc_memset_zero", "gpu_nc_sync"]
+                "gpu_nc_htod", "gpu_nc_dtoh", "gpu_nc_dtod_async", "gpu_nc_memset_zero", "gpu_nc_sync", "gpu_nc_submit"]
 
 
 def _body(source, name):

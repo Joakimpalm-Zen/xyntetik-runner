@@ -50,4 +50,38 @@ static inline bool fp_nan_f32(float x) {
 #define fp_isfinite(x) _Generic((x), float: fp_finite_f32, default: fp_finite_f64)(x)
 #define fp_isnan(x)    _Generic((x), float: fp_nan_f32, default: fp_nan_f64)(x)
 
+// Monotonic uint32 order key for IEEE-754 float32 bits under -ffast-math:
+// - NaN ((u & 0x7fffffff) > 0x7f800000) maps to 0 (below -INFINITY = 0x007fffff).
+// - -0.0f and +0.0f both map to 0x80000000 so equal zeros tie cleanly.
+// - Negative values map to ~u; positive values map to u | 0x80000000.
+static inline uint32_t fp_ord_key_raw(uint32_t u) {
+    uint32_t mag = u & 0x7fffffffu;
+    if (mag > 0x7f800000u) return 0u;
+    if (mag == 0u) return 0x80000000u;
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Bit-safe vectorized argmax matching IEEE scalar tracking_argmax across all
+// pointer alignments and compiler fast-math flags:
+// - Leading x[0] == NaN returns 0 (matching IEEE `for (i=1..n-1) if (x[i] > x[best])`).
+// - Otherwise interior NaNs (key == 0) never poison SIMD lanes and are ignored,
+//   and the lowest index holding the maximum value wins ties (-0.0f == +0.0f).
+static inline int fp_argmax_f32(const float *x, int n) {
+    if (!x || n <= 0) return 0;
+    if (fp_nan_f32(x[0])) return 0;
+    uint32_t mx = 0u;
+    for (int i = 0; i < n; i++) {
+        uint32_t u;
+        memcpy(&u, x + i, sizeof u);
+        uint32_t k = fp_ord_key_raw(u);
+        if (k > mx) mx = k;
+    }
+    for (int i = 0; i < n; i++) {
+        uint32_t u;
+        memcpy(&u, x + i, sizeof u);
+        if (fp_ord_key_raw(u) == mx) return i;
+    }
+    return 0;
+}
+
 #endif

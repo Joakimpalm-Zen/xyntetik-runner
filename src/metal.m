@@ -13202,6 +13202,15 @@ static size_t ink2_metal_ring_align(size_t bytes) {
 }
 
 gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
+                             const unsigned char *pack);
+
+gpu_ink2_kv *gpu_ink2_kv_new_tiered(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
+                                    const unsigned char *pack, const int *dev_rows) {
+    (void)dev_rows;
+    return gpu_ink2_kv_new(h, n_app, rows, C, hist_rows, kind, pack);
+}
+
+gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
                              const unsigned char *pack) {
     @autoreleasepool {
     if (!gpu_ink2_attn_ok(h) || n_app <= 0 || !rows || !C || hist_rows < 0 || (kind != 0 && kind != 1))
@@ -14613,6 +14622,7 @@ struct gpu_nc {
     int n_bufs, cap_bufs;
     id<MTLCommandBuffer> cb;
     id<MTLComputeCommandEncoder> enc;
+    bool cb_committed;
     struct { uint64_t lo, hi; } *dirty;      // the spans queued kernels write, since the last drain
     int n_dirty, cap_dirty;
     bool dirty_all;                          // more spans than recorded: any host read drains first
@@ -15216,8 +15226,10 @@ static bool nc_launch_contract(gpu_nc *g, int kid, void **args, unsigned gx, uns
 // commit and wait for the queued launches; false (and the handle failed) when the device reported an error
 static bool nc_flush(gpu_nc *g) {
     if (!g->cb) return !g->failed;
-    [g->enc endEncoding];
-    [g->cb commit];
+    if (!g->cb_committed) {
+        [g->enc endEncoding];
+        [g->cb commit];
+    }
     [g->cb waitUntilCompleted];
     if (g->cb.status != MTLCommandBufferStatusCompleted) {
         fprintf(stderr, "gpu: a NemoChonk Metal command buffer failed: %s\n",
@@ -15236,6 +15248,7 @@ static bool nc_flush(gpu_nc *g) {
     [g->cb release];
     g->enc = nil;
     g->cb = nil;
+    g->cb_committed = false;
     g->enc_concurrent = false;
     g->need_post_barrier = false;
     g->n_conc_r = g->n_conc_w = 0;
@@ -15587,6 +15600,7 @@ bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_
     if (!g || r < 1 || r > 512 || n_in < 1 || n_out < 1 || T < 1) return false;
     pthread_mutex_lock(&g->mu);
     bool ok = !g->failed && g->ps_lora_t && g->ps_lora_y;
+    if (ok && g->cb_committed && !nc_flush(g)) ok = false;
     const uint64_t h[5] = { dx, dA, dt, dB, dy };
     uint64_t len[5];
     bool ovf = false;   // every product checked (all five evaluated)
@@ -15655,6 +15669,7 @@ bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
     if (gx == 0 || gy == 0 || gz == 0) return true;   // an empty grid launches nothing, as on CUDA
     pthread_mutex_lock(&g->mu);
     bool ok = !g->failed;
+    if (ok && g->cb_committed && !nc_flush(g)) ok = false;
     bool use_grp_moe = false;
     int32_t zero_tile = 0, redir_tasks = 0;
     void *redir_args[16];
@@ -16271,6 +16286,18 @@ bool gpu_nc_sync(gpu_nc *g) {
     bool ok = nc_flush(g);
     pthread_mutex_unlock(&g->mu);
     return ok;
+    }
+}
+void gpu_nc_submit(gpu_nc *g) {
+    @autoreleasepool {
+    if (!g) return;
+    pthread_mutex_lock(&g->mu);
+    if (g->cb && !g->cb_committed) {
+        [g->enc endEncoding];
+        [g->cb commit];
+        g->cb_committed = true;
+    }
+    pthread_mutex_unlock(&g->mu);
     }
 }
 bool gpu_nc_has_async_streams(const gpu_nc *g) { (void)g; return false; }

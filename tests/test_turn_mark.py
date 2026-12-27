@@ -267,7 +267,8 @@ def _inkling_turns(exe, fixture, log, device):
 
         def complete(ids, count, cache=True):
             return _post(srv, {"prompt": ids, "temperature": 0, "max_tokens": count,
-                               "cache_prompt": cache, "ignore_eos": True, "logprobs": 8}, path)
+                               "cache_prompt": cache, "prefix_cache": False,
+                               "ignore_eos": True, "logprobs": 8}, path)
 
         # The eight-token attention window gets eight extra batch rows.
         # A short reply leaves the mark intact. The long one evicts it.

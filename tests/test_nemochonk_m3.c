@@ -21,11 +21,15 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 #ifdef RUNNER_GPU_METAL
 #define NC_TEST_DEVICE "Metal"
@@ -1345,8 +1349,8 @@ static void nc_m3_synth_256_nexp(const char *dir, bool two_moe, int n_exp) {
         snprintf(nm, sizeof nm, "%s.shortcut_moe_pre_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+6, 1.0f);
         snprintf(nm, sizeof nm, "%s.gate.weight", pfx); sb_add_bf16(&b, nm, 2, E, D, sd+7, 0.4f);
 
-        float rbias[256];
-        assert(E <= 256);
+        float rbias[512];
+        assert(E <= 512);
         for (int e = 0; e < E; e++) rbias[e] = (E > 64) ? 0.0f : ((float)(e * 0.15f) - 0.5f);
         snprintf(nm, sizeof nm, "%s.router_biases", pfx);
         sb_add(&b, nm, "F32", 1, E, 1, rbias, sizeof(float) * (size_t)E);
@@ -1405,6 +1409,219 @@ static void run_mixed_arm(const char *path, int hot_exp, bool gpu_off, bool solo
         }
     }
     model_free(&m);
+}
+
+static void nc_assert_no_partials_in_dir(const char *dir) {
+    plat_dir *pd = plat_opendir(dir);
+    assert(pd != NULL);
+    const char *ent;
+    while ((ent = plat_readdir(pd)) != NULL) {
+        if (!strcmp(ent, ".") || !strcmp(ent, "..")) continue;
+        assert(strstr(ent, ".partial") == NULL);
+        assert(strstr(ent, ".tmp") == NULL);
+        assert(strstr(ent, ".bak") == NULL);
+        assert(strstr(ent, ".publish.lock") == NULL);
+    }
+    plat_closedir(pd);
+}
+
+typedef struct {
+    nemochonk_derive_opts opts;
+    pthread_mutex_t *mu;
+    pthread_cond_t  *cv;
+    int             *ready;
+    int              rc;
+} nc_par_writer;
+
+static void *nc_par_derive_fn(void *arg) {
+    nc_par_writer *w = arg;
+    pthread_mutex_lock(w->mu);
+    (*w->ready)++;
+    pthread_cond_broadcast(w->cv);
+    while (*w->ready < 2)
+        pthread_cond_wait(w->cv, w->mu);
+    pthread_mutex_unlock(w->mu);
+    w->rc = nemochonk_derive_ingest(&w->opts);
+    return NULL;
+}
+
+static void test_derive_worker_alloc_refusal(void) {
+    char dir_tmpl[] = "/tmp/test-nemochonk-oom-XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir);
+    nc_m3_synth_256(dir);
+
+    char out_path[512], rec_path[540], card_path[540], lic_src[540], lic_path[540];
+    snprintf(out_path, sizeof out_path, "%s/intact-dest.gguf", dir);
+    snprintf(rec_path, sizeof rec_path, "%s.derive.json", out_path);
+    snprintf(card_path, sizeof card_path, "%s.README.md", out_path);
+    snprintf(lic_src, sizeof lic_src, "%s/LICENSE.md", dir);
+    snprintf(lic_path, sizeof lic_path, "%s.LICENSE.md", out_path);
+
+    static const char sentinel[] = "KEEP-INTACT-DEST!\n";
+    const size_t sent_len = sizeof(sentinel) - 1;
+    {
+        FILE *sf = fopen(out_path, "wb");
+        assert(sf && fwrite(sentinel, 1, sent_len, sf) == sent_len && fclose(sf) == 0);
+    }
+
+    static const char *const seams[7] = {
+        "mat2d", "mxfp4_tmp", "mxfp4_row", "sidecar", "rec_write", "card_write", "lock_unsupported"
+    };
+    static const int threads[2] = { 1, 4 };
+    for (int si = 0; si < 7; si++) {
+        for (int ti = 0; ti < 2; ti++) {
+            assert(!plat_setenv("RUNNER_TEST_NC_DERIVE_ALLOC_FAIL", seams[si]));
+            nemochonk_derive_opts dopts = {
+                .src_path = dir,
+                .out_path = out_path,
+                .dense_quant = T_Q4_K,
+                .embd_quant = T_Q6_K,
+                .gate_quant = T_Q8_0,
+                .warm_quant = T_IQ3_XXS,
+                .hot_experts = 3,
+                .n_threads = threads[ti],
+                .no_mtp = false,
+            };
+#if defined(__x86_64__) || defined(_M_X64)
+            unsigned int saved_ftz = _MM_GET_FLUSH_ZERO_MODE();
+            _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+#endif
+            int rc = nemochonk_derive_ingest(&dopts);
+#if defined(__x86_64__) || defined(_M_X64)
+            unsigned int after_ftz = _MM_GET_FLUSH_ZERO_MODE();
+            _MM_SET_FLUSH_ZERO_MODE(saved_ftz);
+            assert(after_ftz == _MM_FLUSH_ZERO_ON);
+#endif
+            assert(rc != 0);
+
+            // Pre-existing destination must remain byte-for-byte intact and no partial tmp/sidecars left behind.
+            FILE *cf = fopen(out_path, "rb");
+            assert(cf != NULL);
+            char buf[64] = { 0 };
+            size_t got = fread(buf, 1, sizeof(buf), cf);
+            fclose(cf);
+            assert(got == sent_len && memcmp(buf, sentinel, sent_len) == 0);
+            assert(!plat_file_readable(rec_path));
+            assert(!plat_file_readable(card_path));
+            nc_assert_no_partials_in_dir(dir);
+        }
+    }
+    assert(!plat_setenv("RUNNER_TEST_NC_DERIVE_ALLOC_FAIL", ""));
+
+    // Sidecar directory collision checks (mkdir OUT.derive.json and mkdir OUT.README.md):
+    // must fail cleanly before overwriting sentinel out_path and leave the directory intact.
+    for (int di = 0; di < 2; di++) {
+        const char *collide = di == 0 ? rec_path : card_path;
+        const char *other   = di == 0 ? card_path : rec_path;
+        assert(plat_mkdir(collide, 0700) == 0);
+        nemochonk_derive_opts dopts = {
+            .src_path = dir,
+            .out_path = out_path,
+            .dense_quant = T_Q4_K,
+            .embd_quant = T_Q6_K,
+            .gate_quant = T_Q8_0,
+            .warm_quant = T_IQ3_XXS,
+            .hot_experts = 3,
+            .n_threads = 2,
+            .no_mtp = false,
+        };
+        assert(nemochonk_derive_ingest(&dopts) != 0);
+        FILE *cf = fopen(out_path, "rb");
+        assert(cf != NULL);
+        char buf[64] = { 0 };
+        size_t got = fread(buf, 1, sizeof(buf), cf);
+        fclose(cf);
+        assert(got == sent_len && memcmp(buf, sentinel, sent_len) == 0);
+        plat_stat_t dst;
+        assert(plat_stat(collide, &dst) == 0 && S_ISDIR(dst.st_mode));
+        assert(!plat_file_readable(other));
+        nc_assert_no_partials_in_dir(dir);
+        assert(plat_rmdir(collide) == 0);
+    }
+
+    // Concurrent two-writer publication to the same destination (Q4_K vs Q5_K, with LICENSE.md):
+    // exclusive partial staging + outer publish lock must keep GGUF, .derive.json, .README.md, and
+    // .LICENSE.md 100% consistent with one winner and zero leftover partial/lock files.
+    {
+        static const char lic_body[] = "Test License Text\n";
+        FILE *lf = fopen(lic_src, "wb");
+        assert(lf && fwrite(lic_body, 1, sizeof(lic_body) - 1, lf) == sizeof(lic_body) - 1 && fclose(lf) == 0);
+
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t  cv = PTHREAD_COND_INITIALIZER;
+        int ready = 0;
+        nc_par_writer w[2];
+        for (int wi = 0; wi < 2; wi++) {
+            memset(&w[wi], 0, sizeof w[wi]);
+            w[wi].opts = (nemochonk_derive_opts){
+                .src_path = dir,
+                .out_path = out_path,
+                .dense_quant = wi ? T_Q5_K : T_Q4_K,
+                .embd_quant = T_Q6_K,
+                .gate_quant = T_Q8_0,
+                .warm_quant = T_IQ3_XXS,
+                .hot_experts = 3,
+                .n_threads = 2,
+                .no_mtp = false,
+            };
+            w[wi].mu = &mu;
+            w[wi].cv = &cv;
+            w[wi].ready = &ready;
+            w[wi].rc = -1;
+        }
+        pthread_t th;
+        assert(pthread_create(&th, NULL, nc_par_derive_fn, &w[0]) == 0);
+        nc_par_derive_fn(&w[1]);
+        assert(pthread_join(th, NULL) == 0);
+        assert(w[0].rc == 0 && w[1].rc == 0);
+        nc_assert_no_partials_in_dir(dir);
+
+        char actual_sha[65] = "";
+        assert(envelope_file_sha256(out_path, actual_sha));
+        plat_stat_t ost;
+        assert(plat_stat(out_path, &ost) == 0 && ost.st_size > 0);
+
+        gguf_file wg;
+        assert(gguf_open(&wg, out_path));
+        gguf_tensor *wt = gguf_find_tensor(&wg, "blk.0.ffn_up.weight");
+        assert(wt && (wt->type == T_Q4_K || wt->type == T_Q5_K));
+        const char *win_qname = ggml_type_name(wt->type);
+        gguf_close(&wg);
+
+        FILE *rf = fopen(rec_path, "rb");
+        assert(rf != NULL);
+        char rbuf[16384] = { 0 };
+        size_t rn = fread(rbuf, 1, sizeof(rbuf) - 1, rf);
+        fclose(rf);
+        jv *rj = json_parse(rbuf, rn);
+        assert(rj != NULL);
+        jv *rf_obj = jv_get(rj, "file");
+        assert(rf_obj != NULL);
+        assert(strcmp(jv_str(jv_get(rf_obj, "sha256"), ""), actual_sha) == 0);
+        assert((int64_t)jv_num(jv_get(rf_obj, "bytes"), -1) == (int64_t)ost.st_size);
+        jv_free(rj);
+
+        FILE *cf = fopen(card_path, "rb");
+        assert(cf != NULL);
+        char cbuf[8192] = { 0 };
+        size_t cn = fread(cbuf, 1, sizeof(cbuf) - 1, cf);
+        fclose(cf);
+        assert(cn > 0 && strstr(cbuf, actual_sha) != NULL);
+        char want_dense[64];
+        snprintf(want_dense, sizeof want_dense, "shared/dense matrices to `%s`", win_qname);
+        assert(strstr(cbuf, want_dense) != NULL);
+        assert(plat_file_readable(lic_path));
+
+        unlink(lic_path);
+        unlink(lic_src);
+        unlink(rec_path);
+        unlink(card_path);
+    }
+
+    unlink(out_path);
+    nc_m3_synth_clean(dir);
+    printf("ok: NemoChonk derive worker/sidecar alloc, directory, & two-writer concurrent publish (destination intact & consistent)\n");
 }
 
 static void test_mixed_precision_zero_ulp(void) {
@@ -2157,6 +2374,138 @@ static void test_kv_to_moe_elastic_lending(void) {
         nc_m3_synth_clean(dir256);
     }
 
+    // 11. Sub-wave 3: Direct PTX 0-ULP parity of fused 1-CTA W1Q8_FAST (MXFP4, IQ3_XXS, IQ3_S) vs
+    //     unfused W1_FAST + QUANT_Q8_FAST AND E=260 (>256 large-MoE) ex=4 (<16) dynamic warm-expert promotion 0-ULP:
+    {
+        gpu_tc_force(-1);
+        gpu_nc *g = gpu_nc_open();
+        assert(g && gpu_nc_fast_ok(g));
+        int lat = 256, nff = 64, nt = 3;
+        const size_t zq_b = (size_t)nt * (size_t)(lat / 32) * 40u;
+        const size_t tk_b = (size_t)nt * 16u;
+        const size_t h_b  = (size_t)nt * (size_t)nff * sizeof(float);
+        const size_t hq_b = (size_t)nt * (size_t)(nff / 32) * 40u;
+        const size_t w_max = 3u * (size_t)nff * 110u; // covers MXFP4 (17*8=136 -> wait: 256/32*17=136!), allocate 256 B/row
+        const size_t w_cap = 4u * (size_t)nff * 256u;
+        (void)w_max;
+        uint64_t d_w = 0, d_zq = 0, d_tk = 0, d_h = 0, d_hq_ref = 0, d_hq_fus = 0;
+        assert(gpu_nc_alloc(g, &d_w, w_cap) && gpu_nc_alloc(g, &d_zq, zq_b) &&
+               gpu_nc_alloc(g, &d_tk, tk_b) && gpu_nc_alloc(g, &d_h, h_b) &&
+               gpu_nc_alloc(g, &d_hq_ref, hq_b) && gpu_nc_alloc(g, &d_hq_fus, hq_b));
+
+        uint8_t *hw = malloc(w_cap), *hzq = calloc(1, zq_b), *hr = malloc(hq_b), *hf = malloc(hq_b);
+        assert(hw && hzq && hr && hf);
+        for (size_t i = 0; i < w_cap; i++) hw[i] = (uint8_t)((i * 73u + 19u) & 0x7Fu);
+        // Valid nc_q8_block rows: { float d; int32_t sum_q; int8_t qs[32]; } (40 bytes)
+        for (int r = 0; r < nt * (lat / 32); r++) {
+            uint8_t *blk = hzq + (size_t)r * 40u;
+            float d = (r == 2) ? 0.0f : (0.0125f * (float)(1 + (r % 5)));
+            memcpy(blk, &d, 4);
+            int32_t sq = 0;
+            for (int j = 0; j < 32; j++) {
+                int8_t q = (d == 0.0f) ? 0 : (int8_t)(((r * 13 + j * 7) % 41) - 20);
+                blk[8 + j] = (uint8_t)q;
+                sq += q;
+            }
+            memcpy(blk + 4, &sq, 4);
+        }
+        struct { int32_t tok_idx, pick_k, slot, pad; } htk[3] = {
+            { 0, 0, 0, 0 },
+            { 1, 1, 2, 0 },
+            { 2, 2, 1, 0 },
+        };
+        assert(gpu_nc_htod(g, d_w, hw, w_cap) && gpu_nc_htod(g, d_zq, hzq, zq_b) &&
+               gpu_nc_htod(g, d_tk, htk, sizeof htk));
+
+        static const struct { int kw1, kw1q; } kpairs[3] = {
+            { GPU_NC_K_MXFP4_W1_FAST,  GPU_NC_K_MXFP4_W1Q8_FAST  },
+            { GPU_NC_K_IQ3XXS_W1_FAST, GPU_NC_K_IQ3XXS_W1Q8_FAST },
+            { GPU_NC_K_IQ3S_W1_FAST,   GPU_NC_K_IQ3S_W1Q8_FAST   },
+        };
+        for (int ki = 0; ki < 3; ki++) {
+            assert(gpu_nc_memset_zero(g, d_hq_ref, hq_b) && gpu_nc_memset_zero(g, d_hq_fus, hq_b));
+            void *a1[]  = { &d_w, &d_zq, &d_tk, &d_h, &lat, &nff, &nt };
+            void *aq[]  = { &d_h, &d_hq_ref, &nff, &nt };
+            void *a1q[] = { &d_w, &d_zq, &d_tk, &d_hq_fus, &lat, &nff, &nt };
+            int qblks = nt * (nff >> 5);
+            assert(gpu_nc_launch(g, kpairs[ki].kw1, (unsigned)(nff >> 5), (unsigned)nt, 1, 256, 1, 1, 0, 0, a1) &&
+                   gpu_nc_launch(g, GPU_NC_K_QUANT_Q8_FAST, (unsigned)((qblks + 7) / 8), 1, 1, 256, 1, 1, 0, 0, aq) &&
+                   gpu_nc_launch(g, kpairs[ki].kw1q, (unsigned)(nff >> 5), (unsigned)nt, 1, 256, 1, 1, 0, 0, a1q) &&
+                   gpu_nc_sync_stream(g, 0) &&
+                   gpu_nc_dtoh(g, hr, d_hq_ref, hq_b) &&
+                   gpu_nc_dtoh(g, hf, d_hq_fus, hq_b));
+            assert(memcmp(hr, hf, hq_b) == 0);
+        }
+        free(hw); free(hzq); free(hr); free(hf);
+        gpu_nc_free_ptr(g, d_w); gpu_nc_free_ptr(g, d_zq); gpu_nc_free_ptr(g, d_tk);
+        gpu_nc_free_ptr(g, d_h); gpu_nc_free_ptr(g, d_hq_ref); gpu_nc_free_ptr(g, d_hq_fus);
+        gpu_nc_close(g);
+
+        // E=260 (> 256 large-MoE) with ex=4 (< 16) dynamic warm-expert promotion -> promotions > 0 and 0-ULP!
+        char dir260_tmpl[] = "/tmp/test-nemochonk-e260-XXXXXX";
+        char *dir260 = mkdtemp(dir260_tmpl);
+        assert(dir260);
+        nc_m3_synth_256_nexp(dir260, true, 260);
+        char p260[512];
+        snprintf(p260, sizeof p260, "%s/e260-mixed.gguf", dir260);
+        nemochonk_derive_opts d260 = {
+            .src_path = dir260, .out_path = p260,
+            .dense_quant = T_Q4_K, .embd_quant = T_Q6_K,
+            .gate_quant = T_Q8_0, .warm_quant = T_IQ3_XXS,
+            .hot_experts = 3, .n_threads = 4, .no_mtp = true,
+        };
+        assert(nemochonk_derive_ingest(&d260) == 0);
+
+        uint64_t rb260 = 0, cb260 = 0;
+        {
+            gguf_file gf260;
+            assert(gguf_open(&gf260, p260));
+            nemochonk_shape sh260;
+            char why260[512] = "";
+            assert(nemochonk_validate_gguf_header(&gf260, &sh260, -1, true, why260, sizeof why260) == 0);
+            nemochonk_layout L260;
+            nemochonk_layout_compute(&sh260, N_CTX, 68, true, false, false, &L260);
+            cb260 = L260.mqa_chunk_bytes;
+            for (int b = 0; b < sh260.n_trunk; b++)
+                if (sh260.block_ffn[b] == 'E')
+                    rb260 += L260.w1_warm_slice[b] + L260.w2_warm_slice[b];
+            gguf_close(&gf260);
+        }
+        plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "16");
+        char eb260[64];
+        snprintf(eb260, sizeof eb260, "%llu", (unsigned long long)(4 * rb260 + 5 * cb260));
+        plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", eb260);
+        float *s260_on  = calloc(total_f, sizeof(float));
+        float *s260_off = calloc(total_f, sizeof(float));
+        assert(s260_on && s260_off);
+        model_params mp260 = { .n_ctx = N_CTX, .n_batch = 68, .n_threads = 4, .gpu_mode = GPU_AUTO, .no_mtp = true };
+        for (int prom = 0; prom < 2; prom++) {
+            plat_setenv("RUNNER_NC_WARM_PROMOTE", prom ? "1" : "0");
+            model_t m260 = { 0 };
+            assert(model_load(&m260, p260, &mp260));
+            int ex260 = model_nemochonk_extra_hot_count(&m260);
+            assert(ex260 >= 3 && ex260 < 16);
+            float *sdst = prom ? s260_on : s260_off;
+            for (int t = 0; t < N_TOKS; t++) {
+                float *lg = model_forward(&m260, toks[t], t);
+                assert(lg != NULL);
+                memcpy(sdst + (size_t)t * V, lg, sizeof(float) * V);
+            }
+            if (prom) assert(model_nemochonk_warm_promotions(&m260) > 0);
+            else      assert(model_nemochonk_warm_promotions(&m260) == 0);
+            model_free(&m260);
+        }
+        assert(memcmp(s260_on, s260_off, sizeof(float) * total_f) == 0);
+        free(s260_on); free(s260_off);
+        plat_setenv("RUNNER_NC_WARM_PROMOTE", "");
+
+        char rm260[600];
+        snprintf(rm260, sizeof rm260, "%s.derive.json", p260); unlink(rm260);
+        snprintf(rm260, sizeof rm260, "%s.README.md", p260); unlink(rm260);
+        unlink(p260);
+        nc_m3_synth_clean(dir260);
+    }
+
     gpu_tc_force(-1);
     plat_setenv("RUNNER_TEST_NC_ELASTIC_BYTES", "");
     plat_setenv("RUNNER_TEST_NC_KV_CHUNK", "");
@@ -2309,6 +2658,7 @@ int main(int argc, char **argv) {
     test_mxfp4_canonical_zero_ulp();
     test_gdp_recurrence_and_wy();
     test_end_to_end_hot_warm_invariance();
+    test_derive_worker_alloc_refusal();
     test_mixed_precision_zero_ulp();
 #ifdef RUNNER_GPU_CUDA
     test_kv_to_moe_elastic_lending();

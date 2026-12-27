@@ -25,6 +25,10 @@ bool   model_inkling2_runtime(model_t *m, const model_params *p);
 float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos, bool want_logits, bool keep_all);
 float *model_inkling2_row(model_t *m, int b);   // row b of the last keep_all forward
 bool   model_inkling2_recurrent_mark(model_t *m, int pos, bool restore);
+bool   model_inkling2_prefix_serves(const model_t *m);
+size_t model_inkling2_prefix_bytes(const model_t *m, int n);
+bool   model_inkling2_prefix_save(model_t *m, uint8_t *dst, int n);
+bool   model_inkling2_prefix_load(model_t *m, const uint8_t *src, int n);
 
 // Internal feasibility gate, not an engine/CLI drafting capability. Arm only
 // from a focused C caller. Every successful verify must be committed exactly

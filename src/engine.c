@@ -1,6 +1,7 @@
 // Generation engine shared by the CLI and the server: prompt feeding,
 // stop-token handling, optional JSON-constrained sampling.
 #include "engine.h"
+#include "inkling2_model.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 #include "fpclass.h"   // cl_capture: a probed row that is not finite
 #include "compat.h"
@@ -25,6 +26,7 @@ static uint64_t model_identity(const model_t *m, const tokenizer *tok, bool prio
 // the constrained document recorded for engine_constraint_truncate; defined
 // with the rest of the constraint layer
 static void cdoc_release(engine *e);
+static void mask_memo_free(engine *e);
 
 static void constraint_reset(engine *e) {
     e->constraint_phase = !e->constraint_includes_prelude &&
@@ -50,6 +52,7 @@ void engine_release(engine *e) {
     if (!e) return;
     free(e->hist);
     free(e->cdoc);
+    mask_memo_free(e);
     e->hist = NULL;
     e->cdoc = NULL;
     e->cdoc_n = e->cdoc_cap = 0;
@@ -427,6 +430,29 @@ uint64_t engine_prompt_route(const engine *e) {
     return h ? h : 1;
 }
 
+int engine_affinity_score(const engine *e, const int32_t *toks, int n, uint64_t want_route) {
+    if (!e || !e->m || !e->hist || e->pos <= 0 || !toks || n < 2) return 0;
+    if (e->m->mm_turn) return 0;
+    if (want_route && e->rows_route != want_route) return 0;
+    if (model_rope_wants_long(e->m, n) != e->m->rope_long) return 0;
+    int cap = e->scored_from;
+    int lim = e->pos < cap ? e->pos : cap;
+    if (n - 1 < lim) lim = n - 1;
+    int keep = 0;
+    while (keep < lim && e->hist[keep] == toks[keep]) keep++;
+    if (keep <= 0) return 0;
+    if (keep < e->pos && !model_kv_ring_resumes(e->m, keep)) return 0;
+    if (model_has_recurrent(e->m) && keep < e->pos) {
+        if (e->m->ssm_snap_pos >= 0 && e->m->ssm_snap_pos == keep)
+            return keep;
+        int mark = model_recurrent_mark_pos(e->m);
+        if (mark > 0 && mark <= keep && fnv1a_toks(toks, mark) == e->mark_hash)
+            return mark;
+        return 0;
+    }
+    return keep;
+}
+
 // A slot's rows are of the route that wrote them: rows of another route (a
 // device that fell back to the CPU, gpu_disable) serve no later request.
 static uint64_t stamp_rows(engine *e) {
@@ -589,8 +615,23 @@ static uint64_t model_identity(const model_t *m, const tokenizer *tok, bool prio
 // engine's own, ink2_cache).
 // Not while a sparse-attention index lives beside the KV rows (R22.11): a
 // snapshot copies the rows and not the index.
-static bool pfx_tier_serves(const model_t *m) {
+// pfx_pin_serves gates on-disk prefix stores and named contexts (pin/import),
+// while pfx_tier_serves serves the in-memory shared prefix tier across slots
+// (including Qwen4 with live QSA sidecar and inkling2_loop).
+static bool pfx_pin_serves(const model_t *m) {
     return m && !m->ink2 && !m->nemochonk && !model_qsa_state_live(m);
+}
+
+static bool pfx_tier_serves(const model_t *m) {
+    return m && !m->nemochonk && (!m->ink2 || model_inkling2_prefix_serves(m));
+}
+
+bool engine_pfx_tier_serves(const model_t *m) {
+    return pfx_tier_serves(m);
+}
+
+static bool pfx_whole_only(const model_t *m) {
+    return model_has_recurrent(m) || model_qsa_state_live(m);
 }
 
 static int pfx_rows(const model_t *m, int l, int n) {
@@ -603,6 +644,8 @@ static int pfx_ring_first(const model_t *m, int n) {
 }
 
 size_t prefix_cache_entry_bytes(const model_t *m, int n) {
+    if (!m || n <= 0) return 0;
+    if (m->ink2) return model_inkling2_prefix_bytes(m, n);
     size_t t = 0;
     for (int l = 0; l < m->n_layer; l++) {
         // shared-KV layers alias an earlier layer's rows: snapshotting them
@@ -611,6 +654,7 @@ size_t prefix_cache_entry_bytes(const model_t *m, int n) {
         t += (size_t)pfx_rows(m, l, n) * model_kv_row_bytes_sum(m, l);
     }
     t += model_recurrent_blob_bytes(m);  // 0 for a non-recurrent model
+    t += model_qsa_blob_bytes(m, n);     // 0 unless QSA state is live
     return t;
 }
 
@@ -618,7 +662,8 @@ size_t prefix_cache_entry_bytes(const model_t *m, int n) {
 // flat layer is a contiguous [0, n) run; a ring layer's positions are read
 // from their slots (model_kv_row_at), oldest first, so the block is in
 // position order whatever the ring's phase.
-static bool pfx_save(model_t *m, uint8_t *dst, int n) {
+static bool pfx_save_core(model_t *m, uint8_t *dst, int n, bool include_sidecars) {
+    if (m && m->ink2) return include_sidecars ? model_inkling2_prefix_save(m, dst, n) : true;
     if (!model_kv_sync_host(m, n)) return false;
     size_t off = 0;
     for (int l = 0; l < m->n_layer; l++) {
@@ -643,7 +688,14 @@ static bool pfx_save(model_t *m, uint8_t *dst, int n) {
     // the live fold is at position n here (the slot fed exactly n tokens), so it
     // is the fold to restore on an exact hit; no-op for a non-recurrent model.
     model_recurrent_blob_save(m, dst + off);
+    off += model_recurrent_blob_bytes(m);
+    if (include_sidecars && model_qsa_blob_bytes(m, n) > 0 && !model_qsa_blob_save(m, dst + off, n))
+        return false;
     return true;
+}
+
+static bool pfx_save(model_t *m, uint8_t *dst, int n) {
+    return pfx_save_core(m, dst, n, true);
 }
 
 // Install the first `n` positions of a snapshot taken over `stride`. A ring
@@ -720,6 +772,7 @@ typedef struct pfx_entry {
     // whether it holds the whole span, which is what a file can carry
     int       ring_lo;
     bool      ring_whole;
+    bool      disk_ok;
 } pfx_entry;
 
 // What a ring snapshot over n tokens holds: from the instance's watermark
@@ -742,14 +795,19 @@ static bool pfx_ring_serves(const model_t *m, const pfx_entry *p, int best) {
 
 static struct {
     pfx_entry      *head;
-    size_t          bytes, budget;
+    size_t          bytes, inflight, budget;
+    int             inflight_n;
+    uint64_t        clear_gen;
     double          ttl;
     bool            configured;
     uint64_t        hits, misses, stores, evictions, tokens_reused;
     double          saved_s, cost_per_tok;
     pthread_mutex_t mu;
-} PFX = { NULL, 0, 0, 600.0, false, 0, 0, 0, 0, 0, 0.0, 0.0,
+} PFX = { NULL, 0, 0, 0, 0, 0, 600.0, false, 0, 0, 0, 0, 0, 0.0, 0.0,
           PTHREAD_MUTEX_INITIALIZER };
+
+static void (*g_pfx_test_stage_hook)(void);
+void engine_test_pfx_stage_hook(void (*fn)(void)) { g_pfx_test_stage_hook = fn; }
 
 // caller holds mu
 static void pfx_defaults(void) {
@@ -797,6 +855,18 @@ static int pfx_count(void) {
     return n;
 }
 
+static void pfx_pinned_totals(size_t *bytes_out, int *count_out) {
+    size_t b = 0;
+    int n = 0;
+    for (pfx_entry *p = PFX.head; p; p = p->next) {
+        if (!p->pinned) continue;
+        b += p->bytes;
+        n++;
+    }
+    *bytes_out = b;
+    *count_out = n;
+}
+
 // Evict until `need` more bytes fit: least recently used, but unproven
 // entries first. Plain LRU fails in the case this cache exists for:
 // publishing stores the whole prompt, so one-shot requests push out the
@@ -804,8 +874,8 @@ static int pfx_count(void) {
 // An entry forked at least once has proved it is shared and is evicted only
 // when nothing unproven is left; within each class the order is LRU.
 static void pfx_trim(size_t need) {
-    while (PFX.head && (PFX.bytes + need > PFX.budget ||
-                        pfx_count() >= PFX_MAX_ENTRIES)) {
+    while (PFX.head && (PFX.bytes + PFX.inflight + need > PFX.budget ||
+                        pfx_count() + PFX.inflight_n >= PFX_MAX_ENTRIES)) {
         pfx_entry **victim = NULL;
         for (int proven = 0; proven <= 1 && !victim; proven++)
             for (pfx_entry **pp = &PFX.head; *pp; pp = &(*pp)->next) {
@@ -867,6 +937,7 @@ void prefix_cache_clear(void) {
     pthread_mutex_lock(&PFX.mu);
     while (PFX.head) pfx_drop(&PFX.head);
     PFX.bytes = 0;
+    PFX.clear_gen++;
     PFX.hits = PFX.misses = PFX.stores = PFX.evictions = PFX.tokens_reused = 0;
     PFX.saved_s = 0;
     pthread_mutex_unlock(&PFX.mu);
@@ -897,7 +968,7 @@ prefix_reuse engine_prefix_reuse(engine *e, const int32_t *toks, int n) {
     // the slot's own KV first: it is already in place and costs nothing (below
     // any scored rows, R3.60)
     r.keep = engine_rewind_prompt(e, toks, n);
-    if (!pfx_tier_serves(e->m)) return r;   // inkling2_loop: no shared prefix tier
+    if (!pfx_tier_serves(e->m)) return r;   // models excluded from the in-memory shared prefix tier
     if (!e->hist || n < 2) return r;
 
     pthread_mutex_lock(&PFX.mu);
@@ -915,7 +986,7 @@ prefix_reuse engine_prefix_reuse(engine *e, const int32_t *toks, int n) {
     // prefix instead, a longer entry the prompt shares only in part (the previous request's own prompt, published
     // whole) won and was declined, and the shorter whole one was never tried: a pinned context's next use after an
     // unrelated prompt was refused, and the automatic tier prefilled that prompt cold (R4.48.22.4).
-    const bool whole_only = model_has_recurrent(e->m);
+    const bool whole_only = pfx_whole_only(e->m);
     for (pfx_entry *p = PFX.head; p; p = p->next) {
         if (p->key != e->model_key || p->cls != route) continue;
         // R3.60: rows from disk are of a provenance this process cannot vouch
@@ -931,25 +1002,31 @@ prefix_reuse engine_prefix_reuse(engine *e, const int32_t *toks, int n) {
         if (c > best && pfx_ring_serves(e->m, p, c)) { best = c; hit = p; }
     }
     // A shared snapshot stores KV (sliceable, Fact 1) plus — for a recurrent
-    // model — the fold blob captured at hit->n. The fold is NOT sliceable, so a
-    // recurrent model may fork ONLY an exact full-prefix hit (best == hit->n).
-    // A device-resident fold (qwen35/qwen4exp on CUDA) is pulled and pushed
-    // through the host buffers by blob_save/blob_load (R4.26.7), so the fork
-    // holds on the device too. A partial recurrent hit likewise declines above.
+    // or live-QSA model — the fold/QSA blob captured at hit->n. Those blobs are
+    // NOT sliceable, so such models fork ONLY an exact full-prefix hit (best == hit->n).
     bool recur = model_has_recurrent(e->m);
-    bool recur_ok = !recur || (hit && best == hit->n);
+    bool whole = whole_only;
+    bool recur_ok = !whole || (hit && best == hit->n);
+    bool load_ok = false;
     if (recur_ok && hit && best >= PFX_MIN_TOKENS && best > r.keep) {
-        // pfx_load writes host rows behind CUDA's device mirror and tells it
-        // so (model_kv_host_wrote), so the next forward uploads them rather
-        // than decoding against the previous request's device rows.
-        pfx_load(e->m, hit->kv, hit->n, best, hit->ring_lo);
-        if (recur) {
-            // exact hit: the fold blob sits right after the KV data (entry bytes
-            // for hit->n minus the fixed blob), captured at hit->n == best.
-            size_t kvb = prefix_cache_entry_bytes(e->m, hit->n)
-                       - model_recurrent_blob_bytes(e->m);
-            model_recurrent_blob_load(e->m, hit->kv + kvb, toks, best);
+        if (e->m->ink2) {
+            load_ok = model_inkling2_prefix_load(e->m, hit->kv, best);
+        } else {
+            // pfx_load writes host rows behind CUDA's device mirror and tells it
+            // so (model_kv_host_wrote), so the next forward uploads them rather
+            // than decoding against the previous request's device rows.
+            pfx_load(e->m, hit->kv, hit->n, best, hit->ring_lo);
+            load_ok = true;
+            const size_t rec_b = model_recurrent_blob_bytes(e->m);
+            const size_t qsa_b = model_qsa_blob_bytes(e->m, hit->n);
+            const size_t kvb   = prefix_cache_entry_bytes(e->m, hit->n) - rec_b - qsa_b;
+            if (recur && rec_b > 0)
+                load_ok = model_recurrent_blob_load(e->m, hit->kv + kvb, toks, best);
+            if (load_ok && qsa_b > 0)
+                load_ok = model_qsa_blob_load(e->m, hit->kv + kvb + rec_b, best);
         }
+    }
+    if (load_ok) {
         memcpy(e->hist, toks, sizeof(int32_t) * (size_t)best);
         e->pos = best;
         // a shared entry holds no scored row (engine_prefix_publish); an
@@ -994,7 +1071,7 @@ void engine_prefix_publish(engine *e, const int32_t *toks, int n,
     // A recurrent entry's blob is the fold the slot holds now, after e->pos
     // tokens: an entry of fewer (capped at the mark) would pair its rows with
     // a later fold. So, as for a ring, it is stored only when it ends here.
-    bool recur_here = model_has_recurrent(e->m);
+    bool recur_here = pfx_whole_only(e->m);
     const uint64_t route = engine_prompt_route(e);
     if (!e->hist || n < PFX_MIN_TOKENS || e->pos < n || ((ring || recur_here) && e->pos != n)) return;
     if (e->rows_route != route) return;   // rows of another route (a fallback since they were written)
@@ -1021,7 +1098,7 @@ void engine_prefix_publish(engine *e, const int32_t *toks, int n,
     // entry would pair store_n rows with a later state, and every use of it
     // would decode from a state the prompt never had. So a recurrent model, and
     // a ring, store nothing when truncation would be needed.
-    bool recur = model_has_recurrent(e->m);
+    bool recur = pfx_whole_only(e->m);
     size_t per_tok = prefix_cache_entry_bytes(e->m, 1);
     int store_n = n;
     if (per_tok > 0 && prefix_cache_entry_bytes(e->m, store_n) > PFX.budget / 2)
@@ -1034,71 +1111,138 @@ void engine_prefix_publish(engine *e, const int32_t *toks, int n,
 
     // Identical entries need only refresh. A longer entry covers a shorter
     // one only for non-recurrent models: a fold belongs to its own end.
-    int diverge_at = 0;   // longest prefix shared with an entry we diverge from
-    for (pfx_entry **pp = &PFX.head; *pp; ) {
-        pfx_entry *p = *pp;
-        int lim = p->n < store_n ? p->n : store_n, c = 0;
-        // an entry on the other LongRoPE set shares no rows with this prompt
-        if (p->key != e->model_key || p->cls != route ||
-            model_rope_wants_long(e->m, p->n) != e->m->rope_long) {
-            pp = &p->next;
-            continue;
-        }
-        while (c < lim && p->toks[c] == toks[c]) c++;
-        if (c == lim && (p->n == store_n || (!recur && p->n > store_n))) {
-            p->used = now;
-            pthread_mutex_unlock(&PFX.mu);
-            return;
-        }
-        if (c == lim && !p->pinned && !recur) pfx_drop(pp);   // ours strictly extends p
-        else if (c == lim) pp = &p->next;           // keep named and recurrent fork points
-        else {
-            if (c > diverge_at) diverge_at = c;
-            pp = &p->next;
-        }
-    }
-
-    // A diverging sibling stores nothing; it refreshes what it shares. Two
-    // requests in an agent session share a system prompt, a tool list and a
-    // schema, then differ. Storing each whole holds the shared block once per
-    // request. The block is already reusable as a leading slice of the entry
-    // we diverged from, so a truncated copy would be the duplication this
-    // prevents; the sibling's own tail is the part least worth a slot, and a
-    // repeat of the exact prompt recovers it from its slot's KV. So: touch the
-    // covering entry's clock and store nothing. Skipped for a recurrent model:
-    // a fold belongs to position n, not to diverge_at, so a recurrent sibling
-    // has nothing shareable at a shorter length.
-    if (!recur && diverge_at >= PFX_MIN_TOKENS && diverge_at < store_n) {
+    // A diverging sibling (!recur) sharing >= PFX_MIN_TOKENS refreshes the
+    // covering entry and stores nothing. Non-destructive here so a failed or
+    // raced pfx_save drops nothing prematurely; re-evaluated identically on
+    // relock before linking the staged entry.
+    for (int pass = 0; pass < 1; pass++) {
+        int diverge_at = 0;
         for (pfx_entry *p = PFX.head; p; p = p->next) {
-            if (p->key != e->model_key || p->cls != route || p->n < diverge_at ||
-                model_rope_wants_long(e->m, p->n) != e->m->rope_long) continue;
-            int c = 0;
-            while (c < diverge_at && p->toks[c] == toks[c]) c++;
-            if (c == diverge_at) { p->used = now; pthread_mutex_unlock(&PFX.mu); return; }
+            int lim = p->n < store_n ? p->n : store_n, c = 0;
+            if (p->key != e->model_key || p->cls != route ||
+                model_rope_wants_long(e->m, p->n) != e->m->rope_long)
+                continue;
+            while (c < lim && p->toks[c] == toks[c]) c++;
+            if (c == lim && (p->n == store_n || (!recur && p->n > store_n))) {
+                p->used = now;
+                pthread_mutex_unlock(&PFX.mu);
+                return;
+            }
+            if (c < lim && c > diverge_at) diverge_at = c;
+        }
+        if (!recur && diverge_at >= PFX_MIN_TOKENS && diverge_at < store_n) {
+            for (pfx_entry *p = PFX.head; p; p = p->next) {
+                if (p->key != e->model_key || p->cls != route || p->n < diverge_at ||
+                    model_rope_wants_long(e->m, p->n) != e->m->rope_long) continue;
+                int c = 0;
+                while (c < diverge_at && p->toks[c] == toks[c]) c++;
+                if (c == diverge_at) { p->used = now; pthread_mutex_unlock(&PFX.mu); return; }
+            }
         }
     }
 
     size_t need = prefix_cache_entry_bytes(e->m, store_n);
+    size_t pinned_b = 0;
+    int pinned_n = 0;
+    pfx_pinned_totals(&pinned_b, &pinned_n);
+    if (need > PFX.budget ||
+        pinned_b + PFX.inflight > PFX.budget ||
+        need > PFX.budget - (pinned_b + PFX.inflight) ||
+        pinned_n + PFX.inflight_n >= PFX_MAX_ENTRIES) {
+        pthread_mutex_unlock(&PFX.mu);
+        return;
+    }
     pfx_trim(need);
-    if (PFX.bytes + need > PFX.budget) { pthread_mutex_unlock(&PFX.mu); return; }
+    if (PFX.bytes + PFX.inflight > PFX.budget ||
+        need > PFX.budget - (PFX.bytes + PFX.inflight) ||
+        pfx_count() + PFX.inflight_n >= PFX_MAX_ENTRIES) {
+        pthread_mutex_unlock(&PFX.mu);
+        return;
+    }
+    PFX.inflight += need;
+    PFX.inflight_n++;
+    uint64_t gen = PFX.clear_gen;
+    pthread_mutex_unlock(&PFX.mu);
 
+    // Stage the slot's GPU KV sync + host copy outside PFX.mu so concurrent
+    // slots checking engine_prefix_reuse do not block behind multi-hundred-MB
+    // device readbacks; revalidate all dedup/sibling rules and release the
+    // in-flight budget reservation under PFX.mu on every exit.
     pfx_entry *ne = calloc(1, sizeof(*ne));
     int32_t *nt = malloc(sizeof(int32_t) * (size_t)store_n);
     uint8_t *kv = malloc(need);
-    if (!ne || !nt || !kv) {
-        free(ne); free(nt); free(kv);
+    if (g_pfx_test_stage_hook) g_pfx_test_stage_hook();
+    bool saved = ne && nt && kv && pfx_save(e->m, kv, store_n);
+    if (saved) {
+        memcpy(nt, toks, sizeof(int32_t) * (size_t)store_n);
+        pfx_ring_mark(e->m, ne, store_n, false);
+    }
+
+    pthread_mutex_lock(&PFX.mu);
+    PFX.inflight -= need;
+    PFX.inflight_n--;
+    if (!saved || PFX.clear_gen != gen || PFX.budget == 0) {
         pthread_mutex_unlock(&PFX.mu);
+        free(ne); free(nt); free(kv);
         return;
     }
-    memcpy(nt, toks, sizeof(int32_t) * (size_t)store_n);
-    if (!pfx_save(e->m, kv, store_n)) {
-        free(ne); free(nt); free(kv);
+    now = now_s();
+    pfx_expire(now);
+    {
+        int diverge_at = 0;
+        for (pfx_entry *p = PFX.head; p; p = p->next) {
+            int lim = p->n < store_n ? p->n : store_n, c = 0;
+            if (p->key != e->model_key || p->cls != route ||
+                model_rope_wants_long(e->m, p->n) != e->m->rope_long)
+                continue;
+            while (c < lim && p->toks[c] == toks[c]) c++;
+            if (c == lim && (p->n == store_n || (!recur && p->n > store_n))) {
+                p->used = now;
+                pthread_mutex_unlock(&PFX.mu);
+                free(ne); free(nt); free(kv);
+                return;
+            }
+            if (c < lim && c > diverge_at) diverge_at = c;
+        }
+        if (!recur && diverge_at >= PFX_MIN_TOKENS && diverge_at < store_n) {
+            for (pfx_entry *p = PFX.head; p; p = p->next) {
+                if (p->key != e->model_key || p->cls != route || p->n < diverge_at ||
+                    model_rope_wants_long(e->m, p->n) != e->m->rope_long) continue;
+                int c = 0;
+                while (c < diverge_at && p->toks[c] == toks[c]) c++;
+                if (c == diverge_at) {
+                    p->used = now;
+                    pthread_mutex_unlock(&PFX.mu);
+                    free(ne); free(nt); free(kv);
+                    return;
+                }
+            }
+        }
+    }
+    if (!recur) {
+        for (pfx_entry **pp = &PFX.head; *pp; ) {
+            pfx_entry *p = *pp;
+            if (!p->pinned && p->n < store_n &&
+                p->key == e->model_key && p->cls == route &&
+                model_rope_wants_long(e->m, p->n) == e->m->rope_long &&
+                !memcmp(p->toks, toks, sizeof(int32_t) * (size_t)p->n)) {
+                pfx_drop(pp);
+            } else {
+                pp = &p->next;
+            }
+        }
+    }
+    pfx_trim(need);
+    if (PFX.bytes + PFX.inflight > PFX.budget ||
+        need > PFX.budget - (PFX.bytes + PFX.inflight) ||
+        pfx_count() + PFX.inflight_n >= PFX_MAX_ENTRIES) {
         pthread_mutex_unlock(&PFX.mu);
+        free(ne); free(nt); free(kv);
         return;
     }
-    pfx_ring_mark(e->m, ne, store_n, false);
     ne->key = e->model_key; ne->toks = nt; ne->n = store_n;
     ne->cls = route;
+    ne->disk_ok = pfx_pin_serves(e->m);
     ne->kv = kv; ne->bytes = need; ne->used = now;
     ne->next = PFX.head; PFX.head = ne;
     PFX.bytes += need;
@@ -1131,8 +1275,8 @@ static pfx_entry **pfx_find_named(const char *name) {
 
 int prefix_context_pin(engine *e, const char *name, const int32_t *toks, int n) {
     if (!pfx_ctx_name_ok(name)) return PFX_CTX_BADNAME;
-    // what the tier does not serve (pfx_tier_serves, as engine_prefix_reuse and _publish ask it), or no history
-    if (!pfx_tier_serves(e->m) || !e->hist)
+    // what the pin tier does not serve, or no history
+    if (!pfx_pin_serves(e->m) || !e->hist)
         return PFX_CTX_UNSUPPORTED;
     // A recurrent model on a device pins too (R4.48.22). Its fold is moved
     // through the host buffers both ways (model_recurrent_blob_save pulls the
@@ -1169,7 +1313,7 @@ int prefix_context_pin(engine *e, const char *name, const int32_t *toks, int n) 
     size_t old_bytes = old ? (*old)->bytes : 0;
     pfx_expire(now);
     pfx_trim(need > old_bytes ? need - old_bytes : 0);
-    if (PFX.bytes - old_bytes + need > PFX.budget) {
+    if (PFX.bytes - old_bytes + PFX.inflight + need > PFX.budget) {
         pthread_mutex_unlock(&PFX.mu);
         free(ne); free(nt); free(kv);
         return PFX_CTX_NOSPACE;
@@ -1178,6 +1322,7 @@ int prefix_context_pin(engine *e, const char *name, const int32_t *toks, int n) 
     if (old) pfx_drop(old);
     ne->key = e->model_key; ne->toks = nt; ne->n = n;
     ne->cls = engine_prompt_route(e);
+    ne->disk_ok = true;
     ne->kv = kv; ne->bytes = need; ne->used = now; ne->created = now;
     ne->pinned = true;
     snprintf(ne->name, sizeof ne->name, "%s", name);
@@ -1295,14 +1440,13 @@ int prefix_cache_save(const char *path) {
     // span (a rewind before it was taken) stays in memory only.
     pthread_mutex_lock(&PFX.mu);
     uint32_t count = 0;
-    // R3.60: nor an imported context: its restriction (forked only by a
-    // request naming it) is not a field of the file, so it stays in memory
-    for (pfx_entry *p = PFX.head; p; p = p->next) count += p->ring_whole && !p->imported;
+    // R3.60: nor an imported context or in-memory-only recurrent/QSA sidecar entry
+    for (pfx_entry *p = PFX.head; p; p = p->next) count += p->disk_ok && p->ring_whole && !p->imported;
 
     uint64_t digest = 0xcbf29ce484222325ull;
     bool ok = wr(f, PFX_MAGIC, PFX_MAGIC_N) && wr(f, &count, sizeof count);
     for (pfx_entry *p = PFX.head; ok && p; p = p->next) {
-        if (!p->ring_whole || p->imported) continue;
+        if (!p->disk_ok || !p->ring_whole || p->imported) continue;
         uint64_t key = p->key ^ PFX_STORE_SALT ^ p->cls, bytes = p->bytes;   // R3.60
         int32_t  n   = p->n;
         ok = wr(f, &key, sizeof key) && wr(f, &n, sizeof n) &&
@@ -1367,7 +1511,8 @@ int prefix_cache_load(const char *path, const engine *e) {
         // context length or another KV dtype is not adapted -- it is dropped.
         // Adapting it would be inventing KV rows, which reads as fluent output
         // and is wrong.
-        if (key != (e->model_key ^ PFX_STORE_SALT ^ engine_prompt_route(e)) ||   // R3.60: an older store's, another class's
+        if (!pfx_pin_serves(e->m) ||
+            key != (e->model_key ^ PFX_STORE_SALT ^ engine_prompt_route(e)) ||   // R3.60: an older store's, another class's
             bytes != prefix_cache_entry_bytes(e->m, n)) {
             free(toks); free(kv); refused++;
             continue;
@@ -1375,12 +1520,13 @@ int prefix_cache_load(const char *path, const engine *e) {
         pfx_entry *ne = calloc(1, sizeof(*ne));
         if (!ne) { free(toks); free(kv); bad = true; break; }
         pfx_trim((size_t)bytes);
-        if (PFX.bytes + bytes > PFX.budget) {   // does not fit the live budget
+        if (PFX.bytes + PFX.inflight + bytes > PFX.budget) {   // does not fit the live budget
             free(toks); free(kv); free(ne);
             continue;
         }
         ne->key = key ^ PFX_STORE_SALT ^ engine_prompt_route(e); ne->toks = toks; ne->n = n;   // the model key again
         ne->cls = engine_prompt_route(e);
+        ne->disk_ok = true;
         ne->kv = kv; ne->bytes = (size_t)bytes; ne->used = now;
         pfx_ring_mark(e->m, ne, n, true);
         ne->next = PFX.head; PFX.head = ne;
@@ -1593,7 +1739,7 @@ int prefix_context_import(const engine *e, const char *name, const char *path,
     if (!pfx_ctx_name_ok(name)) return PFX_CTX_BADNAME;
     // what a pin refuses (R4.48.22: a recurrent model on a device imports too; the fork restores the fold the
     // file holds through the host buffers, as the pin's own does)
-    if (!e || !pfx_tier_serves(e->m))
+    if (!e || !pfx_pin_serves(e->m))
         return PFX_CTX_UNSUPPORTED;
     uint64_t bytes = 0;
     int32_t n = 0;
@@ -1612,7 +1758,7 @@ int prefix_context_import(const engine *e, const char *name, const char *path,
     size_t old_bytes = old ? (*old)->bytes : 0;
     pfx_expire(now);
     pfx_trim((size_t)bytes > old_bytes ? (size_t)bytes - old_bytes : 0);
-    if (PFX.bytes - old_bytes + bytes > PFX.budget) {
+    if (PFX.bytes - old_bytes + PFX.inflight + bytes > PFX.budget) {
         pthread_mutex_unlock(&PFX.mu);
         free(ne);
         rc = PFX_CTX_NOSPACE;
@@ -1686,9 +1832,13 @@ model_t *spec_draft_load(const char *path, const model_t *target,
         // (gpu_spec_keep_ok). Metal and CUDA full offload pass: the forward
         // emits every row's head for the walk, each row the solo step's bits
         // (model_forward_verify), so the walk is target-exact there too.
-        fprintf(stderr, "draft: this target's backend cannot serve the "
-                "speculative verify walk (device-resident recurrent state "
-                "under a partial split) — ignoring --draft\n");
+        if (target && target->ink2)
+            fprintf(stderr, "draft: speculative decoding is not supported on "
+                    "inkling2_loop models — ignoring --draft\n");
+        else
+            fprintf(stderr, "draft: this target's backend cannot serve the "
+                    "speculative verify walk (device-resident recurrent state "
+                    "under a partial split) — ignoring --draft\n");
         return NULL;
     }
     model_params dmp = *mp;
@@ -2362,7 +2512,97 @@ static bool constraint_spelling_ok(engine *e, int id, bool schema) {
 // validity filter for constrained mode. Before a declared thinking block
 // closes, ordinary tokens are allowed; stop/control tokens remain valid only
 // inside that prelude or after the constrained payload is complete.
-static bool constraint_token_ok(engine *e, int id, bool schema) {
+enum { MASK_MEMO_SLOTS = 16, MASK_MEMO_KEY_CAP = 1024 };
+typedef struct {
+    uint64_t     schema_uid;
+    const tokenizer *tok;
+    int          n_vocab;
+    size_t       key_len;
+    uint64_t     lru_tick;
+    uint8_t      key[MASK_MEMO_KEY_CAP];
+    uint32_t    *bits;   // 2 bits per token id: 0 = unknown, 2 = false, 3 = true
+} mask_memo_slot;
+
+struct engine_mask_memo {
+    uint64_t       tick;
+    int            armed_slot;
+    mask_memo_slot slots[MASK_MEMO_SLOTS];
+};
+
+static void mask_memo_free(engine *e) {
+    if (!e || !e->mask_memo) return;
+    for (int i = 0; i < MASK_MEMO_SLOTS; i++)
+        free(e->mask_memo->slots[i].bits);
+    free(e->mask_memo);
+    e->mask_memo = NULL;
+}
+
+static void mask_memo_arm(engine *e) {
+    if (!e) return;
+    if (e->mask_memo) e->mask_memo->armed_slot = -1;
+    const snode *root = (const snode *)e->schema;
+    if (!root || !root->uid || e->constraint_phase != CP_OUTPUT || e->sv.done ||
+        e->constraint_scratch || !e->m || e->m->n_vocab <= 0 || !e->tok)
+        return;
+    uint8_t key[MASK_MEMO_KEY_CAP];
+    // Prefix the packed validator state with request stop/prelude flags that constraint_token_ok reads.
+    if (e->n_stop < 0 || e->n_req_stop < 0) return;
+    size_t s1 = (size_t)e->n_stop * sizeof(int);
+    size_t s2 = (size_t)e->n_req_stop * sizeof(int);
+    size_t hdr = sizeof(bool) + sizeof(int) * 2 + s1 + s2;
+    if (hdr >= sizeof(key)) return;
+    uint8_t *kp = key;
+    memcpy(kp, &e->prelude_exhausted, sizeof(bool)); kp += sizeof(bool);
+    memcpy(kp, &e->n_stop, sizeof(int)); kp += sizeof(int);
+    if (s1) { memcpy(kp, e->stop_ids, s1); kp += s1; }
+    memcpy(kp, &e->n_req_stop, sizeof(int)); kp += sizeof(int);
+    if (s2) { memcpy(kp, e->req_stop_ids, s2); kp += s2; }
+    size_t sv_len = sval_memo_pack(&e->sv, key + hdr, sizeof(key) - hdr);
+    if (!sv_len) return;
+    size_t klen = hdr + sv_len;
+
+    if (!e->mask_memo) {
+        e->mask_memo = calloc(1, sizeof(*e->mask_memo));
+        if (!e->mask_memo) return;
+        e->mask_memo->armed_slot = -1;
+    }
+    struct engine_mask_memo *mm = e->mask_memo;
+    int V = e->m->n_vocab;
+    size_t words = ((size_t)V * 2u + 31u) / 32u;
+    int victim = 0;
+    for (int i = 0; i < MASK_MEMO_SLOTS; i++) {
+        mask_memo_slot *sl = &mm->slots[i];
+        if (sl->schema_uid == root->uid && sl->tok == e->tok && sl->n_vocab == V &&
+            sl->key_len == klen && !memcmp(sl->key, key, klen) && sl->bits) {
+            sl->lru_tick = ++mm->tick;
+            mm->armed_slot = i;
+            return;
+        }
+        if (sl->lru_tick < mm->slots[victim].lru_tick) victim = i;
+    }
+    mask_memo_slot *sl = &mm->slots[victim];
+    if (!sl->bits || sl->n_vocab != V) {
+        uint32_t *nb = calloc(words, sizeof(uint32_t));
+        if (!nb) return;
+        free(sl->bits);
+        sl->bits = nb;
+    } else {
+        memset(sl->bits, 0, words * sizeof(uint32_t));
+    }
+    sl->schema_uid = root->uid;
+    sl->tok = e->tok;
+    sl->n_vocab = V;
+    sl->key_len = klen;
+    memcpy(sl->key, key, klen);
+    sl->lru_tick = ++mm->tick;
+    mm->armed_slot = victim;
+}
+
+static void mask_memo_disarm(engine *e) {
+    if (e && e->mask_memo) e->mask_memo->armed_slot = -1;
+}
+
+static bool constraint_token_ok_uncached(engine *e, int id, bool schema) {
     // Stop and control tokens are valid only inside a declared thinking
     // prelude or once the constrained payload is complete. (Refusing a STOP in
     // CP_THINK too is unmeasured and not done.) After a closed thinking block
@@ -2410,6 +2650,23 @@ static bool constraint_token_ok(engine *e, int id, bool schema) {
                                     // automaton states are not kept (R2.18)
     int visible;
     return constraint_feed(&tmp, schema, buf, n, &visible);
+}
+
+static bool constraint_token_ok(engine *e, int id, bool schema) {
+    struct engine_mask_memo *mm = e ? e->mask_memo : NULL;
+    if (schema && mm && mm->armed_slot >= 0 && !e->constraint_scratch) {
+        mask_memo_slot *sl = &mm->slots[mm->armed_slot];
+        if (id >= 0 && id < sl->n_vocab && sl->bits) {
+            size_t wi = (size_t)id >> 4;
+            unsigned sh = (unsigned)(id & 15) * 2u;
+            uint32_t st = (sl->bits[wi] >> sh) & 3u;
+            if (st >= 2u) return st == 3u;
+            bool ans = constraint_token_ok_uncached(e, id, true);
+            sl->bits[wi] |= (ans ? 3u : 2u) << sh;
+            return ans;
+        }
+    }
+    return constraint_token_ok_uncached(e, id, schema);
 }
 
 // See engine.h. Replay, not rollback: the validator has no un-feed, but it is
@@ -2499,6 +2756,7 @@ static int engine_pick(engine *e, float *logits, int n_vocab,
     bool hex = s->temp > 0 && ok && e->constraint_phase == CP_OUTPUT &&
                (e->schema ? sval_in_u_escape(&e->sv)
                           : e->json_mode && jsonv_in_u_escape(&e->jv));
+    if (ok) mask_memo_arm(e);
     if (hex) {
         float t0 = s->temp;
         s->temp = 0;
@@ -2514,6 +2772,7 @@ static int engine_pick(engine *e, float *logits, int n_vocab,
         tok = sample_pick(s, logits, n_vocab, ok, e);
         s->temp = t0; s->top_p = p0; s->min_p = m0; s->top_k = k0;
     }
+    if (ok) mask_memo_disarm(e);
     s->reweight = NULL;
     s->reweight_ud = NULL;
     return tok;
@@ -2887,17 +3146,24 @@ static int grammar_forced_bytes(const engine *e, bool schema,
     int n = 0;
     while (n < cap) {
         int legal = -1;
-        for (int c = 1; c < 256; c++) {          // NUL is never a legal byte
-            char b = (char)c;
-            bool ok;
-            // 255 trials per pinned byte, so the trial API's short copy is
-            // what keeps this affordable: a full sval copy here was 2240
-            // bytes against roughly 300.
-            if (schema) { sval  t; ok = sval_trial(&sv, &t, &b, 1); }
-            else        { jsonv t; ok = jsonv_trial(&jstate, &t, &b, 1); }
-            if (!ok) continue;
-            if (legal >= 0) return n;            // a real choice: stop here
-            legal = c;
+        if (schema) {
+            int fb = sval_forced_byte(&sv);
+            if (fb == SVAL_FORCED_MULTI || fb == SVAL_FORCED_NONE) return n;
+            if (fb > 0) legal = fb;
+        }
+        if (legal < 0) {
+            for (int c = 1; c < 256; c++) {      // NUL is never a legal byte
+                char b = (char)c;
+                bool ok;
+                // 255 trials per pinned byte, so the trial API's short copy is
+                // what keeps this affordable: a full sval copy here was 2240
+                // bytes against roughly 300.
+                if (schema) { sval  t; ok = sval_trial(&sv, &t, &b, 1); }
+                else        { jsonv t; ok = jsonv_trial(&jstate, &t, &b, 1); }
+                if (!ok) continue;
+                if (legal >= 0) return n;        // a real choice: stop here
+                legal = c;
+            }
         }
         if (legal < 0) return n;                 // completion boundary
         char b = (char)legal;
@@ -3235,24 +3501,25 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         // following positions. Provisional rows land at pos+1.. and are
         // overwritten by the true pairs once those tokens are known.
         if (pf.on) pf.tp = now_s();
-        if (!nd && !dm && e->mtp_on) {
+        int k_cap = K;
+        if (max_new >= 0 && k_cap > max_new - e->gen_count)
+            k_cap = max_new - e->gen_count;
+        if (!nd && !dm && e->mtp_on && k_cap > 0) {
             if (model_mtp_position(m) != e->pos + 1)
                 model_mtp_reset(m, e->pos + 1); // desynced: no draft this round
-            float *ml = model_mtp_draft_logits(m);
+            int best = model_mtp_draft_token(m);
             const float *h = model_mtp_hidden(m);
-            int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
-            while (ml && nd < K && e->pos + nd + 1 < lim) {
-                int best = sample_argmax(ml, mv);
+            while (best >= 0 && nd < k_cap && e->pos + nd + 1 < lim) {
                 d[nd++] = best;
                 e->spec_st.drafted++;
-                if (nd >= K) break;
-                ml = model_mtp_step(m, h, best, e->pos + nd);
+                if (nd >= k_cap) break;
+                best = model_mtp_step_token(m, h, best, e->pos + nd);
                 h = model_mtp_hidden(m);
             }
         }
         // catch the draft model up on hist[dpos..pos], the pending token
         // included, so its drafts start at pos+1
-        while (!nd && dm && e->dpos <= e->pos) {
+        while (!nd && dm && k_cap > 0 && e->dpos <= e->pos) {
             int want = e->pos + 1 - e->dpos;
             int chunk = want < dm->n_batch ? want : dm->n_batch;
             if (e->dpos + chunk > dm->n_ctx) { dl = NULL; break; }
@@ -3263,10 +3530,10 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         }
         // a recurrent draft's fold now covers hist[0..pos], the pending token
         // included: the point a rejection returns to (dpos_rewind)
-        if (!nd && dl && dm && model_has_recurrent(dm))
+        if (!nd && dl && dm && k_cap > 0 && model_has_recurrent(dm))
             e->dsnap = model_recurrent_snapshot(dm, e->dpos) ? e->dpos : -1;
-        // draft up to K tokens greedily (nd == 0 degrades to plain decoding)
-        while (!gr && dl && nd < K && e->pos + nd + 1 < lim &&
+        // draft up to k_cap tokens greedily (nd == 0 degrades to plain decoding)
+        while (!gr && dl && nd < k_cap && e->pos + nd + 1 < lim &&
                e->dpos + 1 < dm->n_ctx) {
             int best = sample_argmax(dl, dm->n_vocab);
             if (best >= m->n_vocab) break; // padding id the target can't embed
@@ -3600,8 +3867,19 @@ int engine_gen_end(engine *e, gen_cb cb, void *ud, double *gen_time) {
 
 // ---- session images (R1.3) --------------------------------------------------
 
+size_t engine_state_bytes_at(const model_t *m, int n) {
+    if (!m || n <= 0 || m->ink2) return 0;
+    size_t t = 0;
+    for (int l = 0; l < m->n_layer; l++) {
+        if (model_kv_owner(m, l) != l) continue;
+        t += (size_t)pfx_rows(m, l, n) * model_kv_row_bytes_sum(m, l);
+    }
+    t += model_recurrent_blob_bytes(m);
+    return t;
+}
+
 size_t engine_state_bytes(const engine *e) {
-    return prefix_cache_entry_bytes(e->m, e->pos);
+    return e ? engine_state_bytes_at(e->m, e->pos) : 0;
 }
 
 bool engine_state_save(const engine *e, uint8_t *dst) {
@@ -3615,7 +3893,7 @@ bool engine_state_save(const engine *e, uint8_t *dst) {
     // left short of its prompt under the long set (a stopped prefill) is
     // the one state where the two differ, and it is not imaged.
     if (model_rope_wants_long(e->m, e->pos) != e->m->rope_long) return false;
-    return pfx_save(e->m, dst, e->pos);
+    return pfx_save_core(e->m, dst, e->pos, false);
 }
 
 bool engine_state_load(engine *e, const int32_t *hist, int n, const uint8_t *src) {
@@ -3625,7 +3903,7 @@ bool engine_state_load(engine *e, const int32_t *hist, int n, const uint8_t *src
     model_rope_for_len(e->m, n);   // the set an image of n tokens was made with
     pfx_load(e->m, src, n, n, pfx_ring_first(e->m, n));
     if (model_has_recurrent(e->m)) {
-        size_t kvb = prefix_cache_entry_bytes(e->m, n) - model_recurrent_blob_bytes(e->m);
+        size_t kvb = engine_state_bytes_at(e->m, n) - model_recurrent_blob_bytes(e->m);
         if (!model_recurrent_blob_load(e->m, src + kvb, hist, n)) return false;
     }
     memcpy(e->hist, hist, sizeof(int32_t) * (size_t)n);
@@ -3705,30 +3983,35 @@ bool engine_lookup_default(const engine *e, bool source_chosen) {
 }
 
 int engine_lookup_draft(const int32_t *hist, int len, int k, int32_t *out) {
-    if (!hist || !out || k <= 0) return 0;
-    for (int n = ENGINE_LOOKUP_N_MAX; n >= ENGINE_LOOKUP_N_MIN; n--) {
-        // an earlier occurrence starts at j, ends at j+n-1, and needs at
-        // least one token after it (j+n <= len-1) to propose; the suffix
-        // itself starts at len-n, so j <= len-n-1 also excludes it
-        if (len < n + 1) continue;
-        const int32_t *suf = hist + len - n;
-        for (int j = len - n - 1; j >= 0; j--) {
-            if (hist[j + n - 1] != suf[n - 1]) continue; // cheap reject first
-            int i = 0;
-            while (i < n - 1 && hist[j + i] == suf[i]) i++;
-            if (i < n - 1) continue;
-            // what followed the occurrence, through the context end; past
-            // it the proposal continues its own period (the occurrence sits
-            // P = len-(j+n) tokens before the suffix, so the context has
-            // repeated with period P since j and the guess is that it keeps
-            // doing so: a run "t t t t" proposes "t t t t", not one "t")
-            int nd = 0, P = len - (j + n);
-            for (int t = j + n; nd < k; t++, nd++)
+    if (!hist || !out || k <= 0 || len < ENGINE_LOOKUP_N_MIN + 1) return 0;
+    // Single-pass reverse scan anchored on the mandatory trailing 3-gram
+    // (ENGINE_LOOKUP_N_MIN == 3, ENGINE_LOOKUP_N_MAX == 5): every 3-, 4-, or
+    // 5-gram match ends at `end` <= len - 2 with hist[end-2..end] == hist[len-3..len-1].
+    _Static_assert(ENGINE_LOOKUP_N_MIN == 3 && ENGINE_LOOKUP_N_MAX == 5,
+                   "single-pass reverse lookup assumes N_MIN=3, N_MAX=5");
+    const int32_t s0 = hist[len - 1], s1 = hist[len - 2], s2 = hist[len - 3];
+    const int32_t s3 = len >= 5 ? hist[len - 4] : 0;
+    const int32_t s4 = len >= 6 ? hist[len - 5] : 0;
+    int best4_end = -1, best3_end = -1;
+    for (int end = len - 2; end >= 2; end--) {
+        if (hist[end] != s0 || hist[end - 1] != s1 || hist[end - 2] != s2) continue;
+        if (len >= 6 && end >= 4 && hist[end - 3] == s3 && hist[end - 4] == s4) {
+            int nd = 0, next = end + 1, P = len - next;
+            for (int t = next; nd < k; t++, nd++)
                 out[nd] = t < len ? hist[t] : out[nd - P];
             return nd;
         }
+        if (best4_end < 0 && len >= 5 && end >= 3 && hist[end - 3] == s3)
+            best4_end = end;
+        else if (best3_end < 0)
+            best3_end = end;
     }
-    return 0;
+    int win_end = best4_end >= 0 ? best4_end : best3_end;
+    if (win_end < 0) return 0;
+    int nd = 0, next = win_end + 1, P = len - next;
+    for (int t = next; nd < k; t++, nd++)
+        out[nd] = t < len ? hist[t] : out[nd - P];
+    return nd;
 }
 
 int engine_hint_draft(const int32_t *hist, int len, const int32_t *hint,

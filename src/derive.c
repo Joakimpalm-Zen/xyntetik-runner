@@ -2069,6 +2069,8 @@ static void sb_shq(sbuf *b, const char *v) {
 // name, so the line a card prints makes the file and scores it the same way (R4.45). -t is left out:
 // it changes neither.
 static void put_command(sbuf *b, const derive_opts *o) {
+    if (quantize_kquant_refine_on()) sb_lit(b, "RUNNER_KQUANT_REFINE=1 ");
+    if (quantize_nvfp4_imatrix_on()) sb_lit(b, "RUNNER_NVFP4_IMATRIX=1 ");
     sb_fmt(b, "runner derive -m %s -o %s", plat_path_base(o->parent), plat_path_base(o->out));
     for (int k = 0; k < N_RECIPE; k++)
         if (o->recipe[k]) sb_fmt(b, " %s %s", RECIPE[k].flag, plat_path_base(o->recipe[k]));
@@ -2382,6 +2384,14 @@ static bool derive_record(derive_run *d) {
     }
     if (d->o.type_plan_strict) {
         sb_fmt(&d->r, "%s\"type_plan_strict\":true", first ? "" : ",");
+        first = false;
+    }
+    if (quantize_kquant_refine_on()) {
+        sb_fmt(&d->r, "%s\"kquant_refine\":true", first ? "" : ",");
+        first = false;
+    }
+    if (quantize_nvfp4_imatrix_on()) {
+        sb_fmt(&d->r, "%s\"nvfp4_imatrix\":true", first ? "" : ",");
         first = false;
     }
     if (d->o.target_size) {

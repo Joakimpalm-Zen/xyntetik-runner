@@ -1850,9 +1850,12 @@ bool model_has_recurrent(const model_t *m);
 // R4.48.57: whether --resume could load this model's session image (model.c); ENGINE_STATE_UNRESUMABLE says why not
 bool model_state_resumable(const model_t *m);
 // R22.11: whether the route keeps a sparse-attention index (QSA) beside
-// the KV rows. Session images and the prefix cache copy KV rows only, so
-// both refuse such a model rather than restore rows without their index.
-bool model_qsa_state_live(const model_t *m);
+// the KV rows. Session images and on-disk named contexts refuse such a model;
+// the in-memory shared prefix tier snapshots the live QSA index beside the KV rows.
+bool   model_qsa_state_live(const model_t *m);
+size_t model_qsa_blob_bytes(const model_t *m, int n);
+bool   model_qsa_blob_save(const model_t *m, uint8_t *dst, int n);
+bool   model_qsa_blob_load(model_t *m, const uint8_t *src, int n);
 // R22.13 PR 3d: shared QSA replay and trace helpers used by both the CPU and
 // CUDA attention paths so RUNNER_QSA_REPLAY, RUNNER_REPLAY_DIFFS and
 // RUNNER_QSA_TRACE keep one implementation and one counter set.
@@ -2499,6 +2502,8 @@ void         model_mtp_note_hidden(model_t *m, const float *h);
 void         model_mtp_note_row(model_t *m, int b);   // row b of the last forward, host or device
 float       *model_mtp_draft_logits(model_t *m);
 float       *model_mtp_step(model_t *m, const float *h, int32_t tok, int pos);
+int          model_mtp_draft_token(model_t *m);
+int          model_mtp_step_token(model_t *m, const float *h, int32_t tok, int pos);
 const float *model_mtp_hidden(const model_t *m);
 // mean-pooled L2-normalized embedding of toks; clobbers KV slots [0, n)
 // Pooled, L2-normalized embedding of `toks` under m->pooling_type: the mean

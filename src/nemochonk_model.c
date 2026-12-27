@@ -10,6 +10,7 @@
 #include "arch.h"
 #include "compat.h"
 #include "fp16.h"
+#include "fpclass.h"
 #include "gpu.h"
 #include "pmath.h"
 #include "quants.h"
@@ -1880,6 +1881,8 @@ typedef struct {
     int16_t b;
     int16_t mi;
     int16_t sl;
+    int16_t pad;
+    int32_t score;
 } nc_prom_cand;
 
 typedef struct {
@@ -2169,6 +2172,9 @@ typedef struct {
     int             mtp_kv_pos;     // shifted MTP KV pairs committed so far
     int             mtp_target_fed; // target tokens fed to MTP so far (incl. pos 0 BOS)
     int             mtp_logits_target_pos;
+    int             mtp_dlogits_target_pos;
+    int             mtp_best_target_pos;
+    int32_t         mtp_best_tok;
     int             mtp_pend_kind;  // 0 = none, 1 = target_row, 2 = saved pend_h
     int             mtp_pend_row;
     float          *mtp_logits;     // [n_vocab]
@@ -3437,7 +3443,7 @@ static bool nc_wpool_promote_step(nc_rt *rt, const nc_prom_cand *cands, int n_ca
     bool ret_ok = true;
     int ex = wp->cur_extra_hot;
     bool large_moe = (rt->s.n_expert > 256);
-    if (ex > 0 && (!large_moe || ex >= 16) && atomic_load(&wp->refs) == 1 &&
+    if (ex > 0 && atomic_load(&wp->refs) == 1 &&
         wp->h_stage && wp->p_stage && gpu_nc_has_async_streams(rt->gpu)) {
         int ping_step = 0;
         int uploaded = 0;
@@ -4128,6 +4134,8 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     m->ssm_mark_pos = -1;
     rt->gdp_snap_pos = -1;
     rt->mtp_logits_target_pos = -1;
+    rt->mtp_dlogits_target_pos = -1;
+    rt->mtp_best_target_pos = -1;
     rt->pcie_frac = (p && p->pcie_frac > 0.0f) ? (p->pcie_frac < 1.0f ? p->pcie_frac : 1.0f) : 0.0f;
     rt->hot_override_given = (p && p->hot_experts_given);
     rt->lora_requests = (p && p->lora_requests);
@@ -4510,16 +4518,26 @@ static bool nc_launch_hot_bank_cuda(nc_rt *rt, int exp_type, uint64_t d_w1, uint
     void *ah1[] = { &d_w1, &rt->d_moe_zq, &d_tasks, &d_h, &lat, &n_ff_e, &n_tasks };
     void *ahq[] = { &d_h, &d_hq, &n_ff_e, &n_tasks };
     void *ah2[] = { &d_w2, &d_hq, &d_tasks, &rt->d_exp_out, &n_ff_e, &lat, &K_u, &n_tasks };
-    int kw1 = rt->fast_cuda
-        ? ((exp_type == T_IQ3_XXS) ? GPU_NC_K_IQ3XXS_W1_FAST
-         : (exp_type == T_IQ3_S)   ? GPU_NC_K_IQ3S_W1_FAST
-                                   : GPU_NC_K_MXFP4_W1_FAST)
-        : nc_ref_w1_kid(exp_type);
     int kw2 = rt->fast_cuda
         ? ((exp_type == T_IQ3_XXS) ? GPU_NC_K_IQ3XXS_W2_FAST
          : (exp_type == T_IQ3_S)   ? GPU_NC_K_IQ3S_W2_FAST
                                    : GPU_NC_K_MXFP4_W2_FAST)
         : nc_ref_w2_kid(exp_type);
+#ifdef RUNNER_GPU_CUDA
+    if (rt->fast_cuda && (n_ff_e & 31) == 0) {
+        int kw1q = (exp_type == T_IQ3_XXS) ? GPU_NC_K_IQ3XXS_W1Q8_FAST
+                 : (exp_type == T_IQ3_S)   ? GPU_NC_K_IQ3S_W1Q8_FAST
+                                           : GPU_NC_K_MXFP4_W1Q8_FAST;
+        void *ah1q[] = { &d_w1, &rt->d_moe_zq, &d_tasks, &d_hq, &lat, &n_ff_e, &n_tasks };
+        return gpu_nc_launch(g, kw1q, (unsigned)(n_ff_e >> 5), (unsigned)n_tasks, 1, 256, 1, 1, 0, 0, ah1q) &&
+               gpu_nc_launch(g, kw2,  (unsigned)((lat + 31) / 32), (unsigned)n_tasks, 1, 256, 1, 1, 0, 0, ah2);
+    }
+#endif
+    int kw1 = rt->fast_cuda
+        ? ((exp_type == T_IQ3_XXS) ? GPU_NC_K_IQ3XXS_W1_FAST
+         : (exp_type == T_IQ3_S)   ? GPU_NC_K_IQ3S_W1_FAST
+                                   : GPU_NC_K_MXFP4_W1_FAST)
+        : nc_ref_w1_kid(exp_type);
     if (!gpu_nc_launch(g, kw1, (unsigned)((n_ff_e + 31) / 32), (unsigned)n_tasks, 1, 256, 1, 1, 0, 0, ah1))
         return false;
     bool q_ok = rt->fast_cuda
@@ -5038,17 +5056,53 @@ static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tok
 #ifdef RUNNER_GPU_CUDA
                             if (wp) {
                                 atomic_fetch_add_explicit(&wp->warm_misses, 1, memory_order_relaxed);
-                                int prom_min_ex = (sh->n_expert > 256) ? 16 : 1;
-                                uint16_t prom_thresh = (sh->n_expert > 256) ? 12 : 3;
-                                int prom_cap = (T <= 4 && sh->n_expert > 256) ? 1 : 4;
-                                if (single_dyn && ex >= prom_min_ex && sl >= eh && sl < NEMOCHONK_MAX_EXPERTS) {
+                                uint16_t prom_thresh = (sh->n_expert > 256) ? ((ex < 16) ? 6 : 10) : 3;
+                                int prom_cap = (T <= 4 && sh->n_expert > 256) ? 2 : 4;
+                                if (single_dyn && ex >= 1 && sl >= eh && sl < NEMOCHONK_MAX_EXPERTS) {
                                     if (wp->miss_hits[mi][sl] < 65535) wp->miss_hits[mi][sl]++;
-                                    if (wp->miss_hits[mi][sl] >= prom_thresh && prom_cands && n_prom_out && *n_prom_out < prom_cap) {
-                                        bool dup = false;
-                                        for (int pi = 0; pi < *n_prom_out; pi++)
-                                            if (prom_cands[pi].mi == mi && prom_cands[pi].sl == sl) { dup = true; break; }
-                                        if (!dup)
-                                            prom_cands[(*n_prom_out)++] = (nc_prom_cand){ (int16_t)b, (int16_t)mi, (int16_t)sl };
+                                    if (wp->miss_hits[mi][sl] >= prom_thresh && prom_cands && n_prom_out) {
+                                        int min_clk = 7;
+                                        for (int vi = 0; vi < ex; vi++) {
+                                            if ((int)wp->slot_clock[mi][vi] < min_clk)
+                                                min_clk = (int)wp->slot_clock[mi][vi];
+                                            if (min_clk == 0) break;
+                                        }
+                                        int32_t cscore = (int32_t)wp->miss_hits[mi][sl] - 4 * min_clk;
+                                        int dup_idx = -1;
+                                        for (int pi = 0; pi < *n_prom_out; pi++) {
+                                            if (prom_cands[pi].mi == mi && prom_cands[pi].sl == sl) {
+                                                dup_idx = pi;
+                                                break;
+                                            }
+                                        }
+                                        if (dup_idx >= 0) {
+                                            if (cscore > prom_cands[dup_idx].score)
+                                                prom_cands[dup_idx].score = cscore;
+                                        } else if (*n_prom_out < prom_cap) {
+                                            prom_cands[(*n_prom_out)++] = (nc_prom_cand){
+                                                (int16_t)b, (int16_t)mi, (int16_t)sl, 0, cscore
+                                            };
+                                        } else {
+                                            int worst = 0;
+                                            for (int pi = 1; pi < *n_prom_out; pi++)
+                                                if (prom_cands[pi].score < prom_cands[worst].score)
+                                                    worst = pi;
+                                            if (cscore > prom_cands[worst].score) {
+                                                prom_cands[worst] = (nc_prom_cand){
+                                                    (int16_t)b, (int16_t)mi, (int16_t)sl, 0, cscore
+                                                };
+                                            }
+                                        }
+                                        // Keep prom_cands sorted descending by score
+                                        for (int pi = 1; pi < *n_prom_out; pi++) {
+                                            nc_prom_cand cur = prom_cands[pi];
+                                            int pj = pi - 1;
+                                            while (pj >= 0 && prom_cands[pj].score < cur.score) {
+                                                prom_cands[pj + 1] = prom_cands[pj];
+                                                pj--;
+                                            }
+                                            prom_cands[pj + 1] = cur;
+                                        }
                                     }
                                 }
                             }
@@ -5155,6 +5209,7 @@ static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tok
             }
 
             if (n_warm_picks > 0) {
+                if (T > 1) gpu_nc_submit(g);
                 int n_groups = nc_build_warm_groups(warm_picks, n_warm_picks, warm_groups);
                 size_t warm_b = (size_t)n_warm_picks * (size_t)lat * sizeof(float);
                 bool can_compact = (total_picks <= 65535 && warm_b <= rt->hot_h_cap_bytes &&
@@ -5247,6 +5302,7 @@ static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tok
 
         // Step 2B (DUAL-BUS CONCURRENT: async PCIe 5.0 x8 stream 1 + CPU AVX-512 DDR5 workers):
         if (n_warm_picks > 0) {
+            if (T > 1) gpu_nc_submit(g);
             int n_groups = nc_build_warm_groups(warm_picks, n_warm_picks, warm_groups);
             bool pcie_homog = (eh >= (int)sh->file_hot[b] || hot_et == warm_et);
             int n_stream = (rt->pcie_frac > 0.0f && rt->d_pcie_w1 && pcie_homog)
@@ -5382,6 +5438,7 @@ static bool nc_forward_chunk_cuda_body(nc_rt *rt, model_t *m, const int32_t *tok
     }
 
     int n_emit = keep_all ? T : 1;
+    rt->mtp_dlogits_target_pos = -1;
     uint64_t d_H_src = keep_all
         ? rt->d_H
         : (rt->d_H + (uint64_t)(sizeof(float) * (size_t)(T - 1) * 3u * (size_t)D));
@@ -6014,9 +6071,13 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
 // -----------------------------------------------------------------------------
 // Milestone 5: Depth-3 MTP Forward & Queue Drain (sm_120 CUDA + CPU Fallback)
 // -----------------------------------------------------------------------------
+static int nc_argmax_host(const float *x, int n) {
+    return fp_argmax_f32(x, n);
+}
+
 static bool nc_mtp_forward_cuda_body(nc_rt *rt, model_t *m, const int32_t *toks,
                                      const int32_t *h_rows, int T, int mtp_pos,
-                                     bool want_logits) {
+                                     int logits_mode, int32_t *best_tok_out) {
     const nemochonk_shape *sh = &rt->s;
     int D = sh->n_embd;
     const int bm = sh->n_trunk;
@@ -6212,32 +6273,56 @@ static bool nc_mtp_forward_cuda_body(nc_rt *rt, model_t *m, const int32_t *toks,
         !nc_gpu_matvec(rt, &blk->ffn_down_shexp, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T))
         return false;
 
-    if (n_warm_picks == 0) {
-        if (!nc_launch_hot_bank_cuda(rt, mtp_et, blk->d_w1_hot, blk->d_w2_hot,
-                                     rt->d_hot_tasks, rt->d_moe_logits,
-                                     rt->d_hot_h, rt->d_hot_hq,
-                                     n_hot_tasks, n_mtp_tiles, mtp_tc, lat, n_ff_e, K_u))
-            return false;
-    } else {
-        if (n_hot_tasks > 0) {
-            uint64_t dw1 = blk->d_w1_hot;
-            int qblks = n_hot_tasks * (n_ff_e >> 5);
-            void *ah1[] = { &dw1, &rt->d_moe_zq, &rt->d_hot_tasks, &rt->d_hot_h, &lat, &n_ff_e, &n_hot_tasks };
-            void *ahq[] = { &rt->d_hot_h, &rt->d_hot_hq, &n_ff_e, &n_hot_tasks };
-            if (!gpu_nc_launch(g, nc_ref_w1_kid(mtp_et), (unsigned)((n_ff_e + 31) / 32), (unsigned)n_hot_tasks, 1, 256, 1, 1, 0, 0, ah1) ||
-                !gpu_nc_launch(g, GPU_NC_K_QUANT_Q8, (unsigned)((qblks + 63) / 64), 1, 1, 64, 1, 1, 0, 0, ahq))
-                return false;
-        }
+    if (!nc_launch_hot_bank_cuda(rt, mtp_et, blk->d_w1_hot, blk->d_w2_hot,
+                                 rt->d_hot_tasks, rt->d_moe_logits,
+                                 rt->d_hot_h, rt->d_hot_hq,
+                                 n_hot_tasks, n_mtp_tiles, mtp_tc, lat, n_ff_e, K_u))
+        return false;
+    if (n_warm_picks > 0) {
+        if (T > 1) gpu_nc_submit(g);
         int n_groups = nc_build_warm_groups(warm_picks, n_warm_picks, warm_groups);
-        nc_run_warm_groups(m->tp, rt, bm, warm_picks, warm_groups,
-                           0, n_groups, rt->h_zq, rt->h_exp_out);
-        if (!gpu_nc_htod_async(g, rt->d_exp_out, rt->h_exp_out,
-                               (size_t)total_picks * sizeof(float) * (size_t)lat, 0))
-            return false;
-        if (n_hot_tasks > 0) {
-            uint64_t dw2 = blk->d_w2_hot;
-            void *ah2[] = { &dw2, &rt->d_hot_hq, &rt->d_hot_tasks, &rt->d_exp_out, &n_ff_e, &lat, &K_u, &n_hot_tasks };
-            if (!gpu_nc_launch(g, nc_ref_w2_kid(mtp_et), (unsigned)((lat + 31) / 32), (unsigned)n_hot_tasks, 1, 256, 1, 1, 0, 0, ah2))
+        size_t warm_b = (size_t)n_warm_picks * (size_t)lat * sizeof(float);
+        bool can_compact = (rt->fast_cuda && rt->h_warm_dst && total_picks <= 65535 &&
+                            warm_b <= rt->hot_h_cap_bytes &&
+                            (size_t)n_warm_picks * sizeof(uint16_t) <= rt->moe_slots_cap_bytes);
+        if (can_compact) {
+            for (int wi = 0; wi < n_warm_picks; wi++)
+                rt->h_warm_dst[wi] = (uint16_t)(warm_picks[wi].tok_idx * K_u + warm_picks[wi].pick_k);
+            nc_run_warm_groups_ex(m->tp, rt, bm, warm_picks, warm_groups,
+                                  0, n_groups, rt->h_zq, rt->h_exp_out, true);
+            size_t hot_used_b = (size_t)n_hot_tasks * (size_t)n_ff_e * sizeof(float);
+            bool async2 = gpu_nc_has_async_streams(g) && rt->p_exp_out && rt->p_warm_dst;
+            if (async2 && hot_used_b + warm_b <= rt->hot_h_cap_bytes) {
+                uint64_t d_warm_stage = rt->d_hot_h + (uint64_t)hot_used_b;
+                void *ascat[] = { &d_warm_stage, &rt->d_moe_slots, &rt->d_exp_out, &lat, &n_warm_picks };
+                if (!gpu_nc_htod_async(g, d_warm_stage, rt->h_exp_out, warm_b, 1) ||
+                    !gpu_nc_htod_async(g, rt->d_moe_slots, rt->h_warm_dst,
+                                       sizeof(uint16_t) * (size_t)n_warm_picks, 1) ||
+                    !gpu_nc_record_event(g, 2, 1) ||
+                    !gpu_nc_stream_wait_event(g, 0, 2) ||
+                    !gpu_nc_launch(g, GPU_NC_K_SCATTER_WARM,
+                                   (unsigned)((lat + 255) / 256), (unsigned)n_warm_picks, 1,
+                                   256, 1, 1, 0, 0, ascat))
+                    return false;
+            } else {
+                void *ascat[] = { &rt->d_hot_h, &rt->d_moe_slots, &rt->d_exp_out, &lat, &n_warm_picks };
+                if (!gpu_nc_htod_async(g, rt->d_hot_h, rt->h_exp_out, warm_b, 0) ||
+                    !gpu_nc_htod_async(g, rt->d_moe_slots, rt->h_warm_dst,
+                                       sizeof(uint16_t) * (size_t)n_warm_picks, 0) ||
+                    !gpu_nc_launch(g, GPU_NC_K_SCATTER_WARM,
+                                   (unsigned)((lat + 255) / 256), (unsigned)n_warm_picks, 1,
+                                   256, 1, 1, 0, 0, ascat))
+                    return false;
+            }
+        } else {
+            if (!gpu_nc_sync_stream(g, 0) ||
+                !gpu_nc_dtoh(g, rt->h_exp_out, rt->d_exp_out,
+                             (size_t)total_picks * sizeof(float) * (size_t)lat))
+                return false;
+            nc_run_warm_groups(m->tp, rt, bm, warm_picks, warm_groups,
+                               0, n_groups, rt->h_zq, rt->h_exp_out);
+            if (!gpu_nc_htod_async(g, rt->d_exp_out, rt->h_exp_out,
+                                   (size_t)total_picks * sizeof(float) * (size_t)lat, 0))
                 return false;
         }
     }
@@ -6255,32 +6340,56 @@ static bool nc_mtp_forward_cuda_body(nc_rt *rt, model_t *m, const int32_t *toks,
         !gpu_nc_launch(g, GPU_NC_K_ADD, (unsigned)((tot_d + 255) / 256), 1, 1, 256, 1, 1, 0, 0, aadd3))
         return false;
 
-    if (!want_logits) return gpu_nc_sync_stream(g, 0);
+    if (logits_mode == 0) return gpu_nc_sync_stream(g, 0);
 
     int one = 1;
     uint64_t d_last = rt->d_H + (uint64_t)(sizeof(float) * (size_t)(T - 1) * (size_t)D);
     uint64_t dshn   = rt->mtp_head_norm.dptr;
     void *ahn[] = { &d_last, &dshn, &rt->d_mtp_chain_h, &eps, &D, &one };
     int draft_v = (rt->mtp_vocab > 0 && rt->mtp_vocab < sh->n_vocab) ? rt->mtp_vocab : sh->n_vocab;
-    return gpu_nc_launch(g, k_rms, 1, 1, 1, 256, 1, 1, 0, 0, ahn) &&
-           nc_gpu_matvec(rt, &rt->output, rt->d_mtp_chain_h, rt->d_logits, D, draft_v, 1) &&
-           gpu_nc_sync_stream(g, 0) &&
-           gpu_nc_dtoh(g, rt->mtp_logits, rt->d_logits, sizeof(float) * (size_t)draft_v);
+    rt->mtp_dlogits_target_pos = -1;
+    if (!gpu_nc_launch(g, k_rms, 1, 1, 1, 256, 1, 1, 0, 0, ahn) ||
+        !nc_gpu_matvec(rt, &rt->output, rt->d_mtp_chain_h, rt->d_logits, D, draft_v, 1))
+        return false;
+#ifdef RUNNER_GPU_CUDA
+    if (logits_mode == 2 && best_tok_out) {
+        void *aarg[] = { &rt->d_logits, &rt->d_sel_keys, &draft_v };
+        int32_t best = 0;
+        if (!gpu_nc_launch(g, GPU_NC_K_ARGMAX_F32, 1, 1, 1, 256, 1, 1, 0, 0, aarg) ||
+            !gpu_nc_sync_stream(g, 0) ||
+            !gpu_nc_dtoh(g, &best, rt->d_sel_keys, sizeof(int32_t)))
+            return false;
+        *best_tok_out = best;
+        return true;
+    }
+#endif
+    if (!gpu_nc_sync_stream(g, 0) ||
+        !gpu_nc_dtoh(g, rt->mtp_logits, rt->d_logits, sizeof(float) * (size_t)draft_v))
+        return false;
+    if (best_tok_out) *best_tok_out = nc_argmax_host(rt->mtp_logits, draft_v);
+    return true;
+}
+
+static bool nc_mtp_forward_cuda_ex(nc_rt *rt, model_t *m, const int32_t *toks,
+                                   const int32_t *h_rows, int T, int mtp_pos,
+                                   int logits_mode, int32_t *best_tok_out) {
+#ifdef RUNNER_GPU_CUDA
+    nc_warm_pool *wp = (rt->mqa_paged) ? rt->wpool : NULL;
+    nc_wpool_rdlock(wp);
+    bool ok = nc_mtp_forward_cuda_body(rt, m, toks, h_rows, T, mtp_pos, logits_mode, best_tok_out);
+    if (!ok && rt->gpu) (void)gpu_nc_sync(rt->gpu);
+    else if (rt->gpu && gpu_nc_has_async_streams(rt->gpu)) (void)gpu_nc_sync_stream(rt->gpu, 1);
+    nc_wpool_rdunlock(wp);
+    return ok;
+#else
+    return nc_mtp_forward_cuda_body(rt, m, toks, h_rows, T, mtp_pos, logits_mode, best_tok_out);
+#endif
 }
 
 static bool nc_mtp_forward_cuda(nc_rt *rt, model_t *m, const int32_t *toks,
                                 const int32_t *h_rows, int T, int mtp_pos,
                                 bool want_logits) {
-#ifdef RUNNER_GPU_CUDA
-    nc_warm_pool *wp = (rt->mqa_paged) ? rt->wpool : NULL;
-    nc_wpool_rdlock(wp);
-    bool ok = nc_mtp_forward_cuda_body(rt, m, toks, h_rows, T, mtp_pos, want_logits);
-    if (!ok && rt->gpu) (void)gpu_nc_sync(rt->gpu);
-    nc_wpool_rdunlock(wp);
-    return ok;
-#else
-    return nc_mtp_forward_cuda_body(rt, m, toks, h_rows, T, mtp_pos, want_logits);
-#endif
+    return nc_mtp_forward_cuda_ex(rt, m, toks, h_rows, T, mtp_pos, want_logits ? 1 : 0, NULL);
 }
 
 static bool nc_mtp_forward_cpu(nc_rt *rt, model_t *m, const int32_t *toks,
@@ -6569,7 +6678,7 @@ static bool nc_mtp_latch_pending_before_target_overwrite(nc_rt *rt) {
     return true;
 }
 
-static bool nc_mtp_drain_queue(nc_rt *rt, model_t *m, bool want_logits) {
+static bool nc_mtp_drain_queue_ex(nc_rt *rt, model_t *m, int logits_mode) {
     if (!rt->mtp_bound) return false;
     if (rt->mtp_qn == 0) return true;
 #ifdef RUNNER_GPU_CUDA
@@ -6579,25 +6688,42 @@ static bool nc_mtp_drain_queue(nc_rt *rt, model_t *m, bool want_logits) {
     }
 #endif
     int done = 0;
+    int32_t best_tok = -1;
     while (done < rt->mtp_qn) {
         int c = (rt->mtp_qn - done) < rt->max_chunk ? (rt->mtp_qn - done) : rt->max_chunk;
         bool last = (done + c == rt->mtp_qn);
+        int lmode = last ? logits_mode : 0;
         bool ok = rt->on_cuda
-            ? nc_mtp_forward_cuda(rt, m, rt->mtp_q_tok + done, rt->mtp_q_hrow + done,
-                                  c, rt->mtp_kv_pos + done, want_logits && last)
+            ? nc_mtp_forward_cuda_ex(rt, m, rt->mtp_q_tok + done, rt->mtp_q_hrow + done,
+                                     c, rt->mtp_kv_pos + done, lmode, lmode ? &best_tok : NULL)
             : nc_mtp_forward_cpu(rt, m, rt->mtp_q_tok + done, rt->mtp_q_hrow + done,
-                                 c, rt->mtp_kv_pos + done, want_logits && last);
+                                 c, rt->mtp_kv_pos + done, lmode != 0);
         if (!ok) {
             if (rt->on_cuda) rt->dev_err = true;
             return false;
+        }
+        if (!rt->on_cuda && lmode != 0) {
+            int dv = (rt->mtp_vocab > 0 && rt->mtp_vocab < rt->s.n_vocab) ? rt->mtp_vocab : rt->s.n_vocab;
+            best_tok = nc_argmax_host(rt->mtp_logits, dv);
         }
         done += c;
     }
     rt->mtp_kv_pos += rt->mtp_qn;
     rt->mtp_qn = 0;
     if (rt->mtp_kv_pos > rt->mtp_step_end) rt->mtp_step_end = rt->mtp_kv_pos;
-    if (want_logits) rt->mtp_logits_target_pos = rt->mtp_target_fed;
+    if (logits_mode == 1 || (!rt->on_cuda && logits_mode != 0))
+        rt->mtp_logits_target_pos = rt->mtp_target_fed;
+    else if (rt->on_cuda && logits_mode == 2)
+        rt->mtp_dlogits_target_pos = rt->mtp_target_fed;
+    if (logits_mode != 0 && best_tok >= 0) {
+        rt->mtp_best_tok = best_tok;
+        rt->mtp_best_target_pos = rt->mtp_target_fed;
+    }
     return true;
+}
+
+static bool nc_mtp_drain_queue(nc_rt *rt, model_t *m, bool want_logits) {
+    return nc_mtp_drain_queue_ex(rt, m, want_logits ? 1 : 0);
 }
 
 // -----------------------------------------------------------------------------
@@ -8459,6 +8585,8 @@ void model_nemochonk_mtp_reset(model_t *m, int pos) {
         rt->mtp_step_end          = 0;
         rt->mtp_target_fed        = 0;
         rt->mtp_logits_target_pos = -1;
+        rt->mtp_dlogits_target_pos = -1;
+        rt->mtp_best_target_pos   = -1;
         rt->mtp_pend_kind         = NC_MTP_PEND_NONE;
         rt->mtp_pend_row          = -1;
         if (rt->on_cuda) {
@@ -8472,6 +8600,8 @@ void model_nemochonk_mtp_reset(model_t *m, int pos) {
         rt->mtp_step_end          = pos - 1;
         rt->mtp_target_fed        = pos;
         rt->mtp_logits_target_pos = -1;
+        rt->mtp_dlogits_target_pos = -1;
+        rt->mtp_best_target_pos   = -1;
         if (rt->mtp_pend_kind == NC_MTP_PEND_NONE)
             rt->mtp_pend_kind = NC_MTP_PEND_SAVED;
     }
@@ -8530,6 +8660,15 @@ float *model_nemochonk_mtp_draft_logits(model_t *m) {
     nc_rt *rt = nc_of(m);
     if (!rt || !rt->mtp_bound || rt->dev_err) return NULL;
     if (rt->mtp_qn > 0 && !nc_mtp_drain_queue(rt, m, true)) return NULL;
+    if (rt->mtp_logits_target_pos != rt->mtp_target_fed &&
+        rt->on_cuda && rt->mtp_dlogits_target_pos == rt->mtp_target_fed) {
+        int dv = (rt->mtp_vocab > 0 && rt->mtp_vocab < rt->s.n_vocab) ? rt->mtp_vocab : rt->s.n_vocab;
+        if (!gpu_nc_dtoh(rt->gpu, rt->mtp_logits, rt->d_logits, sizeof(float) * (size_t)dv)) {
+            rt->dev_err = true;
+            return NULL;
+        }
+        rt->mtp_logits_target_pos = rt->mtp_target_fed;
+    }
     return (rt->mtp_logits_target_pos == rt->mtp_target_fed) ? rt->mtp_logits : NULL;
 }
 
@@ -8540,6 +8679,9 @@ float *model_nemochonk_mtp_step(model_t *m, const float *h, int32_t tok, int pos
     if (tok < 0 || tok >= rt->s.n_vocab) return NULL;
     int mtp_slot = pos - 1; // shifted KV slot (e.g. target pos 65 -> MTP KV slot 64, length 65)
     if (mtp_slot < 0 || mtp_slot >= rt->n_ctx) return NULL;
+    rt->mtp_logits_target_pos  = -1;
+    rt->mtp_dlogits_target_pos = -1;
+    rt->mtp_best_target_pos    = -1;
     if (mtp_slot + 1 > rt->mtp_step_end) rt->mtp_step_end = mtp_slot + 1;
 #ifdef RUNNER_GPU_CUDA
     if (rt->on_cuda && !nc_kv_lend_step(rt, m, mtp_slot + 1, 0, false)) {
@@ -8556,6 +8698,51 @@ float *model_nemochonk_mtp_step(model_t *m, const float *h, int32_t tok, int pos
         return NULL;
     }
     return rt->mtp_logits;
+}
+
+int model_nemochonk_mtp_draft_token(model_t *m) {
+    nc_rt *rt = nc_of(m);
+    if (!rt || !rt->mtp_bound || rt->dev_err) return -1;
+    if (rt->mtp_qn > 0 && !nc_mtp_drain_queue_ex(rt, m, 2)) return -1;
+    if (rt->mtp_best_target_pos == rt->mtp_target_fed) return (int)rt->mtp_best_tok;
+    if (rt->mtp_logits_target_pos == rt->mtp_target_fed) {
+        int dv = (rt->mtp_vocab > 0 && rt->mtp_vocab < rt->s.n_vocab) ? rt->mtp_vocab : rt->s.n_vocab;
+        return nc_argmax_host(rt->mtp_logits, dv);
+    }
+    return -1;
+}
+
+int model_nemochonk_mtp_step_token(model_t *m, const float *h, int32_t tok, int pos) {
+    (void)h;
+    nc_rt *rt = nc_of(m);
+    if (!rt || !rt->mtp_bound || rt->dev_err || rt->mtp_qn != 0) return -1;
+    if (tok < 0 || tok >= rt->s.n_vocab) return -1;
+    int mtp_slot = pos - 1;
+    if (mtp_slot < 0 || mtp_slot >= rt->n_ctx) return -1;
+    rt->mtp_logits_target_pos  = -1;
+    rt->mtp_dlogits_target_pos = -1;
+    rt->mtp_best_target_pos    = -1;
+    if (mtp_slot + 1 > rt->mtp_step_end) rt->mtp_step_end = mtp_slot + 1;
+#ifdef RUNNER_GPU_CUDA
+    if (rt->on_cuda && !nc_kv_lend_step(rt, m, mtp_slot + 1, 0, false)) {
+        rt->dev_err = true;
+        return -1;
+    }
+#endif
+    int32_t hr = -2;
+    int32_t best = -1;
+    bool ok = rt->on_cuda
+        ? nc_mtp_forward_cuda_ex(rt, m, &tok, &hr, 1, mtp_slot, 2, &best)
+        : nc_mtp_forward_cpu(rt, m, &tok, &hr, 1, mtp_slot, true);
+    if (!ok) {
+        if (rt->on_cuda) rt->dev_err = true;
+        return -1;
+    }
+    if (!rt->on_cuda) {
+        int dv = (rt->mtp_vocab > 0 && rt->mtp_vocab < rt->s.n_vocab) ? rt->mtp_vocab : rt->s.n_vocab;
+        best = nc_argmax_host(rt->mtp_logits, dv);
+    }
+    return (int)best;
 }
 
 const float *model_nemochonk_mtp_hidden(const model_t *m) {

@@ -18,6 +18,20 @@
 #include "watermark.h"
 
 typedef struct slot_s slot_t;
+struct jv;
+
+typedef struct {
+    sock_t     fd;
+    char      *body;
+    size_t     content_length;
+    struct jv *req;
+    char       method[8];
+    char       path[256];
+    char       cid_next[65];
+    int        adapter;
+    double     queue_wait_s;
+    double     req_t0;
+} slot_handoff;
 const char *slot_default_system(const slot_t *s, bool tools);
 // When a server stop has been requested: the moment active requests stop
 // being waited for (the first stop request plus the drain grace), else 0.
@@ -67,6 +81,18 @@ struct slot_s {
     bool        rq_live;
     atomic_int  rq_cancel;
     struct cancel_ticket *rq_ticket;
+    // Idle-slot prefix affinity (guarded by SV.q.mu): when parked or draining
+    // (closing the previous client socket after request completion) is true,
+    // another worker may inspect this slot's read-only engine history/mark and
+    // transfer one pre-parsed request. finishing marks the brief post-generate
+    // response/cleanup window so a fast follow-up Turn 2 waits for draining.
+    bool            parked;
+    bool            draining;
+    bool            finishing;
+    bool            wake_ready;
+    pthread_cond_t  wake_cv;
+    bool            has_handoff;
+    slot_handoff    handoff;
 };
 
 // A per-request adapter (R8.6): loaded once at startup, borrowed by a slot's
@@ -346,6 +372,7 @@ void   q_push(sock_t fd);
 // Pop the next connection; *waited (optional) receives the seconds it sat
 // in the queue, the request's queue-wait stage.
 sock_t q_pop(double *waited);
+sock_t q_pop_slot(slot_t *s, double *waited, slot_handoff *hout, bool *got_handoff);
 // Drain the queue at shutdown: every waiting connection is told 503
 // rather than dropped, and the workers blocked in q_pop are woken.
 void   queue_shutdown(void);

@@ -1071,6 +1071,8 @@ typedef struct gpu_ink2_kv gpu_ink2_kv;
 #define GPU_INK2_RING_ALIGN 256
 gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
                              const unsigned char *pack);
+gpu_ink2_kv *gpu_ink2_kv_new_tiered(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
+                                    const unsigned char *pack, const int *dev_rows);
 bool       gpu_ink2_kvq8_ok(const gpu_ink2 *h);
 // R4.48.8.5: the bytes the handle's grown buffers hold (a placement's reservations), for --info fit's dry run
 // R4.48.45: the reserved buffers one by one, each as asked; the count (at most max)
@@ -1309,6 +1311,10 @@ enum {
     GPU_NC_K_MQA_SPARSE_FAST_PAGED,
     GPU_NC_K_MTP_STORE_BF16_PAGED,
     GPU_NC_K_MTP_ATTN_BF16_PAGED,
+    GPU_NC_K_MXFP4_W1Q8_FAST,
+    GPU_NC_K_IQ3XXS_W1Q8_FAST,
+    GPU_NC_K_IQ3S_W1Q8_FAST,
+    GPU_NC_K_ARGMAX_F32,
     GPU_NC_K_CUDA_COUNT
 };
 
@@ -1352,6 +1358,7 @@ bool    gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
                       int stream_id, void **args);
 bool    gpu_nc_sync_stream(gpu_nc *g, int stream_id);
 bool    gpu_nc_sync(gpu_nc *g);
+void    gpu_nc_submit(gpu_nc *g);
 bool    gpu_nc_has_async_streams(const gpu_nc *g);
 bool    gpu_nc_record_event(gpu_nc *g, int event_id, int stream_id);
 bool    gpu_nc_stream_wait_event(gpu_nc *g, int stream_id, int event_id);

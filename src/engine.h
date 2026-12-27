@@ -121,6 +121,7 @@ typedef struct {
     // from under it. Lives for one generation; see cdoc_release.
     char *cdoc; int cdoc_n, cdoc_cap;
     bool  cdoc_rec;
+    struct engine_mask_memo *mask_memo;
     // True while the generation callback is receiving the engine's synthesized
     // closing tail rather than the model's output. A sink that filters model
     // text — a client `stop` sequence is the one that exists — must pass this
@@ -481,6 +482,7 @@ void   engine_mark_scored(engine *e, int pos);
 // session image and slot stamp carries the identity.
 bool     engine_prompt_prefill(const engine *e);
 uint64_t engine_prompt_route(const engine *e);
+int      engine_affinity_score(const engine *e, const int32_t *toks, int n, uint64_t want_route);
 // What engine_rewind (or the prefix fork after it) did with the slot's
 // previous state; engine_rewind_how_name spells it for the request telemetry
 // (runner_telemetry.timing.cache) and the start line, so a client that sees
@@ -629,6 +631,7 @@ void   engine_gen_begin(engine *e, int max_new);
 // (prefix_cache_entry_bytes(m, pos) bytes). Load installs n rows and
 // hist[0..n) on a reset engine, leaving it at pos n. Both refuse a ring cache
 // with a gap below its span (no contiguous rows).
+size_t engine_state_bytes_at(const model_t *m, int n);
 size_t engine_state_bytes(const engine *e);
 bool   engine_state_save(const engine *e, uint8_t *dst);
 bool   engine_state_load(engine *e, const int32_t *hist, int n, const uint8_t *src);
@@ -700,6 +703,7 @@ typedef struct {
 void   prefix_cache_configure(size_t budget_bytes, double ttl_s);
 void   prefix_cache_stats_get(prefix_cache_stats *out);
 void   prefix_cache_clear(void);
+bool   engine_pfx_tier_serves(const model_t *m);
 // host bytes one n-token snapshot of this model would occupy
 size_t prefix_cache_entry_bytes(const model_t *m, int n);
 // R4.26.13: the default budget for a model whose full-context entry costs
@@ -814,5 +818,7 @@ int  prefix_context_import(const engine *e, const char *name, const char *path,
 // The origin a pinned context was imported with; false when it was built by
 // prefill (or is not pinned).
 bool prefix_context_origin(const char *name, char *out, size_t cap);
+// Test-only synchronization seam invoked during unlocked pfx_save staging.
+void engine_test_pfx_stage_hook(void (*fn)(void));
 
 #endif // RUNNER_ENGINE_H

@@ -649,8 +649,10 @@ def test_vision_lora_scopes_checkpoint_resume_eval_and_merge(suite, tmp_path):
     obs_ckpt.write_bytes(ckpt2.read_bytes())
     obs_opt = pathlib.Path(str(obs_ckpt) + ".optim")
     raw_opt = pathlib.Path(str(ckpt2) + ".optim").read_bytes()
-    assert struct.pack("<I", 0x56540000) in raw_opt
-    obs_opt.write_bytes(raw_opt.replace(struct.pack("<I", 0x56540000), struct.pack("<I", 0x56495300), 1))
+    vis_hdr0 = struct.pack("<4I", 0x56540000, 4, 64, 64)
+    obs_hdr0 = struct.pack("<4I", 0x56495300, 4, 64, 64)
+    vis_off = raw_opt.rindex(vis_hdr0)
+    obs_opt.write_bytes(raw_opt[:vis_off] + obs_hdr0 + raw_opt[vis_off + len(vis_hdr0):])
     p_res_obs = subprocess.run(
         [str(exe), "train", str(rows), "-m", str(model), "--mmproj", str(mmproj),
          "--resume", str(obs_ckpt), "--steps", "4", "--ctx", "192", "--out", str(tmp_path / "obs_out.gguf")],

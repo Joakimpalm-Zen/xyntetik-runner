@@ -132,6 +132,8 @@ void         model_nemochonk_mtp_note_row(model_t *m, int b);
 void         model_nemochonk_mtp_note_hidden(model_t *m, const float *h);
 float       *model_nemochonk_mtp_draft_logits(model_t *m);
 float       *model_nemochonk_mtp_step(model_t *m, const float *h, int32_t tok, int pos);
+int          model_nemochonk_mtp_draft_token(model_t *m);
+int          model_nemochonk_mtp_step_token(model_t *m, const float *h, int32_t tok, int pos);
 const float *model_nemochonk_mtp_hidden(const model_t *m);
 
 #endif

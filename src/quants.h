@@ -89,8 +89,12 @@ typedef struct {
     uint64_t    converted, kept;
     const char *requant_only;
     bool        force_requant;
+    bool        kquant_refine;
+    bool        nvfp4_imatrix;
 } quantize_report;
 const quantize_report *quantize_last_report(void);
+bool  quantize_kquant_refine_on(void);
+bool  quantize_nvfp4_imatrix_on(void);
 // Optional hook run once after the output temporary `tmp_path` is closed and
 // verified, before either destination is touched: caller hashes `tmp_path`
 // and stages a companion sidecar partial (`sidecar_tmp` -> `sidecar_out`) so
@@ -180,6 +184,11 @@ const uint32_t *quants_iq3s_grid(void);
 const uint8_t  *quants_ksigns_iq2xs(void);
 // dot(row, x) over n elements
 float vec_dot(int type, const void *row, const float *x, int n);
+// Two independent rows of `type` dotted against the same `x` over n elements,
+// each output 0-ULP bit-identical to vec_dot(type, row_i, x, n). Returns false
+// when `type` has no paired-row SIMD kernel on this build.
+bool  vec_dot_pair(int type, const void *row0, const void *row1, const float *x,
+                   int n, float *out0, float *out1);
 // out[b] = dot(w, x + b*x_stride) for nb columns sharing one weight row
 // R dequantized weight rows x nb activation columns in one register tile.
 // Every output accumulates over the row in the same order as vec_dot, so the
