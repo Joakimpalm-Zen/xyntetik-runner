@@ -145,47 +145,38 @@ tested against it every release.
 [Coding-agent setup](MANUAL.md#coding-agent-evidence) ·
 [Endpoints](MANUAL.md#endpoints)
 
+<a id="measured-speed-and-what-runner-adds"></a>
 <a id="speed"></a>
-## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> Measured speed and what Runner adds
+## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> Measured speed
 
-Measured on `STRICT=1` builds (December 2026) across **Apple M5 (Metal 4
-`mpp::tensor_ops`)** and **Linux x86-64 with a single GeForce RTX 5060 Ti 16 GB
-+ 64 GB DDR5**. Every card reports Runner's own measured throughput (`tok/s`)
-alongside the placement, context ceiling, float32 fidelity and runtime
-guarantees active on that exact file.
+The [Runner 1.30.0 binaries](https://github.com/Joakimpalm-Zen/xyntetik-runner/releases/tag/v1.30.0)
+processed a 512-token prompt and generated 64 tokens without a draft model.
+Each pair shows **prompt processing / generation** in tokens per second,
+using the median of three runs. Compare devices on the same row to keep
+the model file fixed.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="site/assets/readme-speed-dark.svg">
-    <img src="site/assets/readme-speed-light.svg" alt="Measured Runner throughput across the four Tier 1 model families on Apple M5 Metal 4 and GeForce RTX 5060 Ti 16 GB CUDA, including live 1,048,576-token (1M) CUDA decode: Inkling 2 Mini 1,327/64.3 tok/s on Apple M5 and 1,085/67.8 tok/s on CUDA (69.8 tok/s at 1M); Qwen4-35B-A3B 2,120/110.7 tok/s on Apple M5 and 941/85.2 tok/s on CUDA (85.6 tok/s at 1M); NemoChonk Nano 95B-A7B 512/512 unified on Apple M5 and 212/53.9 tok/s with elastic 132/512 GDDR7 lending + --draft mtp on CUDA (51.6 plain / 48.6 --draft mtp tok/s at 1M); Muse Glimmer 1.5 30B 837/26.0 tok/s on Apple M5 and 555/23.2 tok/s on CUDA (22.9 tok/s at 1M)" width="640">
+    <img src="site/assets/readme-speed-light.svg" alt="Runner 1.30.0 median prefill and decode in tokens per second, in order for Apple M5 at 8K, RTX 5060 Ti at 8K and RTX 5060 Ti at 1M capacity. Inkling 2 Mini 1,015/65.5, 1,084/72.4, 1,082/72.4. Qwen4 35B-A3B 2,018/107.8, 880/85.8, 653/68.2. Muse Glimmer 1.5 30B 755/24.6, 492/12.7, 404/12.4. NemoChonk Nano 95B Q8_0 · MXFP4 276/52.9, 278/43.3, unmeasured. NemoChonk Nano 95B Q4_K · MXFP4 · IQ3_XXS unmeasured, 185/46.4, 183/46.2." width="760">
   </picture>
 </p>
-<p align="center"><sub>Flagship GGUF links and full cards: <a href="#files">Model files below</a> · <a href="docs/benchmarks.md">Benchmark setup, SHA-256 pins and reproduction commands</a></sub></p>
 
-**What Runner delivers alongside those speed numbers:**
+At 8K, Qwen4 generated **107.8 tokens/s on Apple M5** and **85.8 tokens/s
+on the RTX 5060 Ti**. Nano Q8 generated **52.9** and **43.3 tokens/s**
+respectively. Nano prompt processing varied widely across runs.
 
-1. **Workloads that otherwise OOM or refuse to load.** All four families reach
-   a live **`1,048,576`-token (`1M`) context on one 16 GB GPU** by pairing `fp4` /
-   `q8` KV compression and sliding-window rings with paged QSA indexes and
-   zero-copy UVA host-mapped global rings, while asymmetric host/GPU placement
-   runs 35B and 95B models on desktop RAM + 16 GB VRAM or 32–64 GB Macs.
-2. **Unrounded `float32` activation paths and `0-ULP` route invariance.**
-   Activations and attention reductions stay in 32-bit float rather than
-   quantizing activations to 8 bits before every multiply. Across twelve
-   families scored against their publishers' float32 code, Runner was closer to
-   the reference than llama.cpp on **20 of 23 rows**
-   ([golden pass](docs/golden-pass-2026-10-25.md)), and changing `--draft mtp`
-   or `--hot-experts` split on NemoChonk preserves greedy output byte for byte.
-3. **Agent-grade tool calls that do not break mid-turn.** Every row above
-   passes `6/6` buffered and streamed tool-protocol checks, automatically
-   closes truncated JSON tool calls against their schema when `max_tokens` hits,
-   and bounds runaway thinking turns with `--reasoning-budget` and `--loop-guard`.
-4. **One zero-Python binary from quantization to vision to receipts.** The same
-   executable runs `--mmproj` vision, derives and scores custom GGUFs, trains
-   4-bit LoRA adapters, releases wired memory back to `35 MB` while idle, and
-   signs replayable run receipts.
+The Apple M5 had 128 GB of unified memory. The Linux system paired 16 GB
+of VRAM with 64 GB of RAM. Runner split the Nano experts between GPU and
+CPU on Linux. On the Mac, all 512 experts per layer fit on the GPU.
 
-[Full benchmark setup, SHA-256 file pins, reproduction commands and historical tables](docs/benchmarks.md)
+**1M** sets the context limit to 1,048,576 tokens. These runs show how
+fast a short request completes at that setting. Generation can slow as
+the cache fills.
+
+[All runs, hardware placement and reproduction commands](docs/benchmarks.md#runner-1300)
+· [Model files and fidelity measurements](#files)
+· [Float32 reference comparisons](docs/golden-pass-2026-10-25.md)
 
 <a id="files"></a>
 <a id="published-artifacts"></a>

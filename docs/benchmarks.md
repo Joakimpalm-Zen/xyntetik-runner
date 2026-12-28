@@ -5,6 +5,101 @@ new hardware backends, kernel routes and Tier 1 model families landed. Each
 section below records the exact Runner commit, hardware, file SHA-256 digests
 and command line used; older sections stay in place as historical records.
 
+<a id="runner-1300"></a>
+## Runner 1.30.0 on Apple M5 and GeForce RTX 5060 Ti
+
+On 2026-12-28 we measured the [published binaries](https://github.com/Joakimpalm-Zen/xyntetik-runner/releases/tag/v1.30.0)
+from commit `08abe2fcad9cd0000eab71cc9322fd7eca84887a`. Each run started
+a fresh process. Runner timed the built-in 512-token prompt and 64 tokens of
+greedy generation separately, excluding model load time. The README uses
+the median of three runs for each phase. We disabled draft decoding and
+set `RUNNER_GPU_FALLBACK=fail`. No run fell back to the CPU.
+
+The two context limits were 8,192 and 1,048,576 tokens. At both limits
+the input was only 512 tokens long. The 1M runs measure short requests
+with room to grow. They do not measure throughput at a million tokens of
+history. Qwen4 and Muse also switch KV format between the CUDA runs.
+
+### Measurements
+
+Rates are tokens per second. Each pair gives prefill followed by decode.
+The Nano rows use two different files, so compare like quantizations.
+
+| Model | Device | Limit | Run 1 | Run 2 | Run 3 | Median |
+|---|---|---:|---:|---:|---:|---:|
+| Inkling 2 Mini | M5 | 8K | 1006.602 / 65.396 | 1015.456 / 65.572 | 1015.108 / 65.522 | **1015.108 / 65.522** |
+| Inkling 2 Mini | RTX | 8K | 1057.456 / 72.422 | 1086.651 / 72.430 | 1084.280 / 72.261 | **1084.280 / 72.422** |
+| Inkling 2 Mini | RTX | 1M | 1083.356 / 72.438 | 1074.140 / 72.173 | 1082.267 / 72.609 | **1082.267 / 72.438** |
+| Qwen4 35B-A3B | M5 | 8K | 2025.124 / 107.704 | 2017.678 / 108.016 | 2014.836 / 107.821 | **2017.678 / 107.821** |
+| Qwen4 35B-A3B | RTX | 8K | 879.839 / 85.171 | 886.322 / 86.134 | 866.784 / 85.777 | **879.839 / 85.777** |
+| Qwen4 35B-A3B | RTX | 1M | 651.865 / 68.114 | 652.810 / 68.229 | 653.820 / 68.235 | **652.810 / 68.229** |
+| Muse Glimmer 1.5 30B | M5 | 8K | 755.657 / 24.675 | 754.896 / 24.345 | 752.632 / 24.598 | **754.896 / 24.598** |
+| Muse Glimmer 1.5 30B | RTX | 8K | 248.579 / 12.737 | 493.345 / 12.678 | 491.501 / 12.757 | **491.501 / 12.737** |
+| Muse Glimmer 1.5 30B | RTX | 1M | 400.992 / 12.466 | 404.521 / 12.401 | 404.384 / 12.375 | **404.384 / 12.401** |
+| NemoChonk Nano 95B Q8_0 | M5 | 8K | 276.253 / 52.949 | 93.920 / 52.884 | 317.130 / 52.849 | **276.253 / 52.884** |
+| NemoChonk Nano 95B Q8_0 | RTX | 8K | 124.095 / 40.844 | 278.218 / 43.320 | 346.656 / 43.494 | **278.218 / 43.320** |
+| NemoChonk Nano 95B Q4_K | RTX | 8K | 128.292 / 43.865 | 188.992 / 46.557 | 185.092 / 46.406 | **185.092 / 46.406** |
+| NemoChonk Nano 95B Q4_K | RTX | 1M | 183.661 / 45.680 | 183.454 / 46.233 | 181.997 / 46.296 | **183.454 / 46.233** |
+
+Nano Q8 prefill varied from 93.920 to 317.130 tokens/s on the M5 and
+124.095 to 346.656 on the RTX. All three samples count toward each
+median. We did not flush the file cache between processes. The previous
+chart quoted the 16.49 GB Muse file for CUDA decode. These measurements
+use the 17.95 GB file throughout. The older tables also mix CLI and
+server workloads, so a change in the chart alone cannot establish a
+speedup or regression.
+
+### Hardware and placement
+
+- **Metal** ran on an Apple M5 with 128 GB of unified memory, macOS 27.0.1
+  and the default six threads. Inkling used all 24 layers on Metal, Muse
+  used 52/52 and Nano used 40/40 with all 512 experts per MoE layer on
+  the GPU. Qwen4 reported `gpu_layers=0` because the host manages its
+  graph. Metal computed projections, attention and DeltaNet while the
+  11.52 GB embedding table stayed on the host.
+- **CUDA** ran on Ubuntu 26.04.1, a Ryzen 9 9900X with 64 GB DDR5 and a
+  GeForce RTX 5060 Ti 16 GB with driver 595.112.07. We used 24 threads.
+  Inkling kept all 24 layers on the GPU and mapped 16.85 GiB of the
+  1M cache into host memory. Qwen4 kept all 40 layers on the GPU with
+  resident QSA keys and values at 8K and paged storage at 1M. Muse put
+  49 of 52 layers on the GPU and ran the remaining three on the CPU.
+- **Nano on CUDA** used all 40 layers on the GPU and shared expert work
+  with the CPU. The GPU held 97 of 512 experts per MoE layer for Q8.
+  The smaller Q4 file placed 134 at 8K and 116 at 1M. Nano used its
+  default cache on both backends. The general route field reports
+  `f32`, and the sparse attention path reports `fp8_dsa`.
+
+### Reproduce a run
+
+Set `RUNNER` to the downloaded executable and `MODEL` to a file listed
+below. Run the matching command three times. Use the defaults shown for Metal and
+add `-t 24` on Linux. For CUDA at 1M, change `-c 8192` to `-c 1048576`
+and use `--kv fp4` for Qwen4 and Muse. The 1M Nano run used the 41.70 GB
+file. Only the 55.11 GB Nano file was measured on the Mac.
+
+```sh
+export RUNNER_GPU_FALLBACK=fail
+set -- --bench-json --gpu auto -c 8192 -b 256 -n 64 --temp 0 -s 1
+# Inkling 2 Mini
+"$RUNNER" -m "$MODEL" "$@" --kv q8 --kv-ring on
+# Qwen4 or Muse
+"$RUNNER" -m "$MODEL" "$@" --kv q8
+# NemoChonk Nano
+"$RUNNER" -m "$MODEL" "$@" --no-mtp
+```
+
+The SHA-256 digests identify the exact downloads and weights.
+
+```text
+a51ca85711033a3d40076ed507c16f93feced697dfabad1723507a6bb266871c  runner-macos-arm64
+10f1fecf2eb3ae8a0fca943f4fc1b2ea4489e8b2fe57a36214c28a62dd751bff  runner-linux-x86_64
+a628d6d609068b8df57ca07968f8dac412cf98a2b8ce7872d9d9a613230c2093  Inkling-2-Mini-selective-q4_k-expnvfp4.gguf
+64c703f959fd4c5c2d3a0d44ffc5ef76d7ea2d2c092cafaf4731ec39695612e4  Qwen4-35B-A3B-Q4_0-PLE-Q4_K-IQ3-recovered.gguf
+cd438291aa2fda1516eb5394868cddd1f92ef21d196f16cd5039d93c7414669c  Muse-Glimmer-1.5-30B-derive-18GB.gguf
+665402a6e147818dce7bf86423c3665c0b0d7bc9fbec5b9444882eabe08d953b  NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf
+2fb5e8d4a0d0c0ebfd9363de5b7829f762501a03dca1d9a1faccdea4267aa94a  NemoChonk-Nano-95B-A7B-Preview-selective-Q4_K-MXFP4-IQ3_XXS.gguf
+```
+
 ## Results, 2026-12-26: Lossless KV-to-MoE VRAM lending, paged MTP & QSA admittance (GeForce RTX 5060 Ti 16 GB CUDA, up to 1,048,576 context)
 
 Measured on the `STRICT=1` Wave 1 + Wave 2 KV-to-MoE lending stack on **Linux
