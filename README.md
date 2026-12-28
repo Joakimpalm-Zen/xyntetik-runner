@@ -70,9 +70,9 @@ It takes about a minute to try: [quick start](#quick-start).
   <a href="docs/community-results.md">Community results</a>
 </p>
 
-> **Published release: 1.29.0.** Runner brings Apple Silicon Metal 4 TensorOps across all four Tier 1 model families, native `--mmproj` multimodal vision encoders and joint text + Vision LoRA across CPU, CUDA and Metal, `1,048,576`-token (`1M`) hybrid context admittance on 16 GB CUDA cards + 64 GB host RAM, zero-guesswork launch defaults (default-on Inkling 2 CUDA, `-c 64k` / `-c 1m` shorthands, automatic companion `*mmproj*.gguf` discovery), and selective mixed-precision NemoChonk builds with zero-sync `--draft mtp` drafting. Metal 4 TensorOps paths require a Metal 4 capable Apple Silicon GPU and macOS runtime (falling back to Metal 3 kernels on earlier systems), and some model-specific operations and training steps still run on the CPU. See the [CHANGELOG](CHANGELOG.md) for behaviour changes, gate results and per-model limits.
+> **Published release: 1.30.0.** Runner can reuse images and prompt prefixes across requests, train and serve Vision LoRA adapters, and verify several draft tokens at once on CUDA and Metal. Apple Silicon users can supply a compatible DFlash2 checkpoint with `--draft`. Inkling 2 now selects CUDA automatically when available. Use `--no-mmproj` to disable automatic vision projector discovery. See the [CHANGELOG](CHANGELOG.md) for model limits and test results.
 >
-> **Version `1.29.0`.** The command line, the HTTP API, the record formats and
+> **Version `1.30.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
 > ([versioning policy](docs/versioning.md)). This page is the overview;
 > every flag, endpoint, limit and measurement is in the [manual](MANUAL.md).
@@ -535,7 +535,7 @@ signs, replays and rejects three forgeries in under a minute):
 git clone https://github.com/Joakimpalm-Zen/xyntetik-runner
 cd xyntetik-runner
 make
-./runner --version   # -> runner 1.29.0
+./runner --version   # -> runner 1.30.0
 ```
 
 Builds cleanly on Linux, macOS and Windows. NVIDIA GPUs use the embedded PTX via

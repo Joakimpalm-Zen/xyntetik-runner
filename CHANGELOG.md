@@ -11,6 +11,37 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## Unreleased
 
+## v1.30.0 - 2026-12-28
+
+Runner 1.30.0 reduces repeated work when you serve conversations with images, run several requests at once, or use a draft model to generate text.
+
+### What changed
+
+- **Vision and adapters.** Train on JSONL rows with `image` or `images`, choose `--vision-lora all|projector|off`, and resume with the optimizer state intact. Runner tracks the projector and images for replay and can merge vision weights into the projector GGUF. You can stack up to eight LoRA adapters and select named adapters per request on supported CUDA routes.
+- **Serving.** A server can reuse projected image embeddings across slots and count image tokens without running the vision encoder. It prefers idle slots with matching prompt prefixes. Inkling 2 and Qwen4 can share more prompt state across requests.
+- **Speculative decoding.** On Apple Silicon, pass a compatible DFlash2 checkpoint to `--draft` to propose blocks of tokens. Metal verifies multiple positions together and restores state after a rejected draft. CUDA can replay verification batches using graphs. Prompt lookup can supply drafts from repeated text.
+- **Memory and placement.** CUDA moves smaller sampling results back to the CPU and delays copying the KV cache until needed. NemoChonk can share GPU memory between expert weights and growing attention caches across slots. Qwen4 can switch to paged attention storage to keep more layers on the GPU. Inkling 2 reduces prompt scratch space and can split long contexts across GPU and host memory.
+- **Model preparation.** Optional importance weighting for NVFP4 and refinement for Q4_K and Q5_K record the chosen recipe. Metal fixes grouped expert prefill after a scratch buffer grows. Transcript replay uses the recorded adapter scale even when a command-line scale differs.
+
+### Behaviour changes
+
+- Context and batch sizes accept binary suffixes such as `-c 64k`, `-c 1m` and `-b 1k`. Inkling 2 uses CUDA under `--gpu auto` when available. It chooses q8 KV at 32,768 tokens or more and can choose it at smaller sizes to keep the weights on the GPU. Set `--kv` to select a format explicitly.
+- Image and server launches can discover a compatible sibling `*mmproj*.gguf` locally or with `-hf`. Use `--no-mmproj` to opt out. Interactive chat accepts images on the opening turn.
+- The server can pause speculative decoding when it slows generation. Use `RUNNER_SPEC_ALWAYS=1` to keep drafting active. Set `cache_prompt` to false to bypass both prompt and image reuse for a request.
+
+### Gates
+
+- Linux passed all 39 CUDA device checks, 13 smoke checks, the activation probe, and both two-slot Inkling memory-pressure tests at 65,536 tokens. The Linux Python suite passed 4,995 tests. All skips matched the release list.
+- Apple M5 passed all eight macOS gates, including 5,330 Python tests, 576 API conformance tests with the optional SDKs, a server soak with 1,679 concurrent requests, and the T3 Metal suite. All skips matched the release list.
+- Both platforms passed all 25 offline CPU reference tests. Linux replayed training across the 1.24.0 boundary. The Ubuntu 24.04 candidate passed the glibc 2.38 startup and inference checks.
+- All six Tier 1 files passed on CPU, CUDA and Metal. Four device-specific answers were updated after isolating changes to CUDA prompt processing and a Metal scale-buffer fix.
+
+### Known limits
+
+- No physical Windows CUDA host was available for this release. Hosted Windows checks cover the build, version and CPU smoke test.
+- DFlash2 requires Metal and a compatible checkpoint. The draft width depends on the checkpoint and model. NemoChonk MTP verifies at most three proposals per round on Metal. Inkling 2 does not support standalone lookup drafting.
+- Named contexts cannot include images. Vision LoRA supports the Inkling 2, Qwen4, Pixtral and Muse projector paths documented in the manual. DeepStack projectors are unsupported.
+
 ## v1.29.0 - 2026-12-25
 
 Runner 1.29.0 adds Apple Silicon Metal 4 TensorOps across all four Tier 1 model families, native four-family `--mmproj` multimodal vision encoders across CPU, CUDA and Metal, `1,048,576`-token (`1M`) hybrid context admittance on 16 GB CUDA cards with 64 GB host RAM, and selective mixed-precision NemoChonk foundry builds with zero-sync `--draft mtp` drafting.
