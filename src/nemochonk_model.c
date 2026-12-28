@@ -230,6 +230,27 @@ static inline float nc_q6k_elem_host(const uint8_t *blk, int ib, int l) {
     return (dall * (float)sc) * (float)qv;
 }
 
+// Two four-byte magnitudes and one sign bit per lane. IQ3 grid
+// magnitudes fit signed bytes, so SDOT preserves the integer sum.
+static inline int32_t nc_iq3_dot8(uint32_t lo, uint32_t hi, uint8_t signs, const int8_t *x) {
+#if defined(NC_NEON) && defined(__ARM_FEATURE_DOTPROD) && defined(__AARCH64EL__)
+    const uint8x8_t bits = {1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x8_t mask = vtst_u8(vdup_n_u8(signs), bits);
+    uint8x8_t mag = vcreate_u8((uint64_t)hi << 32 | lo);
+    int8x8_t w = vreinterpret_s8_u8(vsub_u8(veor_u8(mag, mask), mask));
+    return vaddv_s32(vdot_s32(vdup_n_s32(0), w, vld1_s8(x)));
+#else
+    int32_t dot = 0;
+    for (int j = 0; j < 4; j++) {
+        int a = (int)((lo >> (8 * j)) & 255u);
+        int b = (int)((hi >> (8 * j)) & 255u);
+        dot += (signs & (1u << j) ? -a : a) * x[j];
+        dot += (signs & (16u << j) ? -b : b) * x[j + 4];
+    }
+    return dot;
+#endif
+}
+
 static void nc_iq3xxs_matvec_q8_ref(const uint8_t *W, const nc_q8_block *xq,
                                     float *y, int n_in, int n_out, bool apply_act) {
     const uint32_t *grid = quants_iq3xxs_grid();
@@ -252,14 +273,7 @@ static void nc_iq3xxs_matvec_q8_ref(const uint8_t *W, const nc_q8_block *xq,
                 uint32_t g1 = grid[qs[2 * l + 0]];
                 uint32_t g2 = grid[qs[2 * l + 1]];
                 uint8_t signs = ksigns[(aux >> (7 * l)) & 127u];
-                for (int j = 0; j < 4; j++) {
-                    int m0 = (int)((g1 >> (8 * j)) & 0xFFu);
-                    int m1 = (int)((g2 >> (8 * j)) & 0xFFu);
-                    if (signs & (1u << j))       m0 = -m0;
-                    if (signs & (1u << (j + 4))) m1 = -m1;
-                    ib_dot += m0 * (int32_t)xb->qs[8 * l + j];
-                    ib_dot += m1 * (int32_t)xb->qs[8 * l + 4 + j];
-                }
+                ib_dot += nc_iq3_dot8(g1, g2, signs, xb->qs + 8 * l);
             }
             float sc = db * xb->d;
             acc[ib] = acc[ib] + ((float)ib_dot * sc);
@@ -293,14 +307,7 @@ static void nc_iq3s_matvec_q8_ref(const uint8_t *W, const nc_q8_block *xq,
                 uint32_t g1 = grid[(uint32_t)qs[2 * l + 0] | ((hb << (8 - 2 * l)) & 256u)];
                 uint32_t g2 = grid[(uint32_t)qs[2 * l + 1] | ((hb << (7 - 2 * l)) & 256u)];
                 uint8_t signs = sgn[l];
-                for (int j = 0; j < 4; j++) {
-                    int m0 = (int)((g1 >> (8 * j)) & 0xFFu);
-                    int m1 = (int)((g2 >> (8 * j)) & 0xFFu);
-                    if (signs & (1u << j))       m0 = -m0;
-                    if (signs & (1u << (j + 4))) m1 = -m1;
-                    ib_dot += m0 * (int32_t)xb->qs[8 * l + j];
-                    ib_dot += m1 * (int32_t)xb->qs[8 * l + 4 + j];
-                }
+                ib_dot += nc_iq3_dot8(g1, g2, signs, xb->qs + 8 * l);
             }
             float sc = db * xb->d;
             acc[ib] = acc[ib] + ((float)ib_dot * sc);
@@ -1305,6 +1312,24 @@ static void nc_routed_matmm_q8_simd(int exp_type, const uint8_t *W,
         nc_mxfp4_matmm_q8_simd(W, xq_cols, y_cols, n_cols, n_in, n_out, apply_act);
         return;
     }
+#ifdef RUNNER_GPU_METAL
+    // H104 stores a mix of IQ2 projections alongside native IQ3. Reuse
+    // the IQ2 row dots after expanding each canonical Q8 column once.
+    if (exp_type == T_IQ2_XXS || exp_type == T_IQ2_XS || exp_type == T_IQ2_S) {
+        const size_t stride = ggml_row_size(exp_type, n_in);
+        float x[4096];  // H104 admission bounds both widths (768 and 4096).
+        for (int c = 0; c < n_cols; c++) {
+            const nc_q8_block *q = xq_cols[c];
+            for (int i = 0; i < n_in; i++)
+                x[i] = q[i / 32].d * (float)q[i / 32].qs[i % 32];
+            for (int r = 0; r < n_out; r++) {
+                float v = vec_dot(exp_type, W + r * stride, x, n_in);
+                y_cols[c][r] = apply_act ? nc_clamped_relu2_scalar(v) : v;
+            }
+        }
+        return;
+    }
+#endif
     if (n_cols <= 1) {
         if (n_cols == 1) nc_routed_matvec_q8_simd(exp_type, W, xq_cols[0], y_cols[0], n_in, n_out, apply_act);
         return;
@@ -2243,10 +2268,16 @@ static int nc_host_expert_type(const nc_rt *rt, int b, int slot) {
     return blk->exps_up_warm ? (int)blk->exps_up_warm->type : T_MXFP4;
 }
 
+static int nc_host_down_type(const nc_rt *rt, int b, int slot) {
+    if (slot >= rt->s.file_hot[b] && rt->s.warm_down_type[b])
+        return rt->s.warm_down_type[b];
+    return nc_host_expert_type(rt, b, slot);
+}
+
 static const uint8_t *nc_host_expert_ptr(const nc_rt *rt, int b, bool is_w2, int slot) {
     const nc_block *blk = &rt->blks[b];
     const nemochonk_shape *sh = &rt->s;
-    int et = nc_host_expert_type(rt, b, slot);
+    int et = is_w2 ? nc_host_down_type(rt, b, slot) : nc_host_expert_type(rt, b, slot);
     size_t slice_b = is_w2
         ? (size_t)sh->moe_latent * ggml_row_size(et, sh->n_ff_exp)
         : (size_t)sh->n_ff_exp   * ggml_row_size(et, sh->moe_latent);
@@ -2430,6 +2461,7 @@ static void nc_warm_group_worker(void *ctx, int w0, int w1) {
         if (gi >= job->n_groups) break;
         nc_warm_group grp = job->groups[gi];
         int et = nc_host_expert_type(rt, job->blk_id, grp.slot);
+        int down_type = nc_host_down_type(rt, job->blk_id, grp.slot);
         const uint8_t *w1_ptr = nc_host_expert_ptr(rt, job->blk_id, false, grp.slot);
         const uint8_t *w2_ptr = nc_host_expert_ptr(rt, job->blk_id, true,  grp.slot);
 
@@ -2452,7 +2484,7 @@ static void nc_warm_group_worker(void *ctx, int w0, int w1) {
             for (int j = 0; j < cnt; j++) {
                 nc_quantize_q8_cpu(h_ptrs[j], hq_ptrs[j], n_ff, 1);
             }
-            nc_routed_matmm_q8_simd(et, w2_ptr, hq_cptrs, dst_ptrs, cnt, n_ff, lat, false);
+            nc_routed_matmm_q8_simd(down_type, w2_ptr, hq_cptrs, dst_ptrs, cnt, n_ff, lat, false);
             done += cnt;
         }
     }
@@ -2532,7 +2564,7 @@ static void nc_warm_w2_tile_worker(void *ctx, int w0, int w1) {
         int r0 = (ti % tpg) * step;
         int rn = (lat - r0) < step ? (lat - r0) : step;
         nc_warm_group grp = job->groups[gi];
-        int et = nc_host_expert_type(rt, job->blk_id, grp.slot);
+        int et = nc_host_down_type(rt, job->blk_id, grp.slot);
         size_t w2_rb = ggml_row_size(et, n_ff);
         const uint8_t *w2_strip = nc_host_expert_ptr(rt, job->blk_id, true, grp.slot) + (size_t)r0 * w2_rb;
 
@@ -2645,9 +2677,8 @@ bool model_nemochonk_bind(model_t *m, const model_params *p) {
         return false;
     }
 
-    int hot_override = nemochonk_default_hot_override(&m->gf, p, p ? p->n_ctx : 0);
-    bool charge_mtp = !(p && p->no_mtp);
-    if (nemochonk_validate_gguf_header(&m->gf, &rt->s, hot_override, charge_mtp, why, sizeof why) != 0) {
+    if (nemochonk_validate_load(&m->gf, &rt->s, p, p ? p->n_ctx : 0, p ? p->n_seq : 1,
+                                why, sizeof why) != 0) {
         fprintf(stderr, "error: invalid nemochonk GGUF: %s\n", why);
         free(rt);
         return false;
@@ -4463,7 +4494,7 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
     // Zero-sync per-layer Sparse-MQA VRAM hot-slot demand paging cache (Regime 2:
     // active only when paged MQA KV can spill chunks to host RAM, keeping <5% PCIe
     // misses/token across T = 1..4 with 0-ULP bit-exact parity).
-    rt->warm_share_frac = gpu_moe_warm_share_frac();
+    rt->warm_share_frac = sh->compact_host ? 0.0f : gpu_moe_warm_share_frac();
     if (rt->fast_cuda && rt->warm_share_frac > 0.0f && rt->pcie_frac <= 0.0f &&
         sh->n_moe_blocks > 0 && gpu_nc_has_async_streams(g) &&
         rt->w1_slice_bytes > 0 && rt->w2_slice_bytes > 0) {
@@ -4563,7 +4594,7 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
     // On 64 GB+ unified memory Macs with heterogeneous MXFP4/IQ3 expert banks, keep exps_hot in
     // d_hot_arena and place all remaining exps_warm experts in a second MTLBuffer (d_warm_cache),
     // keeping each MTLBuffer well within MTLDevice.maxBufferLength (36 GiB on 64 GB systems).
-    if (rt->fast_cuda && !rt->hot_override_given && !src_rt &&
+    if (rt->fast_cuda && !sh->compact_host && !rt->hot_override_given && !src_rt &&
         sh->n_expert >= 256 && sh->n_moe_blocks > 0) {
         size_t ws = 0;
         size_t max_buf = gpu_nc_max_buffer_bytes();
@@ -4782,6 +4813,11 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
             rt->d_scratch_arena = rt->d_mqa_arena = rt->d_gdp_arena = 0;
             rt->d_hot_arena = rt->d_weights_arena = 0;
         }
+    }
+
+    if (sh->compact_host && !rt->on_cuda) {
+        fprintf(stderr, "error: NemoChonk H104 requires an available Metal device\n");
+        return false;
     }
 
     int lat_blks = (sh->moe_latent > 0 ? sh->moe_latent : 32) >> 5;
@@ -8873,7 +8909,7 @@ done:
 }
 bool model_nemochonk_lora_backward(model_t *m, const int32_t *toks, int T, const float *pos_w, double *loss_out) {
     nc_rt *rt = nc_of(m);
-    if (!rt) return false;
+    if (!rt || rt->s.compact_host) return false;
     const nemochonk_shape *sh = &rt->s;
     if (rt->on_cuda) {
         fprintf(stderr, "error: nemochonk training runs on the CPU route (load with --gpu off)\n");

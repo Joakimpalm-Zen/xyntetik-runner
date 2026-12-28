@@ -216,6 +216,10 @@ and measured float32 fidelity — including the experiments that missed the bar.
   (`55.11 GB`, [record](docs/compat-reports/nemochonk-2026-12-18/README.md))
   reaches `0.0034` mean KLD against the float32 reference and pairs with the
   same Pixtral `mmproj`.
+  [Nano Compact](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Compact-GGUF) offers N4B for stock Runner 1.30.0 and H104 for
+  lower host memory use on Apple Silicon. Source builds now load H104
+  directly with one Metal slot and `--hot-experts 104 --no-mtp`.
+  [Setup and trade-offs](MANUAL.md#nano-compact-on-apple-silicon).
 - **Muse Glimmer 1.5 30B, block-ranked by `runner derive`.**
   [`Muse-Glimmer-1.5-30B-derive-GGUF`](https://huggingface.co/Joakimpalm-Zen/Muse-Glimmer-1.5-30B-derive-GGUF)
   (`17.95 GB`) keeps early and tail blocks at `Q5_K` and interior blocks at

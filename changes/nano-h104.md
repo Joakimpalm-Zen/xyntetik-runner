@@ -1,0 +1,1 @@
+- Load NemoChonk Nano Compact H104 directly on Apple Silicon with one Metal slot. The planner and runtime keep 104 MXFP4 experts per layer on the GPU and read each CPU expert projection in its own IQ2 or IQ3 format. See the [Compact setup](MANUAL.md#nano-compact-on-apple-silicon).

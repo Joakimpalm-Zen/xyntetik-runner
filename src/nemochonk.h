@@ -70,6 +70,8 @@ typedef struct {
     uint16_t eff_hot[NEMOCHONK_MAX_BLOCKS];     // effective VRAM hot experts per block
     uint8_t  hot_exp_type[NEMOCHONK_MAX_BLOCKS];
     uint8_t  warm_exp_type[NEMOCHONK_MAX_BLOCKS];
+    uint8_t  warm_down_type[NEMOCHONK_MAX_BLOCKS];  // W2 can differ from W1 on the host
+    bool     compact_host;
     uint16_t perm[NEMOCHONK_MAX_BLOCKS * NEMOCHONK_MAX_EXPERTS];
     bool     has_perm;
     uint64_t warm_region_offset;
@@ -109,7 +111,8 @@ int  nemochonk_derive_ingest(const nemochonk_derive_opts *opts);
 int  nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
                                     int hot_override, bool charge_mtp,
                                     char *why, size_t why_cap);
-int  nemochonk_default_hot_override(gguf_file *g, const model_params *mp, int n_ctx_want);
+int  nemochonk_validate_load(gguf_file *g, nemochonk_shape *s, const model_params *mp,
+                             int n_ctx, int slots, char *why, size_t why_cap);
 
 // The memory a load takes, as one function of the shape and the load's own choices, shared by the load
 // (model_nemochonk_runtime sizes and places its device arenas and scratch from it) and by fit (which charges it): the

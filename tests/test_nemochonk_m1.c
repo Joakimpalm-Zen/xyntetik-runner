@@ -510,6 +510,27 @@ int main(void) {
     assert(full_p.vram_total < (15ULL << 30));       // Milestone 1 gate: < 15.0 GiB VRAM
     assert(full_p.ram_locked_total < (41ULL << 30)); // Milestone 1 gate: < 41.0 GiB locked DDR5
 
+    // H104 block 4 has IQ2_XS up and IQ2_XXS down. Their GGML blocks
+    // encode 256 weights in 74 and 66 bytes respectively. Check both
+    // strides and keep this mixed bank out of homogeneous warm pooling.
+    nemochonk_shape mixed = full_s;
+    mixed.moe_latent = 768;
+    mixed.n_ff_exp = 4096;
+    mixed.n_moe_blocks = 1;
+    mixed.n_blocks = mixed.n_trunk = 1;
+    mixed.n_mtp = 0;
+    mixed.block_ffn[0] = 'E';
+    mixed.file_hot[0] = mixed.eff_hot[0] = 104;
+    mixed.hot_exp_type[0] = T_MXFP4;
+    mixed.warm_exp_type[0] = T_IQ2_XS;
+    mixed.warm_down_type[0] = T_IQ2_XXS;
+    mixed.compact_host = true;
+    nemochonk_layout split;
+    nemochonk_layout_compute(&mixed, 4096, 256, true, false, false, &split);
+    assert(split.w1_warm_slice[0] == 4096ULL * 3 * 74);
+    assert(split.w2_warm_slice[0] == 768ULL * 16 * 66);
+    assert(!nemochonk_can_warm_pool(&mixed, &split, true, false, 0, false, NULL, NULL));
+
     // 7. Negative control: corrupt router type to Q4_K in descriptor -> validator must refuse!
     router->type = T_Q4_K;
     assert(nemochonk_validate_gguf_header(&g, &sh, -1, true, why, sizeof why) == -1);

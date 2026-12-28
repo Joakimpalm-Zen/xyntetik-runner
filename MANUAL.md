@@ -1541,6 +1541,35 @@ story: [Runner Releases](https://huggingface.co/collections/Joakimpalm-Zen/runne
 [Kvist: distilled agents](https://huggingface.co/collections/Joakimpalm-Zen/xyntetik-kvist-distilled-agents-6ab9f930af19ca84df9ebf6b) and [GENESIS](https://huggingface.co/collections/Joakimpalm-Zen/xyntetik-research-genesis-6abcfa50b6707dec9bfee356). The retired Model-typed copies
 of the reports stay up with a pointer to the canonical dataset.
 
+### Nano Compact on Apple Silicon
+
+The [Compact repository](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Compact-GGUF) contains two text models. Download the
+file you want and pass its path to `-m`. **N4B** (54.41 GB) works with
+Runner 1.30.0 and keeps its MTP block. **H104** (39.74 GB) reduces host
+memory at the cost of more device memory and slower generation. Use a
+source build containing H104 support. The patch on the card is for the
+older source revision only.
+
+```sh
+./runner -m NemoChonk-Nano-95B-A7B-Preview-MXFP4-IQ3-H104.gguf \
+  --gpu auto -c 250000 -b 256 --hot-experts 104 --no-mtp --serve
+```
+
+H104 uses one Metal slot. In each of 28 routed layers the first 104
+experts stay on the GPU and the remaining 408 use mixed IQ2 and IQ3
+weights on the CPU. Runner reads the split from the file if you omit
+`--hot-experts`. H104 has no MTP block. CPU-only runs, CUDA, other splits,
+PCIe streaming, adapters and training are unsupported. Keep warm sharing off.
+The [measurements](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Compact-GGUF/blob/main/evaluation.json) use a 250,000-token
+capacity and a 2,048-token input. Full-window retrieval remains untested.
+
+Run `python3 scripts/check-nano-compact.py ./runner MODEL_DIRECTORY` with
+both files to check placement and refusals. Add `--reference DIRECTORY`
+to score against the independent CPU float32 causal reference built from
+the publisher weights. Supply `nemochonk-2048.ref.json`, its logits file
+and `gold-prefix-2048.txt` together. This check covers the stored expert
+layout within the existing Nano architecture.
+
 ## Support matrix
 
 `runner --info caps` publishes the architecture IDs admitted by the current binary.
@@ -1616,7 +1645,7 @@ merely dense matvec/matmul support.
 | `gemma3` | Regular and QAT layouts, sliding-window attention, sandwich norms. The 27B (62 blocks) scales attention by its config's `query_pre_attn_scalar`, which is n_embd / n_head (168), not its 128-wide heads; every other size uses the head width (`tests/test_attn_scale.c`). |
 | `gemma4` | Heterogeneous attention, thinking channels, E-series, supported dense/MoE layouts, and the family's native tool protocol. Both E-series export shapes load. A layer at or past `block_count - attention.shared_kv_layers` computes no K and no V (it attends over the cache an earlier layer filled), so the current quantized exports - the ggml-org Q4_0, Google's own QAT Q4_0 and the community QAT F16 - omit `attn_k.weight`, `attn_v.weight` and `attn_k_norm.weight` on exactly those layers: 666 tensors on E4B where the BF16 export has 720. Those three are optional on the shared-KV tail and still required on every KV-owning layer, where a missing one is refused by name. |
 | `phi3` | Fused QKV and gate/up tensors, LongRoPE factors, chosen per sequence as the publisher's code chooses them: a sequence of up to the model's original context (4,096 tokens on Phi-3.5) rotates with the short factor set, a longer one with the long set from its first token. A prompt longer than that is fed on the long set; a sequence that grows past it during generation has its positions computed again under the long set, once (one prefill of the original context's length, not interruptible), and a later shorter prompt keeps none of those rows (`prompt_reuse` `rope_set`). On the CPU, the Apple GPU and CUDA (CUDA's weight set holds both sets' tables and each slot reads its own, R4.40.2). A draft model keeps one set too. On CUDA several slots of such a model share one device microbatch, each column rotated with its own set's table (R4.40.3); on the Apple GPU they decode one by one, not in a device microbatch. For Phi-3.5-mini past 4,096 tokens, prefer Q8_0. In [114 sampled predictions](docs/model-support.md#phi-3.5-mini-instruct-q4_k_m) from a 6,200-token input, Q8_0 matched all 84 high-margin choices from Microsoft's float32 reference on CPU and Metal. Q4_K_M matched 79, below the 97% threshold. |
-| `nemochonk` | NemoChonk Nano text GGUF with the Tekken v15 tokenizer, paired optionally with a Pixtral `--mmproj` GGUF for vision and joint Vision LoRA. One stream at a time on CPU, supported CUDA hardware (`sm_120+`) or Metal; GPU acceleration is selected by default (`--gpu off` forces CPU). Optional three-token drafting with `--draft mtp`. Fixed `--lora` and per-request `--adapter` deltas run on the CPU route and directly on the device on both `sm_120+` CUDA and Metal, and `runner train` trains text and joint multimodal adapters with cross-entropy (`--train-gpu` runs Q8_0, BF16 and selected MXFP4 expert weight products on Metal, plus vision base GEMMs on CUDA and Metal). See the LoRA guide for the projections. |
+| `nemochonk` | [Compact H104](#nano-compact-on-apple-silicon) is limited to one Metal slot with host experts. Other NemoChonk Nano text GGUFs use the Tekken v15 tokenizer and can pair with a Pixtral `--mmproj` GGUF for vision and joint Vision LoRA. One stream at a time on CPU, supported CUDA hardware (`sm_120+`) or Metal; GPU acceleration is selected by default (`--gpu off` forces CPU). Optional three-token drafting with `--draft mtp`. Fixed `--lora` and per-request `--adapter` deltas run on the CPU route and directly on the device on both `sm_120+` CUDA and Metal, and `runner train` trains text and joint multimodal adapters with cross-entropy (`--train-gpu` runs Q8_0, BF16 and selected MXFP4 expert weight products on Metal, plus vision base GEMMs on CUDA and Metal). See the LoRA guide for the projections. |
 | `inkling2_loop` | Inkling 2 Mini, text path (plus optional `inkling2v` `--mmproj` vision and Vision LoRA): both CUDA (`RUNNER_INKLING2_CUDA=0` forces CPU) and macOS 15+ Metal run by default under `--gpu auto`, auto-selecting `q8` KV at `-c >= 32768` (`32k`) when `--kv` is omitted, and serving fixed `--lora` and per-request `--adapter` updates on the device. Speculative decoding and the shared prefix cache are unavailable. [Placement, adapter limits and evidence](#inkling-2-mini). |
 | `gpt-oss` | Attention sinks, alpha-sigmoid GLU, expert biases, MXFP4 experts. The YaRN ramp follows OpenAI's reference, whose correction range is not rounded (`"truncate": false` in the model's config; transformers' default and llama.cpp round it; `tests/test_rope_yarn.c`, anchored on tables computed from the reference formula). The cross-engine figures in this row predate the ramp correction. Tokenizer exact (0/721 differential) and chat renders the real Harmony format (analysis channel as `reasoning_content`); cross-engine greedy identity remains inside the model's own measured KV-precision sensitivity envelope rather than certified. CPU and Metal LoRA training adapt attention projections. The gradient passes through the frozen router and biased experts with a clamped GLU. Both published files remain outside the fidelity bar. |
 | `apertus` | xIELU FFN on CPU, CUDA and Metal. Metal supports LoRA weight products with `--train-gpu`. |
