@@ -30,7 +30,7 @@ bool nemochonk_can_warm_pool(const nemochonk_shape *s, const nemochonk_layout *L
                              uint64_t *slice_b_out, int *max_rem_out) {
     if (slice_b_out) *slice_b_out = 0ULL;
     if (max_rem_out) *max_rem_out = 0;
-    if (!s || !L || !nemochonk_kv_lend_enabled()) return false;
+    if (!s || !L || s->compact_host || !nemochonk_kv_lend_enabled()) return false;
     bool warm_homog = s->n_moe_blocks > 0;
     uint64_t slice_b = 0ULL;
     int max_rem = s->n_expert;
@@ -125,6 +125,10 @@ static bool nc_is_dense_mat_dtype(int t, uint64_t n_in) {
 
 static bool nc_is_routed_exp_dtype(int t) {
     return t == T_MXFP4 || t == T_IQ3_XXS || t == T_IQ3_S;
+}
+
+static bool nc_host_iq(int t) {
+    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S;
 }
 
 int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
@@ -521,11 +525,22 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
                     snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps_warm.weight", b);
                     const gguf_tensor *dn_w = nc_require_tensor(g, nm, 3, (uint64_t)ff_e, (uint64_t)s->moe_latent, f_warm, why, why_cap);
                     if (!up_w || !dn_w) return -1;
-                    if (up_w->type != dn_w->type || !nc_is_routed_exp_dtype((int)up_w->type))
-                        return nc_fail(why, why_cap, "blk.%d exps_warm has unsupported type (%s / %s)",
-                                       b, ggml_type_name(up_w->type), ggml_type_name(dn_w->type));
+                    if (up_w->type != dn_w->type || !nc_is_routed_exp_dtype((int)up_w->type)) {
+                        // H104 keeps every mixed IQ pair on the host. Never move a row
+                        // across the file split or allow it into a device expert kernel.
+                        if (hot_t != T_MXFP4 || f_hot != 104 || s->n_expert != 512 || s->n_mtp ||
+                            s->moe_latent != 768 || ff_e != 4096 ||
+                            !nc_host_iq(up_w->type) || !nc_host_iq(dn_w->type))
+                            return nc_fail(why, why_cap, "blk.%d exps_warm has unsupported type (%s / %s)",
+                                           b, ggml_type_name(up_w->type), ggml_type_name(dn_w->type));
+#ifndef RUNNER_GPU_METAL
+                        return nc_fail(why, why_cap, "NemoChonk H104 requires Apple Silicon Metal");
+#endif
+                        s->compact_host = true;
+                    }
+                    s->warm_down_type[b] = (uint8_t)dn_w->type;
                     if ((int)up_w->type != T_MXFP4 && (((s->moe_latent & 255) != 0) || ((ff_e & 255u) != 0u)))
-                        return nc_fail(why, why_cap, "blk.%d IQ3 exps_warm requires 256-multiple dims", b);
+                        return nc_fail(why, why_cap, "blk.%d IQ exps_warm requires 256-multiple dims", b);
                     if (up_h->ne[2] + up_w->ne[2] != (uint64_t)s->n_expert)
                         return nc_fail(why, why_cap, "blk.%d expert count pruned (%llu != %d)",
                                        b, (unsigned long long)(up_h->ne[2] + up_w->ne[2]), s->n_expert);
@@ -536,8 +551,9 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
 
             uint64_t hot_one  = (uint64_t)ff_e * ggml_row_size(hot_t, s->moe_latent) +
                                 (uint64_t)s->moe_latent * ggml_row_size(hot_t, (int)ff_e);
+            int down_t = s->warm_down_type[b] ? s->warm_down_type[b] : warm_t;
             uint64_t warm_one = (uint64_t)ff_e * ggml_row_size(warm_t, s->moe_latent) +
-                                (uint64_t)s->moe_latent * ggml_row_size(warm_t, (int)ff_e);
+                                (uint64_t)s->moe_latent * ggml_row_size(down_t, (int)ff_e);
             s->single_expert_bytes = hot_one;
             s->file_hot[b] = f_hot;
             s->hot_exp_type[b]  = (uint8_t)hot_t;
@@ -570,7 +586,17 @@ int nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
     }
 
 #undef NC_ACC
-    (void)charge_mtp;
+    if (s->compact_host) {
+        if (!s->has_perm)
+            return nc_fail(why, why_cap, "NemoChonk H104 requires the stored expert_permutation");
+        for (int b = 0; b < s->n_trunk; b++) {
+            if (s->block_ffn[b] != 'E') continue;
+            if (gguf_get_u32_idx(g, "nemochonk.expert_feed_forward_length", b, 0) != 4096 ||
+                gguf_get_u32_idx(g, "nemochonk.expert_hot_count", b, 0) != 104 || s->eff_hot[b] != 104 || s->hot_exp_type[b] != T_MXFP4 ||
+                !nc_host_iq(s->warm_exp_type[b]) || !nc_host_iq(s->warm_down_type[b]))
+                return nc_fail(why, why_cap, "NemoChonk H104 requires --hot-experts 104 and mixed host IQ banks");
+        }
+    }
     return 0;
 }
 
@@ -597,10 +623,11 @@ void nemochonk_layout_compute(const nemochonk_shape *sh, int n_ctx, int n_batch,
         if (sh->block_ffn[b] != 'E') continue;
         int ht = sh->hot_exp_type[b] ? (int)sh->hot_exp_type[b] : T_MXFP4;
         int wt = sh->warm_exp_type[b] ? (int)sh->warm_exp_type[b] : ht;
+        int wd = sh->warm_down_type[b] ? sh->warm_down_type[b] : wt;
         L->w1_hot_slice[b]  = (uint64_t)sh->n_ff_exp * ggml_row_size(ht, sh->moe_latent);
         L->w2_hot_slice[b]  = (uint64_t)sh->moe_latent * ggml_row_size(ht, sh->n_ff_exp);
         L->w1_warm_slice[b] = (uint64_t)sh->n_ff_exp * ggml_row_size(wt, sh->moe_latent);
-        L->w2_warm_slice[b] = (uint64_t)sh->moe_latent * ggml_row_size(wt, sh->n_ff_exp);
+        L->w2_warm_slice[b] = (uint64_t)sh->moe_latent * ggml_row_size(wd, sh->n_ff_exp);
         if (b < sh->n_trunk) {
             uint64_t pw1 = L->w1_warm_slice[b];
             uint64_t pw2 = L->w2_warm_slice[b];
@@ -917,7 +944,7 @@ done:
     return ok;
 }
 
-int nemochonk_default_hot_override(gguf_file *g, const model_params *mp, int n_ctx_want) {
+static int nemochonk_default_hot_override(gguf_file *g, const model_params *mp, int n_ctx_want) {
     if (mp && mp->hot_experts_given) return mp->hot_experts;
 #ifdef RUNNER_GPU_METAL
     if (mp && (mp->gpu_mode == GPU_OFF || nemochonk_host_adapter(mp) ||
@@ -972,15 +999,25 @@ int nemochonk_default_hot_override(gguf_file *g, const model_params *mp, int n_c
     return -1;
 }
 
+// Apply the same restrictions to a dry run and a real bind.
+int nemochonk_validate_load(gguf_file *g, nemochonk_shape *s, const model_params *mp,
+                            int n_ctx, int slots, char *why, size_t why_cap) {
+    int hot = nemochonk_default_hot_override(g, mp, n_ctx);
+    if (nemochonk_validate_gguf_header(g, s, hot, !mp || !mp->no_mtp, why, why_cap) != 0)
+        return -1;
+    if (s->compact_host && (!mp || mp->gpu_mode == GPU_OFF || slots > 1 || mp->mtp ||
+                            mp->pcie_frac > 0 || mp->lora_path || mp->lora_requests || mp->fit_adapter_count))
+        return nc_fail(why, why_cap, "NemoChonk H104 requires one Metal slot, no MTP, PCIe offload or adapters");
+    return 0;
+}
+
 int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                               const model_params *mp, int n_seq, struct fj *w) {
     const int slots = n_seq > 1 ? n_seq : 1;
-    const bool charge_mtp = !mp->no_mtp;
-    const int hot_override = nemochonk_default_hot_override(g, mp, n_ctx_want);
 
     nemochonk_shape s;
     char why[512] = "";
-    if (nemochonk_validate_gguf_header(g, &s, hot_override, charge_mtp, why, sizeof why) != 0) {
+    if (nemochonk_validate_load(g, &s, mp, n_ctx_want, slots, why, sizeof why) != 0) {
         if (w) fj_refusal(w, "will_not_load", "loader_refuses", why, 0, 0);
         NC_TXT("fit: %s\n  verdict       WILL NOT LOAD - %s\n", path, why);
         return 1;
@@ -1012,6 +1049,12 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         gpu_nc *probe = gpu_nc_open();
         has_gpu = probe != NULL;
         if (probe) gpu_nc_close(probe);
+    }
+    if (s.compact_host && !has_gpu) {
+        const char *msg = "NemoChonk H104 requires an available Metal device";
+        if (w) fj_refusal(w, "will_not_load", "loader_refuses", msg, 0, 0);
+        NC_TXT("fit: %s\n  verdict       WILL NOT LOAD - %s\n", path, msg);
+        return 1;
     }
     model_gpu_budget_info gbi;
     memset(&gbi, 0, sizeof gbi);
@@ -1364,6 +1407,7 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
             break;
         }
     }
+    if (s.compact_host) warm_dtype_label = "mixed IQ2/IQ3";
     const char *mtp_note = s.n_mtp <= 0 ? ""
                          : mtp_on ? ", 1 Depth-3 MTP block charged (bound by --draft mtp)"
                          : mp->no_mtp ? ", 1 Depth-3 MTP block skipped (--no-mtp)"
@@ -1421,8 +1465,9 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     NC_TXT("  ddr5 tier     %.2f GiB available / %.2f GiB total system RAM\n",
            (double)ram_avail / 1073741824.0, (double)ram_total / 1073741824.0);
     if (has_gpu)
-        NC_TXT("    exps_warm   %.2f GiB (%d/%d warm experts/layer in %s, 4K-aligned mlock @ offset %" PRIu64 ")\n",
-               (double)ram_exps_warm / 1073741824.0, warm_per_layer, s.n_expert, warm_dtype_label, s.warm_region_offset);
+        NC_TXT("    exps_warm   %.2f GiB (%d/%d warm experts/layer in %s, %smlock @ offset %" PRIu64 ")\n",
+               (double)ram_exps_warm / 1073741824.0, warm_per_layer, s.n_expert, warm_dtype_label,
+               s.warm_region_offset % 4096 == 0 ? "4K-aligned " : "", s.warm_region_offset);
     else
         NC_TXT("    weights     %.2f GiB (every weight on the host: all %d/%d routed experts/layer, the dense core%s)\n",
                (double)ram_exps_warm / 1073741824.0, s.n_expert, s.n_expert, mtp_on ? ", the MTP block" : "");
