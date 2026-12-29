@@ -330,6 +330,11 @@ reference model, and emits its card and `.derive.json` receipt:
   </picture></a>
 </p>
 
+Add [`--task answers.json`](MANUAL.md#cli-derive) to see which answers a
+rewrite lost and gained on your own one-token questions. The card reports
+those counts separately from the quality verdict. Use `--compare` to pair
+KL results measured with the same estimator, reference and window.
+
 [The record](docs/compat-reports/qwen3-30b-a3b-derive-2026-11-02/README.md) ·
 [`runner derive` options](MANUAL.md#cli-derive) ·
 [Quantizer byte checks](tests/fixtures/quant-golden/README.md)

@@ -30,6 +30,9 @@ def _report(path, hf, sides, positions=300):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"schema_version": "xyntetik.runner.gold-logits.v4",
                                 "summary": {"positions": positions, "hf": hf,
+                                            "kl_method": "reference-top20-floor2", "kl_version": 1,
+                                            "kl_direction": "reference||candidate", "bar_eligible": True,
+                                            "reference_sha256": "a" * 64, "window_sha256": "b" * 64,
                                             "corpus": "tests/fixtures/gold-corpus-2k.txt",
                                             "sides": sides}, "rows": []}), encoding="utf-8")
 
@@ -340,3 +343,19 @@ def test_metal_gold_scores_identify_the_measured_base_file():
                 assert any(all(identity[field] == f[field] for field in ("repo", "name", "sha256"))
                            for f in row["files"]), (path, side)
     assert not missing, missing
+
+
+def test_pooled_lower_bound_never_becomes_a_pass(tmp_path):
+    reports, join, roster = _fixture(tmp_path)
+    path = reports / "pool.json"
+    _report(path, "pinned", {"a": _side("pooled", 0.001, 100)})
+    doc = json.loads(path.read_text())
+    doc["summary"].update(kl_method="pooled-top16-f64", kl_version=1,
+                          kl_direction="reference||candidate", bar_eligible=False)
+    path.write_text(json.dumps(doc))
+    out = tmp_path / "out"
+    p = _run("--write", "--reports", reports, "--join", join, "--roster", roster, "--out", out)
+    assert p.returncode == 0
+    md = (out / "docs" / "fidelity-index.md").read_text()
+    assert "| unrated |" in md and "pooled-top16-f64" in md
+    assert "2 pass, 2 fail, 1 unrated" in md

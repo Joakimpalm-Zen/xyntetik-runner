@@ -55,6 +55,9 @@ def test_a_fidelity_eval_is_recorded_signed_and_shown(runner_bin, work):
     p = _fidelity(runner_bin, work, "--max-mean-kld", "1", "--sign-key", "key.json")
     assert p.returncode == 0, p.stderr
     rec = json.loads((work / "q.gguf.eval.fidelity.json").read_text(encoding="utf-8"))
+    assert rec["method"]["kl_method"] == "union-top20-spelling-floor1"
+    assert rec["method"]["kl_direction"] == "candidate||reference"
+    assert rec["method"]["kl_version"] == 1 and rec["method"]["bar_eligible"] is False
     assert rec["schema_version"] == "xyntetik.runner.eval.v1" and rec["pass"] is True
     assert rec["metrics"]["positions_scored"] == 16
     assert rec["subject"]["record"]["path"].endswith("q.gguf.quant.json")

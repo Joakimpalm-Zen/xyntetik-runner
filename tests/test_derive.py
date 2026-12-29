@@ -82,6 +82,11 @@ def test_derive_writes_the_file_its_record_and_its_card(made):
     rec = json.loads(pathlib.Path(str(out) + ".derive.json").read_text())
     assert rec["schema_version"] == "xyntetik.runner.derive.v1"
     assert rec["reference_kind"] == "parent-file"
+    assert rec["reference"]["backend"] == "cpu"
+    assert rec["reference"]["kl_method"] == "reference-top20-floor2"
+    assert rec["reference"]["kl_direction"] == "reference||candidate"
+    assert rec["reference"]["sha256"] == rec["parent"]["sha256"]
+    assert rec["reference"]["bar_eligible"] is False
     assert rec["recipe"]["quant"] == "q4_0"
     assert rec["parent"]["sha256"] and rec["file"]["sha256"]
     assert rec["parent"]["sha256"] != rec["file"]["sha256"]
@@ -166,12 +171,17 @@ def test_derive_refuses_what_it_cannot_stand_behind(runner_bin, tmp_path):
     assert rc != 0 and "window" in se
 
 
+GOLD_PIN = {"kl_method": "reference-top20-floor2", "kl_direction": "reference||candidate",
+            "kl_version": 1, "bar_eligible": True, "reference_sha256": "a" * 64,
+            "window_sha256": "b" * 64, "reference_dtype": "float32"}
+
+
 def _fake_gold(tmp, mean, mq):
     script = tmp / "fake_gold.py"
     script.write_text(f'''import json, sys
 a = sys.argv
 out = a[a.index("--out") + 1]
-json.dump({{"summary": {{"positions": 40, "sides": {{"a": {{
+json.dump({{"summary": {{**{GOLD_PIN!r}, "positions": 40, "sides": {{"a": {{
     "mean_kld_vs_gold": {mean}, "max_kld_vs_gold": {mean * 4}, "top1_agreement_pct": 96.0,
     "margin_qualified_top1_pct": {mq}}}}}, "reference_class": "FakeForCausalLM"}}, "rows": []}}, open(out, "w"))
 ''')
@@ -563,7 +573,7 @@ def test_reference_args_reach_the_reference_script(runner_bin, tmp_path):
     script.write_text(f'''import json, sys
 a = sys.argv
 json.dump(a, open({str(seen)!r}, "w"))
-json.dump({{"summary": {{"positions": 40, "sides": {{"a": {{"mean_kld_vs_gold": 0.01,
+json.dump({{"summary": {{**{GOLD_PIN!r}, "positions": 40, "sides": {{"a": {{"mean_kld_vs_gold": 0.01,
     "max_kld_vs_gold": 0.1, "top1_agreement_pct": 99.0, "margin_qualified_top1_pct": 100.0}}}},
     "reference_class": "FakeForCausalLM", "reference_dtype": "float32 arithmetic on weights stored at torch.bfloat16, cast at use per decoder block (2 blocks)"}}, "rows": []}}, open(a[a.index("--out") + 1], "w"))
 ''')
@@ -641,12 +651,12 @@ def test_card_from_an_older_record_reads_the_arithmetic_from_its_gold_run(runner
     hf = tmp_path / "hf"
     hf.mkdir()
     script = tmp_path / "fake_gold_dtype.py"
-    script.write_text('''import json, sys
+    script.write_text('''GOLD_PIN = %r\nimport json, sys
 a = sys.argv
-json.dump({"summary": {"positions": 40, "sides": {"a": {"mean_kld_vs_gold": 0.01,
+json.dump({"summary": {**GOLD_PIN, "positions": 40, "sides": {"a": {"mean_kld_vs_gold": 0.01,
     "max_kld_vs_gold": 0.1, "top1_agreement_pct": 99.0, "margin_qualified_top1_pct": 100.0}},
     "reference_class": "FakeForCausalLM", "reference_dtype": "float32 arithmetic on weights stored at torch.bfloat16, cast at use per decoder block (2 blocks)"}, "rows": []}, open(a[a.index("--out") + 1], "w"))
-''')
+''' % GOLD_PIN)
     out = tmp_path / "old.gguf"
     rc, _, se = derive(runner_bin, parent, out, "--quant", "q4_0", "--reference", f"hf:{hf}",
                        env={"RUNNER_GOLD_LOGITS": str(script)})
@@ -705,7 +715,7 @@ def _fake_gold_rows(tmp, name, rows_a, rows_b=None, mean=0.01, mq=99.0):
             r["b"] = {"kld": rows_b[i][0], "agree": rows_b[i][1]}
         rows.append(r)
     out = tmp / name
-    out.write_text(json.dumps({"summary": {"positions": len(rows), "reference_class": "FakeForCausalLM",
+    out.write_text(json.dumps({"summary": {**GOLD_PIN, "positions": len(rows), "reference_class": "FakeForCausalLM",
         "sides": {"a": {"mean_kld_vs_gold": sum(k for k, _ in rows_a) / len(rows_a)}}}, "rows": rows}))
     return out
 
@@ -744,6 +754,7 @@ shutil.copy({str(tmp_path / "ours.json")!r}, a[a.index("--out") + 1])
                        env={"RUNNER_GOLD_LOGITS": str(script)})
     assert rc == 0, se[-1500:]
     rec = json.loads(pathlib.Path(str(out) + ".derive.json").read_text())
+    assert all(rec["reference"][k] == v for k, v in GOLD_PIN.items() if k != "reference_dtype")
     by = {c["label"]: c for c in rec["comparisons"]}
     for label, rows in (("worse file", worse), ("better file", better)):
         z, pw, _ = gl.wilcoxon_signed_rank([o[0] - r[0] for o, r in zip(ours, rows)])
@@ -778,6 +789,17 @@ shutil.copy({str(tmp_path / "ours.json")!r}, a[a.index("--out") + 1])
     assert t2.split("## Against other files in the same window", 1)[1].split("## ")[0] == \
         sec.split("## ")[0]
     assert "--reference hf:org/model@abc123" in t2 and f"--reference hf:{hf.name} " not in t2
+    # Same positions and numbers, but a different checkpoint or an unreliable token mapping.
+    for field, value in (("reference_sha256", "9" * 64), ("window_sha256", "8" * 64),
+                         ("id_spelling_mismatches", 1), ("dropped_gold_mass", 0.1)):
+        altered = json.loads(other.read_bytes())
+        target = altered["summary"] if field.endswith("sha256") else altered["rows"][0]["a"]
+        target[field] = value
+        bad = tmp_path / "altered.json"
+        bad.write_text(json.dumps(altered))
+        p = subprocess.run([runner_bin, "derive", "--card-from", moved / "m.derive.json",
+                            "--compare", f"altered={bad}"], capture_output=True, text=True)
+        assert p.returncode and "--compare" in p.stderr, field
     # a gold run from another window is refused, not paired over the overlap
     short = _fake_gold_rows(tmp_path, "short.json", worse[: n // 2])
     p = subprocess.run([str(runner_bin), "derive", "--card-from", str(moved / "m.derive.json"), "-o",
@@ -976,7 +998,7 @@ def _rows_gold(tmp, klds, agree=None, margin=None):
             "top1_agreement_pct": 100.0 * sum(agree) / n,
             "margin_qualified_top1_pct": 100.0 * sum(agree[i] for i in qual) / max(1, len(qual))}
     out = tmp / "rows-gold.json"
-    out.write_text(json.dumps({"summary": {"positions": n, "reference_class": "FakeForCausalLM",
+    out.write_text(json.dumps({"summary": {**GOLD_PIN, "positions": n, "reference_class": "FakeForCausalLM",
                                            "sides": {"a": side}}, "rows": rows}))
     script = tmp / "rows_gold.py"
     script.write_text("import shutil, sys\na = sys.argv\n"
@@ -1227,7 +1249,7 @@ def test_rows_without_a_kld_give_no_verdict(runner_bin, tmp_path):
                        ("some", [{"pos": 8 + i, "gold_margin": 1.0, "a": ({"kld": 0.01, "agree": True} if i % 2 else
                                                                          {"agree": True})} for i in range(40)])):
         gold = tmp_path / f"gold-{case}.json"
-        gold.write_text(json.dumps({"summary": {"positions": 40, "reference_class": "FakeForCausalLM", "sides": {"a": {
+        gold.write_text(json.dumps({"summary": {**GOLD_PIN, "positions": 40, "reference_class": "FakeForCausalLM", "sides": {"a": {
             "mean_kld_vs_gold": 0.01, "max_kld_vs_gold": 0.02, "top1_agreement_pct": 100.0,
             "margin_qualified_top1_pct": 100.0}}}, "rows": rows}))
         script = tmp_path / f"gold_{case}.py"
@@ -1302,3 +1324,81 @@ def test_derive_strict_type_plan_decline_leaves_no_output(runner_bin, tmp_path, 
     rc, _, err = derive(runner_bin, parent, out, "--type-plan", str(plan), "--type-plan-strict")
     assert rc != 0 and "the rewrite failed" in err, err
     assert not list(tmp_path.glob("bad.gguf*"))
+
+
+def test_task_pairs_every_answer_without_changing_the_bar(runner_bin, tmp_path):
+    import hashlib
+
+    parent = make_parent(tmp_path)
+    # This byte-fallback fixture copies A, B and C as its next token on both
+    # sides. C is outside the task alphabet and must stay in the denominator.
+    task = tmp_path / "answers.json"
+    task.write_text(json.dumps({"task": "copy", "version": "1.0", "choices": ["A", "B"],
+                                "items": [{"prompt": "private " + x, "answer": "A"} for x in "ABC"]}))
+    hf = tmp_path / "hf"
+    hf.mkdir()
+    out = tmp_path / "paired.gguf"
+    rc, _, err = derive(runner_bin, parent, out, "--quant", "q4_0", "--task", str(task),
+                        "--reference", f"hf:{hf}", env={"RUNNER_GOLD_LOGITS": str(_fake_gold(tmp_path, 0.01, 99))})
+    assert rc == 0, err
+    record = tmp_path / "paired.gguf.derive.json"
+    rec = json.loads(record.read_text())
+    assert rec["measurement"]["bar"]["verdict"] == "pass"
+    data = rec["task"]
+    assert data["task"] == "copy" and data["version"] == "1.0"
+    assert data["sha256"] == hashlib.sha256(task.read_bytes()).hexdigest()
+    assert data["instrument"] == "raw-greedy-one-v1"
+    assert data["items"] == 3 and data["parent_valid"] == data["file_valid"] == 2
+    assert (data["both_correct"], data["both_wrong"], data["lost"], data["gained"]) == (1, 2, 0, 0)
+    card = (tmp_path / "paired.gguf.README.md").read_text()
+    assert "No task benchmark" not in card and "lost 0" in card and "gained 0" in card
+    assert "private A" not in card + record.read_text()
+    task.unlink()
+    parent.unlink()
+    out.unlink()
+    peer = tmp_path / "regenerated.md"
+    subprocess.run([runner_bin, "derive", "--card-from", record, "-o", peer], check=True)
+    assert peer.read_text() == card
+
+
+def test_task_reuse_checks_parent_settings_coverage_and_order(runner_bin, tmp_path):
+    parent = make_parent(tmp_path)
+    other = make_parent(tmp_path, "other", license_id="mit")
+    task = tmp_path / "answers.json"
+    cases = {"task": "lookup", "version": "2", "choices": ["A", "B"],
+             "items": [{"prompt": x, "answer": "A"} for x in "AB"]}
+    task.write_text(json.dumps(cases))
+    def run(name, model=parent, *args):
+        return derive(runner_bin, model, tmp_path / (name + ".gguf"), "--quant", "q4_0",
+                      "--task", str(task), *args)
+    assert run("base")[0] == 0
+    record = tmp_path / "base.gguf.derive.json"
+    data = json.loads(record.read_text())
+    reuse = ["--task-parent", str(record)]
+    rc, _, err = run("next", parent, *reuse)
+    assert rc == 0, err
+    cached = json.loads((tmp_path / "next.gguf.derive.json").read_text())["task"]
+    assert cached["parent_cached"] and cached["parent_results"] == data["task"]["parent_results"] == "10"
+    assert cached["parent_key"] == data["task"]["parent_key"]
+    for name, model, extra in (("parent-mismatch", other, []), ("threads", parent, ["-t", "1"]),
+                               ("ctx", parent, ["-c", "512"])):
+        assert run(name, model, *reuse, *extra)[0] != 0
+        assert not (tmp_path / (name + ".gguf")).exists()
+    for i, bad in enumerate(("1", "1-", "11", "1X")):
+        data["task"]["parent_results"] = bad
+        record.write_text(json.dumps(data))
+        assert run("bad" + str(i), parent, *reuse)[0] != 0
+    data["task"]["parent_results"] = "10"
+    record.write_text(json.dumps(data))
+    assert len(data["task"]["prompt_tokens_sha256"]) == 64
+    data["task"]["prompt_tokens_sha256"] = "0" * 64
+    record.write_text(json.dumps(data))
+    assert run("tokens", parent, *reuse)[0] != 0
+    data["task"]["prompt_tokens_sha256"] = cached["prompt_tokens_sha256"]
+    record.write_text(json.dumps(data))
+    cases["items"].reverse()
+    task.write_text(json.dumps(cases))
+    assert run("order", parent, *reuse)[0] != 0
+    cases["items"][0]["answer"] = "C"
+    task.write_text(json.dumps(cases))
+    assert run("invalid")[0] != 0 and not (tmp_path / "invalid.gguf").exists()

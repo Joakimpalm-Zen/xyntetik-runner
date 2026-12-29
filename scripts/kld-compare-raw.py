@@ -36,7 +36,12 @@ import urllib.request
 # the shared probes live beside this script; a test that loads this file by
 # path has not put the directory on sys.path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from file_digest import sha256_file  # noqa: E402
 from server_probe import BIND_ATTEMPTS, port_flag_given, require_served, start_own_server  # noqa: E402
+
+
+KL_PROTOCOL = {"kl_method": "union-top20-spelling-floor1", "kl_version": 1,
+               "kl_direction": "candidate||reference", "bar_eligible": False}
 
 
 def server_cmd_env(runner, model, port, threads=0, ctx=0, gpu="off",
@@ -401,6 +406,9 @@ def main(argv):
                 p.kill()
 
     result = {
+        **KL_PROTOCOL,
+        "reference_sha256": None if args.endpoint_b else sha256_file(args.model_b),
+        "corpus_sha256": sha256_file(args.corpus),
         # v2 (2026-08-14) ADDED the margin-qualified column and per-position
         # records. v3 (2026-08-19) TIGHTENS that column: the band is now
         # measured to the token the variant picked instead of between the

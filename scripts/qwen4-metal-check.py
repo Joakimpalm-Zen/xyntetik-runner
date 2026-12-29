@@ -384,7 +384,8 @@ def reference_summary(doc):
     return {"rows": len(rows), "mean_kld": sum(kld) / len(kld) if kld else None, "max_kld": max(kld, default=None),
             "top1": sum(r["agree"] for r in rows) / len(rows) if rows else None,
             "margin_rows": len(wide), "margin_top1": sum(r["agree"] for r in wide) / len(wide) if wide else None,
-            "method": doc.get("ref_kl_method"), "manifest_sha256": doc.get("ref_manifest_sha256"),
+            "method": doc.get("ref_kl_method"), "version": doc.get("ref_kl_version"),
+            "direction": doc.get("ref_kl_direction"), "manifest_sha256": doc.get("ref_manifest_sha256"),
             "logits_sha256": doc.get("ref_logits_sha256")}
 
 
@@ -396,6 +397,10 @@ def reference_problems(metal, cpu, manifest_sha256):
         return ["the reference manifest digest differs from the requested file"]
     if not re.fullmatch(r"[a-f0-9]{64}", metal.get("ref_logits_sha256") or "") or not metal.get("ref_kl_method"):
         return ["missing reference digest or KL method"]
+    if any(d.get("ref_kl_version") != 1 or d.get("ref_kl_direction") != "reference||candidate"
+           or not re.fullmatch(r"(full-vocab|pooled-top[1-9]\d*)-f64", d.get("ref_kl_method") or "")
+           for d in (metal, cpu)):
+        return ["unsupported reference KL estimator, version or direction"]
     if any(metal.get(k) != cpu.get(k) for k in ("ref_logits_sha256", "ref_kl_method")):
         return ["different reference logits or KL methods"]
     for doc in (metal, cpu):
@@ -564,6 +569,7 @@ def self_test():
     rows = [dict(pos=0, kld=0.1, gold_margin=0.5, gold_top1=2, cand_top1=4, agree=False),
             dict(pos=1, kld=0.2, gold_margin=0.75, gold_top1=5, cand_top1=5, agree=True)]
     ref = dict(good, ref_rows=rows, ref_kl_method="full-vocab-f64",
+               ref_kl_direction="reference||candidate", ref_kl_version=1,
                ref_manifest_sha256="a" * 64, ref_logits_sha256="b" * 64)
     assert reference_summary(ref)["margin_top1"] == 1.0
     assert not reference_problems(ref, ref, "a" * 64)
@@ -572,6 +578,10 @@ def self_test():
         assert reference_problems(ref, dict(ref, ref_rows=[rows[0], dict(rows[1], **invalid)]), "a" * 64)
     assert reference_problems(ref, dict(ref, ref_logits_sha256="c" * 64), "a" * 64)
     assert reference_problems(ref, ref, "c" * 64)
+    for wrong in (dict(ref_kl_direction="candidate||reference"), dict(ref_kl_version=2),
+                  dict(ref_kl_method="unknown")):
+        other = dict(ref, **wrong)
+        assert reference_problems(other, other, "a" * 64)
     assert compare(good, dict(good, logprobs=[-1.0])) is None, "no comparison of an incomplete document"
     assert compare(good, dict(good, tokens=[1, 2, 4])) == {"same_tokens": False}
     c = compare(good, dict(good, logprobs=[-1.5, -2.0], argmax=[4, 6]))

@@ -62,6 +62,13 @@ typedef struct {
     char    *ref_weights_sha256;
 } ref_logits_manifest;
 
+// Both the raw score and derive must describe the same reduction.
+#define REF_KL_DIRECTION "reference||candidate"
+static inline void ref_logits_method(const ref_logits_manifest *m, char method[40]) {
+    if (m->topk) snprintf(method, 40, "pooled-top%d-f64", (int)m->topk);
+    else snprintf(method, 40, "full-vocab-f64");
+}
+
 typedef struct {
     int32_t pos;
     double  kld;

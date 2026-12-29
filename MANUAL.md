@@ -2803,10 +2803,10 @@ The longer spellings (`--train DATA`, `--train-dpo DATA`, `--train-steps`,
 
 <a id="cli-derive"></a>
 `runner derive -m PARENT -o OUT RECIPE` makes a file from a parent, measures
-it, and writes its record and a Hugging Face card. Each step is an existing
+it, and writes its record and a Hugging Face card. Each core step is an existing
 mode run as a sub-process of the same binary (`--rewrite`, `--quant-error`,
 `--score --score-top 20`), so the file is made and scored exactly as those
-modes make and score one. The comparison is `scripts/gold-logits.py`'s: KL
+modes make and score one. Parent and live publisher runs use KL
 over the reference's 20 most likely tokens, top-1 agreement, and
 margin-qualified top-1 (the reference's top two more than 0.5 nats apart).
 Outputs: `OUT`, `OUT.quant.json` (the rewrite's record), `OUT.derive.json`
@@ -2819,14 +2819,65 @@ the measurement read. [Design](docs/derive-design.md).
 | `runner derive`: `--quant T`, `--type-plan PLAN`, `--imatrix F`, `--prune-experts PLAN`, `--remove-sublayer LIST`, `--merge-lora ADAPTER` | The recipe: the `--rewrite` flags of the same names, passed through as given. At least one recipe flag is required; a file with no change from its parent is refused. |
 | `runner derive`: `--target-size BYTES --high T --low T [--mid T] [--match S] [--group block\|tensor]`, or `--target-size BYTES --ladder T1,...,Tn` | Selective precision without a hand-written plan: `--quant-error` costs every tensor at every type (importance-weighted with `--imatrix`), the groups (a block's matching tensors, or one tensor) that add the least error per byte saved are demoted from `--high` to `--low` until the file fits, and the rewrite runs with that plan (`OUT.type-plan.json`). With a middle rung (`--mid`) or a ladder (`--ladder`, high to low) a group is demoted one rung at a time: the cheapest next step down any group's lower convex hull of (bytes, error) is taken first, and a rung that costs more per byte than going past it is skipped for that group and named in the record. With `--imatrix`, a candidate the matrix has no entry for (llama.cpp's imatrix leaves out `output` and `token_embd` unless run with `--process-output`) is held at the top rung and left out of the ranking, because its unweighted error does not compare with the weighted ones; the stderr, the record (`held`, `held_at`) and the card name each one. Holding them is a default, not evidence that they matter most. The ranking is `scripts/type-plan-by-sensitivity.py`'s, and the test holds the two to the same plan. Excludes `--quant` and `--type-plan`. |
 | `runner derive`: `--reference hf:DIR` | Measure against the publisher's model in float32 through `scripts/gold-logits.py`, which needs Python with torch and transformers (`RUNNER_GOLD_PYTHON`, default `python3`; `RUNNER_GOLD_LOGITS` names another copy of the script). Refused before anything is made when they are missing. `--reference-arg ARG` (repeatable) passes ARG to the script as given, for a reference too large for float32 in memory: `--upcast-at-use`, or `--offload-dir DIR --max-memory GIB`; it needs `--reference`. Only this reference gets a bar verdict on the card (mean KLD at most 0.05 and margin-qualified top-1 at least 97%). The card opens with what the file is and is not for and the one text it was measured on, then its weakest number (raw top-1 agreement), then the verdict. The verdict is read from a 95% interval of each of the two numbers, not from the numbers alone: **pass** only when both intervals are inside the bar, **fail** only when one is wholly outside it, otherwise **not decided at N positions**, in those words on the card and as `measurement.bar.verdict` (`pass`, `fail`, `not_decided`) in the record; `bar.passes` is true for a pass alone. The interval is a circular block bootstrap over the scored positions in order (block: the smallest b with b x b x b at least N; 10,000 resamples from one fixed stream, so the same rows give the same interval), recorded as `mean_kld_ci95`, `margin_qualified_top1_ci95` and `bootstrap`. The interval is made from the positions that were scored: a rare, very bad position the window did not reach is not in it (on Gemma 4 31B one file's mean KLD read 0.0563, interval 0.0415 to 0.0735, over every third position and 0.0806 over every position), and it says nothing about another text. A reference result without per-position rows has nothing to resample: the verdict is then the point estimate's and the card says so. |
-| `runner derive`: default reference | The parent file, scored by Runner on the CPU. The card's first lines say it was measured against the parent file in Runner's arithmetic, not the publisher's float32 model, and it states no bar verdict; the record says `reference_kind: parent-file`. |
+| `runner derive`: `--reference logits:MANIFEST.json` | Stream a `xyntetik.runner.ref-logits.v1` reference on the same tokens. Full rows give full-vocabulary float64 KL. Pooled top-K retains a single tail bucket and gives a lower bound only. See eligibility below. |
+| `runner derive`: `--task FILE` | Run an additional paired one-token diagnostic on the GGUF parent and output, one model at a time on CPU. The task is optional and has no effect on the bar. |
+| `runner derive`: `--task-parent RECORD` | With `--task`, reuse the complete parent outcomes in a trusted previous `OUT.derive.json`. Runner opens the parent to check the route and skips its task forwards. A mismatch stops the comparison. |
+| `runner derive`: default reference | The parent file, scored by Runner on the CPU by default. The record names the observed backend. The card's first lines say it was measured against the parent file in Runner's arithmetic, not the publisher's float32 model, and it states no bar verdict; the record says `reference_kind: parent-file`. |
 | `runner derive`: `--type-plan-strict` | With a named `--type-plan` or a plan generated by `--target-size`, refuse declined rules and fallbacks before publishing the output. The recipe records strict mode; the derive record lists the actual written tensor types. |
 | `runner derive`: `--corpus F`, `--window S:T:N` | The text (default `tests/fixtures/gold-corpus-2k.txt` beside the binary) and the positions S + n x T for n < N. The default is `8:3:1500`: every third position of the 4,510 tokens that the default before 1.20, `8:15:300`, already read, so it costs no forward more and its interval is about 2.2 times narrower. A file whose verdict is not decided needs more positions: `--window 8:1:4500` scores every position of the same text, and the reference run then holds 4,500 rows of the whole vocabulary (4.7 GB in float32 for a 262,144-token vocabulary, 0.6 GB for 32,000). Records made before 1.20 used `8:15:300`; give that window to compare against one of them. A corpus shorter than the window, or a `-c` smaller than it, is refused before anything is made. |
 | `runner derive`: `--base-model REPO[@REV]`, `--credit TEXT` | Name what the files cannot: the publisher's repository and revision (the card's `base_model`, and the reference named by repository rather than by its local folder), and credits for inputs such as someone else's importance matrix (repeatable). Both are recorded; `--card-from` accepts them for a record that lacks them. |
-| `runner derive`: `--compare LABEL=GOLD.json[:SIDE][:BYTES]` | With `--reference`: another file measured against the same reference in the same window (a `scripts/gold-logits.py` output; SIDE picks `a` or `b` of a two-sided run, BYTES is its size). LABEL goes on the card as written, so a Markdown link to the file works; it cannot hold `=`. Repeatable, up to 8. Each goes into the record's `comparisons` with the paired tests against this file (Wilcoxon on per-position KLD with the variance corrected for ties, McNemar on margin-qualified top-1), its own bar verdict from its own interval (`bar_verdict`), and onto the card, files closer than this one first. The window must match position for position. |
+| `runner derive`: `--compare LABEL=GOLD.json[:SIDE][:BYTES]` | With `--reference`: another file measured against the same reference in the same window (a `scripts/gold-logits.py` output; SIDE picks `a` or `b` of a two-sided run, BYTES is its size). LABEL goes on the card as written, so a Markdown link to the file works; it cannot hold `=`. Repeatable, up to 8. Each goes into the record's `comparisons` with the paired tests against this file (Wilcoxon on per-position KLD with the variance corrected for ties, McNemar on margin-qualified top-1), its own bar verdict from its own interval (`bar_verdict`), and onto the card, files closer than this one first. Both reports must carry the same eligible KL protocol, reference identity and ordered positions with matching reference margins and picks. Recreate older unlabelled gold reports to pair them. With `--card-from`, keep the original gold report beside the record for a new comparison. |
 | `runner derive --card-from OUT.derive.json [-o CARD.md]` | Write the card from a derive record alone, with no measurement: the card a newer runner words differently, for a file measured before. Every card derive writes comes from its record this way, so the two cannot disagree. The record names its files by base name with their sha256 (the corpus, the score files, the plan), never by host path, and finds them beside itself. |
 | `runner derive`: `-c N`, `-t N`, `--gpu X` | Passed to the sub-runs (`--gpu` defaults to `off` for the score runs; `-c` defaults to the window's span). |
 | `runner derive` (NemoChonk safetensors foundry): `--hot-experts N`, `--hot-experts-profile FILE`, `--embd-quant TYPE`, `--gate-quant TYPE`, `--warm-quant TYPE`, `--no-mtp` | When `-m` points to a NemoChonk safetensors checkpoint directory, ingest multi-shard weights directly into a GGUF: strip vision weights, quantize bulk dense/shared projections to `--quant` (`q8_0`, `bf16`, `q6_k`, `q5_k`, or `q4_k`), token embeddings and LM head to `--embd-quant` (default `q6_k` when `--quant` is `q4_k`/`q5_k`, else `--quant`), GDP/indexer gates to `--gate-quant` (`bf16` or `q8_0`), keep `N` hot routed experts per trunk layer in `MXFP4` (`--hot-experts`, ordered by `--hot-experts-profile` when given), and pack remaining warm routed experts in `mxfp4`, `iq3_xxs`, or `iq3_s` (`--warm-quant`). |
+
+**Paired answers.** Supply a UTF-8 JSON object like this one. Pick answers
+that the model can emit in one token.
+
+```json
+{"task":"copy","version":"1","choices":["A","B"],
+ "items":[{"prompt":"A","answer":"A"},{"prompt":"B","answer":"B"}]}
+```
+
+`raw-greedy-one-v1` resets the sequence for every raw prompt, uses the
+tokenizer's BOS policy and greedy decoding, trims ASCII whitespace and
+matches one choice exactly. It uses CPU even with a GPU score, a batch
+limit of 256, `-t` or the default thread count and `-c` or the model default (at most 4096 tokens).
+Task and version are strings of 1–80 ASCII letters, digits or `._-`.
+Provide 2–256 distinct nonempty choices without ASCII whitespace and
+1–65,536 ordered items in at most 16 MiB. Every prompt must be nonempty
+and each answer must be a choice. An incomplete run yields no new task
+report. Invalid answers, including empty output, count as wrong.
+
+The record stores one character per item in each of `parent_results` and
+`file_results` (`1` correct, `0` wrong choice, `-` invalid), valid counts and
+all four paired counts. A loss is correct only on the parent. A gain is
+correct only on the output. The card includes counts and the task digest.
+Prompts and answers stay in your task file. Keep the same task bytes,
+parent names and bytes including every shard, executable, route, prompt token IDs and settings
+for `--task-parent`. The reuse check detects stale or incomplete records.
+Use only records you trust. The receipt command runs both sides from scratch.
+
+**Interpreting KL.** `reference.kl_method`, `kl_version`, `kl_direction` and
+`bar_eligible` identify the measurement. Version 1 measures KL(reference
+|| candidate). `reference-top20-floor2` renormalizes on the reference support
+and places a missing candidate token two nats below its lowest listed
+log-probability. Live HF runs hash the local configuration, tokenizer, Python source, index and
+weight files and bind the token span, positions and reference top rows.
+This adds a streaming read of the checkpoint. A live publisher run needs
+a local checkpoint and the matching gold script. Supplying a publisher
+checkpoint or manifest is a declaration of its origin. Digests bind the
+files and cannot establish publisher authorship.
+
+For `full-vocab-f64` a bar requires a declared float32 reference, repository,
+revision, weights SHA-256, verified corpus digest and a margin-qualified
+position. Otherwise the pinned measurement remains descriptive, as does
+`pooled-topK-f64` for every K. Parent-file numbers also remain descriptive.
+The separate raw and chat KLD scripts measure KL(candidate || reference)
+on the union of the two top-20 spelling lists with a one-nat floor.
+Their thresholds in evaluation records are local to that instrument.
+New pairings require labelled reports. A card can still display an existing
+historical verdict from the saved record.
 
 The parent must declare `general.license`: the card copies it, and a parent
 without one is refused before anything is written, unless `--license ID` gives

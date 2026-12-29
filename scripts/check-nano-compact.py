@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the published Nano Compact models on a Metal Mac, one at a time."""
 import argparse
+import hashlib
 import json
 import os
 import statistics
@@ -65,6 +66,8 @@ def score(runner, model, hot, reference):
     assert data["ref_logits_sha256"] == "02baf5b26fd865515d17271c90f43c6926a5b157c4e970ee51fa8edbcdfed5a4"
     assert data["score_route"]["backend"] == "metal"
     assert data["ref_kl_method"] == "full-vocab-f64"
+    assert data["ref_kl_version"] == 1 and data["ref_kl_direction"] == "reference||candidate"
+    assert data["ref_manifest_sha256"] == hashlib.sha256((reference / "nemochonk-2048.ref.json").read_bytes()).hexdigest()
     rows = data["ref_rows"]
     clear = [row for row in rows if row["gold_margin"] > 0.5]
     assert len(rows) == 2047 and len(clear) == 1481

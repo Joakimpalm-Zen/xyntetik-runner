@@ -2,7 +2,7 @@
 
 # Fidelity index
 
-Every GGUF file Runner has scored against its publisher's reference weights, one row per measurement, pass or fail. A row reads one file against the reference checkpoint at the revision named, over the window named; the verdict is the bar of the fidelity method, mean KLD at most 0.05 and margin-qualified top-1 at least 97%, which was set over 2,000 positions, so a row over fewer positions is a smaller sample read against the same numbers. Failing rows come first. A side whose report does not say which file it scored is listed as not identified rather than left out.
+Every GGUF file Runner has scored against its publisher's reference weights, one row per measurement, pass or fail. A row reads one file against the reference checkpoint at the revision named, over the window named; the verdict is the bar of the fidelity method, mean KLD at most 0.05 and margin-qualified top-1 at least 97%, which was set over 2,000 positions, so a row over fewer positions is a smaller sample read against the same numbers. Failing rows come first. A side whose report does not say which file it scored is listed as not identified rather than left out. These are point readings. Historical reports without an estimator label retain their original readings by digest. New reports need an eligible versioned estimator and pinned reference. The derive card uses intervals when it has rows.
 
 **411 measured sides in 256 reports: 229 pass, 182 fail; the files of 121 are not identified.** Method: [fidelity-method.md](fidelity-method.md).
 

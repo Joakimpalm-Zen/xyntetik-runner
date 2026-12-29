@@ -17,6 +17,7 @@ the roster (docs/model-tiers.json). A side none of these name is listed as "file
 identified", never dropped, and the page counts them.
 """
 import argparse
+import hashlib
 import html
 import json
 import pathlib
@@ -128,6 +129,20 @@ def _check_evidence(reports, key, entry):
             return f"{m.group(0)} does not give {name} the sha256 {sha} in its own row"
     return None
 
+def _instrument(summary):
+    """Only labelled publisher protocols can receive a new point reading."""
+    method = summary.get("kl_method")
+    full = method == "full-vocab-f64"
+    ref = summary.get("manifest_sha256" if full else "reference_sha256")
+    rows = summary.get("logits_sha256" if full else "window_sha256")
+    eligible = (summary.get("bar_eligible") is True and summary.get("kl_version") == 1
+                and summary.get("kl_direction") == "reference||candidate"
+                and (full or method == "reference-top20-floor2")
+                and all(re.fullmatch("[0-9a-f]{64}", str(v)) for v in (ref, rows)))
+    label = summary.get("hf") or "pinned logits"
+    return f"{label} ({method or 'unlabelled'} v{summary.get('kl_version', '?')}, {str(ref or '')[:12]})", eligible
+
+
 def collect(reports, join_path, roster):
     join = json.loads(join_path.read_text(encoding="utf-8")) if join_path.exists() else {"sides": {}}
     if join.get("schema_version", JOIN_SCHEMA) != JOIN_SCHEMA:
@@ -141,9 +156,17 @@ def collect(reports, join_path, roster):
     if bad:
         raise SystemExit("error: join entries not held by their folder:\n  " + "\n  ".join(bad))
     rows, keys, n_reports = [], set(), 0
+    # Freeze the historical point readings by report content, independent
+    # of checkout line endings. New or edited unlabelled files are unrated.
+    legacy = set((ROOT / "docs/fidelity-legacy.sha256").read_text(encoding="ascii").split())
     for rel, d in _gold_reports(reports):
         n_reports += 1
         s = d["summary"]
+        reference, eligible = _instrument(s)
+        if "kl_method" not in s:
+            raw = (reports / rel).read_text(encoding="utf-8").encode()
+            if hashlib.sha256(raw).hexdigest() in legacy:
+                reference, eligible = s["hf"], True
         for side, v in sorted(s["sides"].items()):
             key = f"{rel}#{side}"
             keys.add(key)
@@ -156,12 +179,12 @@ def collect(reports, join_path, roster):
             kld, mq = float(v["mean_kld_vs_gold"]), float(v["margin_qualified_top1_pct"])
             rows.append({
                 "key": key, "report": rel, "ident": ident, "how": how if ident else None,
-                "label": model or "unnamed", "reference": s.get("hf", ""),
+                "label": model or "unnamed", "reference": reference,
                 "positions": int(s.get("positions", 0)),
                 "corpus": pathlib.PurePosixPath(str(s.get("corpus", ""))).name,
                 "read_with": _read_with(v, model),
                 "kld": kld, "mq": mq, "top1": float(v.get("top1_agreement_pct", 0.0)),
-                "verdict": "pass" if kld <= MAX_KLD and mq >= MIN_MQ else "fail",
+                "verdict": "unrated" if not eligible else "pass" if kld <= MAX_KLD and mq >= MIN_MQ else "fail",
             })
     stale = sorted(set(join.get("sides", {})) - keys)
     if stale:
@@ -172,9 +195,11 @@ def collect(reports, join_path, roster):
 
 def _counts(rows, n_reports):
     p = sum(r["verdict"] == "pass" for r in rows)
+    unrated = sum(r["verdict"] == "unrated" for r in rows)
+    extras = f", {unrated} unrated" if unrated else ""
     u = sum(r["ident"] is None for r in rows)
     files = "the file of 1 is" if u == 1 else f"the files of {u} are"
-    return (f"{len(rows)} measured sides in {n_reports} reports: {p} pass, {len(rows) - p} fail; "
+    return (f"{len(rows)} measured sides in {n_reports} reports: {p} pass, {len(rows) - p - unrated} fail{extras}; "
             f"{files} not identified")
 
 
@@ -191,7 +216,9 @@ INTRO = ("Every GGUF file Runner has scored against its publisher's reference we
          "KLD at most 0.05 and margin-qualified top-1 at least 97%, which was set over 2,000 positions, "
          "so a row over fewer positions is a smaller sample read against the same numbers. Failing rows "
          "come first. A side whose report does not say which file it scored is listed as not "
-         "identified rather than left out.")
+         "identified rather than left out. These are point readings. Historical reports without an estimator "
+         "label retain their original readings by digest. New reports need an eligible versioned estimator "
+         "and pinned reference. The derive card uses intervals when it has rows.")
 
 
 def render_md(rows, n_reports):

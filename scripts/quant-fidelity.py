@@ -460,6 +460,7 @@ def compare_distributions(ref_positions, var_positions):
         top1s.append(agree)
         overlaps.append(overlap8)
     return {
+        **KLD_RAW.KL_PROTOCOL,
         "positions_scored": len(pairs),
         "mean_kld": sum(klds) / len(klds) if klds else None,
         "top1_agreement_pct": 100.0 * sum(top1s) / len(top1s) if top1s else None,
@@ -734,6 +735,7 @@ def main(argv=None):
         "ctx": args.ctx,
     }
     reference_meta = {"label": args.reference["label"],
+                      "sha256": KLD_RAW.sha256_file(args.reference["path"]),
                       "path": str(args.reference["path"])}
 
     if not zero_point["passed"]:

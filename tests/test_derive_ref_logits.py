@@ -849,3 +849,97 @@ def test_make_ref_logits_wrap_and_ram_cap_policy(inkling2_fixture, tmp_path):
     )
     assert p_est.returncode == 0, p_est.stderr.decode(errors="replace")
     assert "mode=patched fits" in p_est.stdout.decode(errors="replace")
+
+
+def test_pooled_reference_is_a_lower_bound_only(runner_bin, inkling2_fixture, tmp_path):
+    fx = inkling2_fixture
+    manifest = json.loads(fx["man_raw"].read_text())
+    logits = manifest["logits"]
+    logits.update(format="topk", shape=[fx["n_scored"], 2])
+    streams = {"": bytearray(), "ids_": bytearray(), "tail_": bytearray()}
+    for row in fx["ref_rows"]:
+        ids = sorted(range(len(row)), key=row.__getitem__, reverse=True)[:2]
+        z = math.fsum(math.exp(x) for x in row)
+        streams[""] += struct.pack("<2f", *(row[i] - math.log(z) for i in ids))
+        streams["ids_"] += struct.pack("<2i", *ids)
+        tail = math.fsum(math.exp(x) for i, x in enumerate(row) if i not in ids)
+        streams["tail_"] += struct.pack("<f", math.log(tail / z))
+    for key, data in streams.items():
+        path = tmp_path / (key + "rows.bin")
+        path.write_bytes(data)
+        logits[key + "path"] = path.name
+        logits[key + "sha256"] = sha256_file(path)
+    man = tmp_path / "pooled.json"
+    man.write_text(json.dumps(manifest))
+    out = tmp_path / "pool.gguf"
+    rc, _, err = run_derive(runner_bin, fx["parent"], out, fx["corpus"], f"logits:{man}")
+    assert rc == 0, err
+    rec = json.loads((tmp_path / "pool.gguf.derive.json").read_text())
+    gold = json.loads((tmp_path / "pool.gguf.gold.json").read_text())
+    for item in (gold["summary"], rec["reference"]):
+        assert item["kl_method"] == "pooled-top2-f64"
+        assert item["kl_version"] == 1
+        assert item["kl_direction"] == "reference||candidate"
+        assert item["bar_eligible"] is False
+    assert rec["measurement"]["bar"] is None
+    card = (tmp_path / "pool.gguf.README.md").read_text()
+    assert "lower bound" in card and "passes the bar" not in card and "fails the bar" not in card
+
+
+def test_compare_requires_same_instrument_and_pinned_reference(runner_bin, inkling2_fixture, tmp_path):
+    fx = inkling2_fixture
+    rc, _, err = run_derive(runner_bin, fx["parent"], tmp_path / "base.gguf", fx["corpus"],
+                            f"logits:{fx['man_npy']}")
+    assert rc == 0, err
+    own = tmp_path / "base.gguf.gold.json"
+    other = tmp_path / "other.json"
+    cmd = [runner_bin, "derive", "--card-from", tmp_path / "base.gguf.derive.json",
+           "-o", tmp_path / "cmp.md", "--compare", f"other={other}"]
+    for field, value in [("kl_method", "pooled-top20-f64"), ("kl_direction", "candidate||reference"),
+                         ("kl_version", 2), ("kl_method", None), ("logits_sha256", "0" * 64),
+                         ("manifest_sha256", "1" * 64), ("weights_sha256", "2" * 64),
+                         ("corpus_sha256", "3" * 64), ("bar_eligible", False)]:
+        doc = json.loads(own.read_bytes())
+        doc["summary"][field] = value
+        other.write_text(json.dumps(doc))
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        assert p.returncode and "--compare" in p.stderr, field
+    for field, value in [("gold_margin", 9.0), ("pos", None), ("a", {"kld": 0.1})]:
+        doc = json.loads(own.read_bytes())
+        doc["rows"][0][field] = value
+        other.write_text(json.dumps(doc))
+        assert subprocess.run(cmd, capture_output=True).returncode
+    # Even two matching replacement files cannot silently change the original reference.
+    own.write_bytes(own.read_bytes() + b"\n")
+    other.write_bytes(own.read_bytes())
+    assert subprocess.run(cmd, capture_output=True).returncode
+
+
+def test_unattributed_logits_cannot_certify_a_file(runner_bin, inkling2_fixture, tmp_path):
+    fx = inkling2_fixture
+    doc = json.loads(fx["man_raw"].read_text())
+    del doc["reference"]
+    man = fx["work"] / "unattributed.json"
+    man.write_text(json.dumps(doc))
+    rc, out, err = run_derive(runner_bin, fx["parent"], tmp_path / "unknown.gguf",
+                              fx["corpus"], f"logits:{man}")
+    assert rc == 0, err
+    rec = json.loads((tmp_path / "unknown.gguf.derive.json").read_text())
+    assert rec["reference_kind"] == "pinned-logits"
+    assert not rec["reference"]["bar_eligible"] and rec["measurement"]["bar"] is None
+    card = (tmp_path / "unknown.gguf.README.md").read_text()
+    assert "publisher's float32 model" not in card + out
+
+
+def test_card_rejects_a_verdict_assigned_to_another_protocol(runner_bin, inkling2_fixture, tmp_path):
+    fx = inkling2_fixture
+    rc, _, err = run_derive(runner_bin, fx["parent"], tmp_path / "card.gguf", fx["corpus"],
+                            f"logits:{fx['man_npy']}")
+    assert rc == 0, err
+    record = tmp_path / "card.gguf.derive.json"
+    rec = json.loads(record.read_text())
+    rec["reference"]["kl_direction"] = "candidate||reference"
+    record.write_text(json.dumps(rec))
+    p = subprocess.run([runner_bin, "derive", "--card-from", record, "-o", tmp_path / "bad.md"],
+                       capture_output=True, text=True)
+    assert p.returncode and not (tmp_path / "bad.md").exists()

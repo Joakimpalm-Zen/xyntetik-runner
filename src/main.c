@@ -9928,10 +9928,9 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
         // full rows: the exact full-vocabulary KL; a topk reference: the
         // pooled top-K KL, a lower bound on it (ref_logits.h)
         char kl_method[40];
-        if (ref_r.m.topk) snprintf(kl_method, sizeof kl_method, "pooled-top%d-f64", (int)ref_r.m.topk);
-        else snprintf(kl_method, sizeof kl_method, "full-vocab-f64");
+        ref_logits_method(&ref_r.m, kl_method);
         printf(",\"ref_manifest_sha256\":\"%s\",\"ref_logits_sha256\":\"%s\","
-               "\"ref_kl_method\":\"%s\",\"ref_rows\":[",
+               "\"ref_kl_method\":\"%s\",\"ref_kl_version\":1,\"ref_kl_direction\":\"" REF_KL_DIRECTION "\",\"ref_rows\":[",
                ref_r.m.manifest_sha256, ref_r.m.logits_sha256, kl_method);
         for (int i = 0; i < n_ref_rows; i++) {
             const ref_logits_row_result *rr = &ref_rows[i];

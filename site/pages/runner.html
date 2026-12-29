@@ -150,6 +150,7 @@ curl -L -o model.gguf https://huggingface.co/ibm-granite/granite-4.1-3b-GGUF/res
     --target-size 17106040320 --high q4_0 --low q3_k \
     --match _exps --imatrix Qwen_Qwen3-30B-A3B.imatrix \
     --reference hf:./Qwen3-30B-A3B --reference-arg --upcast-at-use</code></pre>
+      <p>Add <a href="{{repo}}/blob/main/MANUAL.md#cli-derive"><code>--task answers.json</code></a> to count answers lost and gained on your own one-token questions. These counts leave the quality verdict unchanged. Paired KL comparisons require the same estimator, reference and window.</p>
       <figure class="shot">
         <a href="{{hf}}/Qwen3-30B-A3B-derive-GGUF"><picture>
           <source media="(prefers-color-scheme: dark)" srcset="/assets/readme-derive-result-dark.svg">
