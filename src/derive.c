@@ -16,6 +16,7 @@
 // above 0.5 nats. Position pos of the window is score row
 // n_special + pos - 1 (the row that predicts the token at pos).
 #include "derive.h"
+#include "derive_task.h"
 #include "nemochonk.h"
 #include <limits.h>
 #include "compat.h"
@@ -49,6 +50,7 @@ static const struct { const char *flag, *key; bool file; } RECIPE[] = {
 
 typedef struct {
     const char *parent, *out, *corpus, *reference_hf, *reference_logits;
+    const char *task, *task_parent;
     long long ram_cap;         // --ram-cap: optional RAM cap in bytes (0 = unset)
     const char *ref_args[8];   // --reference-arg: passed to gold-logits.py as given
     const char *license;       // --license: for a parent that declares none
@@ -114,6 +116,7 @@ typedef struct {
     double mean_kld, median_kld, max_kld, top1_pct, mq_top1_pct;
     bool have_median, have_qualified;
     bar_ci ci;
+    char reference_sha[65], window_sha[65], backend[64];
     const char *reference_class;    // publisher reference only
     const char *reference_dtype;    // its arithmetic, as gold-logits reported it
 } derive_measure;
@@ -139,13 +142,15 @@ static void derive_usage(FILE *f) {
         "                 time: the cheapest next step down any group's lower\n"
         "                 convex hull of (bytes, error) over the ladder\n\n"
         "measurement:\n"
+        "  --task-parent RECORD  reuse checked parent results from a prior derive record.\n"
+        "  --task FILE    optional paired JSON task, one greedy CPU token per prompt.\n"
         "  --reference hf:DIR|logits:MANIFEST.json\n"
         "                 the publisher's model in float32, either live through\n"
         "                 scripts/gold-logits.py (hf:DIR, needs Python with torch and\n"
         "                 transformers) or streamed from pinned pre-computed reference\n"
         "                 logits (logits:MANIFEST.json, xyntetik.runner.ref-logits.v1,\n"
-        "                 exact full-vocab float64 KL in O(V) RAM, no Python/torch);\n"
-        "                 the only references a card may state the bar against.\n"
+        "                 full rows give float64 KL, pooled top-K a lower bound only).\n"
+        "                 Only eligible publisher runs get a bar verdict.\n"
         "                 Default: the parent file in Runner's arithmetic, named so\n"
         "                 on the card, with no bar verdict\n"
         "  --ram-cap BYTES  fail fast before scoring if file size + streaming buffer\n"
@@ -158,7 +163,7 @@ static void derive_usage(FILE *f) {
         "                 card's base_model, and the reference's name on the card\n"
         "  --credit TEXT  credit an input on the card (repeatable), e.g. an imatrix\n"
         "  --compare LABEL=GOLD.json[:SIDE][:BYTES]  with --reference: another file's\n"
-        "                 gold-logits run in the same window (side a or b, its size),\n"
+        "                 gold run with the same method, reference and window (side a or b),\n"
         "                 on the card with the paired tests (repeatable)\n"
         "  --license ID   the licence of a parent that declares no general.license\n"
         "                 (its source's terms; refused if the parent declares another)\n"
@@ -231,6 +236,8 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
         if (r >= 0) o->recipe[r] = v;
         else if (!strcmp(a, "-m")) o->parent = v;
         else if (!strcmp(a, "-o") || !strcmp(a, "--out")) o->out = v;
+        else if (!strcmp(a, "--task-parent")) o->task_parent = v;
+        else if (!strcmp(a, "--task")) o->task = v;
         else if (!strcmp(a, "--corpus")) o->corpus = v;
         else if (!strcmp(a, "--license")) o->license = v;
         else if (!strcmp(a, "--base-model")) o->base_model = v;
@@ -322,6 +329,10 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
             fprintf(stderr, "error: runner derive: unknown option %s (runner derive --help)\n", a);
             return 1;
         }
+    }
+    if (o->task_parent && !o->task) {
+        fprintf(stderr, "error: --task-parent requires --task FILE\n");
+        return 1;
     }
     if (o->n_compares && !o->reference_hf && !o->reference_logits) {
         fprintf(stderr, "error: --compare sets other files beside this one against the publisher "
@@ -510,6 +521,8 @@ static int argmax(const double *x, int n) {
 
 // The parent-file comparison: ref and run are the two score documents.
 static bool compare_scores(const derive_opts *o, jv *ref, jv *run, derive_measure *m) {
+    const char *backend = jv_str(jv_get(jv_get(ref, "score_route"), "backend"), "unknown");
+    snprintf(m->backend, sizeof m->backend, "%s", backend);
     jv *rt = jv_get(ref, "tokens"), *ft = jv_get(run, "tokens");
     bool same = rt && ft && rt->type == J_ARR && ft->type == J_ARR && rt->n == ft->n;
     for (int i = 0; same && i < rt->n; i++)
@@ -702,7 +715,32 @@ static const char *bar_verdict_name(int v) {
     return v == BAR_PASS ? "pass" : v == BAR_FAIL ? "fail" : "not_decided";
 }
 
-static bool gold_read_result(const char *gold_out, derive_measure *m) {
+#define TOP_KL "reference-top20-floor2"
+static void put_kl(sbuf *b, const char *method, bool eligible) {
+    sb_fmt(b, ",\"kl_method\":\"%s\",\"kl_version\":1,\"kl_direction\":\"" REF_KL_DIRECTION
+           "\",\"bar_eligible\":%s", method, eligible ? "true" : "false");
+}
+
+// Gold reports can share a row schema while measuring different distributions.
+static bool kl_protocol(jv *sum, const char *method) {
+    return !strcmp(jv_str(jv_get(sum, "kl_method"), ""), method) &&
+           !strcmp(jv_str(jv_get(sum, "kl_direction"), ""), REF_KL_DIRECTION) &&
+           jv_num(jv_get(sum, "kl_version"), 0) == 1 &&
+           jv_bool(jv_get(sum, "bar_eligible"), false);
+}
+
+static bool same_pin(jv *a, jv *b, const char *key) {
+    const char *value = jv_str(jv_get(a, key), "");
+    return envelope_is_sha256_hex(value) && !strcmp(value, jv_str(jv_get(b, key), ""));
+}
+
+static bool reliable_tokens(jv *side) {
+    return jv_num(jv_get(side, "id_spelling_mismatches"), 0) == 0 &&
+           jv_num(jv_get(side, "dropped_gold_mass"), 0) == 0 &&
+           jv_num(jv_get(side, "positions_with_dropped_mass"), 0) == 0;
+}
+
+static bool gold_read_result(const char *gold_out, derive_measure *m, bool hf) {
     jv *g = read_json(gold_out);
     if (!g) return false;
     jv *sum = jv_get(g, "summary"), *side = jv_get(jv_get(sum, "sides"), "a");
@@ -710,6 +748,19 @@ static bool gold_read_result(const char *gold_out, derive_measure *m) {
         fprintf(stderr, "error: %s has no summary.sides.a\n", gold_out);
         jv_free(g);
         return false;
+    }
+    if (hf) {
+        const char *sha = jv_str(jv_get(sum, "reference_sha256"), "");
+        const char *window = jv_str(jv_get(sum, "window_sha256"), "");
+        if (!kl_protocol(sum, TOP_KL) || !reliable_tokens(side) || !envelope_is_sha256_hex(sha) || !envelope_is_sha256_hex(window) ||
+            strncmp(jv_str(jv_get(sum, "reference_dtype"), ""), "float32", 7)) {
+            fprintf(stderr, "error: ineligible publisher report. Check the float32 checkpoint, top-20 "
+                    "KL protocol, digests, token alignment, coverage and qualifying margins.\n");
+            jv_free(g);
+            return false;
+        }
+        memcpy(m->reference_sha, sha, 65);
+        memcpy(m->window_sha, window, 65);
     }
     if (!jv_int_range(jv_get(sum, "positions"), 1, INT_MAX, &m->positions))
         m->positions = 0;
@@ -723,16 +774,25 @@ static bool gold_read_result(const char *gold_out, derive_measure *m) {
     m->reference_dtype = dt ? strdup(dt) : NULL;
     jv *rows = jv_get(g, "rows");
     if (rows && rows->type == J_ARR && rows->n) {
+        if (m->positions != rows->n) {
+            fprintf(stderr, "error: the reported positions do not cover the gold rows\n");
+            jv_free(g);
+            return false;
+        }
         double *kl = malloc(sizeof(double) * (size_t)rows->n);
         unsigned char *ql = calloc((size_t)rows->n, 1), *ht = calloc((size_t)rows->n, 1);
         int nk = 0;
         m->qualified = 0;
         for (int i = 0; i < rows->n; i++) {
-            bool q = jv_num(jv_get(rows->items[i], "gold_margin"), 0) > 0.5;
+            double margin;
+            jv *agree = jv_get(jv_get(rows->items[i], "a"), "agree");
+            if (!num_of(rows->items[i], "gold_margin", &margin) || margin < 0 ||
+                !agree || agree->type != J_BOOL) continue;
+            bool q = margin > 0.5;
             if (q) m->qualified++;
             jv *sa = jv_get(rows->items[i], "a");
             double v;
-            if (kl && ql && ht && num_of(sa, "kld", &v)) {
+            if (kl && ql && ht && num_of(sa, "kld", &v) && v >= -1e-9) {
                 kl[nk] = v;
                 ql[nk] = q;
                 ht[nk++] = q && jv_bool(jv_get(sa, "agree"), false);
@@ -783,7 +843,7 @@ static bool gold_measure(const derive_opts *o, const char *script, const char *f
     snprintf(s, sizeof s, "%d", o->start);
     snprintf(t, sizeof t, "%d", o->stride);
     snprintf(c, sizeof c, "%d", o->count);
-    const char *a[32];
+    const char *a[40];
     int n = 0;
     a[n++] = gold_python(); a[n++] = script; a[n++] = "--hf"; a[n++] = o->reference_hf;
     a[n++] = "--corpus"; a[n++] = o->corpus; a[n++] = "--score-a"; a[n++] = file_score;
@@ -801,7 +861,15 @@ static bool gold_measure(const derive_opts *o, const char *script, const char *f
         fprintf(stderr, "error: the publisher reference run failed (exit %d)\n", rc);
         return false;
     }
-    return gold_read_result(gold_out, m);
+    return gold_read_result(gold_out, m, true);
+}
+
+// A float32 storage type alone says nothing about the model that produced it.
+// The manifest is a provenance declaration. Its digest binds all its side files.
+static bool logits_eligible(const ref_logits_manifest *m, int qualified) {
+    return !m->topk && qualified > 0 && m->ref_dtype && !strcmp(m->ref_dtype, "float32") &&
+           m->ref_repo && *m->ref_repo && m->ref_revision && *m->ref_revision &&
+           envelope_is_sha256_hex(m->ref_weights_sha256) && *m->corpus_sha256;
 }
 
 // Build OUT.gold.json (xyntetik.runner.gold-logits.v4) from --score --score-ref's
@@ -809,6 +877,16 @@ static bool gold_measure(const derive_opts *o, const char *script, const char *f
 // shared gold_read_result() bootstrap/verdict path (R4.48.8.3).
 static bool logits_measure(const derive_opts *o, const ref_logits_manifest *rm,
                            jv *run_doc, const char *gold_out, derive_measure *m) {
+    char method[40];
+    ref_logits_method(rm, method);
+    if (strcmp(method, jv_str(jv_get(run_doc, "ref_kl_method"), "")) ||
+        strcmp(rm->manifest_sha256, jv_str(jv_get(run_doc, "ref_manifest_sha256"), "")) ||
+        strcmp(rm->logits_sha256, jv_str(jv_get(run_doc, "ref_logits_sha256"), "")) ||
+        strcmp(REF_KL_DIRECTION, jv_str(jv_get(run_doc, "ref_kl_direction"), "")) ||
+        jv_num(jv_get(run_doc, "ref_kl_version"), 0) != 1) {
+        fprintf(stderr, "error: reference or KL method changed during scoring\n");
+        return false;
+    }
     jv *rrows = jv_get(run_doc, "ref_rows");
     if (!rrows || rrows->type != J_ARR) {
         fprintf(stderr, "error: score output has no ref_rows (--score-ref)\n");
@@ -864,9 +942,12 @@ static bool logits_measure(const derive_opts *o, const ref_logits_manifest *rm,
 
     sbuf b = {0};
     sb_lit(&b, "{\"schema_version\":\"xyntetik.runner.gold-logits.v4\",\"summary\":{");
-    sb_fmt(&b, "\"positions\":%d,\"kl_method\":\"full-vocab-f64\"", o->count);
+    sb_fmt(&b, "\"positions\":%d", o->count);
+    put_kl(&b, method, logits_eligible(rm, qual));
+    sb_lit(&b, ",\"weights_sha256\":"); sb_str(&b, rm->ref_weights_sha256);
+    sb_lit(&b, ",\"corpus_sha256\":"); sb_str(&b, rm->corpus_sha256);
     sb_lit(&b, ",\"reference_class\":"); sb_str(&b, rm->ref_class);
-    sb_lit(&b, ",\"reference_dtype\":"); sb_str(&b, rm->ref_dtype ? rm->ref_dtype : "float32");
+    sb_lit(&b, ",\"reference_dtype\":"); sb_str(&b, rm->ref_dtype);
     sb_lit(&b, ",\"manifest_sha256\":"); sb_str(&b, rm->manifest_sha256);
     sb_lit(&b, ",\"logits_sha256\":"); sb_str(&b, rm->logits_sha256);
     sb_lit(&b, ",\"producer_mode\":"); sb_str(&b, rm->ref_producer_mode);
@@ -912,7 +993,7 @@ static bool logits_measure(const derive_opts *o, const ref_logits_manifest *rm,
     }
     free(b.s);
     if (!wrote) return false;
-    return gold_read_result(gold_out, m);
+    return gold_read_result(gold_out, m, false);
 }
 
 static long long file_bytes(const char *path) {
@@ -1623,6 +1704,25 @@ static bool compare_json(const char *ours_gold, const char *spec, sbuf *out) {
         jv_free(og); jv_free(tg);
         return false;
     }
+    jv *os = jv_get(og, "summary"), *ts = jv_get(tg, "summary");
+    const char *method = jv_str(jv_get(os, "kl_method"), "");
+    bool full = !strcmp(method, "full-vocab-f64");
+    const char *ref_key = full ? "manifest_sha256" : "reference_sha256";
+    const char *row_key = full ? "logits_sha256" : "window_sha256";
+    const char *ref = jv_str(jv_get(os, ref_key), ""), *rows = jv_str(jv_get(os, row_key), "");
+    char gold_sha[65];
+    if ((!full && strcmp(method, TOP_KL)) || !kl_protocol(os, method) || !kl_protocol(ts, method) ||
+        !same_pin(os, ts, ref_key) || !same_pin(os, ts, row_key) ||
+        (full && (!same_pin(os, ts, "weights_sha256") || !same_pin(os, ts, "corpus_sha256"))) ||
+        !reliable_tokens(jv_get(jv_get(ts, "sides"), side)) ||
+        strcmp(jv_str(jv_get(os, "reference_dtype"), ""), jv_str(jv_get(ts, "reference_dtype"), "")) ||
+        jv_num(jv_get(os, "positions"), 0) != orows->n || jv_num(jv_get(ts, "positions"), 0) != trows->n ||
+        !orows->n || !envelope_file_sha256(path, gold_sha)) {
+        fprintf(stderr, "error: --compare %s requires the same eligible KL method, version, direction, "
+                "pinned reference and window. Regenerate unlabelled reports.\n", label);
+        jv_free(og); jv_free(tg);
+        return false;
+    }
     int cap = orows->n, n = 0, qual = 0, b = 0, c = 0, top_o = 0, q_o = 0;
     double *diffs = malloc(sizeof(double) * (size_t)(cap ? cap : 1));
     double *tk = malloc(sizeof(double) * (size_t)(cap ? cap : 1));
@@ -1631,17 +1731,28 @@ static bool compare_json(const char *ours_gold, const char *spec, sbuf *out) {
     unsigned char *tq = calloc((size_t)(cap ? cap : 1), 1), *th = calloc((size_t)(cap ? cap : 1), 1);
     if (!tq || !th) { free(diffs); diffs = NULL; }   // one refusal below for all four
     double sum_t = 0;
-    for (int i = 0; diffs && tk && i < orows->n; i++) {
-        jv *ro = orows->items[i];
-        double pos = rec_num(ro, "pos", -1);
-        jv *rt = NULL;
-        for (int j = 0; j < trows->n && !rt; j++)
-            if (rec_num(trows->items[j], "pos", -2) == pos) rt = trows->items[j];
+    int last = -1;
+    for (int i = 0; diffs && tk && i < orows->n && i < trows->n; i++) {
+        jv *ro = orows->items[i], *rt = trows->items[i];
         jv *so = jv_get(ro, "a"), *st = jv_get(rt, side);
-        double ko, kt;
-        if (!rt || !num_of(so, "kld", &ko) || !num_of(st, "kld", &kt)) continue;
-        bool ao = jv_bool(jv_get(so, "agree"), false), at = jv_bool(jv_get(st, "agree"), false);
-        bool mq = rec_num(ro, "gold_margin", 0) > 0.5;
+        jv *aoj = jv_get(so, "agree"), *atj = jv_get(st, "agree");
+        int pos, other;
+        double ko, kt, mo, mt;
+        if (!jv_int_range(jv_get(ro, "pos"), 0, INT_MAX, &pos) || pos <= last ||
+            !jv_int(jv_get(rt, "pos"), &other) || other != pos ||
+            !num_of(ro, "gold_margin", &mo) || !num_of(rt, "gold_margin", &mt) || mo != mt ||
+            !num_of(so, "kld", &ko) || !num_of(st, "kld", &kt) || ko < -1e-9 || kt < -1e-9 ||
+            !reliable_tokens(so) || !reliable_tokens(st) || mo < 0 ||
+            !aoj || aoj->type != J_BOOL || !atj || atj->type != J_BOOL) break;
+        if (full) {
+            int x, y, pick;
+            if (!jv_int_range(jv_get(ro, "gold_top1"), 0, INT_MAX, &x) ||
+                !jv_int(jv_get(rt, "gold_top1"), &y) || x != y ||
+                !jv_int_range(jv_get(st, "cand_top1"), 0, INT_MAX, &pick) || atj->b != (pick == y)) break;
+        } else if (strcmp(jv_str(jv_get(ro, "gold_top1"), ""), jv_str(jv_get(rt, "gold_top1"), "")) ||
+                   strcmp(jv_str(jv_get(so, "match"), ""), jv_str(jv_get(st, "match"), ""))) break;
+        last = pos;
+        bool ao = aoj->b, at = atj->b, mq = mo > 0.5;
         diffs[n] = ko - kt;
         tq[n] = mq;
         th[n] = mq && at;
@@ -1681,6 +1792,8 @@ static bool compare_json(const char *ours_gold, const char *spec, sbuf *out) {
     }
     double mean = n ? sum_t / n : 0, mqp = qual ? 100.0 * q_o / qual : 0;
     sb_lit(out, "{\"label\":"); sb_str(out, label);
+    put_kl(out, method, true);
+    sb_fmt(out, ",\"%s\":\"%s\",\"%s\":\"%s\",\"gold_sha256\":\"%s\"", ref_key, ref, row_key, rows, gold_sha);
     sb_lit(out, ",\"gold\":"); sb_str(out, plat_path_base(path));
     sb_fmt(out, ",\"side\":\"%s\",\"bytes\":", side);
     if (bytes >= 0) sb_fmt(out, "%lld", bytes); else sb_lit(out, "null");
@@ -1744,7 +1857,24 @@ static bool card_from_record(const char *rec_path, const char *card_path,
     }
     jv *par = jv_get(r, "parent"), *fil = jv_get(r, "file"), *ref = jv_get(r, "reference");
     jv *meas = jv_get(r, "measurement"), *rec = jv_get(r, "recipe"), *win = jv_get(meas, "window");
-    bool publisher = !strcmp(jv_str(jv_get(r, "reference_kind"), ""), "publisher-float32");
+    bool pooled = !strcmp(jv_str(jv_get(ref, "logits_format"), ""), "topk");
+    bool pinned = pooled || !strcmp(jv_str(jv_get(r, "reference_kind"), ""), "pinned-logits");
+    bool publisher = !pinned && !strcmp(jv_str(jv_get(r, "reference_kind"), ""), "publisher-float32");
+    if (publisher && (jv_get(ref, "kl_direction") || jv_get(ref, "kl_version") || jv_get(ref, "bar_eligible"))) {
+        bool full = jv_get(ref, "logits_manifest") != NULL;
+        if (!kl_protocol(ref, full ? "full-vocab-f64" : TOP_KL) ||
+            !envelope_is_sha256_hex(jv_str(jv_get(ref, full ? "manifest_sha256" : "reference_sha256"), "")) ||
+            !envelope_is_sha256_hex(jv_str(jv_get(ref, full ? "logits_sha256" : "window_sha256"), ""))) {
+            fprintf(stderr, "error: inconsistent KL protocol or missing reference pin in derive record\n");
+            jv_free(r);
+            return false;
+        }
+    }
+    if (n_cmp_fill && !publisher) {
+        fprintf(stderr, "error: --compare requires eligible publisher evidence\n");
+        jv_free(r);
+        return false;
+    }
     const char *ob = rec_base(fil, "path"), *pb = rec_base(par, "path");
     const char *license = jv_str(jv_get(par, "license"), "");
     // the publisher's repository, REPO or REPO@REV: the record's, or one
@@ -1790,7 +1920,9 @@ static bool card_from_record(const char *rec_path, const char *card_path,
     else of[0] = '\0';
     sb_fmt(&c, "`%s` is a %.1f GB GGUF%s, made from `%s` by `runner derive`, for local inference "
            "in GGUF engines. ", ob, fbytes / 1e9, of, pb);
-    if (publisher)
+    if (pinned)
+        sb_lit(&c, "It was measured against pinned logits on one text only: ");
+    else if (publisher)
         sb_lit(&c, "It is not the publisher's model, only measured against it, and it was measured "
                "on one text only: ");
     else
@@ -1798,14 +1930,20 @@ static bool card_from_record(const char *rec_path, const char *card_path,
                "publisher's float32 model, so this card states no bar verdict, and on one text "
                "only: ");
     put_corpus(&c, corpus);
-    sb_fmt(&c, ", %d positions. No task benchmark was run.\n\n", positions);
+    jv *task = jv_get(r, "task");
+    if (task && task->type != J_OBJ) task = NULL;
+    sb_fmt(&c, ", %d positions.%s\n\n", positions, task ? "" : " No task benchmark was run.");
     sb_fmt(&c, "Weakest number first: top-1 agreement with the %s is %.2f%%",
-           publisher ? "publisher's float32 model" : "parent file", top1);
+           publisher ? "publisher's float32 model" : pinned ? "pinned logits" : "parent file", top1);
     if (top1 < 100.0)
         sb_fmt(&c, ": at about one position in %.0f the file's most likely next token differs from "
                "the reference's", 100.0 / (100.0 - top1));
     sb_lit(&c, ".\n\n");
-    if (publisher) {
+    if (pooled)
+        sb_lit(&c, "Pooled top-K KL is a lower bound on full-vocabulary KL. No bar verdict applies.\n\n");
+    else if (pinned)
+        sb_lit(&c, "The reference or window does not qualify for a publisher bar verdict.\n\n");
+    else if (publisher) {
         // pass or fail only when the interval is clear of the bar (R4.46)
         bool undecided = !strcmp(verdict, "not_decided");
         if (undecided)
@@ -1828,26 +1966,55 @@ static bool card_from_record(const char *rec_path, const char *card_path,
         sb_lit(&c, "\n\n");
     } else
         sb_fmt(&c, "Against the parent: mean KLD %.4f, max KLD %.4f.\n\n", mean, mx);
+    if (task) {
+        sb_fmt(&c, "## Paired task\n\n%s %s (%s), %.0f items. Compared with the parent, this file "
+               "lost %.0f and gained %.0f correct answers. Both correct on %.0f and both wrong on %.0f. "
+               "The parent gave %.0f valid answers and the file gave %.0f. Invalid answers count "
+               "as wrong. This is descriptive only and does not affect the bar.\n\nTask SHA-256 %s.\n\n",
+               jv_str(jv_get(task, "task"), ""), jv_str(jv_get(task, "version"), ""),
+               jv_str(jv_get(task, "instrument"), ""), rec_num(task, "items", 0), rec_num(task, "lost", 0),
+               rec_num(task, "gained", 0), rec_num(task, "both_correct", 0), rec_num(task, "both_wrong", 0),
+               rec_num(task, "parent_valid", 0), rec_num(task, "file_valid", 0),
+               jv_str(jv_get(task, "sha256"), ""));
+        sb_fmt(&c, "Parent SHA-256 %s. Output SHA-256 %s. The record lists individual split parts.\n\n",
+               jv_str(jv_get(par, "sha256"), ""), jv_str(jv_get(fil, "sha256"), ""));
+    }
     // other files measured in the same window: the record's, or computed now
     // from --card-from's --compare against the record's own gold run
     jv *cmps = jv_get(r, "comparisons"), *cmp_owned = NULL;
-    if ((!cmps || cmps->type != J_ARR || !cmps->n) && n_cmp_fill && publisher) {
+    if (n_cmp_fill && publisher) {
         sbuf cj = {0};
         sb_lit(&cj, "[");
-        bool okc = true;
+        char near[1200], sha[65];
+        const char *own = beside_record(rec_path, jv_str(jv_get(meas, "reference_score"), ""), near, sizeof near);
+        bool okc = own && envelope_file_sha256(own, sha) &&
+                    !strcmp(sha, jv_str(jv_get(meas, "reference_score_sha256"), ""));
+        if (!okc) fprintf(stderr, "error: --compare requires the record's original gold report (sha256)\n");
         for (int i = 0; okc && i < n_cmp_fill; i++) {
             if (i) sb_lit(&cj, ",");
-            char near[1200];
-            okc = compare_json(beside_record(rec_path, jv_str(jv_get(meas, "reference_score"), ""), near,
-                                             sizeof near), cmp_fill[i], &cj);
+            okc = compare_json(own, cmp_fill[i], &cj);
         }
         sb_lit(&cj, "]");
         if (!okc) { free(cj.s); free(c.s); jv_free(r); return false; }
-        cmp_owned = json_parse(cj.s, cj.n);
+        cmp_owned = cj.failed ? NULL : json_parse(cj.s, cj.n);
         free(cj.s);
+        if (!cmp_owned) { free(c.s); jv_free(r); return false; }
         cmps = cmp_owned;
     }
-    if (cmps && cmps->type == J_ARR && cmps->n) {
+    if (publisher && cmps && cmps->type == J_ARR && cmps->n) {
+        for (int i = 0; i < cmps->n; i++) {
+            jv *x = cmps->items[i];
+            if (!jv_get(ref, "kl_version") && !jv_get(x, "kl_version")) continue; // historical record
+            const char *method = jv_str(jv_get(ref, "kl_method"), "");
+            bool full = !strcmp(method, "full-vocab-f64");
+            if (!kl_protocol(x, method) ||
+                !same_pin(ref, x, full ? "manifest_sha256" : "reference_sha256") ||
+                !same_pin(ref, x, full ? "logits_sha256" : "window_sha256")) {
+                fprintf(stderr, "error: --compare evidence differs from the original derive record\n");
+                jv_free(cmp_owned); free(c.s); jv_free(r);
+                return false;
+            }
+        }
         sb_lit(&c, "## Against other files in the same window\n\n"
                "Each file measured against the same reference at the same positions; paired "
                "tests against this file. Files closer than this one come first.\n\n");
@@ -1957,9 +2124,14 @@ static bool card_from_record(const char *rec_path, const char *card_path,
     else
         snprintf(mq, sizeof mq, "%.2f%%", mqp);
     sb_fmt(&c, "| %s | %d | %.4f | %s | %.4f | %.2f%% | %s |\n\n",
-           publisher ? "publisher, float32" : "parent file, Runner", positions, mean, med, mx, top1, mq);
+           publisher ? "publisher, float32" : pinned ? "pinned logits" : "parent file, Runner", positions, mean, med, mx, top1, mq);
     const char *kl_method = jv_str(jv_get(ref, "kl_method"), NULL);
-    if (kl_method && !strcmp(kl_method, "full-vocab-f64"))
+    if (kl_method && jv_num(jv_get(ref, "kl_version"), 0) == 1)
+        sb_fmt(&c, "Estimator %s v1, KL(reference || candidate). ", kl_method);
+    if (pooled)
+        sb_lit(&c, "KL pools the probability outside the reference's top K into a single bucket. "
+               "The margin uses the same 0.5 nat cutoff when K is at least two. ");
+    else if (kl_method && !strcmp(kl_method, "full-vocab-f64"))
         sb_lit(&c, "KL is exact full-vocabulary float64 KL against the pinned reference logits; "
                "a position is margin-qualified when the reference's top two are more than 0.5 nats "
                "apart. ");
@@ -1970,7 +2142,9 @@ static bool card_from_record(const char *rec_path, const char *card_path,
     sb_fmt(&c, "Positions %d + n x %d for n < %d of `%s`.\n\n## Reference\n\n",
            (int)rec_num(win, "start", 0), (int)rec_num(win, "stride", 0), (int)rec_num(win, "count", 0),
            rec_base(meas, "corpus"));
-    if (publisher) {
+    if (pinned) {
+        sb_fmt(&c, "Pinned logits, manifest SHA-256 %s.\n\n", jv_str(jv_get(ref, "manifest_sha256"), ""));
+    } else if (publisher) {
         const char *lman = jv_str(jv_get(ref, "logits_manifest"), NULL);
         // the reference's arithmetic as the instrument reported it: the
         // record's, or (a record from before it carried one) the gold run's
@@ -2004,24 +2178,23 @@ static bool card_from_record(const char *rec_path, const char *card_path,
             const char *lsha = jv_str(jv_get(ref, "logits_sha256"), "");
             const char *pmode = jv_str(jv_get(ref, "producer_mode"), NULL);
             sb_fmt(&c, "The publisher's model %s%s%s%s, pre-computed reference logits pinned in `%s` "
-                   "(logits sha256 `%.12s`%s%s%s) and streamed in float64 by Runner. "
-                   "The bar (mean KLD at most %.2f, margin-qualified top-1 at least %.0f%%) is "
-                   "stated against this reference only.\n\n",
+                   "(logits sha256 `%.12s`%s%s%s) and streamed in float64 by Runner. ",
                    name, cls ? " (" : "", cls ? cls : "", cls ? ")" : "", lman, lsha,
-                   pmode ? ", mode `" : "", pmode ? pmode : "", pmode ? "`" : "",
-                   BAR_MEAN_KLD, BAR_MQ_TOP1);
+                   pmode ? ", mode `" : "", pmode ? pmode : "", pmode ? "`" : "");
         } else {
-            sb_fmt(&c, "The publisher's model %s%s%s%s, run %s by scripts/gold-logits.py. "
-                   "The bar (mean KLD at most %.2f, margin-qualified top-1 at least %.0f%%) is "
-                   "stated against this reference only.\n\n",
-                   name, cls ? " (" : "", cls ? cls : "", cls ? ")" : "", how,
-                   BAR_MEAN_KLD, BAR_MQ_TOP1);
+            sb_fmt(&c, "The publisher's model %s%s%s%s, run %s by scripts/gold-logits.py. ",
+                   name, cls ? " (" : "", cls ? cls : "", cls ? ")" : "", how);
         }
+        if (jv_get(ref, "reference_sha256"))
+            sb_fmt(&c, "Checkpoint SHA-256 %s. ", jv_str(jv_get(ref, "reference_sha256"), ""));
+        sb_fmt(&c, "The bar (mean KLD at most %.2f, margin-qualified top-1 at least %.0f%%) is "
+                   "stated against this reference only.", BAR_MEAN_KLD, BAR_MQ_TOP1);
+        sb_lit(&c, "\n\n");
         jv_free(gold);
     } else {
         bool full = file_type == 0 || file_type == 1 || file_type == 32;
-        sb_fmt(&c, "The parent file `%s` (sha256 `%s`), scored by Runner on the CPU. ", pb,
-               jv_str(jv_get(par, "sha256"), ""));
+        sb_fmt(&c, "The parent file `%s` (sha256 `%s`), scored by Runner (backend %s). ", pb,
+               jv_str(jv_get(par, "sha256"), ""), jv_str(jv_get(ref, "backend"), "unspecified"));
         sb_lit(&c, file_type < 0 ? "The parent declares no file type, so whether this "
                                    "reference is itself quantized is not stated here. "
                  : full ? "Its weights are stored at full or half precision. "
@@ -2087,6 +2260,10 @@ static void put_command(sbuf *b, const derive_opts *o) {
     }
     if (o->license) sb_fmt(b, " --license %s", o->license);
     if (o->base_model) sb_fmt(b, " --base-model %s", o->base_model);
+    if (o->task) {
+        sb_lit(b, " --task "); sb_shq(b, plat_path_base(o->task));
+        if (o->threads) sb_fmt(b, " -t %s", o->threads);
+    }
     if (o->corpus_given) sb_fmt(b, " --corpus %s", plat_path_base(o->corpus));
     sb_fmt(b, " --window %d:%d:%d", o->start, o->stride, o->count);
     if (o->reference_hf) sb_fmt(b, " --reference hf:%s", plat_path_base(o->reference_hf));
@@ -2162,6 +2339,9 @@ static int card_only(int argc, char **argv) {
 // functions over this, and derive_release frees it on every path (R6.68.33).
 typedef struct {
     derive_opts o;
+    derive_task *task;
+    sbuf identity;
+    char parent_sha[65];
     char *dir, *self, *default_corpus, *gold_script;
     char *quant_rec, *ref_score, *file_score, *gold_out, *rec_path, *card_path;
     jv *ref, *run;         // the reference's score and the file's
@@ -2176,6 +2356,49 @@ typedef struct {
 
 // Before anything is made: this binary's own path, the corpus, the parent's
 // metadata, the paths beside the output, and a window that fits the context.
+static bool parent_identity(derive_run *d) {
+    long long pbytes = parent_bytes(d->o.parent);
+    if (pbytes < 0 || !envelope_file_sha256(d->o.parent, d->parent_sha)) {
+        fprintf(stderr, "error: cannot hash parent\n");
+        return false;
+    }
+    sb_lit(&d->identity, "{\"path\":"); sb_str(&d->identity, plat_path_base(d->o.parent));
+    sb_fmt(&d->identity, ",\"sha256\":\"%s\",\"bytes\":%lld", d->parent_sha, pbytes);
+    {
+        // a split parent: every part by name, with its hash and size ("sha256" above is the named part's)
+        uint32_t np = 1;
+        char part[4096], sha[65];
+        if (gguf_split_part_path(d->o.parent, 0, part, sizeof part, &np) && np > 1) {
+            sb_lit(&d->identity, ",\"parts\":[");
+            for (uint32_t i = 0; i < np; i++) {
+                if (!gguf_split_part_path(d->o.parent, i, part, sizeof part, NULL) ||
+                    !envelope_file_sha256(part, sha)) {
+                    fprintf(stderr, "error: cannot hash part %u of the parent\n", i + 1);
+                    return false;
+                }
+                sb_fmt(&d->identity, "%s{\"path\":", i ? "," : "");
+                sb_str(&d->identity, plat_path_base(part));
+                sb_fmt(&d->identity, ",\"sha256\":\"%s\",\"bytes\":%lld}", sha, file_bytes(part));
+            }
+            sb_lit(&d->identity, "]");
+        }
+    }
+    return !d->identity.failed;
+}
+
+static bool task_number(const char *text, bool context, int *out) {
+    *out = 0;
+    if (!text) return true;
+    char *end;
+    long long value = strtoll(text, &end, 10), scale = 1;
+    if (end == text || value < 0) return false;
+    if (context && (*end == 'k' || *end == 'K')) { scale = 1024; end++; }
+    else if (context && (*end == 'm' || *end == 'M')) { scale = 1048576; end++; }
+    if (*end || value > INT_MAX / scale) return false;
+    *out = (int)(value * scale);
+    return true;
+}
+
 static bool derive_setup(derive_run *d) {
     d->dir = plat_executable_dir();
     d->self = plat_executable_path();
@@ -2186,6 +2409,16 @@ static bool derive_setup(derive_run *d) {
     if (!plat_file_readable(d->o.corpus)) {
         fprintf(stderr, "error: cannot read the corpus %s; give --corpus FILE\n", d->o.corpus);
         return false;
+    }
+    int context, threads;
+    if (!task_number(d->o.ctx, true, &context) || !task_number(d->o.threads, false, &threads)) {
+        fprintf(stderr, "error: expected valid -c context and -t thread count\n");
+        return false;
+    }
+    if (d->o.task) {
+        d->task = derive_task_open(d->o.task, context,
+                                   threads > 0 ? threads : plat_default_thread_count());
+        if (!d->task) return false;
     }
     if (!read_parent(d->o.parent, d->o.license, &d->pm)) return false;
     const char *gold_env = getenv("RUNNER_GOLD_LOGITS");
@@ -2204,7 +2437,7 @@ static bool derive_setup(derive_run *d) {
     // span (after its whole float32 forward), so the score runs cover it: a
     // BOS, then start + count * stride + 1 tokens of text
     d->n_tokens = 1 + d->o.start + d->o.count * d->o.stride + 1;
-    if (d->o.ctx && atoi(d->o.ctx) < d->n_tokens) {
+    if (context && context < d->n_tokens) {
         fprintf(stderr, "error: the window %d:%d:%d reads %d tokens and -c is %s; raise -c or "
                 "give a smaller --window\n", d->o.start, d->o.stride, d->o.count, d->n_tokens, d->o.ctx);
         return false;
@@ -2239,7 +2472,20 @@ static bool derive_reference(derive_run *d) {
             fprintf(stderr, "error: --reference logits: %s\n", why);
             return false;
         }
-    } else if (!d->o.reference_hf) {
+        if (d->o.n_compares && !logits_eligible(&d->ref_man, 1)) {
+            fprintf(stderr, "error: --compare requires eligible publisher logits\n");
+            return false;
+        }
+    }
+    if (d->task) {
+        if (d->o.ram_cap && parent_bytes(d->o.parent) > d->o.ram_cap) {
+            fprintf(stderr, "error: --task parent exceeds --ram-cap\n");
+            return false;
+        }
+        if (!parent_identity(d) ||
+            !derive_task_parent(d->task, d->o.parent, d->self, &d->identity, d->o.task_parent)) return false;
+    }
+    if (!d->o.reference_logits && !d->o.reference_hf) {
         if (!score(d->self, &d->o, d->o.parent, d->ref_score, d->n_tokens, NULL) ||
             !(d->ref = read_json(d->ref_score)))
             return false;
@@ -2315,21 +2561,25 @@ static bool derive_measure_file(derive_run *d) {
 
 static bool derive_record(derive_run *d) {
     // 4. the record
-    char psha[65], fsha[65];
-    if (!envelope_file_sha256(d->o.parent, psha) || !envelope_file_sha256(d->o.out, fsha)) {
+    char fsha[65];
+    if ((!d->task && !parent_identity(d)) || !envelope_file_sha256(d->o.out, fsha)) {
         fprintf(stderr, "error: cannot hash the parent or the file\n");
         return false;
     }
     long long pbytes = parent_bytes(d->o.parent), fbytes = file_bytes(d->o.out);
     bool publisher = d->o.reference_hf != NULL || d->o.reference_logits != NULL;
+    bool eligible = d->o.reference_hf || logits_eligible(&d->ref_man, d->m.qualified);
     int verdict = bar_verdict(d->m.mean_kld, d->m.mq_top1_pct, &d->m.ci);
     sb_lit(&d->r, "{\"schema_version\":\"xyntetik.runner.derive.v1\",\"runner_version\":");
     sb_str(&d->r, RUNNER_VERSION);
     sb_lit(&d->r, ",\"reference_kind\":");
-    sb_str(&d->r, publisher ? "publisher-float32" : "parent-file");
+    sb_str(&d->r, eligible ? "publisher-float32" : publisher ? "pinned-logits" : "parent-file");
     sb_lit(&d->r, ",\"reference\":{");
     if (d->o.reference_hf) {
         sb_lit(&d->r, "\"hf\":"); put_dir_name(&d->r, d->o.reference_hf);
+        put_kl(&d->r, TOP_KL, true);
+        sb_fmt(&d->r, ",\"reference_sha256\":\"%s\",\"window_sha256\":\"%s\"",
+               d->m.reference_sha, d->m.window_sha);
         sb_lit(&d->r, ",\"class\":"); sb_str(&d->r, d->m.reference_class);
         sb_lit(&d->r, ",\"dtype\":"); sb_str(&d->r, d->m.reference_dtype);
         sb_lit(&d->r, ",\"script\":\"scripts/gold-logits.py\",\"args\":[");
@@ -2344,7 +2594,9 @@ static bool derive_record(derive_run *d) {
         sb_lit(&d->r, ",\"logits_file\":"); sb_str(&d->r, plat_path_base(d->ref_man.logits_path));
         sb_fmt(&d->r, ",\"logits_sha256\":\"%s\"", d->ref_man.logits_sha256);
         sb_lit(&d->r, ",\"logits_format\":"); sb_str(&d->r, d->ref_man.logits_format);
-        sb_lit(&d->r, ",\"kl_method\":\"full-vocab-f64\"");
+        char method[40];
+        ref_logits_method(&d->ref_man, method);
+        put_kl(&d->r, method, eligible);
         sb_lit(&d->r, ",\"class\":"); sb_str(&d->r, d->m.reference_class);
         sb_lit(&d->r, ",\"dtype\":"); sb_str(&d->r, d->m.reference_dtype);
         sb_lit(&d->r, ",\"repo\":"); sb_str(&d->r, d->ref_man.ref_repo);
@@ -2354,8 +2606,11 @@ static bool derive_record(derive_run *d) {
         sb_lit(&d->r, ",\"weights_sha256\":"); sb_str(&d->r, d->ref_man.ref_weights_sha256);
     } else {
         sb_lit(&d->r, "\"file\":"); sb_str(&d->r, plat_path_base(d->o.parent));
-        sb_fmt(&d->r, ",\"sha256\":\"%s\",\"arithmetic\":\"runner, cpu\"", psha);
+        sb_fmt(&d->r, ",\"sha256\":\"%s\",\"arithmetic\":\"runner, %s\",\"backend\":",
+               d->parent_sha, d->m.backend);
+        sb_str(&d->r, d->m.backend);
     }
+    if (!publisher) put_kl(&d->r, TOP_KL, false);
     sb_lit(&d->r, "},\"comparisons\":[");
     for (int i = 0; i < d->o.n_compares; i++) {
         if (i) sb_lit(&d->r, ",");
@@ -2437,27 +2692,8 @@ static bool derive_record(derive_run *d) {
             sb_str(&d->r, d->sz.skipped ? d->sz.skipped : "");
         }
     }
-    sb_lit(&d->r, "},\"parent\":{\"path\":"); sb_str(&d->r, plat_path_base(d->o.parent));
-    sb_fmt(&d->r, ",\"sha256\":\"%s\",\"bytes\":%lld", psha, pbytes);
-    {
-        // a split parent: every part by name, with its hash and size ("sha256" above is the named part's)
-        uint32_t np = 1;
-        char part[4096], sha[65];
-        if (gguf_split_part_path(d->o.parent, 0, part, sizeof part, &np) && np > 1) {
-            sb_lit(&d->r, ",\"parts\":[");
-            for (uint32_t i = 0; i < np; i++) {
-                if (!gguf_split_part_path(d->o.parent, i, part, sizeof part, NULL) ||
-                    !envelope_file_sha256(part, sha)) {
-                    fprintf(stderr, "error: cannot hash part %u of the parent\n", i + 1);
-                    return false;
-                }
-                sb_fmt(&d->r, "%s{\"path\":", i ? "," : "");
-                sb_str(&d->r, plat_path_base(part));
-                sb_fmt(&d->r, ",\"sha256\":\"%s\",\"bytes\":%lld}", sha, file_bytes(part));
-            }
-            sb_lit(&d->r, "]");
-        }
-    }
+    sb_lit(&d->r, "},\"parent\":");
+    sb_put(&d->r, d->identity.s, d->identity.n);
     sb_lit(&d->r, ",\"license\":");
     sb_str(&d->r, d->pm.license);
     sb_lit(&d->r, ",\"license_source\":");
@@ -2482,7 +2718,9 @@ static bool derive_record(derive_run *d) {
     }
     sb_lit(&d->r, "}");
     gguf_close(&written);
-    sb_lit(&d->r, "},\"measurement\":{");
+    sb_lit(&d->r, "}");
+    if (d->task && !derive_task_write(d->task, d->o.out, &d->r)) return false;
+    sb_lit(&d->r, ",\"measurement\":{");
     put_file(&d->r, "corpus", d->o.corpus, false);
     sb_fmt(&d->r, ",\"positions\":%d,\"window\":{\"start\":%d,\"stride\":%d,\"count\":%d}",
            d->m.positions, d->o.start, d->o.stride, d->o.count);
@@ -2496,7 +2734,7 @@ static bool derive_record(derive_run *d) {
     put_file(&d->r, "reference_score", publisher ? d->gold_out : d->ref_score, true);
     put_file(&d->r, "file_score", d->file_score, true);
     sb_lit(&d->r, ",\"bar\":");
-    if (publisher) {
+    if (eligible) {
         // `passes` is true for a pass alone: a reader of the older field never
         // takes "not decided" for a pass
         const bar_ci *ci = &d->m.ci;
@@ -2529,14 +2767,14 @@ static bool derive_record(derive_run *d) {
     if (!card_from_record(d->rec_path, d->card_path, NULL, NULL, 0, NULL, 0)) return false;
 
     char called[96] = "";
-    if (publisher && verdict == BAR_NOT_DECIDED)
+    if (eligible && verdict == BAR_NOT_DECIDED)
         snprintf(called, sizeof called, " (the bar is not decided at %d positions)", d->m.positions);
-    else if (publisher)
+    else if (eligible)
         snprintf(called, sizeof called, "%s", verdict == BAR_PASS ? " (passes the bar)" : " (fails the bar)");
     printf("derive: %s (%lld bytes, %.1f%% of the parent); mean KLD %.4f, top-1 %.2f%% "
            "against the %s%s; record %s, card %s\n",
            d->o.out, fbytes, pbytes > 0 ? 100.0 * (double)fbytes / (double)pbytes : 0.0,
-           d->m.mean_kld, d->m.top1_pct, publisher ? "publisher's float32 model" : "parent file",
+           d->m.mean_kld, d->m.top1_pct, eligible ? "publisher's float32 model" : publisher ? "pinned logits" : "parent file",
            called,
            d->rec_path, d->card_path);
     return true;
@@ -2545,6 +2783,8 @@ static bool derive_record(derive_run *d) {
 // Everything the run owns, on every path. A derive has some twenty refusals
 // after its first allocation and used to free only on success (R6.68.23).
 static void derive_release(derive_run *d) {
+    free(d->identity.s);
+    derive_task_free(d->task);
     jv_free(d->ref); jv_free(d->run);
     free(d->r.s); free(d->cmd.s);
     // sized_plan's result: its two paths, the demoted groups' names, the
@@ -2570,6 +2810,10 @@ int derive_main(int argc, char **argv) {
     int rc = parse_args(argc, argv, &d.o);
     if (rc >= 0) return rc;
     if (nemochonk_derive_is_checkpoint(d.o.parent)) {
+        if (d.o.task) {
+            fprintf(stderr, "error: --task needs a GGUF parent\n");
+            return 1;
+        }
         int dq = T_Q8_0;
         if (d.o.recipe[0]) {
             dq = quantize_type_from_name(d.o.recipe[0]);

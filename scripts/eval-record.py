@@ -108,6 +108,14 @@ def fidelity(args):
     if kld.get("mean_kld") is None:
         print("error: no positions scored", file=sys.stderr)
         return 2
+    reference, corpus = file_entry(args.reference), file_entry(args.corpus)
+    protocol = {"kl_method": "union-top20-spelling-floor1", "kl_version": 1,
+                "kl_direction": "candidate||reference", "bar_eligible": False}
+    if (any(kld.get(k) != v for k, v in protocol.items())
+            or kld.get("reference_sha256") != reference["sha256"]
+            or kld.get("corpus_sha256") != corpus["sha256"]):
+        print("error: unexpected fidelity estimator or reference", file=sys.stderr)
+        return 2
     metrics = {k: kld.get(k) for k in (
         "positions_scored", "positions_failed", "mean_kld", "top1_agreement_pct",
         "top1_margin_qualified_pct", "mean_top8_overlap", "tie_band_nats")}
@@ -121,9 +129,9 @@ def fidelity(args):
         "schema_version": SCHEMA, "kind": "fidelity",
         "runner": runner_version(args.runner),
         "subject": file_entry(args.model),
-        "reference": file_entry(args.reference),
-        "corpus": file_entry(args.corpus),
-        "method": {"tool": "scripts/kld-compare-raw.py",
+        "reference": reference,
+        "corpus": corpus,
+        "method": {**protocol, "tool": "scripts/kld-compare-raw.py",
                    "tool_schema": kld.get("schema_version"),
                    "max_positions": args.max_positions},
         "metrics": metrics,

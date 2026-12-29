@@ -72,6 +72,20 @@ def side_file(path, repo):
     return {"repo": repo, "name": os.path.basename(path), "sha256": h.hexdigest()}
 
 
+def checkpoint_sha256(directory):
+    """Bind the local checkpoint, independent of its path and directory order."""
+    if not os.path.isdir(directory):
+        return None
+    names = sorted(n for n in os.listdir(directory)
+                   if os.path.isfile(os.path.join(directory, n)) and
+                   (n == "config.json" or n.startswith("tokenizer") or
+                    n.endswith((".safetensors", ".bin", ".index.json", ".py"))))
+    if "config.json" not in names or not any(n.endswith((".safetensors", ".bin")) for n in names):
+        return None
+    entries = [(n, side_file(os.path.join(directory, n), None)["sha256"]) for n in names]
+    return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
+
+
 def endpoint_engine(endpoint, timeout=30):
     """Which engine served an HTTP side, as the server says itself (R7.21.2):
     Runner answers /v1/capabilities with runner.capabilities and its version,
@@ -1046,6 +1060,8 @@ def main():
     if args.endpoint_b or args.score_b or args.rows_b:
         sides.append(("b", args.endpoint_b or args.score_b or args.rows_b,
                       args.model_name_b or ("rows file" if args.rows_b else "score file")))
+    # Exact ids including special tokens, then the actual scored support, in order.
+    window = hashlib.sha256(json.dumps([span, scored]).encode())
     for n in range(args.max_positions):
         pos = args.min_prefix + n * args.stride
         prefix, why = position_prefix(tok, special, body, pos, args.endpoint_ids, sides, files)
@@ -1056,6 +1072,7 @@ def main():
         top = torch.topk(logp[logp_row[len(special) + pos - 1]], args.top_n)
         gold_rows = [(int(i), spell(int(i)), float(v))
                      for v, i in zip(top.values, top.indices)]
+        window.update(json.dumps([(i, lp) for i, _, lp in gold_rows], allow_nan=False).encode())
         gold_top1_id = gold_rows[0][0]
         gold_top1 = gold_rows[0][1]
         row = {"pos": pos, "gold_top1": gold_top1, "gold_margin":
@@ -1080,7 +1097,19 @@ def main():
             f"{k}: kld {row[k]['kld']:.4f} {'ok' if row[k]['agree'] else 'DIFF'}"
             for k in row if k in ("a", "b")), file=sys.stderr)
 
+    reference_sha = (side_file(args.gold_rows, None)["sha256"] if args.gold_rows
+                     else checkpoint_sha256(args.hf))
     summary = {"positions": len(rows), "hf": args.hf, "corpus": args.corpus,
+               "reference_sha256": reference_sha, "window_sha256": window.hexdigest(),
+               "corpus_sha256": side_file(args.corpus, None)["sha256"],
+               "kl_method": f"reference-top{args.top_n}-floor2", "kl_version": 1,
+               "kl_direction": "reference||candidate",
+               "bar_eligible": bool(reference_sha and not args.gold_rows and args.top_n == 20
+                                    and rows and not skipped and not skipped_prefix
+                                    and any(r["gold_margin"] > 0.5 for r in rows)
+                                    and all(r[side]["match"] == "id" and not r[side]["id_spelling_mismatches"]
+                                            and not r[side]["dropped_gold_mass"]
+                                            for r in rows for side, _, _ in sides)),
                "reference_class": reference_class or type(model).__name__,
                "reference_logits": logits_path,
                "special_prefix_tokens": len(special),

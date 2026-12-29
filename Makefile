@@ -811,7 +811,7 @@ $(OBJDIR)/vision_metal.o: src/vision_metal.m $(HDR) src/kernels_metal_vision.h
 SRC = src/gguf.c src/compat.c $(QUANTS_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) src/tokenizer.c src/model.c src/sample.c src/dpo.c \
       src/vramreg.c src/npy.c src/ref_logits.c \
       src/template.c src/jsonmode.c $(SCHEMA_SRC) $(QUANTIZE_OBJ) $(TRAIN_LR_OBJ) src/engine.c src/decide.c src/clef.c src/json.c src/envelope.c src/ed25519.c $(MLDSA_SRC) src/ecdsa.c src/oms.c src/http.c src/registry.c src/provenance.c src/lineage.c src/train_record.c src/respstore.c src/receipts.c src/watermark.c src/kvsnap.c src/session.c src/scheduler.c src/completion.c src/api_responses.c src/api_anthropic.c src/server.c src/hfhub.c src/bundle.c \
-      src/nemochonk_derive.c src/derive.c src/main.c $(GPU_SRC)
+      src/nemochonk_derive.c src/derive_task.c src/derive.c src/main.c $(GPU_SRC)
 
 # Cross-compile a static riscv64 binary with zig (no toolchain install;
 # https://ziglang.org, `ZIG=path/to/zig`): the bit-exact configuration from

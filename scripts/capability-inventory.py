@@ -65,7 +65,7 @@ SOURCE_RULES = [
                  "nemochonk_fit", "vramreg", "hfhub", "model_roster", "fitjson"}),
     ("substrate", {"gguf", "lora_internal", "tokenizer", "unicode_classes", "unicode_nfc", "npy", "json",
                    "compat", "arch", "pe_buildid"}),
-    ("production", {"quantize", "derive", "nemochonk", "nemochonk_derive", "ref_logits", "dpo", "tdn_args", "train_lr"}),
+    ("production", {"quantize", "derive", "derive_task", "nemochonk", "nemochonk_derive", "ref_logits", "dpo", "tdn_args", "train_lr"}),
     ("proof", {"receipts", "bundle", "provenance", "envelope", "lineage", "train_record", "oms", "ecdsa",
                "ed25519", "mldsa", "watermark", "build_arch", "micro_sched"}),
     ("shared", {"main", "model", "completion", "runner"}),

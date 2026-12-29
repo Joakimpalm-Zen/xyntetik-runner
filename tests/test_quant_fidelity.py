@@ -609,6 +609,7 @@ def test_compare_distributions_reuses_kld_raw_and_is_zero_for_identical_dists():
     positions = [{"index": 0, "dist": dist}]
     summary = MOD.compare_distributions(positions, positions)
     assert summary["positions_scored"] == 1
+    assert summary["kl_direction"] == "candidate||reference" and not summary["bar_eligible"]
     assert summary["mean_kld"] == 0.0
     assert summary["top1_agreement_pct"] == 100.0
     assert summary["mean_top8_overlap"] == 1.0

@@ -38,6 +38,7 @@ import urllib.request
 # the shared probes live beside this script; a test that loads this file by
 # path has not put the directory on sys.path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from file_digest import sha256_file  # noqa: E402
 from server_probe import BIND_ATTEMPTS, port_flag_given, require_served, start_own_server  # noqa: E402
 
 
@@ -197,6 +198,10 @@ def main(argv):
             return 1
 
         result = {
+            "kl_method": "union-top20-spelling-floor1", "kl_version": 1,
+            "kl_direction": "candidate||reference", "bar_eligible": False,
+            "reference_sha256": None if args.endpoint_b else sha256_file(args.model_b),
+            "corpus_sha256": sha256_file(args.corpus),
             "positions_scored": n_scored,
             "positions_failed": n_failed,
             "mean_kld": sum(klds) / len(klds),

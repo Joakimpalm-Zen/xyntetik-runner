@@ -667,7 +667,14 @@ def test_precomputed_gold_rows_and_rows_sides_score_as_the_in_process_reference(
     _run_main(common + ["--gold-rows", paths["gold"], "--gold-ids", ids_file, "--rows-a", paths["side"],
                         "--rows-b", paths["side"], "--out", out_b], monkeypatch, capsys)
     a, b = json.loads(out_a.read_text()), json.loads(out_b.read_text())
-    source = ("reference_class", "reference_logits", "hf")
+    for report in (a, b):
+        s = report["summary"]
+        assert s["kl_method"] == "reference-top20-floor2"
+        assert s["kl_direction"] == "reference||candidate" and s["kl_version"] == 1
+        assert len(s["reference_sha256"]) == len(s["window_sha256"]) == 64
+    assert a["summary"]["bar_eligible"] and not b["summary"]["bar_eligible"]
+    assert a["summary"]["reference_sha256"] != b["summary"]["reference_sha256"]
+    source = ("reference_class", "reference_logits", "hf", "reference_sha256", "bar_eligible")
     for d in (a, b):
         for k in source:
             d["summary"].pop(k, None)
