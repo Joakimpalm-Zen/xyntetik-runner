@@ -2904,6 +2904,8 @@ int derive_main(int argc, char **argv) {
         }
         int wq = T_IQ3_XXS;
         bool cold_rans = false;
+        // Opt-in rANS cold-capsule toggle; removed once `+rans` suffix on `--warm-quant`
+        // is the sole foundry spelling.
         const char *env_rans = getenv("RUNNER_KIMI_COLD_RANS");
         if (env_rans && *env_rans && strcmp(env_rans, "0") != 0) cold_rans = true;
         if (d.o.warm_quant) {

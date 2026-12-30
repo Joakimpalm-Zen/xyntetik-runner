@@ -5285,7 +5285,7 @@ test-gates-core: $(TEST_QWEN4_TRAIN_GRAD) $(OBJDIR)/test-kv-lazy-h32.gguf test-d
       $(TEST_QUANTIZE) $(TEST_QUANTIZE_OOM) $(TEST_LINEAGE_OOM) $(TEST_DERIVE_OOM) test-lora.full.gguf \
       $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) $(TEST_GGUF_SPLIT) $(TEST_PARSE) $(TEST_ENVELOPE) $(TEST_TRAIN_RECORD) $(TEST_SHA256) $(TEST_ED25519) $(TEST_MLDSA) $(TEST_PMATH) $(TEST_PMATH_EXPF) $(TEST_PMATH_EXPF_DEFAULT) $(TEST_PMATH_SOFTMAX) $(TEST_PMATH_GATE) $(TEST_FPCLASS) $(TEST_ACT) $(TEST_ECDSA) $(TEST_WATERMARK) $(TEST_CANON_KERNELS) \
       $(TEST_THREAD_DEFAULT) $(TEST_TPOOL_SPIN) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) $(TEST_INKLING2_FAST) $(INKLING2_TINY_DENSE) $(TEST_INKLING2_REQUANT) $(INKLING2_TINY_VARIED) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VERIFY) $(INKLING2_VERIFY_FIXTURE) $(TEST_NVFP4_DOT) $(TEST_INKLING2_VMATH) $(TEST_SEND_ERROR) \
-      $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) \
+      $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_KIMI) \
       $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_RESTART) $(TEST_PFX_PERSIST) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) \
       $(TEST_SCHED_TURN) $(TEST_STREAM_OUT) $(TEST_RESIDENCY) $(TEST_CAPACITY) $(TEST_BUDGET) $(TEST_ATTRIB_DEP) \
       $(TEST_STOP_CONSTRAINT) $(TEST_MSG_OOM_DEP) $(TEST_SESSION_DF_DEP) $(TEST_RECURRENT) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) test-phi3-longrope.gguf $(TEST_PENALTY_WINDOW) $(TEST_ROPE_YARN) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) $(TEST_REQUEST_STOP) \
@@ -5305,6 +5305,7 @@ test-gates-core-run:
 	RECURRENT_FIXTURE=test-lfm2.gguf ./$(TEST_RECURRENT)
 	RECURRENT_FIXTURE=test-lfm2-moe.gguf ./$(TEST_RECURRENT)
 	./$(TEST_LONGROPE)
+	./$(TEST_KIMI)
 	@set -e; \
 	$(PYTHON) scripts/make-test-model.py --wide test-prefill-wide.gguf > /dev/null; \
 	for q in q4_k q6_k; do \
@@ -5347,7 +5348,7 @@ test-gates-core-run:
 	./$(TEST_ATTN_SCALE) test-gemma3-62.gguf test-gemma3-26.gguf
 	./$(TEST_DOT_ROUTE) test-q8.gguf
 	$(PYTHON) scripts/check-ptx-roster.py src/cuda.c src/kernels_ptx.h
-	$(PYTHON) scripts/check-ptx-isa.py --self-test src/kernels_ptx.h src/kernels_ptx80.h
+	$(PYTHON) scripts/check-ptx-isa.py --self-test src/kernels_ptx.h src/kernels_ptx80.h src/kimi_ptx.h
 	$(PYTHON) scripts/ptx-param-counts.py --check
 	$(PYTHON) scripts/check-ci-roster.py
 	$(PYTHON) scripts/check-fpclass.py
@@ -6150,6 +6151,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_iquants.py \
     tests/test_k2_horizon.py \
     tests/test_k2_horizon_autograd.py \
+    tests/test_kimi_reference.py \
     tests/test_kld_compare.py \
     tests/test_kld_margin.py \
     tests/test_known_kwargs.py \
@@ -6714,7 +6716,7 @@ clean:
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
 	      $(TEST_SPLIT_GUARD) split-guard.out test-swap-race-bin test-tokenizer-race-bin test-inkling2-threads-tsan-bin test-decide-race-bin test-decide-race-gpu-bin \
-	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_NC_METAL_SPANS) $(TEST_VISION_ENCODERS) $(TEST_VISION_LORA_GRAD) $(TEST_VISION_METAL) $(TEST_VISION_LORA_METAL) $(TEST_NC_METAL_MIXED)
+	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_KIMI) $(TEST_NC_METAL_SPANS) $(TEST_VISION_ENCODERS) $(TEST_VISION_LORA_GRAD) $(TEST_VISION_METAL) $(TEST_VISION_LORA_METAL) $(TEST_NC_METAL_MIXED)
 	rm -rf test-attn
 	rm -rf .build
 	rm -f shared-noid.out

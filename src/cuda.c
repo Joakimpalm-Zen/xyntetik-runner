@@ -25957,13 +25957,13 @@ gpu_kimi *gpu_kimi_open(void) {
     gpu_kimi *g = calloc(1, sizeof(*g));
     if (!g) return NULL;
     if (cu.DeviceGet(&g->dev, 0) != 0) { free(g); return NULL; }
-    if (!module_cc_ok(g->dev, 12, 0, "g_kimi_ptx_src (sm_120)")) {
+    if (!module_cc_ok(g->dev, 8, 6, "g_kimi_ptx_src (sm_86)")) {
         free(g);
         return NULL;
     }
     if (cu.PrimaryCtxRetain(&g->ctx, g->dev) != 0) { free(g); return NULL; }
     if (cu.CtxSetCurrent(g->ctx) != 0 ||
-        module_load_noted(&g->mod, g_kimi_ptx_src, "g_kimi_ptx_src (sm_120)") != 0) {
+        module_load_noted(&g->mod, g_kimi_ptx_src, "g_kimi_ptx_src (sm_86)") != 0) {
         cu.PrimaryCtxRelease(g->dev);
         free(g);
         return NULL;

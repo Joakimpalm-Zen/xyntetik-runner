@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #endif
 #include "kimi_uring.h"
+#include "compat.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -89,7 +90,7 @@ kimi_uring *kimi_uring_open(const char *path, uint32_t queue_depth, bool direct_
 #if defined(_WIN32)
     (void)direct_io;
     (void)force_pread;
-    int fd = _open(path, _O_RDONLY | _O_BINARY);
+    int fd = plat_open(path, _O_RDONLY | _O_BINARY, 0);
     if (fd < 0) {
         free(u);
         return NULL;
@@ -101,10 +102,10 @@ kimi_uring *kimi_uring_open(const char *path, uint32_t queue_depth, bool direct_
 #if defined(O_DIRECT)
     if (direct_io) flags |= O_DIRECT;
 #endif
-    int fd = open(path, flags);
+    int fd = plat_open(path, flags, 0);
 #if defined(O_DIRECT)
     if (fd < 0 && direct_io && (errno == EINVAL || errno == EOPNOTSUPP)) {
-        fd = open(path, O_RDONLY);
+        fd = plat_open(path, O_RDONLY, 0);
         direct_io = false;
     }
 #endif
@@ -220,7 +221,8 @@ int kimi_uring_submit_reads(kimi_uring *u, const kimi_io_req *reqs, int n_reqs) 
 
 #if defined(__linux__)
     if (u->use_uring) {
-        uint32_t tail = *u->sq_tail;
+        uint32_t base_tail = *u->sq_tail;
+        uint32_t tail = base_tail;
         uint32_t head = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
         uint32_t mask = *u->sq_ring_mask;
         int queued = 0;
@@ -242,13 +244,22 @@ int kimi_uring_submit_reads(kimi_uring *u, const kimi_io_req *reqs, int n_reqs) 
         }
         if (queued == 0) return 0;
         atomic_store_explicit((_Atomic uint32_t *)u->sq_tail, tail, memory_order_release);
-        int ret;
-        do {
-            ret = km_sys_io_uring_enter(u->ring_fd, (unsigned)queued, 0u, 0u);
-        } while (ret < 0 && errno == EINTR);
-        if (ret < 0) return -1;
-        u->inflight += ret;
-        return ret;
+        int submitted = 0;
+        while (submitted < queued) {
+            int ret;
+            do {
+                ret = km_sys_io_uring_enter(u->ring_fd, (unsigned)(queued - submitted), 0u, 0u);
+            } while (ret < 0 && errno == EINTR);
+            if (ret <= 0) {
+                atomic_store_explicit((_Atomic uint32_t *)u->sq_tail,
+                                      base_tail + (uint32_t)submitted, memory_order_release);
+                u->inflight += submitted;
+                return (submitted > 0) ? submitted : -1;
+            }
+            submitted += ret;
+        }
+        u->inflight += submitted;
+        return submitted;
     }
 #endif
 

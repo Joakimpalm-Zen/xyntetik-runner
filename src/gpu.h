@@ -7,6 +7,7 @@
                         // kernel_args.h here: metal.m keeps its own copies of its structs
 #include "model.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 

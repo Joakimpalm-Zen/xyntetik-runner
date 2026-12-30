@@ -536,10 +536,14 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
         if (!m->tp) return false;
     }
 
+    // Experimental CED-MoE cold-tail deferral threshold; removed when folded into
+    // a first-class CLI/request routing policy after real-checkpoint certification.
     const char *env_ced = getenv("RUNNER_KIMI_CED_THETA");
     rt->ced_theta = (env_ced && *env_ced) ? strtof(env_ced, NULL) : 0.0f;
     if (rt->ced_theta < 0.0f) rt->ced_theta = 0.0f;
 
+    // Experimental async io_uring timing mode (marks replay UNVERIFIABLE); removed
+    // when async cold-expert scheduling is controlled by a CLI flag.
     const char *env_async = getenv("RUNNER_KIMI_ASYNC_IO");
     rt->async_io = env_async && *env_async && strcmp(env_async, "0") != 0;
 
@@ -617,6 +621,8 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
                             (int)rt->s.file_hot[rt->s.n_layers - 1] < rt->s.n_expert;
     if (has_cold_bundles && m->path) {
         bool force_pread = false;
+        // Diagnostic pread fallback switch; removed when io_uring and pread share
+        // the unified cold-cache CLI selector.
         const char *ep = getenv("RUNNER_KIMI_FORCE_PREAD");
         if (ep && *ep && strcmp(ep, "0") != 0) force_pread = true;
         uint32_t nmap = gguf_map_count(&m->gf);
@@ -655,7 +661,8 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
             if (!rt->rans_unpack_buf) return false;
         }
 
-        // Dynamic DDR5 LRU cache (configurable via RUNNER_KIMI_LRU_EXPERTS; default auto-fit)
+        // Dynamic DDR5 LRU cache (configurable via RUNNER_KIMI_LRU_EXPERTS; default auto-fit).
+        // Removed once unified host expert cache sizing (`--moe-cache`) covers ARCH_KIMI.
         const char *elru = getenv("RUNNER_KIMI_LRU_EXPERTS");
         int n_cold_max = rt->s.n_expert - (int)rt->s.file_hot[rt->s.n_layers - 1];
         int lru_pl = 0;
@@ -697,6 +704,8 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
         if (rt->gpu) {
             size_t free_b = 0, tot_b = 0;
             if (!gpu_mem_info(&free_b, &tot_b)) free_b = 14ULL * 1024ULL * 1024ULL * 1024ULL;
+            // Optional VRAM budget cap in MiB for Kimi tier simulation; removed once
+            // `--reserve vram` governs ARCH_KIMI device placement directly.
             const char *evram = getenv("RUNNER_KIMI_VRAM_MIB");
             if (evram && *evram) {
                 uint64_t cap_b = (uint64_t)strtoull(evram, NULL, 10) * 1024ULL * 1024ULL;
@@ -1193,15 +1202,17 @@ static bool km_gpu_decode_rans_capsule(km_rt *rt, const uint8_t *pkt, size_t pkt
     if (hdr.magic != KM_RANS_MAGIC_COMP || hdr.comp_bytes > pkt_cap ||
         hdr.chunk_shift != KM_RANS_CHUNK_SHIFT)
         return false;
-    if (!gpu_kimi_htod_async(rt->gpu, rt->dev_rans_stage, pkt, (size_t)hdr.comp_bytes, 0))
-        return false;
-
     if (hdr.plane_mode == 0u && hdr.n_planes == 1u) {
-        if (hdr.plane0_off < 32u || hdr.plane0_off + 520u > hdr.comp_bytes ||
+        if (hdr.plane0_off < 32u || hdr.plane0_off >= hdr.comp_bytes ||
             hdr.plane0_len != (uint32_t)expect_raw_bytes)
             return false;
         uint32_t n_chunks = 0;
-        memcpy(&n_chunks, pkt + hdr.plane0_off + 512u, 4u);
+        if (!km_rans_validate_plane_hdr(pkt + hdr.plane0_off,
+                                        (size_t)(hdr.comp_bytes - hdr.plane0_off),
+                                        hdr.plane0_len, &n_chunks))
+            return false;
+        if (!gpu_kimi_htod_async(rt->gpu, rt->dev_rans_stage, pkt, (size_t)hdr.comp_bytes, 0))
+            return false;
         uint64_t p_dev = rt->dev_rans_stage + (uint64_t)hdr.plane0_off;
         uint32_t rlen = hdr.plane0_len;
         int smode = 0;
@@ -1215,12 +1226,19 @@ static bool km_gpu_decode_rans_capsule(km_rt *rt, const uint8_t *pkt, size_t pkt
         size_t n_blk = expect_raw_bytes / 17u;
         if (hdr.plane0_len != (uint32_t)n_blk || hdr.plane1_len != (uint32_t)(n_blk * 16u))
             return false;
-        if (hdr.plane0_off < 32u || hdr.plane1_off <= hdr.plane0_off + 520u ||
-            hdr.plane1_off + 520u > hdr.comp_bytes)
+        if (hdr.plane0_off < 32u || hdr.plane1_off <= hdr.plane0_off ||
+            hdr.plane1_off >= hdr.comp_bytes)
             return false;
         uint32_t nc0 = 0, nc1 = 0;
-        memcpy(&nc0, pkt + hdr.plane0_off + 512u, 4u);
-        memcpy(&nc1, pkt + hdr.plane1_off + 512u, 4u);
+        if (!km_rans_validate_plane_hdr(pkt + hdr.plane0_off,
+                                        (size_t)(hdr.plane1_off - hdr.plane0_off),
+                                        hdr.plane0_len, &nc0) ||
+            !km_rans_validate_plane_hdr(pkt + hdr.plane1_off,
+                                        (size_t)(hdr.comp_bytes - hdr.plane1_off),
+                                        hdr.plane1_len, &nc1))
+            return false;
+        if (!gpu_kimi_htod_async(rt->gpu, rt->dev_rans_stage, pkt, (size_t)hdr.comp_bytes, 0))
+            return false;
         uint64_t p0_dev = rt->dev_rans_stage + (uint64_t)hdr.plane0_off;
         uint64_t p1_dev = rt->dev_rans_stage + (uint64_t)hdr.plane1_off;
         uint32_t rl0 = hdr.plane0_len, rl1 = hdr.plane1_len;
@@ -2634,6 +2652,8 @@ static bool km_dspark_propose_block(model_t *m, km_rt *rt, int anchor_pos, int32
     }
 
     if (ok) {
+        // DSpark ConfidenceHead early-stop threshold; removed once `--draft-conf-min`
+        // subsumes embedded DSpark confidence gating directly.
         const char *econf = getenv("RUNNER_KIMI_DSPARK_CONF_MIN");
         float conf_min = (econf && *econf) ? strtof(econf, NULL) : 0.0f;
         float conf_logits[32];

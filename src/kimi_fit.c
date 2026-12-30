@@ -13,9 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__GNUC__)
-__attribute__((format(printf, 3, 4)))
-#endif
+RUNNER_PRINTF(3, 4)
 static int km_fail(char *why, size_t cap, const char *fmt, ...) {
     if (why && cap > 0) {
         va_list ap;

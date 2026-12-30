@@ -322,7 +322,48 @@ static inline void km_rans_dec_worker(void *arg, int c0, int c1) {
                 ctx->dst[(idx >> 4) * 17u + 1u + (idx & 15u)] = sym;
             }
         }
+        if (p != pend || x != KM_RANS_BYTE_L) {
+            ctx->ok = false;
+            return;
+        }
     }
+}
+
+static inline bool km_rans_validate_plane_hdr(const uint8_t *pbuf, size_t pavail,
+                                              uint32_t expect_raw_len,
+                                              uint32_t *n_chunks_out) {
+    if (pavail < 524u) return false;
+    uint32_t sum = 0;
+    for (int s = 0; s < 256; s++) {
+        uint16_t fs = 0;
+        memcpy(&fs, pbuf + (size_t)s * 2u, 2u);
+        if (sum + (uint32_t)fs > 4096u) return false;
+        sum += (uint32_t)fs;
+    }
+    if (sum != 4096u) return false;
+
+    uint32_t n_chunks = 0, raw_len = 0;
+    memcpy(&n_chunks, pbuf + 512u, 4u);
+    memcpy(&raw_len,  pbuf + 516u, 4u);
+    if (raw_len != expect_raw_len) return false;
+    if (n_chunks != (uint32_t)((expect_raw_len + KM_RANS_CHUNK_SYMS - 1u) >> KM_RANS_CHUNK_SHIFT))
+        return false;
+    size_t hdr_b = 520u + 4u * ((size_t)n_chunks + 1u);
+    if (hdr_b > pavail) return false;
+
+    size_t pay_avail = pavail - hdr_b;
+    uint32_t o_prev = 0;
+    memcpy(&o_prev, pbuf + 520u, 4u);
+    if (n_chunks > 0 && o_prev != 0u) return false;
+    for (uint32_t c = 0; c < n_chunks; c++) {
+        uint32_t o_next = 0;
+        memcpy(&o_next, pbuf + 520u + 4u * (size_t)(c + 1u), 4u);
+        if (o_next < o_prev || (o_next - o_prev) < 4u || (size_t)o_next > pay_avail)
+            return false;
+        o_prev = o_next;
+    }
+    if (n_chunks_out) *n_chunks_out = n_chunks;
+    return true;
 }
 
 static inline bool km_rans_decode_plane_cpu(const uint8_t *pbuf, size_t pavail,
@@ -344,14 +385,11 @@ static inline bool km_rans_decode_plane_cpu(const uint8_t *pbuf, size_t pavail,
     }
     if (sum != 4096u) return false;
 
-    uint32_t n_chunks = 0, raw_len = 0;
-    memcpy(&n_chunks, pbuf + 512u, 4u);
-    memcpy(&raw_len,  pbuf + 516u, 4u);
-    if (raw_len != expect_raw_len) return false;
-    if (n_chunks != (uint32_t)((expect_raw_len + KM_RANS_CHUNK_SYMS - 1u) >> KM_RANS_CHUNK_SHIFT))
+    uint32_t n_chunks = 0;
+    if (!km_rans_validate_plane_hdr(pbuf, pavail, expect_raw_len, &n_chunks))
         return false;
+    uint32_t raw_len = expect_raw_len;
     size_t hdr_b = 520u + 4u * ((size_t)n_chunks + 1u);
-    if (hdr_b > pavail) return false;
 
     km_rans_dec_ctx ctx = {
         .plane_base   = pbuf,

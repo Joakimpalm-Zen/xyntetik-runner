@@ -832,6 +832,14 @@ typedef struct {
 #endif
 } km_st_shard;
 
+static inline int km_fseek64(FILE *fp, uint64_t pos) {
+#if defined(_WIN32)
+    return _fseeki64(fp, (__int64)pos, SEEK_SET);
+#else
+    return fseeko(fp, (off_t)pos, SEEK_SET);
+#endif
+}
+
 static void km_st_close(km_st_shard *sh) {
     if (!sh) return;
     if (sh->entries) {
@@ -844,8 +852,8 @@ static void km_st_close(km_st_shard *sh) {
     if (sh->map_base && sh->map_base != MAP_FAILED)
         munmap(sh->map_base, sh->map_len);
     if (sh->fd >= 0) close(sh->fd);
-    if (sh->temp_downloaded && sh->path[0]) unlink(sh->path);
 #endif
+    if (sh->temp_downloaded && sh->path[0]) (void)plat_remove(sh->path);
     memset(sh, 0, sizeof(*sh));
 #if !defined(_WIN32)
     sh->fd = -1;
@@ -912,7 +920,7 @@ static bool km_st_open(km_st_shard *sh, const char *src_dir, const char *shard_r
     if (!sh->map_base || flen < 16) { km_st_close(sh); return false; }
     sh->map_len = flen;
 #else
-    sh->fd = open(sh->path, O_RDONLY);
+    sh->fd = plat_open(sh->path, O_RDONLY, 0);
     if (sh->fd < 0) return false;
     struct stat fst;
     if (fstat(sh->fd, &fst) != 0 || fst.st_size < 16) { km_st_close(sh); return false; }
@@ -1693,6 +1701,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     }
     bool use_cold_rans = opts->cold_rans;
 
+    // Foundry streaming/drafter path overrides; removed once `runner derive` exposes
+    // dedicated `--stream-repo`, `--scratch-dir`, and `--dspark-dir` CLI options.
     const char *stream_repo = (opts->stream_repo && *opts->stream_repo)
                             ? opts->stream_repo : getenv("RUNNER_KIMI_STREAM_REPO");
     const char *scratch_dir = (opts->scratch_dir && *opts->scratch_dir)
@@ -2287,6 +2297,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     // Partition planned tensors into 1 single file or N <= split_max_bytes multipart shards
     uint64_t split_max = opts->split_max_bytes;
     if (split_max == 0ULL) {
+        // Multipart shard ceiling overrides; removed once `runner derive` exposes a
+        // first-class `--split-max-size` CLI flag.
         const char *esb = getenv("RUNNER_KIMI_SPLIT_MAX_BYTES");
         const char *esg = getenv("RUNNER_KIMI_SPLIT_MAX_GB");
         if (esb && *esb) split_max = (uint64_t)strtoull(esb, NULL, 10);
@@ -2595,7 +2607,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
             snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
 
-            part_fps[pi] = fopen(tmp_out, "wb");
+            part_fps[pi] = plat_fopen(tmp_out, "wb");
             if (!part_fps[pi]) {
                 fprintf(stderr, "error: derive(kimi): cannot open %s for writing\n", tmp_out);
                 free(pgw.buf);
@@ -2609,7 +2621,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
 #endif
         }
         if (ok && part_fps && part_fps[0] && saw_any_cold) {
-            if (fseeko(part_fps[0], (off_t)cold_off_pos, SEEK_SET) != 0 ||
+            if (km_fseek64(part_fps[0], cold_off_pos) != 0 ||
                 fwrite(&first_cold_abs, 8, 1, part_fps[0]) != 1)
                 ok = false;
         }
@@ -2663,7 +2675,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             int pi = t_part[ti];
             FILE *fp = part_fps[pi];
             uint64_t target_abs = part_dstart[pi] + t->offset;
-            if (fseeko(fp, (off_t)target_abs, SEEK_SET) != 0) { ok = false; break; }
+            if (km_fseek64(fp, target_abs) != 0) { ok = false; break; }
 
             if (t->kind == KM_SRC_DSPARK_NORM || t->kind == KM_SRC_DSPARK_2D) {
                 const km_st_entry *se = km_st_find(&dsp_sh, t->st_key);
@@ -2803,7 +2815,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     char part_out[1152], tmp_out[1200];
                     snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
                     snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
-                    if (rename(tmp_out, part_out) != 0) { ok = false; break; }
+                    if (plat_rename(tmp_out, part_out) != 0) { ok = false; break; }
                     part_done[pi] = true;
                     fprintf(stderr, "derive(kimi): finalized shard %d/%d -> %s (%.2f GiB)\n",
                             pi + 1, n_parts, part_out, (double)part_fsize[pi] / 1073741824.0);
@@ -2831,7 +2843,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 else
                     snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
                 snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
-                if (rename(tmp_out, part_out) != 0) { ok = false; break; }
+                if (plat_rename(tmp_out, part_out) != 0) { ok = false; break; }
                 part_done[pi] = true;
             }
         }
@@ -2902,7 +2914,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
         snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
 
-        FILE *fp = fopen(tmp_out, "wb");
+        FILE *fp = plat_fopen(tmp_out, "wb");
         if (!fp) {
             fprintf(stderr, "error: derive(kimi): cannot open %s for writing\n", tmp_out);
             free(pgw.buf);
@@ -3120,17 +3132,17 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         break;
                     }
                 }
-                if (fseeko(fp, (off_t)cold_off_pos, SEEK_SET) != 0 ||
+                if (km_fseek64(fp, cold_off_pos) != 0 ||
                     fwrite(&patched_cold_abs, 8, 1, fp) != 1)
                     ok = false;
             }
             for (int i = t0; ok && i < t1; i++) {
                 const km_out_tensor *t = &plan.list[i];
                 if (t->kind != KM_SRC_COLD_BUNDLE) continue;
-                if (fseeko(fp, (off_t)t->dir_ne0_pos, SEEK_SET) != 0 ||
+                if (km_fseek64(fp, t->dir_ne0_pos) != 0 ||
                     fwrite(&t->ne[0], 8, 1, fp) != 1 ||
                     fwrite(&t->ne[1], 8, 1, fp) != 1 ||
-                    fseeko(fp, (off_t)t->dir_off_pos, SEEK_SET) != 0 ||
+                    km_fseek64(fp, t->dir_off_pos) != 0 ||
                     fwrite(&t->offset, 8, 1, fp) != 1) {
                     ok = false;
                     break;
@@ -3149,17 +3161,17 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             snprintf(p0_tmp, sizeof(p0_tmp), "%s.tmp", opts->out_path);
         else
             snprintf(p0_tmp, sizeof(p0_tmp), "%s-00001-of-%05d.gguf.tmp", out_stem, n_parts);
-        FILE *fp0 = fopen(p0_tmp, "r+b");
+        FILE *fp0 = plat_fopen(p0_tmp, "r+b");
         if (!fp0) {
             ok = false;
         } else {
             if (saw_any_cold) {
-                if (fseeko(fp0, (off_t)cold_off_pos, SEEK_SET) != 0 ||
+                if (km_fseek64(fp0, cold_off_pos) != 0 ||
                     fwrite(&first_cold_abs, 8, 1, fp0) != 1)
                     ok = false;
             }
             if (ok && use_cold_rans && cold_offs_4k && cold_offs_kv_pos > 0) {
-                if (fseeko(fp0, (off_t)cold_offs_kv_pos, SEEK_SET) != 0 ||
+                if (km_fseek64(fp0, cold_offs_kv_pos) != 0 ||
                     fwrite(cold_offs_4k, sizeof(uint32_t), (size_t)cold_offs_cnt, fp0) != (size_t)cold_offs_cnt)
                     ok = false;
             }
@@ -3186,7 +3198,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             else
                 snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
             snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
-            if (rename(tmp_out, part_out) != 0) {
+            if (plat_rename(tmp_out, part_out) != 0) {
                 fprintf(stderr, "error: derive(kimi): rename %s -> %s failed\n", tmp_out, part_out);
                 ok = false;
                 break;
@@ -3201,8 +3213,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             else
                 snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
             snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
-            remove(tmp_out);
-            remove(part_out);
+            (void)plat_remove(tmp_out);
+            (void)plat_remove(part_out);
         }
         free(part_t0); free(part_t1);
         km_vocab_free(&vocab);
@@ -3226,7 +3238,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 snprintf(part_out, sizeof(part_out), "%s", opts->out_path);
             else
                 snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
-            remove(part_out);
+            (void)plat_remove(part_out);
         }
         free(part_t0); free(part_t1);
         km_vocab_free(&vocab);
@@ -3249,7 +3261,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         size_t lic_len = 0;
         char *lic_txt = plat_read_file(lic_src_p, 1048576ULL, &lic_len);
         if (lic_txt && lic_len > 0) {
-            FILE *lf = fopen(lic_out_p, "wb");
+            FILE *lf = plat_fopen(lic_out_p, "wb");
             if (lf) {
                 (void)fwrite(lic_txt, 1, lic_len, lf);
                 fclose(lf);
@@ -3258,7 +3270,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         free(lic_txt);
     }
 
-    FILE *jf = fopen(json_p, "wb");
+    FILE *jf = plat_fopen(json_p, "wb");
     if (jf) {
         fprintf(jf,
                 "{\"schema_version\":\"xyntetik.runner.kimi-derive.v1\","
@@ -3294,7 +3306,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         fclose(jf);
     }
 
-    FILE *mf = fopen(md_p, "wb");
+    FILE *mf = plat_fopen(md_p, "wb");
     if (mf) {
         fprintf(mf,
                 "---\nlicense: %s\n%sbase_model:\n- %s\n%stags:\n- gguf\n- kimi\n- xyntetik-runner\n---\n\n"

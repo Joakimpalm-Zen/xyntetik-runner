@@ -23,7 +23,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <process.h>
+#define km_test_getpid() ((long)_getpid())
+static void km_test_unsetenv(const char *name) { _putenv_s(name, ""); }
+#else
 #include <unistd.h>
+#define km_test_getpid() ((long)getpid())
+static void km_test_unsetenv(const char *name) { unsetenv(name); }
+#endif
 
 static uint64_t splitmix64(uint64_t *s) {
     uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
@@ -199,8 +207,8 @@ static void b64_encode(const uint8_t *in, size_t len, char *out) {
 }
 
 static bool build_synthetic_kimi_checkpoints(const char *kimi_dir, const char *dsp_dir) {
-    mkdir(kimi_dir, 0755);
-    mkdir(dsp_dir, 0755);
+    (void)plat_mkdir_exist_ok(kimi_dir);
+    (void)plat_mkdir_exist_ok(dsp_dir);
 
     const int V = 264; // 256 byte tokens + 8 XTML special tokens
     const int D = 64, FFD = 128, L = 3;
@@ -456,9 +464,16 @@ static int capture_cb(void *ud, const char *piece, int n) {
 
 int main(void) {
     test_stdout_by_line();
+    const char *tbase = getenv("TMPDIR");
+    if (!tbase || !*tbase) tbase = getenv("TEMP");
+    if (!tbase || !*tbase) tbase = getenv("TMP");
+#ifndef _WIN32
+    if (!tbase || !*tbase) tbase = "/tmp";
+#endif
+    if (!tbase || !*tbase) tbase = ".";
     char tmp_dir[256];
-    snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/test_kimi_%ld", (long)getpid());
-    mkdir(tmp_dir, 0755);
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s/test_kimi_%ld", tbase, km_test_getpid());
+    (void)plat_mkdir_exist_ok(tmp_dir);
 
     char kimi_dir[320], dsp_dir[320], gguf_bf16[320], gguf_dsp[320];
     snprintf(kimi_dir,  sizeof(kimi_dir),  "%s/kimi_ckpt", tmp_dir);
@@ -527,7 +542,7 @@ int main(void) {
     float cpu_prefill[264], cpu_dec[4][264];
 
     {
-        setenv("RUNNER_KIMI_LRU_EXPERTS", "0", 1);
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
         model_t mc;
         memset(&mc, 0, sizeof(mc));
         model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
@@ -554,8 +569,8 @@ int main(void) {
 
     // Compare DDR5 LRU=4 + pread fallback on CPU: must be bit-identical (0-ULP)!
     {
-        setenv("RUNNER_KIMI_LRU_EXPERTS", "4", 1);
-        setenv("RUNNER_KIMI_FORCE_PREAD", "1", 1);
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "4");
+        (void)plat_setenv("RUNNER_KIMI_FORCE_PREAD", "1");
         model_t mp_m;
         memset(&mp_m, 0, sizeof(mp_m));
         model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
@@ -579,14 +594,15 @@ int main(void) {
             return 1;
         }
         model_free(&mp_m);
-        unsetenv("RUNNER_KIMI_FORCE_PREAD");
+        km_test_unsetenv("RUNNER_KIMI_FORCE_PREAD");
         fprintf(stderr, "ok: O_DIRECT io_uring == DDR5 LRU == pread 0-ULP bit-exact\n");
     }
 
-    // Compare sm_120 CUDA + FreeToken dual-bus split against CPU reference!
+    // Compare CUDA + FreeToken dual-bus split against CPU reference!
     char gname[128] = "";
+#ifdef RUNNER_GPU_CUDA
     if (gpu_available(gname, sizeof(gname))) {
-        setenv("RUNNER_KIMI_LRU_EXPERTS", "2", 1);
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
         model_t mg;
         memset(&mg, 0, sizeof(mg));
         model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_AUTO, .pcie_frac = 0.50f };
@@ -595,7 +611,7 @@ int main(void) {
             return 1;
         }
         if (!model_kimi_cuda(&mg)) {
-            fprintf(stderr, "FAIL: expected sm_120 CUDA active on %s\n", gname);
+            fprintf(stderr, "FAIL: expected CUDA active on %s\n", gname);
             return 1;
         }
         float *lg = model_forward_batch(&mg, seq, 10, 0, true);
@@ -621,9 +637,10 @@ int main(void) {
             return 1;
         }
         model_free(&mg);
-        fprintf(stderr, "ok: sm_120 CUDA + FreeToken dual-bus == CPU (max_diff=%.3g, 100%% top-1)\n",
+        fprintf(stderr, "ok: CUDA + FreeToken dual-bus == CPU (max_diff=%.3g, 100%% top-1)\n",
                 (double)max_dec_d);
     }
+#endif
 
     // 4. Speculative verify + 10-slot O(1) KDA rollback + Embedded DSpark 7-token drafter
     {
@@ -684,8 +701,8 @@ int main(void) {
 
     // 5. CED-MoE unnormalized prefix-mass cold-tail deferral check
     {
-        setenv("RUNNER_KIMI_LRU_EXPERTS", "0", 1);
-        setenv("RUNNER_KIMI_CED_THETA", "0.25", 1);
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
+        (void)plat_setenv("RUNNER_KIMI_CED_THETA", "0.25");
         model_t mc;
         memset(&mc, 0, sizeof(mc));
         model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
@@ -699,7 +716,7 @@ int main(void) {
             return 1;
         }
         model_free(&mc);
-        unsetenv("RUNNER_KIMI_CED_THETA");
+        km_test_unsetenv("RUNNER_KIMI_CED_THETA");
         fprintf(stderr, "ok: CED-MoE unnormalized cold-tail deferral active (%llu slots deferred)\n",
                 (unsigned long long)st.ced_deferred_slots);
     }
@@ -819,7 +836,7 @@ int main(void) {
             fprintf(stderr, "FAIL: kimi_derive_ingest(cold_rans=true) failed\n");
             return 1;
         }
-        setenv("RUNNER_KIMI_LRU_EXPERTS", "2", 1);
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
         model_t mr;
         memset(&mr, 0, sizeof(mr));
         model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
@@ -842,6 +859,7 @@ int main(void) {
         }
         model_free(&mr);
 
+#ifdef RUNNER_GPU_CUDA
         if (gpu_available(gname, sizeof(gname))) {
             model_t mrg;
             memset(&mrg, 0, sizeof(mrg));
@@ -869,7 +887,8 @@ int main(void) {
             }
             model_free(&mrg);
         }
-        fprintf(stderr, "ok: Lossless 12-bit rANS cold capsules 0-ULP bit-exact on CPU + sm_120 CUDA + O_DIRECT io_uring\n");
+#endif
+        fprintf(stderr, "ok: Lossless 12-bit rANS cold capsules 0-ULP bit-exact on CPU + CUDA + O_DIRECT io_uring\n");
     }
 
     // 8. T_Q3_K (256-block, 3.4375 bpw) + 1-plane chunked rANS (plane_mode=0)
@@ -914,6 +933,31 @@ int main(void) {
             for (int t = 0; t < Q3_T; t++) y_cpu[t * Q3_ROWS + r] = outs[t];
         }
 
+        // Negative controls in isolated buffers: corrupted terminal state & malformed chunk offset
+        {
+            uint8_t *bad_pkt = (uint8_t *)malloc(pkt_4k);
+            uint8_t *bad_dst = (uint8_t *)calloc(1, q3_tot);
+            memcpy(bad_pkt, pkt, pkt_4k);
+            bad_pkt[rh.plane0_off + 540u] ^= 0x5Au;
+            if (km_rans_decode_capsule_cpu(bad_pkt, pkt_4k, q3_tot, bad_dst, NULL)) {
+                fprintf(stderr, "FAIL: expected corrupted rANS payload to be rejected\n");
+                return 1;
+            }
+            memcpy(bad_pkt, pkt, pkt_4k);
+            uint32_t bad_off = 0x7FFFFFFFu;
+            memcpy(bad_pkt + rh.plane0_off + 524u, &bad_off, 4u);
+            uint32_t dummy_nc = 0;
+            if (km_rans_validate_plane_hdr(bad_pkt + rh.plane0_off,
+                                           (size_t)(rh.comp_bytes - rh.plane0_off),
+                                           rh.plane0_len, &dummy_nc)) {
+                fprintf(stderr, "FAIL: expected out-of-bounds rANS chunk offset to be rejected\n");
+                return 1;
+            }
+            free(bad_dst);
+            free(bad_pkt);
+        }
+
+#ifdef RUNNER_GPU_CUDA
         if (gpu_available(gname, sizeof(gname))) {
             gpu_kimi *gk = gpu_kimi_open();
             if (!gk) { fprintf(stderr, "FAIL: gpu_kimi_open in Test 8\n"); return 1; }
@@ -925,8 +969,11 @@ int main(void) {
                 fprintf(stderr, "FAIL: gpu_kimi_alloc in Test 8\n");
                 return 1;
             }
-            (void)gpu_kimi_htod(gk, d_pkt, pkt, pkt_4k);
-            (void)gpu_kimi_htod(gk, d_x,   xq,  sizeof(xq));
+            if (!gpu_kimi_htod(gk, d_pkt, pkt, pkt_4k) ||
+                !gpu_kimi_htod(gk, d_x,   xq,  sizeof(xq))) {
+                fprintf(stderr, "FAIL: gpu_kimi_htod in Test 8\n");
+                return 1;
+            }
             uint64_t p0_ptr = d_pkt + (uint64_t)rh.plane0_off;
             uint32_t raw_u32 = rh.plane0_len;
             uint32_t n_chunks = (raw_u32 + 4095u) >> 12;
@@ -938,9 +985,9 @@ int main(void) {
                 return 1;
             }
             uint8_t *dec_gpu = (uint8_t *)calloc(1, q3_tot);
-            (void)gpu_kimi_dtoh(gk, dec_gpu, d_w, q3_tot);
-            if (memcmp(dec_gpu, q3_raw, q3_tot) != 0) {
-                fprintf(stderr, "FAIL: sm_120 GPU 1-plane rANS decode mismatch\n");
+            if (!gpu_kimi_dtoh(gk, dec_gpu, d_w, q3_tot) ||
+                memcmp(dec_gpu, q3_raw, q3_tot) != 0) {
+                fprintf(stderr, "FAIL: GPU 1-plane rANS decode mismatch\n");
                 return 1;
             }
             free(dec_gpu);
@@ -949,13 +996,13 @@ int main(void) {
             float beta = 0.0f;
             void *margs[] = { &d_w, &wt, &d_x, &cols, &d_y, &rows, &cols, &rows, &nt, &beta };
             if (!gpu_kimi_launch(gk, GPU_KIMI_K_MATVEC_UNIVERSAL, (unsigned)((rows + 3) / 4),
-                                 1u, 1u, 128u, 1u, 1u, 0u, 0, margs)) {
+                                 1u, 1u, 128u, 1u, 1u, 0u, 0, margs) ||
+                !gpu_kimi_dtoh(gk, y_gpu, d_y, sizeof(y_gpu))) {
                 fprintf(stderr, "FAIL: GPU_KIMI_K_MATVEC_UNIVERSAL(T_Q3_K)\n");
                 return 1;
             }
-            (void)gpu_kimi_dtoh(gk, y_gpu, d_y, sizeof(y_gpu));
             float dq3 = max_abs_diff(y_gpu, y_cpu, Q3_T * Q3_ROWS);
-            if (dq3 > 1e-4f) {
+            if (!isfinite(dq3) || dq3 > 1e-4f) {
                 fprintf(stderr, "FAIL: T_Q3_K CUDA vs CPU max_diff=%g\n", (double)dq3);
                 return 1;
             }
@@ -964,9 +1011,11 @@ int main(void) {
             gpu_kimi_free_ptr(gk, d_x);
             gpu_kimi_free_ptr(gk, d_y);
             gpu_kimi_close(gk);
-            fprintf(stderr, "ok: T_Q3_K + 1-plane rANS sm_120 CUDA == CPU (0-byte rANS diff, matvec max_diff=%.3g)\n",
+            fprintf(stderr, "ok: T_Q3_K + 1-plane rANS CUDA == CPU (0-byte rANS diff, matvec max_diff=%.3g)\n",
                     (double)dq3);
-        } else {
+        } else
+#endif
+        {
             fprintf(stderr, "ok: T_Q3_K + 1-plane rANS CPU roundtrip verified\n");
         }
         free(dec_cpu);
@@ -979,7 +1028,7 @@ int main(void) {
     {
         char lic_f[512];
         snprintf(lic_f, sizeof(lic_f), "%s/LICENSE", kimi_dir);
-        FILE *fl = fopen(lic_f, "wb");
+        FILE *fl = plat_fopen(lic_f, "wb");
         if (!fl) return 1;
         fprintf(fl, "Kimi K3.1-Pro License\nCopyright (c) 2026 Moonshot AI\n");
         fclose(fl);
@@ -1004,7 +1053,7 @@ int main(void) {
         for (int np = 2; np <= 64; np++) {
             char cand[512];
             snprintf(cand, sizeof(cand), "%s/kimi_split-00001-of-%05d.gguf", tmp_dir, np);
-            if (access(cand, R_OK) == 0) {
+            if (plat_file_readable(cand)) {
                 snprintf(p1, sizeof(p1), "%s", cand);
                 found_n = np;
                 break;
@@ -1016,12 +1065,12 @@ int main(void) {
         }
         char lic_sidecar[576];
         snprintf(lic_sidecar, sizeof(lic_sidecar), "%s.LICENSE.md", p1);
-        if (access(lic_sidecar, R_OK) != 0) {
+        if (!plat_file_readable(lic_sidecar)) {
             fprintf(stderr, "FAIL: expected %s to be emitted verbatim\n", lic_sidecar);
             return 1;
         }
 
-        setenv("RUNNER_KIMI_LRU_EXPERTS", "0", 1); // force cold O_DIRECT io_uring across shard FDs!
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0"); // force cold O_DIRECT io_uring across shard FDs!
         model_t ms;
         memset(&ms, 0, sizeof(ms));
         model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
@@ -1069,7 +1118,7 @@ int main(void) {
         for (int np = 2; np <= 64; np++) {
             char cand[512];
             snprintf(cand, sizeof(cand), "%s/kimi_split_fix-00001-of-%05d.gguf", tmp_dir, np);
-            if (access(cand, R_OK) == 0) { snprintf(pf1, sizeof(pf1), "%s", cand); break; }
+            if (plat_file_readable(cand)) { snprintf(pf1, sizeof(pf1), "%s", cand); break; }
         }
         if (!pf1[0]) {
             fprintf(stderr, "FAIL: expected multipart shards for kimi_split_fix\n");

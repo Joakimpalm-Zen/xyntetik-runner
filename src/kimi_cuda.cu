@@ -922,6 +922,7 @@ extern "C" __global__ void km_rans_decode_plane(
     __shared__ uint16_t s_freq[256];
     __shared__ uint16_t s_cum[256];
     __shared__ uint8_t  s_lut[4096];
+    __shared__ uint32_t s_freq_sum;
 
     int tid = (int)threadIdx.x;
     for (int s = tid; s < 256; s += 128)
@@ -934,8 +935,10 @@ extern "C" __global__ void km_rans_decode_plane(
             s_cum[s] = (uint16_t)sum;
             sum += (uint32_t)s_freq[s];
         }
+        s_freq_sum = sum;
     }
     __syncthreads();
+    if (s_freq_sum != 4096u) return;
 
     for (int s = tid; s < 256; s += 128) {
         uint32_t c0 = s_cum[s];
