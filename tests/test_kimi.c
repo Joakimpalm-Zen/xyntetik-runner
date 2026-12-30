@@ -974,6 +974,90 @@ int main(void) {
         free(q3_raw);
     }
 
+    // 9. Multipart split-GGUF (<stem>-00001-of-000NN.gguf) + Kimi K3.1-Pro License
+    //    compliance + per-shard O_DIRECT io_uring == single-file 0-ULP bit-exact!
+    {
+        char lic_f[512];
+        snprintf(lic_f, sizeof(lic_f), "%s/LICENSE", kimi_dir);
+        FILE *fl = fopen(lic_f, "wb");
+        if (!fl) return 1;
+        fprintf(fl, "Kimi K3.1-Pro License\nCopyright (c) 2026 Moonshot AI\n");
+        fclose(fl);
+
+        char split_out[512];
+        snprintf(split_out, sizeof(split_out), "%s/kimi_split.gguf", tmp_dir);
+        kimi_derive_opts osplit = {
+            .src_path = kimi_dir, .out_path = split_out,
+            .license = NULL, // verify default -> "other" + "kimi-k3.1-pro" + .LICENSE.md!
+            .dense_quant = T_BF16, .embd_quant = T_BF16, .gate_quant = T_BF16,
+            .warm_quant = T_MXFP4, .hot_experts = 0, .n_threads = 4,
+            .no_dspark = true, .cold_rans = true,
+            .split_max_bytes = 36000ULL // forces >= 3 shards with cold bundles on separate shards!
+        };
+        if (kimi_derive_ingest(&osplit) != 0) {
+            fprintf(stderr, "FAIL: kimi_derive_ingest(split_max_bytes) failed\n");
+            return 1;
+        }
+        // Locate kimi_split-00001-of-000NN.gguf
+        char p1[512] = "";
+        int found_n = 0;
+        for (int np = 2; np <= 64; np++) {
+            char cand[512];
+            snprintf(cand, sizeof(cand), "%s/kimi_split-00001-of-%05d.gguf", tmp_dir, np);
+            if (access(cand, R_OK) == 0) {
+                snprintf(p1, sizeof(p1), "%s", cand);
+                found_n = np;
+                break;
+            }
+        }
+        if (found_n < 2) {
+            fprintf(stderr, "FAIL: expected >= 2 multipart shards for kimi_split\n");
+            return 1;
+        }
+        char lic_sidecar[576];
+        snprintf(lic_sidecar, sizeof(lic_sidecar), "%s.LICENSE.md", p1);
+        if (access(lic_sidecar, R_OK) != 0) {
+            fprintf(stderr, "FAIL: expected %s to be emitted verbatim\n", lic_sidecar);
+            return 1;
+        }
+
+        setenv("RUNNER_KIMI_LRU_EXPERTS", "0", 1); // force cold O_DIRECT io_uring across shard FDs!
+        model_t ms;
+        memset(&ms, 0, sizeof(ms));
+        model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
+        if (!model_load(&ms, p1, &mp)) {
+            fprintf(stderr, "FAIL: model_load(multipart split GGUF)\n");
+            return 1;
+        }
+        const char *glic = gguf_get_str(&ms.gf, "general.license", "");
+        const char *glic_nm = gguf_get_str(&ms.gf, "general.license.name", "");
+        if (strcmp(glic, "other") != 0 || strcmp(glic_nm, "kimi-k3.1-pro") != 0) {
+            fprintf(stderr, "FAIL: unexpected license metadata (%s / %s)\n", glic, glic_nm);
+            return 1;
+        }
+        float *lg = model_forward_batch(&ms, seq, 10, 0, true);
+        if (!lg || max_abs_diff(lg, cpu_prefill, V) != 0.0f) {
+            fprintf(stderr, "FAIL: multipart split GGUF prefill != single-file 0-ULP\n");
+            return 1;
+        }
+        for (int s = 0; s < 4; s++) {
+            lg = model_forward(&ms, seq[10 + s], 10 + s);
+            if (!lg || max_abs_diff(lg, cpu_dec[s], V) != 0.0f) {
+                fprintf(stderr, "FAIL: multipart split GGUF decode[%d] != single-file 0-ULP\n", s);
+                return 1;
+            }
+        }
+        kimi_runtime_stats st;
+        model_kimi_get_stats(&ms, &st);
+        if (st.nvme_cold_reads == 0) {
+            fprintf(stderr, "FAIL: expected cold O_DIRECT io_uring reads across multipart shards\n");
+            return 1;
+        }
+        model_free(&ms);
+        fprintf(stderr, "ok: Multipart %d-shard split-GGUF + kimi-k3.1-pro license + per-shard O_DIRECT io_uring == 0-ULP\n",
+                found_n);
+    }
+
     char rm_cmd[320];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\"", tmp_dir);
     int rm_rc = system(rm_cmd);

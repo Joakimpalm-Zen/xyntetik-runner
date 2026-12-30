@@ -42,6 +42,7 @@ typedef struct {
     int         n_threads;         // worker pool threads (<= 0 = auto)
     bool        no_dspark;         // omit DSpark drafter even if dspark_path is set
     bool        cold_rans;         // lossless 12-bit chunked rANS wire compression on cold O_DIRECT capsules
+    uint64_t    split_max_bytes;   // >0 = stream-write <stem>-00001-of-000NN.gguf shards <= split_max_bytes
 } kimi_derive_opts;
 
 typedef struct {

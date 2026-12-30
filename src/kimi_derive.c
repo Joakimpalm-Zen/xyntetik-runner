@@ -1336,7 +1336,9 @@ static void km_gw_bytes(km_gw *w, const void *p, size_t n) {
     w->pos += n;
 }
 static void km_gw_u8 (km_gw *w, uint8_t  v) { km_gw_bytes(w, &v, 1); }
+static void km_gw_u16(km_gw *w, uint16_t v) { km_gw_bytes(w, &v, 2); }
 static void km_gw_u32(km_gw *w, uint32_t v) { km_gw_bytes(w, &v, 4); }
+static void km_gw_i32(km_gw *w, int32_t  v) { km_gw_bytes(w, &v, 4); }
 static void km_gw_u64(km_gw *w, uint64_t v) { km_gw_bytes(w, &v, 8); }
 static void km_gw_f32(km_gw *w, float    v) { km_gw_bytes(w, &v, 4); }
 static void km_gw_str(km_gw *w, const char *s) {
@@ -1347,8 +1349,14 @@ static void km_gw_str(km_gw *w, const char *s) {
 static void km_gw_kv_str(km_gw *w, const char *k, const char *v) {
     w->n_kv++; km_gw_str(w, k); km_gw_u32(w, GGUF_T_STR); km_gw_str(w, v);
 }
+static void km_gw_kv_u16(km_gw *w, const char *k, uint16_t v) {
+    w->n_kv++; km_gw_str(w, k); km_gw_u32(w, GGUF_T_U16); km_gw_u16(w, v);
+}
 static void km_gw_kv_u32(km_gw *w, const char *k, uint32_t v) {
     w->n_kv++; km_gw_str(w, k); km_gw_u32(w, GGUF_T_U32); km_gw_u32(w, v);
+}
+static void km_gw_kv_i32(km_gw *w, const char *k, int32_t v) {
+    w->n_kv++; km_gw_str(w, k); km_gw_u32(w, GGUF_T_I32); km_gw_i32(w, v);
 }
 static void km_gw_kv_u64(km_gw *w, const char *k, uint64_t v) {
     w->n_kv++; km_gw_str(w, k); km_gw_u32(w, GGUF_T_U64); km_gw_u64(w, v);
@@ -2260,24 +2268,100 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         return 1;
     }
 
-    // Build GGUF header in memory
+    // Partition planned tensors into 1 single file or N <= split_max_bytes multipart shards
+    uint64_t split_max = opts->split_max_bytes;
+    if (split_max == 0ULL) {
+        const char *esb = getenv("RUNNER_KIMI_SPLIT_MAX_BYTES");
+        const char *esg = getenv("RUNNER_KIMI_SPLIT_MAX_GB");
+        if (esb && *esb) split_max = (uint64_t)strtoull(esb, NULL, 10);
+        else if (esg && *esg) {
+            double gb = strtod(esg, NULL);
+            if (gb > 0.0) split_max = (uint64_t)(gb * 1000000000.0);
+        }
+    }
+
+    int *part_t0 = (int *)calloc((size_t)(plan.n + 1), sizeof(int));
+    int *part_t1 = (int *)calloc((size_t)(plan.n + 1), sizeof(int));
+    int n_parts = 0;
+    if (!part_t0 || !part_t1) {
+        free(part_t0); free(part_t1);
+        km_vocab_free(&vocab);
+        free(perm_all);
+        free(plan.list);
+        jv_free(idx_root);
+        return 1;
+    }
+    if (split_max == 0ULL) {
+        part_t0[0] = 0;
+        part_t1[0] = plan.n;
+        n_parts = 1;
+    } else {
+        uint64_t cur_est = (uint64_t)vocab.n_vocab * 28ULL + (uint64_t)vocab.n_merges * 24ULL + 65536ULL;
+        int cur_start = 0;
+        for (int i = 0; i < plan.n; i++) {
+            uint64_t tb = plan.list[i].nbytes + (plan.list[i].align_4k ? 4096ULL : 128ULL);
+            if (i > cur_start && cur_est + tb > split_max) {
+                part_t0[n_parts] = cur_start;
+                part_t1[n_parts] = i;
+                n_parts++;
+                cur_start = i;
+                cur_est = 16384ULL;
+            }
+            cur_est += tb;
+        }
+        part_t0[n_parts] = cur_start;
+        part_t1[n_parts] = plan.n;
+        n_parts++;
+    }
+
+    char out_stem[1024];
+    snprintf(out_stem, sizeof(out_stem), "%s", opts->out_path);
+    if (n_parts > 1) {
+        size_t olen = strlen(out_stem);
+        if (olen > 5 && !strcmp(out_stem + olen - 5, ".gguf"))
+            out_stem[olen - 5] = '\0';
+    }
+
+    // Build Part 0 GGUF header in memory
     km_gw gw = {0};
     km_gw_u32(&gw, 0x46554747u); // "GGUF"
     km_gw_u32(&gw, 3u);
-    km_gw_u64(&gw, (uint64_t)plan.n);
+    km_gw_u64(&gw, (uint64_t)(part_t1[0] - part_t0[0]));
     size_t n_kv_pos = gw.pos;
     km_gw_u64(&gw, 0ULL);
 
-    const char *lic  = (opts->license && *opts->license) ? opts->license : "MIT";
-    const char *repo = (opts->base_model && *opts->base_model) ? opts->base_model : "https://huggingface.co/moonshotai/Kimi-K3.1-Pro";
+    bool custom_kimi_lic = !(opts->license && *opts->license) ||
+                           !strcmp(opts->license, "kimi-k3.1-pro") ||
+                           !strcmp(opts->license, "other");
+    const char *lic  = custom_kimi_lic ? "other" : opts->license;
+    const char *repo = (opts->base_model && *opts->base_model)
+                     ? opts->base_model
+                     : "https://huggingface.co/moonshotai/Kimi-K3.1-Pro";
 
     km_gw_kv_str (&gw, "general.architecture", "kimi");
     km_gw_kv_str (&gw, "general.name", "Kimi-K3.1-Pro");
     km_gw_kv_str (&gw, "general.license", lic);
+    if (custom_kimi_lic) {
+        km_gw_kv_str(&gw, "general.license.name", "kimi-k3.1-pro");
+        km_gw_kv_str(&gw, "general.license.link", "LICENSE.md");
+    }
+    km_gw_kv_u32 (&gw, "general.base_model.count", (dsp_layers > 0 && dsp_n_aux > 0) ? 2u : 1u);
+    km_gw_kv_str (&gw, "general.base_model.0.name", "Kimi K3.1 Pro");
+    km_gw_kv_str (&gw, "general.base_model.0.organization", "Moonshot AI");
     km_gw_kv_str (&gw, "general.base_model.0.repo_url", repo);
+    if (dsp_layers > 0 && dsp_n_aux > 0) {
+        km_gw_kv_str(&gw, "general.base_model.1.name", "Kimi K3.1 Pro DSpark");
+        km_gw_kv_str(&gw, "general.base_model.1.organization", "Inferact");
+        km_gw_kv_str(&gw, "general.base_model.1.repo_url", "https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark");
+    }
     km_gw_kv_u32 (&gw, "general.alignment", 32u);
     uint32_t ftype = dense_q == T_Q4_K ? 15u : dense_q == T_Q6_K ? 18u : dense_q == T_BF16 ? 32u : 7u;
     km_gw_kv_u32 (&gw, "general.file_type", ftype);
+    if (n_parts > 1) {
+        km_gw_kv_u16(&gw, "split.no", 0u);
+        km_gw_kv_u16(&gw, "split.count", (uint16_t)n_parts);
+        km_gw_kv_i32(&gw, "split.tensors.count", (int32_t)plan.n);
+    }
 
     km_gw_kv_u32 (&gw, "kimi.block_count", (uint32_t)n_layers);
     km_gw_kv_u32 (&gw, "kimi.embedding_length", (uint32_t)n_embd);
@@ -2390,61 +2474,6 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
 
     memcpy(gw.buf + n_kv_pos, &gw.n_kv, 8);
 
-    // Compute exact tensor directory size and 4096-byte aligned offsets
-    uint64_t dir_bytes = 0;
-    for (int i = 0; i < plan.n; i++) {
-        const km_out_tensor *t = &plan.list[i];
-        dir_bytes += 8ULL + strlen(t->name) + 4ULL + (uint64_t)t->n_dims * 8ULL + 4ULL + 8ULL;
-    }
-    uint64_t data_start = (gw.pos + dir_bytes + 31ULL) & ~31ULL;
-    uint64_t cur_off = 0ULL;
-    uint64_t cold_region_abs = 0ULL;
-    bool saw_cold = false;
-
-    for (int i = 0; i < plan.n; i++) {
-        km_out_tensor *t = &plan.list[i];
-        if (t->align_4k) {
-            uint64_t abs_p = (data_start + cur_off + 4095ULL) & ~4095ULL;
-            cur_off = abs_p - data_start;
-            if (!saw_cold) { cold_region_abs = abs_p; saw_cold = true; }
-        } else {
-            cur_off = (cur_off + 31ULL) & ~31ULL;
-        }
-        t->offset = cur_off;
-        cur_off += t->nbytes;
-    }
-    memcpy(gw.buf + cold_off_pos, &cold_region_abs, 8);
-
-    for (int i = 0; i < plan.n; i++) {
-        km_out_tensor *t = &plan.list[i];
-        km_gw_str(&gw, t->name);
-        km_gw_u32(&gw, (uint32_t)t->n_dims);
-        t->dir_ne0_pos = gw.pos;
-        for (int d = 0; d < t->n_dims; d++) km_gw_u64(&gw, t->ne[d]);
-        km_gw_u32(&gw, (uint32_t)t->type);
-        t->dir_off_pos = gw.pos;
-        km_gw_u64(&gw, t->offset);
-    }
-    while (gw.pos < data_start) km_gw_u8(&gw, 0u);
-
-    // Open output file and write header
-    char tmp_out[1088];
-    snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", opts->out_path);
-    FILE *fp = fopen(tmp_out, "wb");
-    if (!fp) {
-        fprintf(stderr, "error: derive(kimi): cannot open %s for writing\n", tmp_out);
-        free(gw.buf);
-        free(cold_offs_4k);
-        km_vocab_free(&vocab);
-        free(perm_all);
-        free(plan.list);
-        jv_free(idx_root);
-        return 1;
-    }
-    bool ok = fwrite(gw.buf, 1, gw.pos, fp) == gw.pos;
-    uint64_t file_pos = (uint64_t)gw.pos;
-    free(gw.buf);
-
     int n_threads = opts->n_threads > 0 ? opts->n_threads : 16;
     if (eff_warm_q == T_IQ3_XXS) km_iq3xxs_tables_init();
     tpool *pool = tpool_create(n_threads);
@@ -2455,39 +2484,248 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     cur_sh.fd = -1;
     dsp_sh.fd = -1;
 #endif
-    if (ok && dsp_layers > 0 && dspark_dir) {
+    bool ok = true;
+    if (dsp_layers > 0 && dspark_dir) {
         ok = km_st_open(&dsp_sh, dspark_dir, "model.safetensors", NULL, NULL);
     }
 
     uint8_t zero_pad[4096];
     memset(zero_pad, 0, sizeof(zero_pad));
+    uint64_t total_written_bytes = 0ULL;
+    uint64_t first_cold_abs = 0ULL;
+    bool saw_any_cold = false;
 
-    for (int ti = 0; ok && ti < plan.n; ti++) {
-        km_out_tensor *t = &plan.list[ti];
-        uint64_t target_abs = t->align_4k
-                            ? ((file_pos + 4095ULL) & ~4095ULL)
-                            : (data_start + t->offset);
-        while (file_pos < target_abs) {
-            uint64_t gap = target_abs - file_pos;
-            size_t chunk = gap > sizeof(zero_pad) ? sizeof(zero_pad) : (size_t)gap;
-            if (fwrite(zero_pad, 1, chunk, fp) != chunk) { ok = false; break; }
-            file_pos += (uint64_t)chunk;
+    for (int pi = 0; ok && pi < n_parts; pi++) {
+        int t0 = part_t0[pi];
+        int t1 = part_t1[pi];
+        km_gw pgw = {0};
+        if (pi == 0) {
+            pgw = gw;
+            memset(&gw, 0, sizeof(gw));
+        } else {
+            km_gw_u32(&pgw, 0x46554747u);
+            km_gw_u32(&pgw, 3u);
+            km_gw_u64(&pgw, (uint64_t)(t1 - t0));
+            size_t p_nkv_pos = pgw.pos;
+            km_gw_u64(&pgw, 0ULL);
+            km_gw_kv_str(&pgw, "general.architecture", "kimi");
+            km_gw_kv_u32(&pgw, "general.alignment", 32u);
+            km_gw_kv_u16(&pgw, "split.no", (uint16_t)pi);
+            km_gw_kv_u16(&pgw, "split.count", (uint16_t)n_parts);
+            km_gw_kv_i32(&pgw, "split.tensors.count", (int32_t)plan.n);
+            memcpy(pgw.buf + p_nkv_pos, &pgw.n_kv, 8);
         }
-        if (!ok) break;
-        if (t->align_4k) t->offset = target_abs - data_start;
 
-        if (t->kind == KM_SRC_DSPARK_NORM || t->kind == KM_SRC_DSPARK_2D) {
-            const km_st_entry *se = km_st_find(&dsp_sh, t->st_key);
-            const uint8_t *raw = km_st_ptr(&dsp_sh, se);
-            if (!se || !raw) {
-                fprintf(stderr, "error: derive(kimi): missing DSpark tensor '%s'\n", t->st_key);
+        uint64_t dir_bytes = 0;
+        for (int i = t0; i < t1; i++) {
+            const km_out_tensor *t = &plan.list[i];
+            dir_bytes += 8ULL + strlen(t->name) + 4ULL + (uint64_t)t->n_dims * 8ULL + 4ULL + 8ULL;
+        }
+        uint64_t data_start = (pgw.pos + dir_bytes + 31ULL) & ~31ULL;
+        uint64_t cur_off = 0ULL;
+        uint64_t part_cold_abs = 0ULL;
+        bool part_saw_cold = false;
+
+        for (int i = t0; i < t1; i++) {
+            km_out_tensor *t = &plan.list[i];
+            if (t->align_4k) {
+                uint64_t abs_p = (data_start + cur_off + 4095ULL) & ~4095ULL;
+                cur_off = abs_p - data_start;
+                if (!part_saw_cold) { part_cold_abs = abs_p; part_saw_cold = true; }
+                if (!saw_any_cold)  { first_cold_abs = abs_p; saw_any_cold = true; }
+            } else {
+                cur_off = (cur_off + 31ULL) & ~31ULL;
+            }
+            t->offset = cur_off;
+            cur_off += t->nbytes;
+        }
+        if (pi == 0) memcpy(pgw.buf + cold_off_pos, &part_cold_abs, 8);
+
+        for (int i = t0; i < t1; i++) {
+            km_out_tensor *t = &plan.list[i];
+            km_gw_str(&pgw, t->name);
+            km_gw_u32(&pgw, (uint32_t)t->n_dims);
+            t->dir_ne0_pos = pgw.pos;
+            for (int d = 0; d < t->n_dims; d++) km_gw_u64(&pgw, t->ne[d]);
+            km_gw_u32(&pgw, (uint32_t)t->type);
+            t->dir_off_pos = pgw.pos;
+            km_gw_u64(&pgw, t->offset);
+        }
+        while (pgw.pos < data_start) km_gw_u8(&pgw, 0u);
+
+        char part_out[1152], tmp_out[1200];
+        if (n_parts == 1)
+            snprintf(part_out, sizeof(part_out), "%s", opts->out_path);
+        else
+            snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
+        snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
+
+        FILE *fp = fopen(tmp_out, "wb");
+        if (!fp) {
+            fprintf(stderr, "error: derive(kimi): cannot open %s for writing\n", tmp_out);
+            free(pgw.buf);
+            ok = false;
+            break;
+        }
+        ok = fwrite(pgw.buf, 1, pgw.pos, fp) == pgw.pos;
+        uint64_t file_pos = (uint64_t)pgw.pos;
+        free(pgw.buf);
+
+        for (int ti = t0; ok && ti < t1; ti++) {
+            km_out_tensor *t = &plan.list[ti];
+            uint64_t target_abs = t->align_4k
+                                ? ((file_pos + 4095ULL) & ~4095ULL)
+                                : (data_start + t->offset);
+            while (file_pos < target_abs) {
+                uint64_t gap = target_abs - file_pos;
+                size_t chunk = gap > sizeof(zero_pad) ? sizeof(zero_pad) : (size_t)gap;
+                if (fwrite(zero_pad, 1, chunk, fp) != chunk) { ok = false; break; }
+                file_pos += (uint64_t)chunk;
+            }
+            if (!ok) break;
+            if (t->align_4k) t->offset = target_abs - data_start;
+
+            if (t->kind == KM_SRC_DSPARK_NORM || t->kind == KM_SRC_DSPARK_2D) {
+                const km_st_entry *se = km_st_find(&dsp_sh, t->st_key);
+                const uint8_t *raw = km_st_ptr(&dsp_sh, se);
+                if (!se || !raw) {
+                    fprintf(stderr, "error: derive(kimi): missing DSpark tensor '%s'\n", t->st_key);
+                    ok = false; break;
+                }
+                uint8_t *out_buf = (uint8_t *)malloc((size_t)t->nbytes);
+                if (!out_buf) { ok = false; break; }
+                if (t->kind == KM_SRC_DSPARK_NORM) {
+                    km_read_elem_as_f32(raw, se->dtype, (size_t)t->ne[0], (float *)out_buf);
+                } else {
+                    km_q2d_ctx qc = {
+                        .raw = raw, .st_dtype = se->dtype, .qtype = t->type,
+                        .n_in = (int)t->ne[0], .n_out = (int)t->ne[1],
+                        .dst_row_bytes = ggml_row_size(t->type, (int64_t)t->ne[0]),
+                        .dst = out_buf
+                    };
+                    tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
+                }
+                ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                file_pos += t->nbytes;
+                free(out_buf);
+                continue;
+            }
+
+            char lookup_key[256];
+            if (t->kind == KM_SRC_HOT_GATE_UP || t->kind == KM_SRC_HOT_DOWN || t->kind == KM_SRC_COLD_BUNDLE) {
+                snprintf(lookup_key, sizeof(lookup_key), "%s.experts.0.w1.weight_packed", t->st_key);
+                if (weight_map && !jv_get(weight_map, lookup_key))
+                    snprintf(lookup_key, sizeof(lookup_key), "%s.experts.0.w1.weight", t->st_key);
+            } else {
+                snprintf(lookup_key, sizeof(lookup_key), "%s", t->st_key);
+            }
+            const char *shard_rel = km_index_shard_for(weight_map, lookup_key);
+            if (!km_ensure_shard(&cur_sh, opts->src_path, shard_rel, stream_repo, scratch_dir)) {
                 ok = false; break;
             }
-            uint8_t *out_buf = (uint8_t *)malloc((size_t)t->nbytes);
+
+            if (t->kind == KM_SRC_COLD_BUNDLE) {
+                int n_cold_tot = use_cold_rans ? (n_expert - (int)hot_arr[t->layer_out]) : (int)t->ne[1];
+                int batch_cap = 64;
+                if (batch_cap > n_cold_tot) batch_cap = n_cold_tot;
+                uint8_t *batch_buf = (uint8_t *)malloc((size_t)(batch_cap > 0 ? batch_cap : 1) * (size_t)cold_stride);
+                size_t  *csizes = (size_t *)calloc((size_t)(batch_cap > 0 ? batch_cap : 1), sizeof(size_t));
+                if (!batch_buf || !csizes) { free(batch_buf); free(csizes); ok = false; break; }
+
+                uint64_t layer_written = 0ULL;
+                uint32_t *loffs = (use_cold_rans && cold_offs_4k)
+                                ? &cold_offs_4k[(size_t)t->layer_out * (size_t)(n_expert + 1)]
+                                : NULL;
+                if (loffs) loffs[0] = 0u;
+
+                for (int b0 = 0; ok && b0 < n_cold_tot; b0 += batch_cap) {
+                    int bc = n_cold_tot - b0;
+                    if (bc > batch_cap) bc = batch_cap;
+                    km_cold_exp_ctx cc = {
+                        .sh = &cur_sh,
+                        .layer_prefix = t->st_key,
+                        .perm_layer = &perm_all[t->layer_out * n_expert],
+                        .hot_count = (int)hot_arr[t->layer_out],
+                        .batch_start = b0,
+                        .exp_in = exp_in,
+                        .n_ff_exp = n_ff_exp,
+                        .cold_qtype = eff_warm_q,
+                        .use_rans = use_cold_rans,
+                        .w1_bytes = cold_w1_b,
+                        .w3_bytes = cold_w3_b,
+                        .w2_bytes = cold_w2_b,
+                        .stride = cold_stride,
+                        .dst_bundle = batch_buf,
+                        .comp_sizes_4k = csizes,
+                        .failed = 0
+                    };
+                    tpool_run(pool, km_cold_exp_worker, &cc, bc);
+                    if (atomic_load_explicit(&cc.failed, memory_order_relaxed)) { ok = false; break; }
+
+                    if (use_cold_rans) {
+                        for (int bi = 0; bi < bc; bi++) {
+                            size_t cb = csizes[bi];
+                            if (fwrite(batch_buf + (uint64_t)bi * cold_stride, 1, cb, fp) != cb) {
+                                ok = false; break;
+                            }
+                            file_pos += (uint64_t)cb;
+                            layer_written += (uint64_t)cb;
+                            if (loffs) loffs[b0 + bi + 1] = (uint32_t)(layer_written >> 12);
+                        }
+                    } else {
+                        size_t wb = (size_t)bc * (size_t)cold_stride;
+                        if (fwrite(batch_buf, 1, wb, fp) != wb) { ok = false; break; }
+                        file_pos += (uint64_t)wb;
+                        layer_written += (uint64_t)wb;
+                    }
+                }
+                if (ok && use_cold_rans) {
+                    t->ne[0]  = 1024ULL;
+                    t->ne[1]  = layer_written / 4096ULL;
+                    t->nbytes = layer_written;
+                }
+                free(batch_buf);
+                free(csizes);
+                if ((ti + 1) % 32 == 0 || ti + 1 == t1 || ti + 1 == plan.n) {
+                    fprintf(stderr, "derive(kimi): wrote %d/%d tensors [part %d/%d %.2f GiB]\n",
+                            ti + 1, plan.n, pi + 1, n_parts, (double)file_pos / 1073741824.0);
+                }
+                continue;
+            }
+
+            uint8_t *out_buf = (uint8_t *)malloc((size_t)(t->nbytes > 0 ? t->nbytes : 1));
             if (!out_buf) { ok = false; break; }
-            if (t->kind == KM_SRC_DSPARK_NORM) {
+
+            if (t->kind == KM_SRC_NORM_F32 || t->kind == KM_SRC_ALOG_SLICE) {
+                const km_st_entry *se = km_st_find(&cur_sh, t->st_key);
+                const uint8_t *raw = km_st_ptr(&cur_sh, se);
+                if (!se || !raw) {
+                    fprintf(stderr, "error: derive(kimi): missing '%s' in %s\n", t->st_key, shard_rel);
+                    free(out_buf); ok = false; break;
+                }
                 km_read_elem_as_f32(raw, se->dtype, (size_t)t->ne[0], (float *)out_buf);
-            } else {
+            } else if (t->kind == KM_SRC_CONV1D) {
+                const km_st_entry *se = km_st_find(&cur_sh, t->st_key);
+                const uint8_t *raw = km_st_ptr(&cur_sh, se);
+                if (!se || !raw) {
+                    fprintf(stderr, "error: derive(kimi): missing conv '%s'\n", t->st_key);
+                    free(out_buf); ok = false; break;
+                }
+                size_t tot = (size_t)(t->ne[0] * t->ne[1]);
+                km_read_elem_as_f32(raw, se->dtype, tot, (float *)out_buf);
+            } else if (t->kind == KM_SRC_PROJ_2D) {
+                const km_st_entry *se = km_st_find(&cur_sh, t->st_key);
+                if (!se && !strcmp(t->name, "output.weight")) {
+                    char emb_k[192];
+                    snprintf(emb_k, sizeof(emb_k), "%s.embed_tokens.weight", lm_prefix);
+                    se = km_st_find(&cur_sh, emb_k);
+                }
+                const uint8_t *raw = km_st_ptr(&cur_sh, se);
+                if (!se || !raw) {
+                    fprintf(stderr, "error: derive(kimi): missing 2D tensor '%s' in %s\n",
+                            t->st_key, shard_rel);
+                    free(out_buf); ok = false; break;
+                }
                 km_q2d_ctx qc = {
                     .raw = raw, .st_dtype = se->dtype, .qtype = t->type,
                     .n_in = (int)t->ne[0], .n_out = (int)t->ne[1],
@@ -2495,201 +2733,95 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     .dst = out_buf
                 };
                 tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
-            }
-            ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
-            file_pos += t->nbytes;
-            free(out_buf);
-            continue;
-        }
-
-        // Resolve shard for this tensor
-        char lookup_key[256];
-        if (t->kind == KM_SRC_HOT_GATE_UP || t->kind == KM_SRC_HOT_DOWN || t->kind == KM_SRC_COLD_BUNDLE) {
-            snprintf(lookup_key, sizeof(lookup_key), "%s.experts.0.w1.weight_packed", t->st_key);
-            if (weight_map && !jv_get(weight_map, lookup_key))
-                snprintf(lookup_key, sizeof(lookup_key), "%s.experts.0.w1.weight", t->st_key);
-        } else {
-            snprintf(lookup_key, sizeof(lookup_key), "%s", t->st_key);
-        }
-        const char *shard_rel = km_index_shard_for(weight_map, lookup_key);
-        if (!km_ensure_shard(&cur_sh, opts->src_path, shard_rel, stream_repo, scratch_dir)) {
-            ok = false; break;
-        }
-
-        if (t->kind == KM_SRC_COLD_BUNDLE) {
-            int n_cold_tot = use_cold_rans ? (n_expert - (int)hot_arr[t->layer_out]) : (int)t->ne[1];
-            int batch_cap = 64;
-            if (batch_cap > n_cold_tot) batch_cap = n_cold_tot;
-            uint8_t *batch_buf = (uint8_t *)malloc((size_t)(batch_cap > 0 ? batch_cap : 1) * (size_t)cold_stride);
-            size_t  *csizes = (size_t *)calloc((size_t)(batch_cap > 0 ? batch_cap : 1), sizeof(size_t));
-            if (!batch_buf || !csizes) { free(batch_buf); free(csizes); ok = false; break; }
-
-            uint64_t layer_written = 0ULL;
-            uint32_t *loffs = (use_cold_rans && cold_offs_4k)
-                            ? &cold_offs_4k[(size_t)t->layer_out * (size_t)(n_expert + 1)]
-                            : NULL;
-            if (loffs) loffs[0] = 0u;
-
-            for (int b0 = 0; ok && b0 < n_cold_tot; b0 += batch_cap) {
-                int bc = n_cold_tot - b0;
-                if (bc > batch_cap) bc = batch_cap;
-                km_cold_exp_ctx cc = {
-                    .sh = &cur_sh,
-                    .layer_prefix = t->st_key,
-                    .perm_layer = &perm_all[t->layer_out * n_expert],
-                    .hot_count = (int)hot_arr[t->layer_out],
-                    .batch_start = b0,
-                    .exp_in = exp_in,
-                    .n_ff_exp = n_ff_exp,
-                    .cold_qtype = eff_warm_q,
-                    .use_rans = use_cold_rans,
-                    .w1_bytes = cold_w1_b,
-                    .w3_bytes = cold_w3_b,
-                    .w2_bytes = cold_w2_b,
-                    .stride = cold_stride,
-                    .dst_bundle = batch_buf,
-                    .comp_sizes_4k = csizes,
-                    .failed = 0
-                };
-                tpool_run(pool, km_cold_exp_worker, &cc, bc);
-                if (atomic_load_explicit(&cc.failed, memory_order_relaxed)) { ok = false; break; }
-
-                if (use_cold_rans) {
-                    for (int bi = 0; bi < bc; bi++) {
-                        size_t cb = csizes[bi];
-                        if (fwrite(batch_buf + (uint64_t)bi * cold_stride, 1, cb, fp) != cb) {
+            } else if (t->kind == KM_SRC_HOT_GATE_UP || t->kind == KM_SRC_HOT_DOWN) {
+                int nh = (int)t->ne[2];
+                const uint16_t *pl = &perm_all[t->layer_out * n_expert];
+                for (int hi = 0; hi < nh; hi++) {
+                    int orig_e = (int)pl[hi];
+                    if (t->kind == KM_SRC_HOT_GATE_UP) {
+                        size_t slice_half = (size_t)cold_w1_b;
+                        uint8_t *base = out_buf + (size_t)hi * 2u * slice_half;
+                        if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w1",
+                                                      n_ff_exp, exp_in, t->type, base) ||
+                            !km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w3",
+                                                      n_ff_exp, exp_in, t->type, base + slice_half)) {
                             ok = false; break;
                         }
-                        file_pos += (uint64_t)cb;
-                        layer_written += (uint64_t)cb;
-                        if (loffs) loffs[b0 + bi + 1] = (uint32_t)(layer_written >> 12);
-                    }
-                } else {
-                    size_t wb = (size_t)bc * (size_t)cold_stride;
-                    if (fwrite(batch_buf, 1, wb, fp) != wb) { ok = false; break; }
-                    file_pos += (uint64_t)wb;
-                    layer_written += (uint64_t)wb;
-                }
-            }
-            if (ok && use_cold_rans) {
-                t->ne[0]  = 1024ULL;
-                t->ne[1]  = layer_written / 4096ULL;
-                t->nbytes = layer_written;
-            }
-            free(batch_buf);
-            free(csizes);
-            if ((ti + 1) % 32 == 0 || ti + 1 == plan.n) {
-                fprintf(stderr, "derive(kimi): wrote %d/%d tensors (%.2f GiB)\n",
-                        ti + 1, plan.n, (double)file_pos / 1073741824.0);
-            }
-            continue;
-        }
-
-        uint8_t *out_buf = (uint8_t *)malloc((size_t)(t->nbytes > 0 ? t->nbytes : 1));
-        if (!out_buf) { ok = false; break; }
-
-        if (t->kind == KM_SRC_NORM_F32 || t->kind == KM_SRC_ALOG_SLICE) {
-            const km_st_entry *se = km_st_find(&cur_sh, t->st_key);
-            const uint8_t *raw = km_st_ptr(&cur_sh, se);
-            if (!se || !raw) {
-                fprintf(stderr, "error: derive(kimi): missing '%s' in %s\n", t->st_key, shard_rel);
-                free(out_buf); ok = false; break;
-            }
-            km_read_elem_as_f32(raw, se->dtype, (size_t)t->ne[0], (float *)out_buf);
-        } else if (t->kind == KM_SRC_CONV1D) {
-            const km_st_entry *se = km_st_find(&cur_sh, t->st_key);
-            const uint8_t *raw = km_st_ptr(&cur_sh, se);
-            if (!se || !raw) {
-                fprintf(stderr, "error: derive(kimi): missing conv '%s'\n", t->st_key);
-                free(out_buf); ok = false; break;
-            }
-            // [dim, 1, K] or [dim, K] -> GGUF ne0=K, ne1=dim (identical memory layout!)
-            size_t tot = (size_t)(t->ne[0] * t->ne[1]);
-            km_read_elem_as_f32(raw, se->dtype, tot, (float *)out_buf);
-        } else if (t->kind == KM_SRC_PROJ_2D) {
-            const km_st_entry *se = km_st_find(&cur_sh, t->st_key);
-            // Tied lm_head fallback if lm_head.weight is absent
-            if (!se && !strcmp(t->name, "output.weight")) {
-                char emb_k[192];
-                snprintf(emb_k, sizeof(emb_k), "%s.embed_tokens.weight", lm_prefix);
-                se = km_st_find(&cur_sh, emb_k);
-            }
-            const uint8_t *raw = km_st_ptr(&cur_sh, se);
-            if (!se || !raw) {
-                fprintf(stderr, "error: derive(kimi): missing 2D tensor '%s' in %s\n",
-                        t->st_key, shard_rel);
-                free(out_buf); ok = false; break;
-            }
-            km_q2d_ctx qc = {
-                .raw = raw, .st_dtype = se->dtype, .qtype = t->type,
-                .n_in = (int)t->ne[0], .n_out = (int)t->ne[1],
-                .dst_row_bytes = ggml_row_size(t->type, (int64_t)t->ne[0]),
-                .dst = out_buf
-            };
-            tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
-        } else if (t->kind == KM_SRC_HOT_GATE_UP || t->kind == KM_SRC_HOT_DOWN) {
-            int nh = (int)t->ne[2];
-            const uint16_t *pl = &perm_all[t->layer_out * n_expert];
-            for (int hi = 0; hi < nh; hi++) {
-                int orig_e = (int)pl[hi];
-                if (t->kind == KM_SRC_HOT_GATE_UP) {
-                    size_t slice_half = (size_t)cold_w1_b;
-                    uint8_t *base = out_buf + (size_t)hi * 2u * slice_half;
-                    if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w1",
-                                                  n_ff_exp, exp_in, t->type, base) ||
-                        !km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w3",
-                                                  n_ff_exp, exp_in, t->type, base + slice_half)) {
-                        ok = false; break;
-                    }
-                } else {
-                    uint8_t *base = out_buf + (size_t)hi * (size_t)cold_w2_b;
-                    if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w2",
-                                                  exp_in, n_ff_exp, t->type, base)) {
-                        ok = false; break;
+                    } else {
+                        uint8_t *base = out_buf + (size_t)hi * (size_t)cold_w2_b;
+                        if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w2",
+                                                      exp_in, n_ff_exp, t->type, base)) {
+                            ok = false; break;
+                        }
                     }
                 }
             }
+
+            if (ok) {
+                ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                file_pos += t->nbytes;
+            }
+            free(out_buf);
+            if ((ti + 1) % 32 == 0 || ti + 1 == t1 || ti + 1 == plan.n) {
+                fprintf(stderr, "derive(kimi): wrote %d/%d tensors [part %d/%d %.2f GiB]\n",
+                        ti + 1, plan.n, pi + 1, n_parts, (double)file_pos / 1073741824.0);
+            }
         }
 
-        if (ok) {
-            ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
-            file_pos += t->nbytes;
+        // Patch variable-length 4K-aligned tensor descriptors inside this part's header
+        if (ok && use_cold_rans) {
+            if (pi == 0) {
+                uint64_t patched_cold_abs = 0ULL;
+                for (int i = t0; i < t1; i++) {
+                    if (plan.list[i].align_4k) {
+                        patched_cold_abs = data_start + plan.list[i].offset;
+                        break;
+                    }
+                }
+                if (fseeko(fp, (off_t)cold_off_pos, SEEK_SET) != 0 ||
+                    fwrite(&patched_cold_abs, 8, 1, fp) != 1)
+                    ok = false;
+            }
+            for (int i = t0; ok && i < t1; i++) {
+                const km_out_tensor *t = &plan.list[i];
+                if (t->kind != KM_SRC_COLD_BUNDLE) continue;
+                if (fseeko(fp, (off_t)t->dir_ne0_pos, SEEK_SET) != 0 ||
+                    fwrite(&t->ne[0], 8, 1, fp) != 1 ||
+                    fwrite(&t->ne[1], 8, 1, fp) != 1 ||
+                    fseeko(fp, (off_t)t->dir_off_pos, SEEK_SET) != 0 ||
+                    fwrite(&t->offset, 8, 1, fp) != 1) {
+                    ok = false;
+                    break;
+                }
+            }
         }
-        free(out_buf);
-        if ((ti + 1) % 32 == 0 || ti + 1 == plan.n) {
-            fprintf(stderr, "derive(kimi): wrote %d/%d tensors (%.2f GiB)\n",
-                    ti + 1, plan.n, (double)file_pos / 1073741824.0);
-        }
+        total_written_bytes += file_pos;
+        if (fclose(fp) != 0) ok = false;
     }
+    free(gw.buf);
 
-    // Patch exact cold_offs_4k and variable-length 4K-aligned tensor descriptors into GGUF header
-    if (ok && use_cold_rans) {
-        uint64_t patched_cold_abs = 0ULL;
-        for (int i = 0; i < plan.n; i++) {
-            if (plan.list[i].align_4k) {
-                patched_cold_abs = data_start + plan.list[i].offset;
-                break;
-            }
-        }
-        if (fseeko(fp, (off_t)cold_off_pos, SEEK_SET) != 0 ||
-            fwrite(&patched_cold_abs, 8, 1, fp) != 1)
+    // Patch global cold_offs_4k & first_cold_abs into Part 0 after all parts finish
+    if (ok && (use_cold_rans || n_parts > 1)) {
+        char p0_tmp[1200];
+        if (n_parts == 1)
+            snprintf(p0_tmp, sizeof(p0_tmp), "%s.tmp", opts->out_path);
+        else
+            snprintf(p0_tmp, sizeof(p0_tmp), "%s-00001-of-%05d.gguf.tmp", out_stem, n_parts);
+        FILE *fp0 = fopen(p0_tmp, "r+b");
+        if (!fp0) {
             ok = false;
-        if (ok && cold_offs_4k && cold_offs_kv_pos > 0) {
-            if (fseeko(fp, (off_t)cold_offs_kv_pos, SEEK_SET) != 0 ||
-                fwrite(cold_offs_4k, sizeof(uint32_t), (size_t)cold_offs_cnt, fp) != (size_t)cold_offs_cnt)
-                ok = false;
-        }
-        for (int i = 0; ok && i < plan.n; i++) {
-            const km_out_tensor *t = &plan.list[i];
-            if (t->kind != KM_SRC_COLD_BUNDLE) continue;
-            if (fseeko(fp, (off_t)t->dir_ne0_pos, SEEK_SET) != 0 ||
-                fwrite(&t->ne[0], 8, 1, fp) != 1 ||
-                fwrite(&t->ne[1], 8, 1, fp) != 1 ||
-                fseeko(fp, (off_t)t->dir_off_pos, SEEK_SET) != 0 ||
-                fwrite(&t->offset, 8, 1, fp) != 1) {
-                ok = false;
-                break;
+        } else {
+            if (saw_any_cold) {
+                if (fseeko(fp0, (off_t)cold_off_pos, SEEK_SET) != 0 ||
+                    fwrite(&first_cold_abs, 8, 1, fp0) != 1)
+                    ok = false;
             }
+            if (ok && use_cold_rans && cold_offs_4k && cold_offs_kv_pos > 0) {
+                if (fseeko(fp0, (off_t)cold_offs_kv_pos, SEEK_SET) != 0 ||
+                    fwrite(cold_offs_4k, sizeof(uint32_t), (size_t)cold_offs_cnt, fp0) != (size_t)cold_offs_cnt)
+                    ok = false;
+            }
+            if (fclose(fp0) != 0) ok = false;
         }
     }
     free(cold_offs_4k);
@@ -2697,16 +2829,40 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     km_st_close(&cur_sh);
     km_st_close(&dsp_sh);
     tpool_destroy(pool);
-    if (fclose(fp) != 0) ok = false;
+
+    char first_final[1152];
+    if (n_parts == 1)
+        snprintf(first_final, sizeof(first_final), "%s", opts->out_path);
+    else
+        snprintf(first_final, sizeof(first_final), "%s-00001-of-%05d.gguf", out_stem, n_parts);
 
     if (ok) {
-        if (rename(tmp_out, opts->out_path) != 0) {
-            fprintf(stderr, "error: derive(kimi): rename %s -> %s failed\n", tmp_out, opts->out_path);
-            ok = false;
+        for (int pi = 0; pi < n_parts; pi++) {
+            char part_out[1152], tmp_out[1200];
+            if (n_parts == 1)
+                snprintf(part_out, sizeof(part_out), "%s", opts->out_path);
+            else
+                snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
+            snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
+            if (rename(tmp_out, part_out) != 0) {
+                fprintf(stderr, "error: derive(kimi): rename %s -> %s failed\n", tmp_out, part_out);
+                ok = false;
+                break;
+            }
         }
     }
     if (!ok) {
-        remove(tmp_out);
+        for (int pi = 0; pi < n_parts; pi++) {
+            char part_out[1152], tmp_out[1200];
+            if (n_parts == 1)
+                snprintf(part_out, sizeof(part_out), "%s", opts->out_path);
+            else
+                snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
+            snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
+            remove(tmp_out);
+            remove(part_out);
+        }
+        free(part_t0); free(part_t1);
         km_vocab_free(&vocab);
         free(perm_all);
         free(plan.list);
@@ -2714,15 +2870,23 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         return 1;
     }
 
-    // Verify the produced GGUF against kimi_validate_gguf_header
+    // Verify the produced GGUF (single file or complete multipart set!) against kimi_validate_gguf_header
     gguf_file vg = {0};
     kimi_shape vs = {0};
     char vwhy[512] = "";
-    if (!gguf_open(&vg, opts->out_path) ||
+    if (!gguf_open(&vg, first_final) ||
         kimi_validate_gguf_header(&vg, &vs, -1, dsp_layers > 0, vwhy, sizeof(vwhy)) != 0) {
         fprintf(stderr, "error: derive(kimi): post-write GGUF validation failed: %s\n", vwhy);
         gguf_close(&vg);
-        remove(opts->out_path);
+        for (int pi = 0; pi < n_parts; pi++) {
+            char part_out[1152];
+            if (n_parts == 1)
+                snprintf(part_out, sizeof(part_out), "%s", opts->out_path);
+            else
+                snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
+            remove(part_out);
+        }
+        free(part_t0); free(part_t1);
         km_vocab_free(&vocab);
         free(perm_all);
         free(plan.list);
@@ -2730,11 +2894,27 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         return 1;
     }
     gguf_close(&vg);
+    free(part_t0);
+    free(part_t1);
 
-    // Emit OUT.derive.json and OUT.README.md provenance receipts
-    char json_p[1088], md_p[1088];
-    snprintf(json_p, sizeof(json_p), "%s.derive.json", opts->out_path);
-    snprintf(md_p,   sizeof(md_p),   "%s.README.md",   opts->out_path);
+    // Emit OUT.derive.json, OUT.README.md, and verbatim OUT.LICENSE.md provenance receipts
+    char json_p[1200], md_p[1200], lic_out_p[1200], lic_src_p[1024];
+    snprintf(json_p,    sizeof(json_p),    "%s.derive.json", first_final);
+    snprintf(md_p,      sizeof(md_p),      "%s.README.md",   first_final);
+    snprintf(lic_out_p, sizeof(lic_out_p), "%s.LICENSE.md",  first_final);
+    snprintf(lic_src_p, sizeof(lic_src_p), "%s/LICENSE",     opts->src_path);
+    {
+        size_t lic_len = 0;
+        char *lic_txt = plat_read_file(lic_src_p, 1048576ULL, &lic_len);
+        if (lic_txt && lic_len > 0) {
+            FILE *lf = fopen(lic_out_p, "wb");
+            if (lf) {
+                (void)fwrite(lic_txt, 1, lic_len, lf);
+                fclose(lf);
+            }
+        }
+        free(lic_txt);
+    }
 
     FILE *jf = fopen(json_p, "wb");
     if (jf) {
@@ -2743,6 +2923,10 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 "\"runner_version\":\"%s\","
                 "\"architecture\":\"kimi\","
                 "\"base_model\":\"%s\","
+                "\"license\":\"%s\","
+                "\"license_name\":\"%s\","
+                "\"split_parts\":%d,"
+                "\"total_file_bytes\":%" PRIu64 ","
                 "\"layers\":%d,"
                 "\"kda_blocks\":%d,"
                 "\"gated_dsa_blocks\":%d,"
@@ -2757,7 +2941,9 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 "\"total_weight_bytes\":%" PRIu64 ","
                 "\"vocab_size\":%d,"
                 "\"bpe_merges\":%d}\n",
-                RUNNER_VERSION, repo, vs.n_layers, vs.n_kda_blocks, vs.n_dsa_blocks,
+                RUNNER_VERSION, repo, lic, custom_kimi_lic ? "kimi-k3.1-pro" : lic,
+                n_parts, total_written_bytes,
+                vs.n_layers, vs.n_kda_blocks, vs.n_dsa_blocks,
                 vs.n_moe_blocks, vs.n_dspark_layers,
                 ggml_type_name(dense_q), ggml_type_name(gate_q), ggml_type_name(eff_warm_q),
                 vs.cold_rans ? "true" : "false",
@@ -2769,14 +2955,22 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     FILE *mf = fopen(md_p, "wb");
     if (mf) {
         fprintf(mf,
-                "---\nlicense: %s\nbase_model: %s\ntags:\n- xyntetik-runner\n- kimi\n---\n\n"
+                "---\nlicense: %s\n%sbase_model:\n- %s\n%stags:\n- gguf\n- kimi\n- xyntetik-runner\n---\n\n"
                 "# Kimi-K3.1-Pro (`ARCH_KIMI` 3-Tier Runner Artifact)\n\n"
                 "- Architecture: `kimi` (%d layers: %d KDA + %d Gated DSA, %d AttnRes blocks, %d/%d active LatentMoE experts)\n"
+                "- License: `%s`\n"
+                "- Shards: %d (%.2f GiB total)\n"
                 "- Embedded DSpark Drafter: %d layers (block_size=%d)\n"
                 "- Protected Spine: `%s` bulk / `%s` KDA+DSA gates / `F32+BF16` norms, convs, AttnRes & routers (%.2f GiB)\n"
                 "- Routed Experts: `%s` 4096-byte aligned `O_DIRECT` `io_uring` bundles (%" PRIu64 " B/expert, %.2f GiB)\n",
-                lic, repo, vs.n_layers, vs.n_kda_blocks, vs.n_dsa_blocks,
+                lic,
+                custom_kimi_lic ? "license_name: kimi-k3.1-pro\nlicense_link: LICENSE.md\n" : "",
+                repo,
+                (vs.n_dspark_layers > 0) ? "- https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark\n" : "",
+                vs.n_layers, vs.n_kda_blocks, vs.n_dsa_blocks,
                 vs.n_attn_res_blocks, vs.n_expert_used, vs.n_expert,
+                custom_kimi_lic ? "kimi-k3.1-pro" : lic,
+                n_parts, (double)total_written_bytes / 1073741824.0,
                 vs.n_dspark_layers, vs.dspark_block_size,
                 ggml_type_name(dense_q), ggml_type_name(gate_q),
                 (double)vs.spine_bytes / 1073741824.0,

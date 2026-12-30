@@ -482,9 +482,25 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
                 if (!cb) return -1;
                 if (cb->type != T_F32)
                     return km_fail(why, why_cap, "tensor '%s' must be T_F32 4-byte-word bundle", tname);
-                uint64_t abs_off = g->header_only
-                                 ? cb->header_offset
-                                 : (uint64_t)((const uint8_t *)cb->data - (const uint8_t *)g->map);
+                uint64_t abs_off = 0ULL;
+                if (g->header_only) {
+                    abs_off = cb->header_offset;
+                } else {
+                    bool found_part = false;
+                    uint32_t nmap = gguf_map_count(g);
+                    const uint8_t *p = (const uint8_t *)cb->data;
+                    for (uint32_t pi = 0; pi < nmap; pi++) {
+                        size_t psz = 0;
+                        const uint8_t *pbase = (const uint8_t *)gguf_map_part(g, pi, &psz);
+                        if (pbase && p >= pbase && p < pbase + psz) {
+                            abs_off = (uint64_t)(p - pbase);
+                            found_part = true;
+                            break;
+                        }
+                    }
+                    if (!found_part)
+                        return km_fail(why, why_cap, "tensor '%s' lies outside GGUF mapped parts", tname);
+                }
                 if ((abs_off % 4096ULL) != 0ULL)
                     return km_fail(why, why_cap,
                                    "tensor '%s' file offset %" PRIu64 " is not 4096-byte aligned",

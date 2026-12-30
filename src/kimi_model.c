@@ -113,6 +113,7 @@ typedef struct {
     km_wt ffn_latent_down, ffn_latent_norm, ffn_latent_up;
     km_wt exps_gate_up_hot, exps_down_hot;
     km_wt exps_cold_bundle;
+    uint32_t cold_part_idx;
     uint64_t cold_file_abs_off;
 } km_layer;
 
@@ -196,8 +197,10 @@ typedef struct {
     uint64_t   dev_exp_stage[2];           // PCIe Gen 5 x8 double-buffered staging slots for FreeToken q*
     uint64_t   dev_rans_stage;             // compressed rANS capsule H2D staging buffer on sm_120
 
-    // DDR5 dynamic LRU cache + O_DIRECT io_uring NVMe streamer
-    kimi_uring *uring;
+    // DDR5 dynamic LRU cache + O_DIRECT io_uring NVMe streamer (1 handle per GGUF shard w/ cold bundles)
+    kimi_uring *uring;                     // first active cold-part uring handle (for telemetry)
+    kimi_uring **urings;                   // [n_urings] indexed by cold_part_idx
+    uint32_t    n_urings;
     int         lru_slots_per_layer;
     uint8_t    *lru_arena;                 // 4096-aligned [n_moe_blocks * lru_slots_per_layer * cold_bundle_stride]
     bool        lru_arena_pinned;
@@ -337,8 +340,20 @@ bool model_kimi_bind(model_t *m, const model_params *p) {
             if ((int)rt->s.file_hot[l] < rt->s.n_expert) {
                 KM_REQ(exps_cold_bundle, "ffn_exps_cold.bundle");
                 if (ok) {
-                    ly->cold_file_abs_off =
-                        (uint64_t)(ly->exps_cold_bundle.host - (const uint8_t *)g->map);
+                    uint32_t nmap = gguf_map_count(g);
+                    const uint8_t *cp = ly->exps_cold_bundle.host;
+                    bool found_p = false;
+                    for (uint32_t pi = 0; pi < nmap; pi++) {
+                        size_t psz = 0;
+                        const uint8_t *pbase = (const uint8_t *)gguf_map_part(g, pi, &psz);
+                        if (pbase && cp >= pbase && cp < pbase + psz) {
+                            ly->cold_part_idx = pi;
+                            ly->cold_file_abs_off = (uint64_t)(cp - pbase);
+                            found_p = true;
+                            break;
+                        }
+                    }
+                    if (!found_p) ok = false;
                 }
             }
         }
@@ -604,10 +619,31 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
         bool force_pread = false;
         const char *ep = getenv("RUNNER_KIMI_FORCE_PREAD");
         if (ep && *ep && strcmp(ep, "0") != 0) force_pread = true;
-        rt->uring = kimi_uring_open(m->path, 256u, true, force_pread);
-        if (!rt->uring) {
-            fprintf(stderr, "error: kimi: failed to open O_DIRECT/io_uring stream on %s\n", m->path);
-            return false;
+        uint32_t nmap = gguf_map_count(&m->gf);
+        if (nmap == 0) nmap = 1;
+        rt->urings = (kimi_uring **)calloc((size_t)nmap, sizeof(kimi_uring *));
+        if (!rt->urings) return false;
+        rt->n_urings = nmap;
+        for (int l = 0; l < rt->s.n_layers; l++) {
+            if (rt->layers[l].ffn != 'M' || (int)rt->s.file_hot[l] >= rt->s.n_expert) continue;
+            uint32_t pi = rt->layers[l].cold_part_idx;
+            if (pi >= nmap || rt->urings[pi]) continue;
+            char part_p[4096];
+            const char *open_p = m->path;
+            if (nmap > 1) {
+                if (!gguf_split_part_path(m->path, pi, part_p, sizeof(part_p), NULL)) {
+                    fprintf(stderr, "error: kimi: cannot resolve split GGUF part %u from %s\n",
+                            pi + 1u, m->path);
+                    return false;
+                }
+                open_p = part_p;
+            }
+            rt->urings[pi] = kimi_uring_open(open_p, 256u, true, force_pread);
+            if (!rt->urings[pi]) {
+                fprintf(stderr, "error: kimi: failed to open O_DIRECT/io_uring stream on %s\n", open_p);
+                return false;
+            }
+            if (!rt->uring) rt->uring = rt->urings[pi];
         }
         rt->uring_ring_cap = rt->s.cold_bundle_stride > (4ULL * 1024ULL * 1024ULL) ? 64 : 128;
         rt->uring_stage_buf = (uint8_t *)kimi_alloc_aligned4k((size_t)rt->uring_ring_cap *
@@ -850,7 +886,12 @@ void model_kimi_free(model_t *m) {
         gpu_kimi_free_ptr(rt->gpu, rt->dev_spine_arena);
         gpu_kimi_close(rt->gpu);
     }
-    if (rt->uring) kimi_uring_close(rt->uring);
+    if (rt->urings) {
+        for (uint32_t pi = 0; pi < rt->n_urings; pi++) {
+            if (rt->urings[pi]) kimi_uring_close(rt->urings[pi]);
+        }
+        free(rt->urings);
+    }
     kimi_free_aligned4k(rt->rans_unpack_buf);
     kimi_free_aligned4k(rt->uring_stage_buf);
     kimi_free_aligned4k(rt->lru_arena);
@@ -1465,6 +1506,9 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
     int n_extra_unpack = 0;
     size_t raw_cold_tot = (size_t)(s->cold_w1_bytes + s->cold_w3_bytes + s->cold_w2_bytes);
 
+    kimi_uring *layer_ur = (rt->urings && ly->cold_part_idx < rt->n_urings)
+                         ? rt->urings[ly->cold_part_idx] : rt->uring;
+
     for (int ui = 0; ui < n_uniq; ui++) {
         km_uniq_exp *ue = &uniq[ui];
         if (ue->is_hot) {
@@ -1486,7 +1530,7 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
                 ue->w1_ptr = rec;
                 ue->w3_ptr = rec + s->cold_w1_bytes;
                 ue->w2_ptr = rec + s->cold_w1_bytes + s->cold_w3_bytes;
-            } else if (rt->uring && rt->uring_stage_buf && n_io < rt->uring_ring_cap) {
+            } else if (layer_ur && rt->uring_stage_buf && n_io < rt->uring_ring_cap) {
                 uint64_t rel_off = 0ULL;
                 uint32_t req_len = 0u;
                 km_cold_capsule_loc(s, l, ue->cold_idx, &rel_off, &req_len);
@@ -1521,12 +1565,12 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
     bool io_ready[256];
     memset(io_ready, 0, sizeof(io_ready));
 
-    if (n_io > 0) {
-        int sub = kimi_uring_submit_reads(rt->uring, io_reqs, n_io);
+    if (n_io > 0 && layer_ur) {
+        int sub = kimi_uring_submit_reads(layer_ur, io_reqs, n_io);
         if (sub > 0) {
             kimi_io_cqe cqes[256];
             int min_want = rt->async_io ? 0 : sub;
-            int got = kimi_uring_harvest(rt->uring, cqes, sub, min_want);
+            int got = kimi_uring_harvest(layer_ur, cqes, sub, min_want);
             if (rt->async_io && got < sub) {
                 for (int c = 0; c < got; c++) {
                     uint32_t tag = cqes[c].user_tag;
@@ -1534,7 +1578,7 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
                         io_ready[tag] = true;
                 }
                 int rem = sub - got;
-                if (rem > 0) (void)kimi_uring_harvest(rt->uring, cqes + got, rem, rem);
+                if (rem > 0) (void)kimi_uring_harvest(layer_ur, cqes + got, rem, rem);
                 for (int k = 0; k < n_io; k++) {
                     if (!io_ready[k]) continue;
                     int ui = io_uniq_map[k];
