@@ -698,6 +698,57 @@ int main(void) {
             fprintf(stderr, "FAIL: DSpark W=8 speculative verify + KDA 10-slot rollback != plain decode!\n");
             return 1;
         }
+        // Verify --draft-conf-min receives real per-step DSpark suffix logits (not synthetic 10/0)
+        // and preserves bit-for-bit greedy parity when truncating low-confidence suffix steps.
+        {
+            model_t mc;
+            memset(&mc, 0, sizeof(mc));
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = false };
+            if (!model_load(&mc, gguf_dsp, &mp)) return 1;
+            tokenizer tok;
+            if (!tokenizer_init(&tok, &mc.gf)) return 1;
+            sampler smp;
+            memset(&smp, 0, sizeof(smp));
+            smp.temp = 0.0f; smp.top_p = 1.0f; smp.repeat_penalty = 1.0f; smp.rng = 12345ULL;
+            engine e;
+            if (!engine_init(&e, &mc, &tok, &smp)) return 1;
+            e.ignore_eos = true;
+            e.mtp_on = true;
+            e.draft_conf_min = 0.9999f;
+            float *lg = engine_feed(&e, seq, 8);
+            if (!lg) return 1;
+            float *dl0 = model_mtp_draft_logits(&mc);
+            float *dl1 = model_mtp_step(&mc, model_mtp_hidden(&mc), 0, 9);
+            if (!dl0 || !dl1 || dl0 == dl1) {
+                fprintf(stderr, "FAIL: DSpark suffix step did not expose distinct per-step logits\n");
+                return 1;
+            }
+            int zeros1 = 0;
+            for (int v = 0; v < V; v++) if (dl1[v] == 0.0f) zeros1++;
+            if (zeros1 >= V - 2) {
+                fprintf(stderr, "FAIL: DSpark suffix logits look synthetic (%d/%d exact zeros)\n", zeros1, V);
+                return 1;
+            }
+            // Reset MTP cursor back to engine position before generating under high draft_conf_min
+            model_mtp_reset(&mc, e.pos);
+            for (int i = 0; i < 8; i++) {
+                model_kimi_mtp_note_row(&mc, 0);
+                (void)model_mtp_feed(&mc, seq[i]);
+            }
+            int ng = engine_generate(&e, lg, 16, capture_cb, NULL, NULL);
+            if (ng != 16 || memcmp(plain_hist, e.hist + 8, (size_t)ng * sizeof(int32_t)) != 0) {
+                fprintf(stderr, "FAIL: DSpark under draft_conf_min=0.9999 diverged from plain decode\n");
+                return 1;
+            }
+            if (e.spec_st.drafted >= 78) {
+                fprintf(stderr, "FAIL: expected draft_conf_min=0.9999 to truncate DSpark suffix steps (drafted=%d)\n",
+                        e.spec_st.drafted);
+                return 1;
+            }
+            engine_release(&e);
+            tokenizer_free(&tok);
+            model_free(&mc);
+        }
         fprintf(stderr, "ok: Embedded DSpark 7-token parallel drafter + 11-slot KDA rollback == plain decode bit-for-bit\n");
     }
 
@@ -1268,6 +1319,24 @@ int main(void) {
             }
         }
         model_free(&ms);
+        // Verify --protect-spine rejects sub-Q6_K bulk spine and embedding/head overrides!
+        {
+            char out_ps[576];
+            snprintf(out_ps, sizeof(out_ps), "%s/kimi_ps_bad.gguf", tmp_dir);
+            kimi_derive_opts ops_dq = {
+                .src_path = kimi_dir, .out_path = out_ps, .license = "Apache-2.0",
+                .dense_quant = T_Q4_K, .embd_quant = T_Q8_0, .gate_quant = T_Q8_0,
+                .warm_quant = T_IQ3_XXS, .hot_experts = 0, .n_threads = 2,
+                .no_dspark = true, .protect_spine = true
+            };
+            kimi_derive_opts ops_eq = ops_dq;
+            ops_eq.dense_quant = T_Q6_K;
+            ops_eq.embd_quant  = T_Q4_K;
+            if (kimi_derive_ingest(&ops_dq) == 0 || kimi_derive_ingest(&ops_eq) == 0) {
+                fprintf(stderr, "FAIL: expected --protect-spine to reject < q6_k spine or embd override\n");
+                return 1;
+            }
+        }
 #ifndef _WIN32
         // Verify unmarked pre-existing scratch shard survives streaming ingest close untouched!
         {

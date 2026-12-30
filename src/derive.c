@@ -443,7 +443,7 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
         fprintf(stderr, "error: --protect-spine needs --target-size, --quant, or a checkpoint foundry parent\n");
         return 1;
     }
-    if (o->protect_spine && o->recipe[0] && !nemochonk_derive_is_checkpoint(o->parent)) {
+    if (o->protect_spine && o->recipe[0] && !is_ckpt) {
         int dq = quantize_type_from_name(o->recipe[0]);
         if (!quantize_type_is_spine_safe(dq)) {
             fprintf(stderr, "error: --protect-spine refuses --quant %s (< q6_k) across the non-routed spine; "
@@ -3178,6 +3178,7 @@ int derive_main(int argc, char **argv) {
             .n_threads = d.o.threads ? atoi(d.o.threads) : 0,
             .no_dspark = d.o.no_mtp,
             .cold_rans = cold_rans,
+            .protect_spine = d.o.protect_spine,
         };
         return kimi_derive_ingest(&kmo);
     }

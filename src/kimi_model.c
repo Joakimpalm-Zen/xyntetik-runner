@@ -168,7 +168,8 @@ typedef struct {
     int32_t         dsp_cached_drafts[16];
     int             dsp_cached_n;
     int             dsp_cached_cursor;
-    float          *dsp_last_logits;   // [n_vocab]
+    int             dsp_block_cap;     // max drafted steps cached in dsp_block_logits (1..15)
+    float          *dsp_block_logits;  // [dsp_block_cap, n_vocab] real base + Markov logits per drafted step
     float          *dsp_last_hidden;   // [n_embd]
 
     // KDA recurrent state: [n_kda_blocks][H * D * D] + conv [n_kda_blocks][3 * 3 * H * D]
@@ -585,15 +586,17 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
         if (rt->dsp_kv_cap > rt->n_ctx + 32) rt->dsp_kv_cap = rt->n_ctx + 32;
         size_t kv_elems = (size_t)rt->s.n_dspark_layers * (size_t)rt->dsp_kv_cap *
                           (size_t)rt->s.dspark_kv_heads * (size_t)rt->s.dspark_head_dim;
-        rt->dsp_k_cache     = (float *)calloc(kv_elems, sizeof(float));
-        rt->dsp_v_cache     = (float *)calloc(kv_elems, sizeof(float));
-        rt->dsp_aux_ring    = (float *)calloc((size_t)rt->max_batch * (size_t)rt->s.n_dspark_aux *
-                                              (size_t)rt->s.n_embd, sizeof(float));
-        rt->dsp_pending_aux = (float *)calloc((size_t)rt->s.n_dspark_aux * (size_t)rt->s.n_embd, sizeof(float));
-        rt->dsp_last_logits = (float *)calloc((size_t)rt->s.n_vocab, sizeof(float));
-        rt->dsp_last_hidden = (float *)calloc((size_t)rt->s.n_embd, sizeof(float));
+        rt->dsp_block_cap = rt->s.dspark_block_size > 0 ? rt->s.dspark_block_size : 7;
+        if (rt->dsp_block_cap > 15) rt->dsp_block_cap = 15;
+        rt->dsp_k_cache      = (float *)calloc(kv_elems, sizeof(float));
+        rt->dsp_v_cache      = (float *)calloc(kv_elems, sizeof(float));
+        rt->dsp_aux_ring     = (float *)calloc((size_t)rt->max_batch * (size_t)rt->s.n_dspark_aux *
+                                               (size_t)rt->s.n_embd, sizeof(float));
+        rt->dsp_pending_aux  = (float *)calloc((size_t)rt->s.n_dspark_aux * (size_t)rt->s.n_embd, sizeof(float));
+        rt->dsp_block_logits = (float *)calloc((size_t)rt->dsp_block_cap * (size_t)rt->s.n_vocab, sizeof(float));
+        rt->dsp_last_hidden  = (float *)calloc((size_t)rt->s.n_embd, sizeof(float));
         if (!rt->dsp_k_cache || !rt->dsp_v_cache || !rt->dsp_aux_ring ||
-            !rt->dsp_pending_aux || !rt->dsp_last_logits || !rt->dsp_last_hidden)
+            !rt->dsp_pending_aux || !rt->dsp_block_logits || !rt->dsp_last_hidden)
             return false;
     }
 
@@ -879,7 +882,7 @@ void model_kimi_free(model_t *m) {
     free(rt->dsp_v_cache);
     free(rt->dsp_aux_ring);
     free(rt->dsp_pending_aux);
-    free(rt->dsp_last_logits);
+    free(rt->dsp_block_logits);
     free(rt->dsp_last_hidden);
     free(rt->logits_all);
     free(rt->scratch_host);
@@ -2567,7 +2570,8 @@ static bool km_dspark_insert_context_pos(model_t *m, km_rt *rt, const float *aux
 static bool km_dspark_propose_block(model_t *m, km_rt *rt, int anchor_pos, int32_t anchor_tok) {
     const kimi_shape *s = &rt->s;
     int B   = s->dspark_block_size > 0 ? s->dspark_block_size : 7;
-    if (B > 15) B = 15;
+    if (B > rt->dsp_block_cap) B = rt->dsp_block_cap;
+    if (B <= 0 || !rt->dsp_block_logits) return false;
     int D   = s->n_embd;
     int QH  = s->dspark_heads;
     int KVH = s->dspark_kv_heads;
@@ -2586,13 +2590,13 @@ static bool km_dspark_propose_block(model_t *m, km_rt *rt, int anchor_pos, int32
     float *Sub    = (float *)calloc((size_t)B * (size_t)D, sizeof(float));
     float *Fg     = (float *)calloc((size_t)B * (size_t)FF, sizeof(float));
     float *Fu     = (float *)calloc((size_t)B * (size_t)FF, sizeof(float));
-    float *Base_L = (float *)calloc((size_t)B * (size_t)s->n_vocab, sizeof(float));
+    float *Base_L = rt->dsp_block_logits;
     float *M_emb  = (float *)calloc((size_t)MR, sizeof(float));
     float *M_bias = (float *)calloc((size_t)s->n_vocab, sizeof(float));
     if (!H_cur || !X_n || !Q_all || !K_all || !V_all || !A_out ||
-        !Sub || !Fg || !Fu || !Base_L || !M_emb || !M_bias) {
+        !Sub || !Fg || !Fu || !M_emb || !M_bias) {
         free(H_cur); free(X_n); free(Q_all); free(K_all); free(V_all); free(A_out);
-        free(Sub); free(Fg); free(Fu); free(Base_L); free(M_emb); free(M_bias);
+        free(Sub); free(Fg); free(Fu); free(M_emb); free(M_bias);
         return false;
     }
 
@@ -2723,10 +2727,10 @@ static bool km_dspark_propose_block(model_t *m, km_rt *rt, int anchor_pos, int32
             float *lq = Base_L + (size_t)q * (size_t)s->n_vocab;
             int best_id = 0;
             float best_v = lq[0] + M_bias[0];
-            if (q == 0) rt->dsp_last_logits[0] = best_v;
+            lq[0] = best_v;
             for (int v = 1; v < s->n_vocab; v++) {
                 float lv = lq[v] + M_bias[v];
-                if (q == 0) rt->dsp_last_logits[v] = lv;
+                lq[v] = lv;
                 if (lv > best_v) { best_v = lv; best_id = v; }
             }
             rt->dsp_cached_drafts[q] = (int32_t)best_id;
@@ -2741,7 +2745,7 @@ static bool km_dspark_propose_block(model_t *m, km_rt *rt, int anchor_pos, int32
     }
 
     free(H_cur); free(X_n); free(Q_all); free(K_all); free(V_all); free(A_out);
-    free(Sub); free(Fg); free(Fu); free(Base_L); free(M_emb); free(M_bias);
+    free(Sub); free(Fg); free(Fu); free(M_emb); free(M_bias);
     return ok;
 }
 
@@ -2805,9 +2809,10 @@ float *model_kimi_mtp_draft_logits(model_t *m) {
     if (!rt || !rt->dspark_bound) return NULL;
     int anchor_pos = rt->dsp_feed_pos - 1;
     if (anchor_pos < 0) anchor_pos = 0;
-    if (!km_dspark_propose_block(m, rt, anchor_pos, rt->dsp_last_tok)) return NULL;
+    if (!km_dspark_propose_block(m, rt, anchor_pos, rt->dsp_last_tok) || rt->dsp_cached_n <= 0)
+        return NULL;
     rt->dsp_cached_cursor = 1;
-    return rt->dsp_last_logits;
+    return rt->dsp_block_logits;
 }
 
 int model_kimi_mtp_draft_token(model_t *m) {
@@ -2825,9 +2830,8 @@ float *model_kimi_mtp_step(model_t *m, const float *h, int32_t tok, int pos) {
     (void)h; (void)tok; (void)pos;
     km_rt *rt = km_of(m);
     if (!rt || !rt->dspark_bound || rt->dsp_cached_cursor >= rt->dsp_cached_n) return NULL;
-    int nxt = rt->dsp_cached_drafts[rt->dsp_cached_cursor++];
-    for (int v = 0; v < rt->s.n_vocab; v++) rt->dsp_last_logits[v] = (v == nxt) ? 10.0f : 0.0f;
-    return rt->dsp_last_logits;
+    int q = rt->dsp_cached_cursor++;
+    return rt->dsp_block_logits + (size_t)q * (size_t)rt->s.n_vocab;
 }
 
 int model_kimi_mtp_step_token(model_t *m, const float *h, int32_t tok, int pos) {

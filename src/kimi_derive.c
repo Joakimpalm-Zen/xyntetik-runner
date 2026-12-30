@@ -1725,17 +1725,31 @@ static bool km_ensure_shard(km_st_shard *cur, const char *src_dir, const char *w
     return km_st_open(cur, src_dir, want_rel, stream_repo, scratch_dir);
 }
 
+static bool km_is_spine_safe_quant(int q) {
+    return q == T_F32 || q == T_F16 || q == T_BF16 || q == T_Q8_0 || q == T_Q6_K;
+}
+
 int kimi_derive_ingest(const kimi_derive_opts *opts) {
     if (!opts || !opts->src_path || !opts->out_path) {
         fprintf(stderr, "error: derive(kimi): need -m CHECKPOINT_DIR and -o OUT.gguf\n");
         return 1;
     }
 
-    int dense_q = opts->dense_quant ? opts->dense_quant : T_Q4_K;
+    int dense_q = opts->dense_quant ? opts->dense_quant
+                                    : (opts->protect_spine ? T_Q6_K : T_Q4_K);
     int gate_q  = opts->gate_quant  ? opts->gate_quant  : T_Q8_0;
     int warm_q  = opts->warm_quant  ? opts->warm_quant  : T_IQ3_XXS;
     int embd_q  = opts->embd_quant  ? opts->embd_quant
-                                    : (dense_q == T_Q4_K ? T_Q6_K : dense_q);
+                                    : (opts->protect_spine && dense_q == T_Q6_K ? T_Q8_0
+                                      : (dense_q == T_Q4_K ? T_Q6_K : dense_q));
+
+    if (opts->protect_spine &&
+        (!km_is_spine_safe_quant(dense_q) || !km_is_spine_safe_quant(embd_q))) {
+        fprintf(stderr, "error: derive(kimi): --protect-spine requires bulk spine (--quant) and "
+                "embedding/head (--embd-quant) precision to stay >= q6_k (got %s / %s)\n",
+                ggml_type_name(dense_q), ggml_type_name(embd_q));
+        return 1;
+    }
 
     if (dense_q != T_BF16 && dense_q != T_Q8_0 && dense_q != T_Q6_K &&
         dense_q != T_Q4_K && dense_q != T_Q3_K && dense_q != T_F32) {
