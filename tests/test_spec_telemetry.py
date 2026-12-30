@@ -268,4 +268,3 @@ def test_draft_conf_min_persists_across_server_unload_reload(tmp_path):
         assert _http(srv, "/unload")["status"] == "ok"
         second = _http(srv, "/v1/completions", payload)["runner_telemetry"]["speculation"]
         assert second == first
-

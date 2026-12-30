@@ -99,15 +99,25 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
     ck(zero_ulp && any_nonzero,
        "canonicalized MXFP4 rANS capsule is non-zero and 0-ULP bit-identical in vec_dot across all 128 rows");
 
-    // 3. Corrupt final state / offset must fail closed.
-    uint8_t *corrupt = (uint8_t *)malloc(sz_can);
-    memcpy(corrupt, pkt_can, sz_can);
-    corrupt[hdr_can.plane1_off + 516u] ^= 0x01u; // tamper expected plane1 raw_len
-    ck(!rans_decode_capsule_cpu(corrupt, sz_can, raw_b, dec_can, NULL),
-       "tampered rANS plane length fails closed");
-    free(corrupt);
+    // 3. Corrupt final state / offset must fail closed on CPU.
+    uint8_t *corrupt_hdr = (uint8_t *)malloc(sz_can);
+    uint8_t *corrupt_pay = (uint8_t *)malloc(sz_can);
+    ck(corrupt_hdr && corrupt_pay, "allocate tampered capsule buffers");
+    if (corrupt_hdr && corrupt_pay) {
+        memcpy(corrupt_hdr, pkt_can, sz_can);
+        corrupt_hdr[hdr_can.plane1_off + 516u] ^= 0x01u; // tamper expected plane1 raw_len
+        ck(!rans_decode_capsule_cpu(corrupt_hdr, sz_can, raw_b, dec_can, NULL),
+           "tampered rANS plane length fails closed on CPU");
 
-    // 4. CUDA GPU rANS decode + sX[16][33] tiled matvec parity when sm_86+ device is available.
+        memcpy(corrupt_pay, pkt_can, sz_can);
+        corrupt_pay[hdr_can.comp_bytes - 1u] ^= 0xFFu; // tamper terminal stream byte
+        ck(!rans_decode_capsule_cpu(corrupt_pay, sz_can, raw_b, dec_can, NULL),
+           "tampered rANS terminal stream byte fails closed on CPU");
+    }
+
+    // 4. CUDA GPU rANS decode + sX[16][33] tiled matvec parity (guarded by RUNNER_GPU_CUDA
+    //    so macOS Metal test-gates-core builds skip CUDA-only checks cleanly).
+#ifdef RUNNER_GPU_CUDA
     gpu_nc *g = gpu_nc_open();
     if (g) {
         int cc_maj = 0, cc_min = 0;
@@ -115,7 +125,9 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
            "gpu_nc_open loads compute_86 PTX module and reports sm_86+ capability");
         uint64_t d_pkt = 0, d_raw = 0;
         uint8_t *gpu_dec = (uint8_t *)malloc(raw_b);
-        if (gpu_dec && gpu_nc_alloc(g, &d_pkt, sz_can) && gpu_nc_alloc(g, &d_raw, raw_b)) {
+        bool alloc_ok = gpu_dec && gpu_nc_alloc(g, &d_pkt, sz_can) && gpu_nc_alloc(g, &d_raw, raw_b);
+        ck(alloc_ok, "allocate CUDA device buffers for rANS capsule check");
+        if (alloc_ok) {
             memset(gpu_dec, 0, raw_b);
             bool gok = gpu_nc_htod(g, d_pkt, pkt_can, sz_can) &&
                        gpu_nc_rans_decode_capsule(g, pkt_can, d_pkt, sz_can, raw_b, d_raw, 0) &&
@@ -123,14 +135,33 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
             ck(gok && memcmp(gpu_dec, dec_can, raw_b) == 0,
                "CUDA nc_rans_decode_plane matches CPU 2-plane MXFP4 decode byte for byte");
 
+            // Negative controls on CUDA: inner raw_len tamper and terminal byte tamper must fail closed!
+            if (corrupt_hdr && corrupt_pay) {
+                ck(gpu_nc_htod(g, d_pkt, corrupt_hdr, sz_can) &&
+                   !gpu_nc_rans_decode_capsule(g, corrupt_hdr, d_pkt, sz_can, raw_b, d_raw, 0),
+                   "tampered rANS inner plane length fails closed on CUDA");
+                ck(gpu_nc_htod(g, d_pkt, corrupt_pay, sz_can) &&
+                   !gpu_nc_rans_decode_capsule(g, corrupt_pay, d_pkt, sz_can, raw_b, d_raw, 0),
+                   "tampered rANS terminal stream byte fails closed on CUDA");
+            }
+
             // Test sX[16][33] tiled multi-row matvec across T = 1, 5, 16 on MXFP4!
             enum { T_MAX = 16 };
             float *X = (float *)malloc(T_MAX * n_in * sizeof(float));
             float *Y_gpu = (float *)malloc(T_MAX * n_rows * sizeof(float));
             uint64_t d_X = 0, d_Y = 0;
-            if (X && Y_gpu &&
-                gpu_nc_alloc(g, &d_X, T_MAX * n_in * sizeof(float)) &&
-                gpu_nc_alloc(g, &d_Y, T_MAX * n_rows * sizeof(float))) {
+            bool mv_alloc = X && Y_gpu &&
+                            gpu_nc_alloc(g, &d_X, T_MAX * n_in * sizeof(float)) &&
+                            gpu_nc_alloc(g, &d_Y, T_MAX * n_rows * sizeof(float));
+            ck(mv_alloc, "allocate CUDA device buffers for sX[16][33] matvec check");
+            if (mv_alloc) {
+                // Layout/stride validation negative controls:
+                ck(!gpu_nc_matvec_sX_tiled(g, d_raw, T_Q4_0, d_X, (int)n_in, d_Y, (int)n_rows, (int)n_in, (int)n_rows, 1, 0.0f, 0) &&
+                   !gpu_nc_matvec_sX_tiled(g, d_raw, T_MXFP4, d_X, (int)n_in, d_Y, (int)n_rows, 30, (int)n_rows, 1, 0.0f, 0) &&
+                   !gpu_nc_matvec_sX_tiled(g, d_raw, T_Q3_K, d_X, (int)n_in, d_Y, (int)n_rows, 128, (int)n_rows, 1, 0.0f, 0) &&
+                   !gpu_nc_matvec_sX_tiled(g, d_raw, T_MXFP4, d_X, 64, d_Y, (int)n_rows, (int)n_in, (int)n_rows, 2, 0.0f, 0),
+                   "gpu_nc_matvec_sX_tiled rejects unsupported types, unaligned K, and undersized strides");
+
                 for (size_t i = 0; i < T_MAX * n_in; i++)
                     X[i] = ((int)(xorshift32(&rng) & 511u) - 256) * (1.0f / 128.0f);
                 gpu_nc_htod(g, d_X, X, T_MAX * n_in * sizeof(float));
@@ -185,7 +216,9 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
                 const size_t q3_rows = 32, q3_in = 512, q3_nblk = q3_rows * (q3_in / 256u), q3_row_b = (q3_in / 256u) * 110u;
                 uint8_t *q3_w = (uint8_t *)malloc(q3_rows * q3_row_b);
                 uint64_t d_q3 = 0;
-                if (q3_w && gpu_nc_alloc(g, &d_q3, q3_rows * q3_row_b)) {
+                bool q3_alloc = q3_w && gpu_nc_alloc(g, &d_q3, q3_rows * q3_row_b);
+                ck(q3_alloc, "allocate CUDA device buffer for T_Q3_K sX[16][33] check");
+                if (q3_alloc) {
                     for (size_t b = 0; b < q3_nblk; b++) {
                         uint8_t *blk = q3_w + b * 110u;
                         for (size_t j = 0; j < 108u; j++)
@@ -221,6 +254,11 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
     } else {
         printf("ok: CUDA rANS & sX[16][33] kernel check skipped (no sm_86+ CUDA device)\n");
     }
+#else
+    printf("ok: CUDA rANS & sX[16][33] kernel check skipped (non-CUDA build)\n");
+#endif
+    free(corrupt_hdr);
+    free(corrupt_pay);
 
     tpool_destroy(tp);
     free(raw);

@@ -1071,11 +1071,25 @@ def main():
         raw_abs = os.path.join(os.path.dirname(man_path), raw_rel)
         ordered_lg.numpy().astype("<f4").tofile(raw_abs)
         raw_sha = side_file(raw_abs, None)["sha256"]
-        repo_spec = args.repo_a or os.path.basename(os.path.normpath(args.hf))
-        if "@" in repo_spec:
-            r_repo, r_rev = repo_spec.split("@", 1)
+        if args.gold_rows:
+            ref_block = None
         else:
-            r_repo, r_rev = repo_spec, (reference_sha or "local")
+            repo_spec = args.repo_a or os.path.basename(os.path.normpath(args.hf))
+            if "@" in repo_spec:
+                r_repo, r_rev = repo_spec.split("@", 1)
+            else:
+                r_repo, r_rev = repo_spec, (reference_sha or "local")
+            ref_block = {
+                "repo": r_repo,
+                "revision": r_rev,
+                "class": reference_class or type(model).__name__,
+                "dtype": upcast or "float32",
+                "device": "cpu",
+                "producer": "scripts/gold-logits.py",
+                "producer_mode": "upcast-at-use" if args.upcast_at_use else (
+                    "disk-offload" if args.offload_dir else "float32"),
+                "weights_sha256": reference_sha,
+            }
         manifest = {
             "schema_version": "xyntetik.runner.ref-logits.v1",
             "n_vocab": int(ordered_lg.shape[1]),
@@ -1090,17 +1104,7 @@ def main():
                 "row_indices": [int(r) for r in keep_sorted],
                 "sha256": raw_sha,
             },
-            "reference": {
-                "repo": r_repo,
-                "revision": r_rev,
-                "class": reference_class or type(model).__name__,
-                "dtype": upcast or "float32",
-                "device": "cpu",
-                "producer": "scripts/gold-logits.py",
-                "producer_mode": "upcast-at-use" if args.upcast_at_use else (
-                    "disk-offload" if args.offload_dir else "float32"),
-                "weights_sha256": reference_sha,
-            },
+            "reference": ref_block,
         }
         with open(man_path, "w", encoding="utf-8") as mf:
             json.dump(manifest, mf, indent=2)

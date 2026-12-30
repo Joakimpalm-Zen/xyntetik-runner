@@ -12790,13 +12790,14 @@ static size_t recurrent_state_bytes(const model_t *m);
 // files; the row count is recorded either way, so a forward that does not
 // file leaves no rows to restore.
 static bool recurrent_keep_begin(model_t *m, int n) {
-    bool keep = !m->gpu && m->spec_want_all >= n && n <= m->spec_batch;
+    bool keep = !m->gpu && !m->ssm_keep_failed && m->spec_want_all >= n && n <= m->spec_batch;
     if (keep && !m->ssm_conv_keep) {
         m->ssm_conv_keep = calloc((size_t)m->spec_batch, recurrent_conv_bytes(m));
         m->ssm_state_keep = calloc((size_t)m->spec_batch, recurrent_state_bytes(m));
         if (!m->ssm_conv_keep || !m->ssm_state_keep) {
             free(m->ssm_conv_keep); free(m->ssm_state_keep);
             m->ssm_conv_keep = m->ssm_state_keep = NULL;
+            m->ssm_keep_failed = true;
         }
     }
     if (!m->ssm_conv_keep) keep = false;
@@ -23844,6 +23845,7 @@ static float *forward_batch_run_inner(model_t *m, const int32_t *tokens, int n, 
 static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int pos,
                                 bool want_logits) {
     m->ssm_keep_n = 0;
+    m->ssm_keep_failed = false;
     tpool_forward_begin(m->tp);
     float *lg = forward_batch_run_inner(m, tokens, n, pos, want_logits);
     tpool_forward_end(m->tp);

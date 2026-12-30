@@ -794,4 +794,15 @@ def test_full_vocab_f64_detects_tail_reallocation_invisible_to_top20_floor2(tmp_
     assert want_kl > 5e-4
     assert dfull["summary"]["sides"]["a"]["mean_kld_vs_gold"] == pytest.approx(want_kl, rel=1e-12, abs=1e-14)
 
-
+    # Precomputed --gold-rows + --emit-ref-manifest must omit reference provenance (no weights_sha256 eligibility).
+    emitted_from_rows = tmp_path / "from_rows_manifest.json"
+    _run_main([
+        "--hf", str(ckpt), "--corpus", str(corpus),
+        "--min-prefix", "4", "--stride", "2", "--max-positions", str(len(scored)),
+        "--gold-rows", str(gold_p), "--gold-ids", str(ids_p),
+        "--emit-ref-manifest", str(emitted_from_rows),
+        "--threads", "1",
+    ], monkeypatch, capsys)
+    man_rows = json.loads(emitted_from_rows.read_text())
+    assert man_rows["reference"] is None
+    assert man_rows["logits"]["shape"] == [len(scored), V]

@@ -128,6 +128,8 @@ static struct {
     CUresult (*PrimaryCtxRetain)(CUcontext *, CUdevice);
     CUresult (*PrimaryCtxRelease)(CUdevice);
     CUresult (*CtxSetCurrent)(CUcontext);
+    CUresult (*CtxGetCurrent)(CUcontext *);   // optional: preserve caller context across probes
+    CUresult (*CtxGetDevice)(CUdevice *);     // optional: key probes per active device
     CUresult (*MemGetInfo)(size_t *, size_t *);
     CUresult (*DeviceGetAttribute)(int *, int, CUdevice);
     CUresult (*MemAlloc)(CUdeviceptr *, size_t);
@@ -266,6 +268,8 @@ static bool cu_load_now(void) {
     cu.PrimaryCtxRetain  = dl_sym(cu.lib, "cuDevicePrimaryCtxRetain");
     cu.PrimaryCtxRelease = sym2("cuDevicePrimaryCtxRelease");
     cu.CtxSetCurrent     = dl_sym(cu.lib, "cuCtxSetCurrent");
+    cu.CtxGetCurrent     = dl_sym(cu.lib, "cuCtxGetCurrent");
+    cu.CtxGetDevice      = dl_sym(cu.lib, "cuCtxGetDevice");
     cu.MemGetInfo        = sym2("cuMemGetInfo");
     // optional: every driver since CUDA 2.0 has it, but treating it as
     // required would brick init over a probe whose absence just means
@@ -1317,87 +1321,102 @@ float gpu_moe_warm_share_qstar(double pcie_gbs, double host_gbs) {
     return (float)q;
 }
 
-static pthread_mutex_t g_ws_cal_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool            g_ws_cal_done = false;
-static float           g_ws_cal_val  = 0.20f;
+enum { WS_CAL_MAX_DEVS = 16 };
+static pthread_mutex_t   g_ws_cal_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool              g_ws_cal_done[WS_CAL_MAX_DEVS];
+static float             g_ws_cal_val[WS_CAL_MAX_DEVS];
 static volatile uint64_t g_ws_cal_sink = 0;
 
 static float cuda_warm_share_auto_frac(void) {
     pthread_mutex_lock(&g_ws_cal_mu);
-    if (g_ws_cal_done) {
-        float cached = g_ws_cal_val;
+    if (!cu_load() || cu.Init(0) != 0) {
+        pthread_mutex_unlock(&g_ws_cal_mu);
+        return 0.20f;
+    }
+
+    CUcontext prev_ctx = NULL;
+    if (cu.CtxGetCurrent) (void)cu.CtxGetCurrent(&prev_ctx);
+
+    int ndev = 0;
+    CUdevice dev = 0;
+    bool have_dev = false;
+    if (prev_ctx && cu.CtxGetDevice && cu.CtxGetDevice(&dev) == 0 && dev >= 0) {
+        have_dev = true;
+    } else if (cu.DeviceGetCount(&ndev) == 0 && ndev >= 1 && cu.DeviceGet(&dev, 0) == 0) {
+        have_dev = true;
+    }
+    int slot = (have_dev && dev >= 0 && dev < WS_CAL_MAX_DEVS) ? (int)dev : 0;
+    if (g_ws_cal_done[slot]) {
+        float cached = g_ws_cal_val[slot];
         pthread_mutex_unlock(&g_ws_cal_mu);
         return cached;
     }
 
     float q = 0.20f;
-    if (cu_load() && cu.Init(0) == 0) {
-        int ndev = 0;
-        CUdevice dev = 0;
-        if (cu.DeviceGetCount(&ndev) == 0 && ndev >= 1 && cu.DeviceGet(&dev, 0) == 0) {
-            CUcontext probe_ctx = NULL;
-            bool retained = false;
-            if (cu.PrimaryCtxRetain(&probe_ctx, dev) == 0) {
-                if (cu.CtxSetCurrent(probe_ctx) == 0) {
-                    retained = true;
-                } else {
-                    cu.PrimaryCtxRelease(dev);
-                    probe_ctx = NULL;
-                }
+    if (have_dev) {
+        CUcontext probe_ctx = NULL;
+        bool retained = false;
+        if (cu.PrimaryCtxRetain(&probe_ctx, dev) == 0) {
+            if (cu.CtxSetCurrent(probe_ctx) == 0) {
+                retained = true;
+            } else {
+                cu.PrimaryCtxRelease(dev);
+                probe_ctx = NULL;
             }
-            if (probe_ctx && cu.MemAllocHost && cu.MemFreeHost) {
-                const size_t pcie_bytes = 8u * 1024u * 1024u;
-                const size_t host_bytes = 16u * 1024u * 1024u;
-                void *h_pin = NULL;
-                CUdeviceptr d_buf = 0;
-                uint64_t *h_mem = (uint64_t *)malloc(host_bytes);
-                if (h_mem && cu.MemAllocHost(&h_pin, pcie_bytes) == 0 &&
-                    cu.MemAlloc(&d_buf, pcie_bytes) == 0) {
-                    memset(h_pin, 0x5a, pcie_bytes);
-                    const size_t nw = host_bytes / sizeof(uint64_t);
-                    for (size_t i = 0; i < nw; i++) h_mem[i] = (uint64_t)i * 2654435761ULL;
+        }
+        if (probe_ctx && cu.MemAllocHost && cu.MemFreeHost) {
+            const size_t pcie_bytes = 8u * 1024u * 1024u;
+            const size_t host_bytes = 16u * 1024u * 1024u;
+            void *h_pin = NULL;
+            CUdeviceptr d_buf = 0;
+            uint64_t *h_mem = (uint64_t *)malloc(host_bytes);
+            if (h_mem && cu.MemAllocHost(&h_pin, pcie_bytes) == 0 &&
+                cu.MemAlloc(&d_buf, pcie_bytes) == 0) {
+                memset(h_pin, 0x5a, pcie_bytes);
+                const size_t nw = host_bytes / sizeof(uint64_t);
+                for (size_t i = 0; i < nw; i++) h_mem[i] = (uint64_t)i * 2654435761ULL;
 
-                    if (cu.MemcpyHtoD(d_buf, h_pin, pcie_bytes) == 0) {
-                        double t0 = plat_now();
-                        bool ok = true;
-                        for (int r = 0; r < 4; r++) {
-                            if (cu.MemcpyHtoD(d_buf, h_pin, pcie_bytes) != 0) { ok = false; break; }
-                        }
-                        double dt_pcie = plat_now() - t0;
+                if (cu.MemcpyHtoD(d_buf, h_pin, pcie_bytes) == 0) {
+                    double t0 = plat_now();
+                    bool ok = true;
+                    for (int r = 0; r < 4; r++) {
+                        if (cu.MemcpyHtoD(d_buf, h_pin, pcie_bytes) != 0) { ok = false; break; }
+                    }
+                    double dt_pcie = plat_now() - t0;
 
-                        uint64_t acc = 0;
-                        for (size_t i = 0; i < nw; i += 8) acc ^= h_mem[i];
-                        double t1 = plat_now();
-                        for (int r = 0; r < 4; r++) {
-                            uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-                            for (size_t i = 0; i < nw; i += 4) {
-                                s0 += h_mem[i];
-                                s1 += h_mem[i + 1];
-                                s2 += h_mem[i + 2];
-                                s3 += h_mem[i + 3];
-                            }
-                            acc ^= (s0 + s1) ^ (s2 + s3);
+                    uint64_t acc = 0;
+                    for (size_t i = 0; i < nw; i += 8) acc ^= h_mem[i];
+                    double t1 = plat_now();
+                    for (int r = 0; r < 4; r++) {
+                        uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                        for (size_t i = 0; i < nw; i += 4) {
+                            s0 += h_mem[i];
+                            s1 += h_mem[i + 1];
+                            s2 += h_mem[i + 2];
+                            s3 += h_mem[i + 3];
                         }
-                        double dt_host = plat_now() - t1;
-                        g_ws_cal_sink = acc;
+                        acc ^= (s0 + s1) ^ (s2 + s3);
+                    }
+                    double dt_host = plat_now() - t1;
+                    g_ws_cal_sink = acc;
 
-                        if (ok && dt_pcie > 1e-6 && dt_host > 1e-6) {
-                            double pcie_gbs = (4.0 * (double)pcie_bytes / 1e9) / dt_pcie;
-                            double host_gbs = (4.0 * (double)host_bytes / 1e9) / dt_host;
-                            q = gpu_moe_warm_share_qstar(pcie_gbs, host_gbs);
-                        }
+                    if (ok && dt_pcie > 1e-6 && dt_host > 1e-6) {
+                        double pcie_gbs = (4.0 * (double)pcie_bytes / 1e9) / dt_pcie;
+                        double host_gbs = (4.0 * (double)host_bytes / 1e9) / dt_host;
+                        q = gpu_moe_warm_share_qstar(pcie_gbs, host_gbs);
                     }
                 }
-                if (d_buf) cu.MemFree(d_buf);
-                if (h_pin) cu.MemFreeHost(h_pin);
-                free(h_mem);
             }
-            if (retained) cu.PrimaryCtxRelease(dev);
+            if (d_buf) cu.MemFree(d_buf);
+            if (h_pin) cu.MemFreeHost(h_pin);
+            free(h_mem);
         }
+        if (cu.CtxSetCurrent) (void)cu.CtxSetCurrent(prev_ctx);
+        if (retained) cu.PrimaryCtxRelease(dev);
     }
 
-    g_ws_cal_val  = q;
-    g_ws_cal_done = true;
+    g_ws_cal_val[slot]  = q;
+    g_ws_cal_done[slot] = true;
     pthread_mutex_unlock(&g_ws_cal_mu);
     return q;
 }
@@ -24672,14 +24691,26 @@ bool gpu_nc_rans_decode_capsule(gpu_nc *g, const uint8_t *pkt_host_hdr, uint64_t
         if (hdr.plane0_off < 32u || hdr.plane0_off >= hdr.comp_bytes ||
             (size_t)hdr.plane0_len != expect_raw_bytes)
             return false;
-        uint64_t p0 = d_pkt + (uint64_t)hdr.plane0_off;
         uint32_t rl0 = hdr.plane0_len;
         uint32_t nc0 = (rl0 + RANS_CHUNK_SYMS - 1u) >> RANS_CHUNK_SHIFT;
+        size_t hdr_b0 = 520u + 4u * ((size_t)nc0 + 1u);
+        size_t plane0_sz = (size_t)hdr.comp_bytes - (size_t)hdr.plane0_off;
+        if (hdr_b0 > plane0_sz) return false;
+        uint32_t pav0 = (uint32_t)(plane0_sz - hdr_b0);
+        uint64_t d_err = 0;
+        if (!gpu_nc_alloc(g, &d_err, sizeof(uint32_t))) return false;
+        uint32_t err_host = 1u;
+        uint64_t p0 = d_pkt + (uint64_t)hdr.plane0_off;
         int sm0 = 0;
-        void *args0[] = { &p0, &rl0, &nc0, &sm0, &d_dst_raw };
-        return gpu_nc_launch(g, GPU_NC_K_RANS_DECODE_PLANE,
-                             (nc0 + 127u) / 128u, 1, 1, 128, 1, 1, 0, stream_id, args0) &&
-               gpu_nc_sync_stream(g, stream_id);
+        void *args0[] = { &p0, &pav0, &rl0, &nc0, &sm0, &d_dst_raw, &d_err };
+        bool ok = gpu_nc_memset_zero(g, d_err, sizeof(uint32_t)) &&
+                  gpu_nc_launch(g, GPU_NC_K_RANS_DECODE_PLANE,
+                                (nc0 + 127u) / 128u, 1, 1, 128, 1, 1, 0, stream_id, args0) &&
+                  gpu_nc_sync_stream(g, stream_id) &&
+                  gpu_nc_dtoh(g, &err_host, d_err, sizeof(uint32_t)) &&
+                  err_host == 0u;
+        gpu_nc_free_ptr(g, d_err);
+        return ok;
     }
     if (hdr.plane_mode == 1u && hdr.n_planes == 2u) {
         if ((expect_raw_bytes % 17u) != 0) return false;
@@ -24689,19 +24720,34 @@ bool gpu_nc_rans_decode_capsule(gpu_nc *g, const uint8_t *pkt_host_hdr, uint64_t
         if (hdr.plane0_off < 32u || hdr.plane1_off <= hdr.plane0_off ||
             hdr.plane1_off >= hdr.comp_bytes)
             return false;
-        uint64_t p0 = d_pkt + (uint64_t)hdr.plane0_off;
-        uint64_t p1 = d_pkt + (uint64_t)hdr.plane1_off;
         uint32_t rl0 = hdr.plane0_len, rl1 = hdr.plane1_len;
         uint32_t nc0 = (rl0 + RANS_CHUNK_SYMS - 1u) >> RANS_CHUNK_SHIFT;
         uint32_t nc1 = (rl1 + RANS_CHUNK_SYMS - 1u) >> RANS_CHUNK_SHIFT;
+        size_t hdr_b0 = 520u + 4u * ((size_t)nc0 + 1u);
+        size_t hdr_b1 = 520u + 4u * ((size_t)nc1 + 1u);
+        size_t plane0_sz = (size_t)hdr.plane1_off - (size_t)hdr.plane0_off;
+        size_t plane1_sz = (size_t)hdr.comp_bytes - (size_t)hdr.plane1_off;
+        if (hdr_b0 > plane0_sz || hdr_b1 > plane1_sz) return false;
+        uint32_t pav0 = (uint32_t)(plane0_sz - hdr_b0);
+        uint32_t pav1 = (uint32_t)(plane1_sz - hdr_b1);
+        uint64_t d_err = 0;
+        if (!gpu_nc_alloc(g, &d_err, sizeof(uint32_t))) return false;
+        uint32_t err_host = 1u;
+        uint64_t p0 = d_pkt + (uint64_t)hdr.plane0_off;
+        uint64_t p1 = d_pkt + (uint64_t)hdr.plane1_off;
         int sm0 = 1, sm1 = 2;
-        void *args0[] = { &p0, &rl0, &nc0, &sm0, &d_dst_raw };
-        void *args1[] = { &p1, &rl1, &nc1, &sm1, &d_dst_raw };
-        return gpu_nc_launch(g, GPU_NC_K_RANS_DECODE_PLANE,
-                             (nc0 + 127u) / 128u, 1, 1, 128, 1, 1, 0, stream_id, args0) &&
-               gpu_nc_launch(g, GPU_NC_K_RANS_DECODE_PLANE,
-                             (nc1 + 127u) / 128u, 1, 1, 128, 1, 1, 0, stream_id, args1) &&
-               gpu_nc_sync_stream(g, stream_id);
+        void *args0[] = { &p0, &pav0, &rl0, &nc0, &sm0, &d_dst_raw, &d_err };
+        void *args1[] = { &p1, &pav1, &rl1, &nc1, &sm1, &d_dst_raw, &d_err };
+        bool ok = gpu_nc_memset_zero(g, d_err, sizeof(uint32_t)) &&
+                  gpu_nc_launch(g, GPU_NC_K_RANS_DECODE_PLANE,
+                                (nc0 + 127u) / 128u, 1, 1, 128, 1, 1, 0, stream_id, args0) &&
+                  gpu_nc_launch(g, GPU_NC_K_RANS_DECODE_PLANE,
+                                (nc1 + 127u) / 128u, 1, 1, 128, 1, 1, 0, stream_id, args1) &&
+                  gpu_nc_sync_stream(g, stream_id) &&
+                  gpu_nc_dtoh(g, &err_host, d_err, sizeof(uint32_t)) &&
+                  err_host == 0u;
+        gpu_nc_free_ptr(g, d_err);
+        return ok;
     }
     return false;
 }
@@ -24711,10 +24757,26 @@ bool gpu_nc_matvec_sX_tiled(gpu_nc *g, uint64_t d_W, int wtype, uint64_t d_X, in
                             float beta_dst, int stream_id) {
     if (!g || !d_W || !d_X || !d_Y || n_in <= 0 || n_out <= 0 || T <= 0 || T > 16)
         return false;
+    if (x_stride < n_in || y_stride < n_out)
+        return false;
+    switch (wtype) {
+        case T_F32:
+        case T_BF16:
+            break;
+        case T_Q8_0:
+        case T_MXFP4:
+            if ((n_in & 31) != 0) return false;
+            break;
+        case T_Q3_K:
+            if ((n_in & 255) != 0) return false;
+            break;
+        default:
+            return false;
+    }
     void *args[] = { &d_W, &wtype, &d_X, &x_stride, &d_Y, &y_stride,
                      &n_in, &n_out, &T, &beta_dst };
     return gpu_nc_launch(g, GPU_NC_K_MV_SX_TILED,
-                         (unsigned)((n_out + 3) / 4), 1, 1, 128, 1, 1, 0, stream_id, args) &&
+                         ((unsigned)n_out + 3u) / 4u, 1, 1, 128, 1, 1, 0, stream_id, args) &&
            gpu_nc_sync_stream(g, stream_id);
 }
 

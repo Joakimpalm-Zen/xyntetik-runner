@@ -14,6 +14,7 @@ The publisher reference (--reference hf:DIR) runs gold-logits.py; the test
 points RUNNER_GOLD_LOGITS at a stand-in that writes a canned result, so the
 card's pass and fail wording is checked without torch.
 """
+import hashlib
 import json
 import math
 import os
@@ -1463,7 +1464,7 @@ def test_protect_spine_splits_mixed_moe_blocks_and_refuses_unsafe_floors(runner_
                  if "_exps" not in k and ("attn_" in k or "_shexp" in k or "token_embd" in k or k == "output.weight")}
     assert not ({"Q4_K", "Q4_0"} & spine_lad), f"ladder spine leaked below Q6_K: {spine_lad}"
 
-    # 4. Lossy sub-q6_k parent spine is refused rather than silently promoted as "protected".
+    # 4. Lossy sub-q6_k parent spine is refused under BOTH --target-size AND direct --quant.
     lossy_parent = tmp_path / "lossy_q4k.gguf"
     rc, _, err = derive(runner_bin, moe, lossy_parent, "--quant", "q4_k")
     assert rc == 0, err
@@ -1471,10 +1472,19 @@ def test_protect_spine_splits_mixed_moe_blocks_and_refuses_unsafe_floors(runner_
                         "--target-size", str(lossy_parent.stat().st_size * 2),
                         "--high", "q6_k", "--low", "q3_k", "--protect-spine")
     assert rc != 0 and "lossy" in err
+    rc, _, err = derive(runner_bin, lossy_parent, tmp_path / "fake_direct_q8.gguf",
+                        "--quant", "q8_0", "--protect-spine")
+    assert rc != 0 and "lossy" in err
 
 
 def test_derive_kld_mode_full_vocab_f64_via_emitted_manifest(runner_bin, tmp_path):
-    parent = make_parent(tmp_path)
+    bos_parent = make_parent(tmp_path)
+    # Build a no-BOS variant (add_bos_token = False) to exercise n_special == 0 with surplus corpus!
+    pbytes = bos_parent.read_bytes()
+    needle = b"tokenizer.ggml.add_bos_token\x07\x00\x00\x00\x01"
+    assert needle in pbytes
+    parent = tmp_path / "nobos_parent.gguf"
+    parent.write_bytes(pbytes.replace(needle, b"tokenizer.ggml.add_bos_token\x07\x00\x00\x00\x00", 1))
     hf = tmp_path / "hf_dir"
     hf.mkdir()
 
@@ -1483,19 +1493,20 @@ def test_derive_kld_mode_full_vocab_f64_via_emitted_manifest(runner_bin, tmp_pat
                         "--quant", "q4_0", "--kld-mode", "full-vocab-f64")
     assert rc != 0 and "--reference" in err
 
-    # Stand-in gold-logits.py supporting --emit-ref-manifest using parent's real score tokens & V=256.
-    corpus = tmp_path / "corpus.txt"
-    corpus.write_text(CORPUS, encoding="utf-8")
+    # Stand-in gold-logits.py supporting --emit-ref-manifest on a no-BOS parent with surplus corpus (>200 tokens).
+    corpus = tmp_path / "long_corpus.txt"
+    corpus.write_text(CORPUS * 4, encoding="utf-8")
     pscore_json = tmp_path / "probe.score.json"
     subprocess.run(
         [str(runner_bin), "-m", str(parent), "--score", "--score-top", "20",
-         "-f", str(corpus), "--score-out", str(pscore_json), "--score-tokens", "180",
+         "-f", str(corpus), "--score-out", str(pscore_json), "--score-tokens", "240",
          "--gpu", "off", "-c", "256", "-t", "2"],
         check=True, cwd=ROOT,
     )
     probe = json.loads(pscore_json.read_text())
     toks = probe["tokens"]
     n_spec = probe.get("n_special", 0)
+    assert n_spec == 0 and len(toks) >= 200, "fixture must exercise no-BOS model with surplus corpus tokens"
     n_vocab = probe["n_vocab"]
 
     fake_emit = tmp_path / "fake_emit_gold.py"
@@ -1539,6 +1550,7 @@ with open(man_path, "w") as mf:
     rc, _, err = derive(
         runner_bin, parent, out,
         "--quant", "q4_0", "--reference", f"hf:{hf}", "--kld-mode", "full-vocab-f64",
+        "--window", "4:4:16", "--corpus", str(corpus),
         "--base-model", "org/fake@1111111111111111111111111111111111111111",
         env={"RUNNER_GOLD_LOGITS": str(fake_emit)},
     )
@@ -1553,3 +1565,41 @@ with open(man_path, "w") as mf:
                    check=True, cwd=ROOT)
     assert "full-vocabulary float64 KL" in card_regen.read_text()
 
+    # Explicit --kld-mode top20-floor2 must be refused against ANY --reference logits: manifest (pooled top-K included).
+    topk_dir = tmp_path / "topk_man"
+    topk_dir.mkdir()
+    csha = hashlib.sha256(corpus.read_bytes()).hexdigest()
+    scored_k = [4 + n * 4 - 1 for n in range(4)]
+    span_k = toks[: 4 + 4 * 4 + 1]
+    K = 8
+    (topk_dir / "vals.f32").write_bytes(struct.pack(f"<{len(scored_k) * K}f", *([1.0] * (len(scored_k) * K))))
+    (topk_dir / "ids.i32").write_bytes(struct.pack(f"<{len(scored_k) * K}i", *([j for _ in scored_k for j in range(K)])))
+    (topk_dir / "tail.f32").write_bytes(struct.pack(f"<{len(scored_k)}f", *([-5.0] * len(scored_k))))
+    topk_man = topk_dir / "manifest.json"
+    topk_man.write_text(json.dumps({
+        "schema_version": "xyntetik.runner.ref-logits.v1",
+        "n_vocab": n_vocab,
+        "n_special": 0,
+        "tokens": span_k,
+        "corpus": {"sha256": csha},
+        "logits": {
+            "path": "vals.f32",
+            "format": "topk",
+            "dtype": "float32",
+            "topk": K,
+            "shape": [len(scored_k), K],
+            "row_indices": scored_k,
+            "sha256": hashlib.sha256((topk_dir / "vals.f32").read_bytes()).hexdigest(),
+            "ids_path": "ids.i32",
+            "ids_sha256": hashlib.sha256((topk_dir / "ids.i32").read_bytes()).hexdigest(),
+            "tail_path": "tail.f32",
+            "tail_sha256": hashlib.sha256((topk_dir / "tail.f32").read_bytes()).hexdigest(),
+        },
+    }), encoding="utf-8")
+    rc, _, err = derive(
+        runner_bin, parent, tmp_path / "bad_top20_on_topk.gguf",
+        "--quant", "q4_0", "--window", "4:4:4",
+        "--reference", f"logits:{topk_man}", "--kld-mode", "top20-floor2",
+        "--corpus", str(corpus),
+    )
+    assert rc != 0 and "top20-floor2" in err

@@ -7,6 +7,7 @@
 #endif
 
 #include "uring_io.h"
+#include "compat.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -69,6 +70,8 @@ struct uring_io {
     uring_io_cqe pread_cq[URING_IO_MAX_CAP];
     int          pread_cq_head;
     int          pread_cq_tail;
+    uring_io_enter_fn test_enter_fn;
+    void             *test_enter_ud;
 };
 
 #ifdef RUNNER_HAVE_LINUX_URING
@@ -94,8 +97,9 @@ uring_io *uring_io_open(const char *path, uint32_t queue_depth, bool direct_io, 
 #ifdef _WIN32
     (void)direct_io;
     (void)force_pread;
-    u->hfile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    u->hfile = (HANDLE)plat_create_file(path, GENERIC_READ,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     if (u->hfile == INVALID_HANDLE_VALUE) {
         free(u);
         return NULL;
@@ -114,10 +118,10 @@ uring_io *uring_io_open(const char *path, uint32_t queue_depth, bool direct_io, 
 #else
     direct_io = false;
 #endif
-    int fd = open(path, flags);
+    int fd = plat_open(path, flags, 0);
 #ifdef O_DIRECT
     if (fd < 0 && direct_io && (errno == EINVAL || errno == EOPNOTSUPP)) {
-        fd = open(path, O_RDONLY);
+        fd = plat_open(path, O_RDONLY, 0);
         direct_io = false;
     }
 #endif
@@ -228,14 +232,21 @@ int uring_io_inflight(const uring_io *u) {
     return u ? u->inflight : 0;
 }
 
+void uring_io_test_set_enter_fn(uring_io *u, uring_io_enter_fn fn, void *ud) {
+    if (!u) return;
+    u->test_enter_fn = fn;
+    u->test_enter_ud = ud;
+}
+
 int uring_io_submit_reads(uring_io *u, const uring_io_req *reqs, int n_reqs) {
     if (!u || !reqs || n_reqs <= 0) return 0;
 
 #ifdef RUNNER_HAVE_LINUX_URING
     if (u->use_uring) {
-        uint32_t tail = *u->sq_tail;
-        uint32_t head = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
-        uint32_t mask = *u->sq_ring_mask;
+        uint32_t tail0 = *u->sq_tail;
+        uint32_t tail  = tail0;
+        uint32_t head  = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
+        uint32_t mask  = *u->sq_ring_mask;
         int queued = 0;
 
         for (int i = 0; i < n_reqs; i++) {
@@ -257,13 +268,32 @@ int uring_io_submit_reads(uring_io *u, const uring_io_req *reqs, int n_reqs) {
         if (queued == 0) return 0;
 
         atomic_store_explicit((_Atomic uint32_t *)u->sq_tail, tail, memory_order_release);
-        int ret;
-        do {
-            ret = sys_io_uring_enter(u->ring_fd, (unsigned)queued, 0u, 0u);
-        } while (ret < 0 && errno == EINTR);
-        if (ret < 0) return -1;
-        u->inflight += ret;
-        return ret;
+        int submitted = 0;
+        while (submitted < queued) {
+            unsigned rem = (unsigned)(queued - submitted);
+            int ret = u->test_enter_fn
+                    ? u->test_enter_fn(u->ring_fd, rem, 0u, 0u, u->test_enter_ud)
+                    : sys_io_uring_enter(u->ring_fd, rem, 0u, 0u);
+            if (ret < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (ret == 0) break;
+            submitted += ret;
+        }
+        if (submitted < queued) {
+            // Reconcile SQ tail to the actual kernel-consumed prefix (no SQPOLL):
+            // prevents unconsumed SQEs from executing on a later io_uring_enter
+            // when the caller resubmits the remaining request suffix.
+            uint32_t khead = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
+            uint32_t consumed_tail = tail0 + (uint32_t)submitted;
+            if ((int32_t)(khead - consumed_tail) > 0) consumed_tail = khead;
+            atomic_store_explicit((_Atomic uint32_t *)u->sq_tail, consumed_tail, memory_order_release);
+            submitted = (int)(consumed_tail - tail0);
+            if (submitted == 0) return -1;
+        }
+        u->inflight += submitted;
+        return submitted;
     }
 #endif
 

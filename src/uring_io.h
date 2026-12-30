@@ -41,4 +41,10 @@ int uring_io_harvest(uring_io *u, uring_io_cqe *out, int max_out, int min_comple
 void *uring_alloc_aligned4k(size_t bytes);
 void  uring_free_aligned4k(void *p);
 
+// Test-only seam: override io_uring_enter submission step to exercise short
+// or failing enter calls without kernel fault injection (NULL restores native).
+typedef int (*uring_io_enter_fn)(int ring_fd, unsigned to_submit,
+                                 unsigned min_complete, unsigned flags, void *ud);
+void uring_io_test_set_enter_fn(uring_io *u, uring_io_enter_fn fn, void *ud);
+
 #endif // RUNNER_URING_IO_H

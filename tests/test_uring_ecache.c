@@ -12,11 +12,16 @@
 #include "gpu.h"
 #include "test_stdout.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 static int g_fail = 0;
 
@@ -24,6 +29,26 @@ static void ck(int cond, const char *what) {
     if (!cond) { fprintf(stderr, "FAIL: %s\n", what); g_fail = 1; }
     else        printf("ok: %s\n", what);
 }
+
+#if defined(__linux__) && defined(__NR_io_uring_enter)
+typedef struct { int step; } short_enter_ctx;
+
+static int short_enter_cb(int ring_fd, unsigned to_submit,
+                          unsigned min_complete, unsigned flags, void *ud) {
+    short_enter_ctx *sc = (short_enter_ctx *)ud;
+    sc->step++;
+    if (sc->step == 1) {
+        unsigned one = to_submit > 1u ? 1u : to_submit;
+        return (int)syscall(__NR_io_uring_enter, ring_fd, one, min_complete, flags, NULL, 0UL);
+    }
+    if (sc->step == 2) {
+        errno = EAGAIN;
+        return -1;
+    }
+    unsigned chunk = to_submit > 2u ? 2u : to_submit;
+    return (int)syscall(__NR_io_uring_enter, ring_fd, chunk, min_complete, flags, NULL, 0UL);
+}
+#endif
 
 static void test_freetoken_qstar_math(void) {
     // Analytical anchor 1: PCIe 5.0 x8 (26.2 GB/s) + DDR5 (56.0 GB/s) -> 26.2 / 82.2 = 0.31873479...
@@ -126,6 +151,51 @@ static void test_uring_io_scattered_aligned_reads(void) {
     }
     ck(match_gold && memcmp(buf_native, buf_pread, 6u * BLK_SZ) == 0,
        "scattered reads match ground-truth bytes and native/pread parity bit for bit");
+
+#if defined(__linux__) && defined(__NR_io_uring_enter)
+    // Test short io_uring_enter & error reconciliation for exact once-only completion!
+    {
+        uring_io *us = uring_io_open(path, 16, false, false);
+        if (us && strcmp(uring_io_backend(us), "io_uring") == 0) {
+            memset(buf_native, 0, 4u * BLK_SZ);
+            uring_io_req r4[4];
+            for (int i = 0; i < 4; i++) {
+                r4[i].offset   = (uint64_t)order[i] * BLK_SZ;
+                r4[i].dst      = buf_native + (size_t)i * BLK_SZ;
+                r4[i].len      = BLK_SZ;
+                r4[i].user_tag = (uint32_t)(200 + i);
+            }
+            short_enter_ctx sc = { 0 };
+            uring_io_test_set_enter_fn(us, short_enter_cb, &sc);
+            int s1 = uring_io_submit_reads(us, r4, 4);
+            ck(s1 == 1, "short+EAGAIN io_uring_enter reconciles sq_tail and returns 1 consumed");
+            // Resubmit the unsubmitted suffix r4[1..3] (3 requests, driven in 2+1 chunks by step 3 & 4)
+            int s2 = uring_io_submit_reads(us, r4 + s1, 4 - s1);
+            ck(s2 == 3 && sc.step == 4, "resubmitted suffix completes across multi-step partial io_uring_enter");
+
+            uring_io_cqe c4[6];
+            int got4 = 0;
+            while (got4 < 4) {
+                int h = uring_io_harvest(us, c4 + got4, 6 - got4, 4 - got4);
+                if (h <= 0) break;
+                got4 += h;
+            }
+            // Non-blocking poll must see 0 duplicate/orphaned completions!
+            int extra = uring_io_harvest(us, c4 + 4, 2, 0);
+            uint32_t mask4 = 0;
+            bool ok4 = (got4 == 4 && extra == 0 && uring_io_inflight(us) == 0);
+            for (int i = 0; ok4 && i < 4; i++) {
+                if (c4[i].res != BLK_SZ || c4[i].user_tag < 200u || c4[i].user_tag >= 204u) ok4 = false;
+                else mask4 |= (1u << (c4[i].user_tag - 200u));
+                if (memcmp(buf_native + (size_t)i * BLK_SZ,
+                           gold + (size_t)order[i] * BLK_SZ, BLK_SZ) != 0)
+                    ok4 = false;
+            }
+            ck(ok4 && mask4 == 0x0fu, "short io_uring_enter + suffix resubmit yields exact once-only completions");
+        }
+        if (us) uring_io_close(us);
+    }
+#endif
 
     uring_free_aligned4k(buf_native);
     uring_free_aligned4k(buf_pread);

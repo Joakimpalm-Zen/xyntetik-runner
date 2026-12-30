@@ -6125,14 +6125,17 @@ extern "C" __global__ void nc_mqa_sparse_attn_fast_paged_hot(
 // -----------------------------------------------------------------------------
 extern "C" __global__ void nc_rans_decode_plane(
     const unsigned char *pbuf,
+    uint32_t pay_avail,
     uint32_t raw_len,
     uint32_t n_chunks,
     int scatter_mode,
-    unsigned char *dst)
+    unsigned char *dst,
+    uint32_t *err_flag)
 {
     __shared__ uint16_t s_freq[256];
     __shared__ uint16_t s_cum[256];
     __shared__ uint8_t  s_lut[4096];
+    __shared__ uint32_t s_bad;
 
     int tid = (int)threadIdx.x;
     for (int s = tid; s < 256; s += (int)blockDim.x)
@@ -6141,12 +6144,21 @@ extern "C" __global__ void nc_rans_decode_plane(
 
     if (tid == 0) {
         uint32_t sum = 0;
+        uint32_t bad = 0;
         for (int s = 0; s < 256; s++) {
             s_cum[s] = (uint16_t)sum;
-            sum += (uint32_t)s_freq[s];
+            uint32_t fs = (uint32_t)s_freq[s];
+            if (sum + fs > 4096u) bad = 1u;
+            sum += fs;
         }
+        if (sum != 4096u) bad = 1u;
+        if (nc_u32_le(pbuf + 512u) != n_chunks || nc_u32_le(pbuf + 516u) != raw_len)
+            bad = 1u;
+        s_bad = bad;
+        if (bad) atomicOr(err_flag, 1u);
     }
     __syncthreads();
+    if (s_bad) return;
 
     for (int s = tid; s < 256; s += (int)blockDim.x) {
         uint32_t c0 = s_cum[s];
@@ -6162,7 +6174,10 @@ extern "C" __global__ void nc_rans_decode_plane(
     const unsigned char *coff_ptr = pbuf + 520u;
     uint32_t o0 = nc_u32_le(coff_ptr + (size_t)chunk_id * 4u);
     uint32_t o1 = nc_u32_le(coff_ptr + (size_t)(chunk_id + 1u) * 4u);
-    if (o1 < o0 || (o1 - o0) < 4u) return;
+    if (o1 < o0 || (o1 - o0) < 4u || o1 > pay_avail) {
+        atomicOr(err_flag, 1u);
+        return;
+    }
 
     size_t hdr_b = 520u + 4u * ((size_t)n_chunks + 1u);
     const unsigned char *p    = pbuf + hdr_b + o0;
@@ -6187,6 +6202,8 @@ extern "C" __global__ void nc_rans_decode_plane(
             dst[(idx >> 4) * 17u + 1u + (idx & 15u)] = sym;
         }
     }
+    if (p != pend || x != (1u << 23))
+        atomicOr(err_flag, 1u);
 }
 
 static __device__ __constant__ float c_nc_mxfp4_kvalues[16] = {

@@ -589,6 +589,7 @@ typedef struct {
     // (the device path keeps its own, gpu_recurrent_restore_row)
     float *ssm_conv_keep, *ssm_state_keep;  // [spec_batch][buffer]
     int    ssm_keep_n;                      // rows the last keep-forward filed (0: none)
+    bool   ssm_keep_failed;                 // latched for the forward if lazy keep calloc failed
     int    ssm_snap_pos;                   // position that snapshot is valid at, -1 = none
     // Turn mark (tracer 7): a second, independent checkpoint of the same two
     // buffers, taken at a request's prompt boundary so the NEXT request on the
