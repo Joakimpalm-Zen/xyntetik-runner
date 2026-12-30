@@ -7,6 +7,7 @@
                         // kernel_args.h here: metal.m keeps its own copies of its structs
 #include "model.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 
@@ -1406,6 +1407,98 @@ bool    gpu_mtp_run_argmax(model_t *m, bool use_hid, int q0, const int32_t *tok,
 bool    gpu_ink2_step_readout(gpu_ink2 *h, gpu_ink2_kv *kv, int p0,
                               const float *emb_row, float *logits, model_t *m);
 bool    gpu_ink2_fetch_last_logits(gpu_ink2 *h, gpu_ink2_kv *kv, float *logits, int n_vocab);
+
+// Kimi-K3.1-Pro ("kimi") sm_120 CUDA device interface (implemented in cuda.c,
+// stubbed on non-CUDA builds).
+typedef struct gpu_kimi gpu_kimi;
+enum {
+    GPU_KIMI_K_RMSNORM = 0,
+    GPU_KIMI_K_LAYERNORM,
+    GPU_KIMI_K_ATTN_RES_MIX,
+    GPU_KIMI_K_SITU_MUL,
+    GPU_KIMI_K_SILU_MUL,
+    GPU_KIMI_K_VEC_ADD_SCALE,
+    GPU_KIMI_K_KDA_CONV_SILU,
+    GPU_KIMI_K_KDA_RECUR_STEP,
+    GPU_KIMI_K_KDA_RMSNORM_GATED,
+    GPU_KIMI_K_DSA_CACHE_STORE,
+    GPU_KIMI_K_DSA_IDX_SCORE,
+    GPU_KIMI_K_DSA_MLA_ABSORBED_CTX,
+    GPU_KIMI_K_MLA_APPLY_GATE,
+    GPU_KIMI_K_MATVEC_UNIVERSAL,
+    GPU_KIMI_K_RANS_DECODE_PLANE,
+    GPU_KIMI_K_DSPARK_QKNORM_ROPE,
+    GPU_KIMI_K_DSPARK_SWA_GQA,
+    GPU_KIMI_K_DSPARK_STORE_KV,
+    GPU_KIMI_K_COUNT
+};
+
+#ifdef RUNNER_GPU_METAL
+static inline gpu_kimi *gpu_kimi_open(void) { return NULL; }
+static inline void      gpu_kimi_close(gpu_kimi *g) { (void)g; }
+static inline bool      gpu_kimi_activate(gpu_kimi *g) { (void)g; return false; }
+static inline bool      gpu_kimi_alloc(gpu_kimi *g, uint64_t *dptr, size_t nbytes) {
+    (void)g; (void)nbytes; if (dptr) *dptr = 0; return false;
+}
+static inline void      gpu_kimi_free_ptr(gpu_kimi *g, uint64_t dptr) { (void)g; (void)dptr; }
+static inline void     *gpu_kimi_host_alloc(gpu_kimi *g, size_t nbytes, bool *pinned_out) {
+    (void)g; if (pinned_out) *pinned_out = false; return nbytes ? malloc(nbytes) : NULL;
+}
+static inline void      gpu_kimi_host_free(gpu_kimi *g, void *ptr, bool pinned) {
+    (void)g; (void)pinned; free(ptr);
+}
+static inline bool      gpu_kimi_host_register(gpu_kimi *g, void *ptr, size_t nbytes) {
+    (void)g; (void)ptr; (void)nbytes; return false;
+}
+static inline void      gpu_kimi_host_unregister(gpu_kimi *g, void *ptr) {
+    (void)g; (void)ptr;
+}
+static inline bool      gpu_kimi_htod(gpu_kimi *g, uint64_t dst, const void *src, size_t nbytes) {
+    (void)g; (void)dst; (void)src; (void)nbytes; return false;
+}
+static inline bool      gpu_kimi_htod_async(gpu_kimi *g, uint64_t dst, const void *src, size_t nbytes, int stream_id) {
+    (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false;
+}
+static inline bool      gpu_kimi_dtoh(gpu_kimi *g, void *dst, uint64_t src, size_t nbytes) {
+    (void)g; (void)dst; (void)src; (void)nbytes; return false;
+}
+static inline bool      gpu_kimi_dtoh_async(gpu_kimi *g, void *dst, uint64_t src, size_t nbytes, int stream_id) {
+    (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false;
+}
+static inline bool      gpu_kimi_memset_zero(gpu_kimi *g, uint64_t dst, size_t nbytes) {
+    (void)g; (void)dst; (void)nbytes; return false;
+}
+static inline bool      gpu_kimi_launch(gpu_kimi *g, int kid, unsigned gx, unsigned gy, unsigned gz,
+                                        unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                                        int stream_id, void **args) {
+    (void)g; (void)kid; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
+    (void)smem; (void)stream_id; (void)args; return false;
+}
+static inline bool      gpu_kimi_sync_stream(gpu_kimi *g, int stream_id) {
+    (void)g; (void)stream_id; return false;
+}
+static inline bool      gpu_kimi_sync(gpu_kimi *g) { (void)g; return false; }
+#else
+gpu_kimi *gpu_kimi_open(void);
+void      gpu_kimi_close(gpu_kimi *g);
+bool      gpu_kimi_activate(gpu_kimi *g);
+bool      gpu_kimi_alloc(gpu_kimi *g, uint64_t *dptr, size_t nbytes);
+void      gpu_kimi_free_ptr(gpu_kimi *g, uint64_t dptr);
+void     *gpu_kimi_host_alloc(gpu_kimi *g, size_t nbytes, bool *pinned_out);
+void      gpu_kimi_host_free(gpu_kimi *g, void *ptr, bool pinned);
+bool      gpu_kimi_host_register(gpu_kimi *g, void *ptr, size_t nbytes);
+void      gpu_kimi_host_unregister(gpu_kimi *g, void *ptr);
+bool      gpu_kimi_htod(gpu_kimi *g, uint64_t dst, const void *src, size_t nbytes);
+bool      gpu_kimi_htod_async(gpu_kimi *g, uint64_t dst, const void *src, size_t nbytes, int stream_id);
+bool      gpu_kimi_dtoh(gpu_kimi *g, void *dst, uint64_t src, size_t nbytes);
+bool      gpu_kimi_dtoh_async(gpu_kimi *g, void *dst, uint64_t src, size_t nbytes, int stream_id);
+bool      gpu_kimi_memset_zero(gpu_kimi *g, uint64_t dst, size_t nbytes);
+bool      gpu_kimi_launch(gpu_kimi *g, int kid, unsigned gx, unsigned gy, unsigned gz,
+                          unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                          int stream_id, void **args);
+bool      gpu_kimi_sync_stream(gpu_kimi *g, int stream_id);
+bool      gpu_kimi_sync(gpu_kimi *g);
+#endif
 
 // Wave C: Speculative tree verification, segmented host-MoE CUDA graphs,
 // GPU warmShare assistance, and opt-in dynamic CUDA VMM physical-page pool.

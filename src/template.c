@@ -256,6 +256,11 @@ int template_detect(const char *meta_tmpl, tokenizer *tok) {
             return TMPL_PHI4;
         if (strstr(meta_tmpl, "<|turn>"))             return gemma4_variant(meta_tmpl);
         if (strstr(meta_tmpl, "<start_of_turn>"))     return TMPL_GEMMA;
+        if (strstr(meta_tmpl, "<|open|>") && strstr(meta_tmpl, "<|end_of_msg|>"))
+            return TMPL_KIMI_K3;
+        if (strstr(meta_tmpl, "<|im_user|>") && strstr(meta_tmpl, "<|im_middle|>") &&
+            strstr(meta_tmpl, "<|im_end|>"))
+            return TMPL_KIMI;
         if (strstr(meta_tmpl, "[MODEL_SETTINGS]"))    return TMPL_MISTRAL_V15;
         if (strstr(meta_tmpl, "[INST]"))
             return strstr(meta_tmpl, "<<SYS>>") ? TMPL_LLAMA2
@@ -283,6 +288,10 @@ int template_detect(const char *meta_tmpl, tokenizer *tok) {
     // one that pre-seeds NOTHING, a no-op on both).
     if (tok_find(tok, "<|turn>") >= 0)             return TMPL_GEMMA4;
     if (tok_find(tok, "<start_of_turn>") >= 0)     return TMPL_GEMMA;
+    if (tok_find(tok, "<|open|>") >= 0 && tok_find(tok, "<|end_of_msg|>") >= 0)
+        return TMPL_KIMI_K3;
+    if (tok_find(tok, "<|im_user|>") >= 0 && tok_find(tok, "<|im_middle|>") >= 0)
+        return TMPL_KIMI;
     if (tok_find(tok, "[MODEL_SETTINGS]") >= 0)    return TMPL_MISTRAL_V15;
     }
 
@@ -375,6 +384,8 @@ static const struct { int tmpl; const char *name; bool flag; } TEMPLATE_NAMES[] 
     { TMPL_INKLING2, "inkling2", true },
     { TMPL_MUSE, "muse", true },
     { TMPL_MUSE15, "muse15", true },
+    { TMPL_KIMI, "kimi", true },
+    { TMPL_KIMI_K3, "kimi-k3", true },
     { TMPL_HARMONY, "harmony", true },
     { TMPL_GRANITE, "granite", true },
     { TMPL_GRANITE4, "granite4", true },
@@ -1029,6 +1040,21 @@ static const char *qwen4_switch_conflict(struct jv *req) {
 
 int req_template_effort(int tmpl, struct jv *req, const char **why) {
     *why = NULL;
+    if (tmpl == TMPL_KIMI_K3) {
+        jv *kw = req ? jv_get((jv *)req, "chat_template_kwargs") : NULL;
+        jv *v  = kw && kw->type == J_OBJ ? jv_get(kw, "thinking_effort") : NULL;
+        if (!v || v->type == J_NULL) v = kw && kw->type == J_OBJ ? jv_get(kw, "reasoning_effort") : NULL;
+        if (!v || v->type == J_NULL) v = req ? jv_get((jv *)req, "reasoning_effort") : NULL;
+        // Kimi-K3.1-Pro tokenization_kimi.py: kwargs.setdefault("thinking_effort", "max")
+        if (!v || v->type == J_NULL) return MISTRAL_V15_EFFORT_MAX;
+        const char *s = jv_str(v, NULL);
+        int eff = s ? template_parse_mistral_v15_effort(s) : -1;
+        if (eff < 0) {
+            *why = "reasoning_effort must be one of low, high, max for Kimi-K3.1-Pro";
+            return -1;
+        }
+        return eff;
+    }
     if (tmpl == TMPL_MISTRAL_V15) {
         jv *kw = req ? jv_get((jv *)req, "chat_template_kwargs") : NULL;
         jv *v  = kw && kw->type == J_OBJ ? jv_get(kw, "reasoning_effort") : NULL;
@@ -5040,6 +5066,229 @@ static bool msv15_msg_text(const chat_msg *m, sbuf *b) {
 // Default reasoning_effort is "high" (overriding third-party templates that
 // defaulted to "low"). No forced [THINK] opener is appended after [/INST] or
 // [/TOOL_RESULTS]; BOS is prepended once by the tokenizer.
+static size_t kimi_k3_emit_attr(char *out, size_t cap, size_t off, const char *key, const char *val) {
+    off = emit(out, cap, off, " %s=\"", key, NULL);
+    for (const char *p = val ? val : ""; *p; p++) {
+        if (*p == '&')      off = emit(out, cap, off, "&amp;", NULL, NULL);
+        else if (*p == '"') off = emit(out, cap, off, "&quot;", NULL, NULL);
+        else { char ch[2] = { *p, 0 }; off = emit(out, cap, off, "%s", ch, NULL); }
+    }
+    off = emit(out, cap, off, "\"", NULL, NULL);
+    return off;
+}
+static const char *kimi_k3_xtml_type(const jv *v) {
+    if (!v || v->type == J_NULL) return "null";
+    if (v->type == J_BOOL) return "boolean";
+    if (v->type == J_NUM)  return "number";
+    if (v->type == J_STR)  return "string";
+    if (v->type == J_OBJ)  return "object";
+    return "array";
+}
+static jv *kimi_k3_deep_sort(const jv *v) {
+    if (!v) return NULL;
+    if (v->type == J_ARR) {
+        jv *a = calloc(1, sizeof *a);
+        if (!a) return NULL;
+        a->type = J_ARR;
+        if (v->n > 0) {
+            a->items = calloc((size_t)v->n, sizeof *a->items);
+            if (!a->items) { free(a); return NULL; }
+            a->n = v->n;
+            for (int i = 0; i < v->n; i++) {
+                a->items[i] = kimi_k3_deep_sort(v->items[i]);
+                if (!a->items[i]) { jv_free(a); return NULL; }
+            }
+        }
+        return a;
+    }
+    if (v->type == J_OBJ) {
+        jv *o = calloc(1, sizeof *o);
+        if (!o) return NULL;
+        o->type = J_OBJ;
+        if (v->n > 0) {
+            int *ord = malloc((size_t)v->n * sizeof *ord);
+            o->keys  = calloc((size_t)v->n, sizeof *o->keys);
+            o->items = calloc((size_t)v->n, sizeof *o->items);
+            if (!ord || !o->keys || !o->items) {
+                free(ord); free(o->keys); free(o->items); free(o); return NULL;
+            }
+            for (int i = 0; i < v->n; i++) ord[i] = i;
+            for (int i = 1; i < v->n; i++) {
+                int ki = ord[i], j = i - 1;
+                while (j >= 0 && strcmp(v->keys[ord[j]], v->keys[ki]) > 0) {
+                    ord[j + 1] = ord[j]; j--;
+                }
+                ord[j + 1] = ki;
+            }
+            o->n = v->n;
+            for (int i = 0; i < v->n; i++) {
+                size_t kl = strlen(v->keys[ord[i]]) + 1;
+                o->keys[i] = malloc(kl); if (o->keys[i]) memcpy(o->keys[i], v->keys[ord[i]], kl);
+                o->items[i] = kimi_k3_deep_sort(v->items[ord[i]]);
+                if (!o->keys[i] || !o->items[i]) { free(ord); jv_free(o); return NULL; }
+            }
+            free(ord);
+        }
+        return o;
+    }
+    sbuf tmp = {0};
+    jv_dump(v, &tmp);
+    jv *cp = tmp.failed || !tmp.s ? NULL : json_parse(tmp.s, tmp.n);
+    free(tmp.s); return cp;
+}
+
+static size_t render_kimi_k3(int tmpl, const chat_msg *msgs, int n_msgs,
+                             bool add_assistant, int thinking, const jv *tools,
+                             char *out, size_t cap, render_state *st) {
+    (void)tmpl;
+    size_t off = 0;
+    bool think_on = (thinking & THINK_MODE_MASK) != THINK_OFF;
+
+    if (tools && tools->type == J_ARR && tools->n > 0) {
+        jv *sorted = kimi_k3_deep_sort(tools);
+        if (!sorted) return SIZE_MAX;
+        sbuf decl = {0};
+        jv_dump(sorted, &decl); jv_free(sorted);
+        if (decl.failed) { free(decl.s); return SIZE_MAX; }
+        off = emit_raw(out, cap, off, "<|open|>", NULL, NULL);
+        off = emit(out, cap, off, "message role=\"system\" type=\"tool-declare\"", NULL, NULL);
+        off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
+        off = emit(out, cap, off,
+                   "# Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n%s\n```",
+                   decl.s ? decl.s : "[]", NULL);
+        off = emit_raw(out, cap, off, "<|close|>", NULL, NULL);
+        off = emit(out, cap, off, "message", NULL, NULL);
+        off = emit_raw(out, cap, off, "<|sep|><|end_of_msg|>", NULL, NULL);
+        free(decl.s);
+    }
+
+    int eff = thinking & THINK_EFFORT_MASK;
+    if (eff == 0) eff = MISTRAL_V15_EFFORT_MAX;
+    if (think_on) {
+        const char *lvl = eff == MISTRAL_V15_EFFORT_LOW ? "low"
+                        : eff == MISTRAL_V15_EFFORT_HIGH ? "high" : "max";
+        off = emit_raw(out, cap, off, "<|open|>", NULL, NULL);
+        off = emit(out, cap, off, "message role=\"system\" type=\"thinking-effort\"", NULL, NULL);
+        off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
+        off = emit(out, cap, off,
+                   "`thinking_effort` guides on how much to think in your thinking channel "
+                   "(not including the response channel), supported values include `low`, "
+                   "`medium`, `high`, and `max`.\nNow the system is invoked with "
+                   "`thinking_effort=%s`.", lvl, NULL);
+        off = emit_raw(out, cap, off, "<|close|>", NULL, NULL);
+        off = emit(out, cap, off, "message", NULL, NULL);
+        off = emit_raw(out, cap, off, "<|sep|><|end_of_msg|>", NULL, NULL);
+    }
+
+    int tool_seq = 0;
+    const jv *last_calls = NULL;
+    for (int i = 0; i < n_msgs; i++) {
+        const chat_msg *m = &msgs[i];
+        const char *role = m->role ? m->role : "user";
+        const char *mname = (m->name && m->name[0]) ? m->name
+                          : (m->source ? jv_str(jv_get((jv *)m->source, "name"), NULL) : NULL);
+        if (!strcmp(role, "user") || !strcmp(role, "system")) {
+            off = emit_raw(out, cap, off, "<|open|>", NULL, NULL);
+            off = emit(out, cap, off, "message", NULL, NULL);
+            off = kimi_k3_emit_attr(out, cap, off, "role", role);
+            if (mname && mname[0]) off = kimi_k3_emit_attr(out, cap, off, "name", mname);
+            off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
+            off = emit(out, cap, off, "%s", m->content ? m->content : "", NULL);
+            off = emit_raw(out, cap, off, "<|close|>", NULL, NULL);
+            off = emit(out, cap, off, "message", NULL, NULL);
+            off = emit_raw(out, cap, off, "<|sep|><|end_of_msg|>", NULL, NULL);
+        } else if (!strcmp(role, "tool")) {
+            tool_seq++;
+            const char *tname = (m->source ? jv_str(jv_get((jv *)m->source, "tool"), NULL) : NULL);
+            if (!tname || !tname[0]) tname = mname;
+            if ((!tname || !tname[0]) && last_calls && last_calls->type == J_ARR) {
+                const char *cid = m->source ? jv_str(jv_get((jv *)m->source, "tool_call_id"), NULL) : NULL;
+                if (cid && cid[0]) {
+                    for (int ci = 0; ci < last_calls->n; ci++) {
+                        const char *tid = jv_str(jv_get(last_calls->items[ci], "id"), NULL);
+                        if (tid && !strcmp(tid, cid)) {
+                            tname = jv_str(jv_get(jv_get(last_calls->items[ci], "function"), "name"), NULL);
+                            break;
+                        }
+                    }
+                }
+                if ((!tname || !tname[0]) && tool_seq - 1 < last_calls->n)
+                    tname = jv_str(jv_get(jv_get(last_calls->items[tool_seq - 1], "function"), "name"), NULL);
+            }
+            if (!tname || !tname[0]) tname = "tool";
+            char idx_s[16];
+            snprintf(idx_s, sizeof idx_s, "%d", tool_seq);
+            off = emit_raw(out, cap, off, "<|open|>", NULL, NULL);
+            off = emit(out, cap, off, "message role=\"tool\"", NULL, NULL);
+            off = kimi_k3_emit_attr(out, cap, off, "tool", tname);
+            off = kimi_k3_emit_attr(out, cap, off, "index", idx_s);
+            off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
+            off = emit(out, cap, off, "%s", m->content ? m->content : "", NULL);
+            off = emit_raw(out, cap, off, "<|close|>", NULL, NULL);
+            off = emit(out, cap, off, "message", NULL, NULL);
+            off = emit_raw(out, cap, off, "<|sep|><|end_of_msg|>", NULL, NULL);
+        } else if (!strcmp(role, "assistant")) {
+            tool_seq = 0;
+            last_calls = m->source ? jv_get((jv *)m->source, "tool_calls") : NULL;
+            off = emit_raw(out, cap, off, "<|open|>", NULL, NULL);
+            off = emit(out, cap, off, "message role=\"assistant\"", NULL, NULL);
+            if (mname && mname[0]) off = kimi_k3_emit_attr(out, cap, off, "name", mname);
+            off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
+            if (think_on) {
+                const char *rc = m->source ? jv_str(jv_get((jv *)m->source, "reasoning_content"), NULL) : NULL;
+                if ((!rc || !rc[0]) && m->source)
+                    rc = jv_str(jv_get((jv *)m->source, "reasoning"), NULL);
+                off = emit_raw(out, cap, off, "<|open|>", NULL, NULL);
+                off = emit(out, cap, off, "think", NULL, NULL);
+                off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
+                if (rc && rc[0]) off = emit(out, cap, off, "%s", rc, NULL);
+                off = emit_raw(out, cap, off, "<|close|>", NULL, NULL);
+                off = emit(out, cap, off, "think", NULL, NULL);
+                off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
+            }
+            const char *vis = m->content ? m->content : "";
+            if (m->source) {
+                jv *cv = jv_get((jv *)m->source, "content");
+                if (cv && cv->type == J_STR) vis = cv->str;
+                else if (!cv || cv->type == J_NULL) vis = "";
+            }
+            off = emit_raw(out, cap, off, "<|open|>", NULL, NULL);
+            off = emit(out, cap, off, "response", NULL, NULL);
+            off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
+            if (vis[0]) off = emit(out, cap, off, "%s", vis, NULL);
+            off = emit_raw(out, cap, off, "<|close|>", NULL, NULL);
+            off = emit(out, cap, off, "response", NULL, NULL);
+            off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
+
+            if (last_calls && last_calls->type == J_ARR && last_calls->n > 0) {
+                sbuf cb = {0};
+                tool_history_render_for(TMPL_KIMI_K3, last_calls, false, &cb);
+                if (cb.failed) { free(cb.s); return SIZE_MAX; }
+                if (cb.s) off = emit(out, cap, off, "%s", cb.s, NULL);
+                free(cb.s);
+            } else if (!m->source && strstr(vis, "<|open|>tools")) {
+                // pre-rendered fallback
+            }
+            off = emit_raw(out, cap, off, "<|close|>", NULL, NULL);
+            off = emit(out, cap, off, "message", NULL, NULL);
+            off = emit_raw(out, cap, off, "<|sep|><|end_of_msg|>", NULL, NULL);
+        }
+    }
+
+    if (add_assistant) {
+        off = emit_raw(out, cap, off, "<|open|>", NULL, NULL);
+        off = emit(out, cap, off, "message role=\"assistant\"", NULL, NULL);
+        off = emit_raw(out, cap, off, "<|sep|><|open|>", NULL, NULL);
+        off = emit(out, cap, off, think_on ? "think" : "response", NULL, NULL);
+        off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
+        if (st) {
+            st->reasoning_open = think_on;
+            st->opener = think_on ? "<|open|>think<|sep|>" : "<|open|>response<|sep|>";
+        }
+    }
+    return off;
+}
+
 static size_t render_mistral_v15(int tmpl, const chat_msg *msgs, int n_msgs,
                                  bool add_assistant, int thinking, const jv *tools,
                                  char *out, size_t cap, render_state *st) {
@@ -6427,6 +6676,90 @@ size_t render_messages_state_rf(int tmpl, const chat_msg *msgs, int n_msgs,
         return render_mistral_sys(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
     case TMPL_MISTRAL_V15:
         return render_mistral_v15(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
+    case TMPL_KIMI_K3:
+        return render_kimi_k3(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
+    case TMPL_KIMI: {
+        if (tools && tools->type == J_ARR && tools->n > 0) {
+            sbuf decl = {0};
+            tools_render_for(tmpl, tools, &decl);
+            if (decl.failed) { free(decl.s); return SIZE_MAX; }
+            off = emit_raw(out, cap, off, "<|im_system|>", NULL, NULL);
+            off = emit(out, cap, off, "tool_declare", NULL, NULL);
+            off = emit_raw(out, cap, off, "<|im_middle|>", NULL, NULL);
+            off = emit(out, cap, off, "%s", decl.s ? decl.s : "", NULL);
+            off = emit_raw(out, cap, off, "<|im_end|>", NULL, NULL);
+            free(decl.s);
+        }
+        for (int i = 0; i < n_msgs; i++) {
+            const chat_msg *m = &msgs[i];
+            const char *role = m->role ? m->role : "user";
+            const char *rname = (m->name && m->name[0]) ? m->name : NULL;
+            if (!rname && m->source) {
+                const char *sn = jv_str(jv_get((jv *)m->source, "name"), NULL);
+                if (sn && sn[0]) rname = sn;
+            }
+            if (!rname) rname = role;
+            const char *tag = !strcmp(role, "user") ? "<|im_user|>"
+                            : !strcmp(role, "assistant") ? "<|im_assistant|>"
+                            : "<|im_system|>";
+            off = emit_raw(out, cap, off, tag, NULL, NULL);
+            off = emit(out, cap, off, "%s", rname, NULL);
+            off = emit_raw(out, cap, off, "<|im_middle|>", NULL, NULL);
+            const char *c = m->content ? m->content : "";
+            if (!strcmp(role, "tool")) {
+                const char *cid = NULL;
+                const char *body = c;
+                char cid_buf[96];
+                if (!strncmp(c, "## Return of ", 13)) {
+                    const char *nl = strchr(c + 13, '\n');
+                    if (nl && (size_t)(nl - (c + 13)) < sizeof cid_buf) {
+                        memcpy(cid_buf, c + 13, (size_t)(nl - (c + 13)));
+                        cid_buf[nl - (c + 13)] = '\0';
+                        cid = cid_buf;
+                        body = nl + 1;
+                    }
+                } else {
+                    cid = m->source ? jv_str(jv_get((jv *)m->source, "tool_call_id"), "") : "";
+                }
+                if (cid) {
+                    char resolved[160];
+                    if (!strncmp(cid, "call_", 5) && cid[5]) {
+                        bool digits = true;
+                        for (const char *d = cid + 5; *d; d++)
+                            if (*d < '0' || *d > '9') { digits = false; break; }
+                        if (digits) {
+                            for (int mi = i - 1; mi >= 0; mi--) {
+                                jv *tcs = msgs[mi].source ? jv_get((jv *)msgs[mi].source, "tool_calls") : NULL;
+                                if (!tcs || tcs->type != J_ARR) continue;
+                                for (int ci = 0; ci < tcs->n; ci++) {
+                                    const char *tid = jv_str(jv_get(tcs->items[ci], "id"), NULL);
+                                    const char *fnm = jv_str(jv_get(jv_get(tcs->items[ci], "function"), "name"), NULL);
+                                    if (tid && !strcmp(tid, cid) && fnm && fnm[0]) {
+                                        snprintf(resolved, sizeof resolved, "functions.%s:%s", fnm, cid + 5);
+                                        cid = resolved;
+                                        mi = -1;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    off = emit(out, cap, off, "## Return of %s\n%s", cid, body);
+                } else {
+                    off = emit(out, cap, off, "%s", c, NULL);
+                }
+            } else {
+                off = emit(out, cap, off, "%s", c, NULL);
+            }
+            off = emit_raw(out, cap, off, "<|im_end|>", NULL, NULL);
+        }
+        if (add_assistant) {
+            off = emit_raw(out, cap, off, "<|im_assistant|>", NULL, NULL);
+            off = emit(out, cap, off, "assistant", NULL, NULL);
+            off = emit_raw(out, cap, off, "<|im_middle|>", NULL, NULL);
+        }
+        break;
+    }
     case TMPL_DEEPSEEK2:
         // the template drops any other role silently, as here
         for (int i = 0; i < n_msgs; i++) {
@@ -6663,6 +6996,15 @@ static void coder_declaration(jv *tool, bool nemotron, sbuf *out) {
 }
 
 void tools_render_for(int tmpl, const jv *tools, sbuf *out) {
+    if (tmpl == TMPL_KIMI || tmpl == TMPL_KIMI_K3) {
+        if (!tools || tools->type != J_ARR || tools->n == 0) return;
+        if (tmpl == TMPL_KIMI_K3) {
+            jv *sorted = kimi_k3_deep_sort(tools);
+            if (sorted) { jv_dump(sorted, out); jv_free(sorted); return; }
+        }
+        jv_dump(tools, out);
+        return;
+    }
     if (tmpl == TMPL_MISTRAL_SYS || tmpl == TMPL_MISTRAL_V15) {
         // the [SYSTEM_PROMPT] form: the caller's tools list as one tojson,
         // `[AVAILABLE_TOOLS]` + (tools|tojson) + `[/AVAILABLE_TOOLS]`; the
@@ -7092,6 +7434,109 @@ static jv *history_args(const char *s, sbuf *out) {
 void tool_history_render_for(int tmpl, const jv *calls,
                              bool turn_has_text, sbuf *out) {
     if (!calls || calls->type != J_ARR) return;
+    if (tmpl == TMPL_KIMI_K3) {
+        if (calls->n == 0) return;
+        pl_lit(out, "<|open|>");
+        sb_lit(out, "tools");
+        pl_lit(out, "<|sep|>");
+        for (int i = 0; i < calls->n; i++) {
+            jv *fn = jv_get(calls->items[i], "function");
+            const char *name = jv_str(jv_get(fn, "name"), "");
+            jv *args = jv_get(fn, "arguments");
+            pl_lit(out, "<|open|>");
+            sb_lit(out, "call tool=\"");
+            for (const char *p = name; *p; p++) {
+                if (*p == '&') sb_lit(out, "&amp;");
+                else if (*p == '"') sb_lit(out, "&quot;");
+                else sb_put(out, p, 1);
+            }
+            sb_fmt(out, "\" index=\"%d\"", i + 1);
+            pl_lit(out, "<|sep|>");
+            jv *parsed = NULL;
+            const jv *obj = NULL;
+            if (args && args->type == J_OBJ) obj = args;
+            else if (args && args->type == J_STR && args->str[0]) {
+                parsed = history_args(args->str, out);
+                if (parsed && parsed->type == J_OBJ) obj = parsed;
+            }
+            if (obj) {
+                for (int k = 0; k < obj->n; k++) {
+                    const char *ak = obj->keys[k];
+                    const jv *av = obj->items[k];
+                    const char *atp = kimi_k3_xtml_type(av);
+                    pl_lit(out, "<|open|>");
+                    sb_lit(out, "argument key=\"");
+                    for (const char *p = ak; *p; p++) {
+                        if (*p == '&') sb_lit(out, "&amp;");
+                        else if (*p == '"') sb_lit(out, "&quot;");
+                        else sb_put(out, p, 1);
+                    }
+                    sb_fmt(out, "\" type=\"%s\"", atp);
+                    pl_lit(out, "<|sep|>");
+                    if (av && av->type == J_STR) sb_put(out, av->str, strlen(av->str));
+                    else if (av) jv_dump_tojson(av, out);
+                    else sb_lit(out, "null");
+                    pl_lit(out, "<|close|>");
+                    sb_lit(out, "argument");
+                    pl_lit(out, "<|sep|>");
+                }
+            } else if (args && args->type == J_STR && args->str[0]) {
+                pl_lit(out, "<|open|>");
+                sb_lit(out, "json type=\"object\"");
+                pl_lit(out, "<|sep|>");
+                sb_put(out, args->str, strlen(args->str));
+                pl_lit(out, "<|close|>");
+                sb_lit(out, "json");
+                pl_lit(out, "<|sep|>");
+            }
+            jv_free(parsed);
+            pl_lit(out, "<|close|>");
+            sb_lit(out, "call");
+            pl_lit(out, "<|sep|>");
+        }
+        pl_lit(out, "<|close|>");
+        sb_lit(out, "tools");
+        pl_lit(out, "<|sep|>");
+        (void)turn_has_text;
+        return;
+    }
+    if (tmpl == TMPL_KIMI) {
+        if (calls->n == 0) return;
+        pl_lit(out, "<|tool_calls_section_begin|>");
+        for (int i = 0; i < calls->n; i++) {
+            jv *tc_item = calls->items[i];
+            jv *fn = jv_get(tc_item, "function");
+            const char *raw_id = jv_str(jv_get(tc_item, "id"), "");
+            const char *name = jv_str(jv_get(fn, "name"), "");
+            jv *args = jv_get(fn, "arguments");
+            pl_lit(out, "<|tool_call_begin|>");
+            bool synth = !raw_id[0];
+            if (!synth && !strncmp(raw_id, "call_", 5) && raw_id[5] && name[0]) {
+                synth = true;
+                for (const char *d = raw_id + 5; *d; d++)
+                    if (*d < '0' || *d > '9') { synth = false; break; }
+            }
+            if (synth && name[0]) {
+                const char *idx_s = raw_id[0] ? raw_id + 5 : NULL;
+                if (idx_s) sb_fmt(out, "functions.%s:%s", name, idx_s);
+                else       sb_fmt(out, "functions.%s:%d", name, i);
+            } else {
+                sb_put(out, raw_id, strlen(raw_id));
+            }
+            pl_lit(out, "<|tool_call_argument_begin|>");
+            if (args && args->type == J_STR) {
+                sb_put(out, args->str, strlen(args->str));
+            } else if (args) {
+                jv_dump_tojson(args, out);
+            } else {
+                sb_lit(out, "{}");
+            }
+            pl_lit(out, "<|tool_call_end|>");
+        }
+        pl_lit(out, "<|tool_calls_section_end|>");
+        (void)turn_has_text;
+        return;
+    }
     // The [SYSTEM_PROMPT] form, after the turn's text: `[TOOL_CALLS]` + name
     // + `[ARGS]` + arguments per call, a string as is ('' as `{}`), anything
     // else through tojson. The renderer adds the turn's `</s>`.
@@ -7588,6 +8033,11 @@ const char *tool_result_wrap(int tmpl, const char *result, sbuf *out) {
 // no space), the result text inserted as is (the reference's `|string`).
 const char *tool_result_wrap_id(int tmpl, const char *result, const char *call_id,
                                  sbuf *out) {
+    if (tmpl == TMPL_KIMI) {
+        sb_fmt(out, "## Return of %s\n", call_id ? call_id : "");
+        if (result) sb_put(out, result, strlen(result));
+        return "tool";
+    }
     if (tmpl == TMPL_MISTRAL_SYS || tmpl == TMPL_MISTRAL_V15) {
         // the [SYSTEM_PROMPT] form names no call: `[TOOL_RESULTS]` + the
         // result as is (the reference's |string) + `[/TOOL_RESULTS]`
@@ -8057,6 +8507,16 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
         env->tools = tools;
         env->parse_only = true;
         env->max_calls = TOOL_STREAM_MAX_CALLS;
+    } else if (strict && tmpl == TMPL_KIMI_K3 && env->kind == TCH_AUTO) {
+        env->proto = TP_KIMI_K3;
+        env->tools = tools;
+        env->parse_only = true;
+        env->max_calls = TOOL_STREAM_MAX_CALLS;
+    } else if (strict && tmpl == TMPL_KIMI && env->kind == TCH_AUTO) {
+        env->proto = TP_KIMI;
+        env->tools = tools;
+        env->parse_only = true;
+        env->max_calls = TOOL_STREAM_MAX_CALLS;
     } else if (strict && tmpl == TMPL_K2H && env->kind == TCH_AUTO) {
         // K2-Horizon's <ifm|tool_calls> blocks, parsed on the way out and
         // never constrained; a required or named choice takes the generic
@@ -8238,7 +8698,11 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
                     (tmpl_argkv(tmpl) &&
                      (!strict || env->proto == TP_ARGKV)) ||
                     (tmpl == TMPL_K2H &&
-                     (!strict || env->proto == TP_IFM_ARGKV));
+                     (!strict || env->proto == TP_IFM_ARGKV)) ||
+                    (tmpl == TMPL_KIMI &&
+                     (!strict || env->proto == TP_KIMI)) ||
+                    (tmpl == TMPL_KIMI_K3 &&
+                     (!strict || env->proto == TP_KIMI_K3));
     bool ink_native = tmpl == TMPL_INKLING2 && (env->proto == TP_INKLING2 || !strict);
     *skip_generic = qwen || g4_native || nemo_native || tmpl_apertus(tmpl) ||
                     mcp_decl || ink_native ||
@@ -8390,6 +8854,9 @@ const char *tool_envelope_protocol_name(const tool_envelope *e) {
         case TP_LFM2_RAW:   return "lfm2_python_raw";
         case TP_ARGKV:      return "argkv_xml";
         case TP_IFM_ARGKV:  return "ifm_argkv_xml";
+        case TP_KIMI:       return "kimi_section";
+        case TP_KIMI_K3:
+        case TP_KIMI_K3_PLAIN: return "kimi_k3_xtml";
         case TP_NEMOTRON:   return "nemotron_json";
         case TP_MISTRAL:    return "mistral_json";
         case TP_MISTRAL_SYS: return "mistral_args";
@@ -9412,25 +9879,101 @@ static bool ifm_one_call(const tool_envelope *env, const char **pp,
 // its calls) are framing, never content: the text in front of the frame is
 // the turn's content less the one newline the template writes before it,
 // and the frame tokens themselves are dropped wherever they stand.
+static size_t kimi_block_end(const char *p, size_t n) {
+    static const char CLOSE[] = "<|tool_call_end|>";
+    const char *c = atem_find(p, p + n, CLOSE);
+    return c ? (size_t)(c + (sizeof CLOSE - 1) - p) : 0;
+}
+static bool kimi_one_call(const tool_envelope *env, const char **pp,
+                          const char *end, int index, sbuf *tc) {
+    static const char OPEN[]  = "<|tool_call_begin|>";
+    static const char ARG[]   = "<|tool_call_argument_begin|>";
+    static const char CLOSE[] = "<|tool_call_end|>";
+    const char *p = *pp;
+    size_t olen = sizeof OPEN - 1, alen = sizeof ARG - 1, clen = sizeof CLOSE - 1;
+    if ((size_t)(end - p) < olen + alen + clen || memcmp(p, OPEN, olen) != 0)
+        return false;
+    const char *id0 = p + olen;
+    const char *arg_tag = atem_find(id0, end, ARG);
+    if (!arg_tag) return false;
+    const char *close_tag = atem_find(arg_tag + alen, end, CLOSE);
+    if (!close_tag) return false;
+
+    // Extract function name from `functions.<name>:<idx>`, `<name>:<idx>`, or `<name>`
+    const char *nm0 = trim_left(id0, arg_tag);
+    const char *nm1 = trim_right(nm0, arg_tag);
+    if ((size_t)(nm1 - nm0) > 10 && !memcmp(nm0, "functions.", 10))
+        nm0 += 10;
+    const char *colon = memchr(nm0, ':', (size_t)(nm1 - nm0));
+    if (colon) nm1 = colon;
+    nm1 = trim_right(nm0, nm1);
+    if (nm1 <= nm0) return false;
+
+    jv *fn = tool_fn_named(env, nm0, (size_t)(nm1 - nm0));
+    if (env && env->tools && !fn) return false;
+
+    const char *a0 = trim_left(arg_tag + alen, close_tag);
+    const char *a1 = trim_right(a0, close_tag);
+    jv *obj = a1 > a0 ? json_parse(a0, (size_t)(a1 - a0)) : NULL;
+    if (!obj || obj->type != J_OBJ) { jv_free(obj); return false; }
+    sbuf encoded = {0};
+    jv_dump(obj, &encoded);
+    jv_free(obj);
+    if (encoded.failed || !encoded.s) { free(encoded.s); return false; }
+    if (fn) {
+        jv *params = jv_get(fn, "parameters");
+        if (params) {
+            char err[192];
+            snode *schema = schema_compile(params, err, sizeof err);
+            if (schema) {
+                sval st;
+                sval_init(&st, schema);
+                bool valid = sval_feed(&st, encoded.s, (int)encoded.n) && st.done;
+                schema_free(schema);
+                if (!valid) { free(encoded.s); return false; }
+            } else if (schema_err_oom(err)) {
+                free(encoded.s);
+                return false;
+            }
+        }
+    }
+
+    if (index) sb_lit(tc, ",");
+    sb_fmt(tc, "{\"id\":\"call_%d\",\"type\":\"function\",\"function\":{\"name\":\"", index);
+    sb_esc(tc, nm0, (size_t)(nm1 - nm0));
+    sb_lit(tc, "\",\"arguments\":\"");
+    sb_esc(tc, encoded.s ? encoded.s : "{}", encoded.s ? encoded.n : 2);
+    sb_lit(tc, "\"}}");
+    free(encoded.s);
+    if (tc->failed) return false;
+    *pp = close_tag + clen;
+    return true;
+}
+
 typedef struct {
     const char *open, *turn_end, *name;
     size_t (*block_end)(const char *p, size_t n);
     bool (*one_call)(const tool_envelope *, const char **, const char *, int, sbuf *);
     const char *frame_open, *frame_close;
+    bool strip_frame_nl;
 } xml_proto;
 static const xml_proto MCP_XP   = { MCP_CALL_OPEN, "<|im_end|>", "minicpm5",
-                                    mcp_block_end, mcp_one_call, NULL, NULL };
+                                    mcp_block_end, mcp_one_call, NULL, NULL, false };
 static const xml_proto ARGKV_XP = { ARGKV_OPEN, "<｜end▁of▁sentence｜>", "spark",
-                                    argkv_block_end, argkv_one_call, NULL, NULL };
+                                    argkv_block_end, argkv_one_call, NULL, NULL, false };
 static const xml_proto IFM_XP   = { "<ifm|tool_call>", "<|ifm|im_end|>", "k2-horizon",
                                     ifm_block_end, ifm_one_call,
-                                    "<ifm|tool_calls>", "</ifm|tool_calls>" };
+                                    "<ifm|tool_calls>", "</ifm|tool_calls>", true };
+static const xml_proto KIMI_XP  = { "<|tool_call_begin|>", "<|im_end|>", "kimi",
+                                    kimi_block_end, kimi_one_call,
+                                    "<|tool_calls_section_begin|>", "<|tool_calls_section_end|>", false };
 static const xml_proto *xml_proto_of(const tool_envelope *e) {
     return e && e->proto == TP_ARGKV ? &ARGKV_XP
-         : e && e->proto == TP_IFM_ARGKV ? &IFM_XP : &MCP_XP;
+         : e && e->proto == TP_IFM_ARGKV ? &IFM_XP
+         : e && e->proto == TP_KIMI ? &KIMI_XP : &MCP_XP;
 }
 static bool proto_bare_xml(int p) {
-    return p == TP_MINICPM_XML || p == TP_ARGKV || p == TP_IFM_ARGKV;
+    return p == TP_MINICPM_XML || p == TP_ARGKV || p == TP_IFM_ARGKV || p == TP_KIMI;
 }
 
 // The buffered turn: prose up to the first call is content, each call maps
@@ -10005,6 +10548,7 @@ enum { TS_TOOL, TS_ARGS, TS_FINAL_KEY, TS_FINAL_STR, TS_VALUE, TS_ATEM,
        TS_G4_START, TS_G4_THOUGHT, TS_G4_CALLS, TS_G4_TEXT,
        TS_INK_START, TS_INK_HEADER, TS_INK_THINK, TS_INK_BODY_TEXT,
        TS_INK_CALL, TS_INK_TEXT,
+       TS_K3_START, TS_K3_THINK, TS_K3_RESP, TS_K3_TOOLS,
        TS_QWEN_START, TS_QWEN_CALLS, TS_QWEN_TEXT,
        // MiniCPM5's native turn: prose, then bare <function name=...> blocks
        // (no <tool_call> framing), each held until its </function> closes
@@ -10342,6 +10886,7 @@ void tool_stream_init(tool_stream *s, const tool_envelope *e,
     s->state = e && e->proto == TP_HARMONY ? TS_HARMONY
              : e && e->proto == TP_GEMMA4 ? TS_G4_START
              : e && (e->proto == TP_INKLING2 || e->proto == TP_INKLING_PLAIN) ? TS_INK_START
+             : e && (e->proto == TP_KIMI_K3 || e->proto == TP_KIMI_K3_PLAIN) ? TS_K3_START
              : e && (e->proto == TP_QWEN || e->proto == TP_QWEN_XML) ? TS_QWEN_START
              : e && proto_bare_xml(e->proto) ? TS_MCP_START
              : e && (e->proto == TP_NEMOTRON || e->proto == TP_MISTRAL ||
@@ -10824,7 +11369,7 @@ static int ts_mcp(tool_stream *s, const char *bytes, int n) {
         const char *frame=fo && (!fc || fo<fc) ? fo : fc;
         if (frame && (!open || frame<open) && (!stop || frame<stop)) {
             size_t prefix=(size_t)(frame-s->head), emitn=prefix;
-            if (emitn && s->head[emitn-1]=='\n') emitn--;
+            if (xp->strip_frame_nl && emitn && s->head[emitn-1]=='\n') emitn--;
             bool white=true;
             for (size_t i=0;i<emitn;i++) if (!ts_ws(s->head[i])) white=false;
             int rc=0;
@@ -10859,14 +11404,14 @@ static int ts_mcp(tool_stream *s, const char *bytes, int n) {
         // token alike, so both are held, or a turn fed a byte at a time kept
         // the newline before a closing token that a turn fed whole dropped
         // (the daily fuzz run of 2026-11-12, R6.68.103)
-        char nl_frame[40]="", nl_close[40]="";
-        if (xp->frame_open) snprintf(nl_frame,sizeof nl_frame,"\n%s",xp->frame_open);
-        if (xp->frame_close) snprintf(nl_close,sizeof nl_close,"\n%s",xp->frame_close);
+        char nl_frame[64]="", nl_close[64]="";
+        if (xp->frame_open && xp->strip_frame_nl) snprintf(nl_frame,sizeof nl_frame,"\n%s",xp->frame_open);
+        if (xp->frame_close && xp->strip_frame_nl) snprintf(nl_close,sizeof nl_close,"\n%s",xp->frame_close);
         const char *markers[]={xp->open,xp->turn_end,
                                xp->frame_open ? xp->frame_open : xp->open,
                                xp->frame_close ? xp->frame_close : xp->open,
-                               xp->frame_open ? nl_frame : xp->open,
-                               xp->frame_close ? nl_close : xp->open};
+                               nl_frame[0] ? nl_frame : xp->open,
+                               nl_close[0] ? nl_close : xp->open};
         for (int m=0;m<6;m++) {
             size_t k=strlen(markers[m])-1;
             if (k>s->head_n) k=s->head_n;
@@ -11544,6 +12089,285 @@ static int ts_inkling(tool_stream *s, const char *bytes, int n) {
     }
 }
 
+#define K3_END_TURN   "<|end_of_msg|>"
+#define K3_OPEN_THINK "<|open|>think<|sep|>"
+#define K3_END_THINK  "<|close|>think<|sep|>"
+#define K3_OPEN_RESP  "<|open|>response<|sep|>"
+#define K3_END_RESP   "<|close|>response<|sep|>"
+#define K3_OPEN_TOOLS "<|open|>tools<|sep|>"
+#define K3_END_TOOLS  "<|close|>tools<|sep|>"
+#define K3_END_MSG    "<|close|>message<|sep|>"
+#define K3_OPEN_CALL  "<|open|>call "
+#define K3_END_CALL   "<|close|>call<|sep|>"
+
+static bool k3_unescape_attr(const char *p, const char *end, const char *attr_key, sbuf *out) {
+    char pat[32];
+    int pn = snprintf(pat, sizeof pat, "%s=\"", attr_key);
+    if (pn <= 0 || (size_t)pn >= sizeof pat) return false;
+    const char *at = atem_find(p, end, pat);
+    if (!at) return false;
+    at += pn;
+    while (at < end && *at != '"') {
+        if (!strncmp(at, "&quot;", 6)) { sb_lit(out, "\""); at += 6; }
+        else if (!strncmp(at, "&amp;", 5)) { sb_lit(out, "&"); at += 5; }
+        else { sb_put(out, at, 1); at++; }
+    }
+    return at < end && *at == '"' && !out->failed;
+}
+
+static bool k3_parse_one_call(const tool_envelope *env, const char *blk, const char *blk_end,
+                              int index, sbuf *tc) {
+    if ((size_t)(blk_end - blk) < strlen(K3_OPEN_CALL) + strlen(K3_END_CALL) ||
+        memcmp(blk, K3_OPEN_CALL, strlen(K3_OPEN_CALL)) != 0)
+        return false;
+    const char *hdr_sep = atem_find(blk, blk_end, "<|sep|>");
+    if (!hdr_sep) return false;
+    sbuf tname = {0};
+    if (!k3_unescape_attr(blk, hdr_sep, "tool", &tname) || !tname.s || !tname.n) {
+        free(tname.s);
+        return false;
+    }
+    jv *fn = tool_fn_named(env, tname.s, tname.n);
+    if (env && env->tools && !fn) { free(tname.s); return false; }
+
+    const char *cur = hdr_sep + 7;
+    const char *body_end = blk_end - strlen(K3_END_CALL);
+    sbuf args_json = {0};
+    bool has_raw_json = false;
+    if ((size_t)(body_end - cur) >= strlen("<|open|>json ") &&
+        !memcmp(cur, "<|open|>json ", strlen("<|open|>json "))) {
+        const char *jsep = atem_find(cur, body_end, "<|sep|>");
+        const char *jend = jsep ? atem_find(jsep + 7, body_end, "<|close|>json<|sep|>") : NULL;
+        if (!jsep || !jend) { free(tname.s); return false; }
+        sb_put(&args_json, jsep + 7, (size_t)(jend - (jsep + 7)));
+        has_raw_json = true;
+    } else {
+        sb_lit(&args_json, "{");
+        int n_args = 0;
+        while (cur < body_end) {
+            while (cur < body_end && ts_ws(*cur)) cur++;
+            if (cur >= body_end) break;
+            static const char AOPEN[]  = "<|open|>argument ";
+            static const char ACLOSE[] = "<|close|>argument<|sep|>";
+            if ((size_t)(body_end - cur) < sizeof(AOPEN) - 1 ||
+                memcmp(cur, AOPEN, sizeof(AOPEN) - 1) != 0) {
+                free(tname.s); free(args_json.s); return false;
+            }
+            const char *asep = atem_find(cur, body_end, "<|sep|>");
+            const char *acls = asep ? atem_find(asep + 7, body_end, ACLOSE) : NULL;
+            if (!asep || !acls) { free(tname.s); free(args_json.s); return false; }
+            sbuf akey = {0}, atype = {0};
+            if (!k3_unescape_attr(cur, asep, "key", &akey) || !akey.s ||
+                !k3_unescape_attr(cur, asep, "type", &atype) || !atype.s) {
+                free(akey.s); free(atype.s); free(tname.s); free(args_json.s);
+                return false;
+            }
+            if (n_args++) sb_lit(&args_json, ",");
+            sb_lit(&args_json, "\"");
+            sb_esc(&args_json, akey.s, akey.n);
+            sb_lit(&args_json, "\":");
+            const char *v0 = asep + 7;
+            size_t vn = (size_t)(acls - v0);
+            if (!strcmp(atype.s, "string")) {
+                sb_lit(&args_json, "\"");
+                sb_esc(&args_json, v0, vn);
+                sb_lit(&args_json, "\"");
+            } else {
+                jv *pv = vn > 0 ? json_parse(v0, vn) : NULL;
+                if (!pv) {
+                    free(akey.s); free(atype.s); free(tname.s); free(args_json.s);
+                    return false;
+                }
+                jv_dump(pv, &args_json);
+                jv_free(pv);
+            }
+            free(akey.s); free(atype.s);
+            cur = acls + (sizeof(ACLOSE) - 1);
+        }
+        sb_lit(&args_json, "}");
+    }
+    (void)has_raw_json;
+    if (args_json.failed || !args_json.s) {
+        free(tname.s); free(args_json.s); return false;
+    }
+    jv *obj = json_parse(args_json.s, args_json.n);
+    if (!obj || obj->type != J_OBJ) {
+        jv_free(obj); free(tname.s); free(args_json.s); return false;
+    }
+    sbuf clean_args = {0};
+    jv_dump(obj, &clean_args);
+    jv_free(obj);
+    free(args_json.s);
+    if (clean_args.failed || !clean_args.s) {
+        free(tname.s); free(clean_args.s); return false;
+    }
+    if (fn) {
+        jv *params = jv_get(fn, "parameters");
+        if (params) {
+            char err[192];
+            snode *schema = schema_compile(params, err, sizeof err);
+            if (schema) {
+                sval st;
+                sval_init(&st, schema);
+                bool valid = sval_feed(&st, clean_args.s, (int)clean_args.n) && st.done;
+                schema_free(schema);
+                if (!valid) { free(tname.s); free(clean_args.s); return false; }
+            } else if (schema_err_oom(err)) {
+                free(tname.s); free(clean_args.s); return false;
+            }
+        }
+    }
+    if (index) sb_lit(tc, ",");
+    sb_fmt(tc, "{\"id\":\"call_%d\",\"type\":\"function\",\"function\":{\"name\":\"", index);
+    sb_esc(tc, tname.s, tname.n);
+    sb_lit(tc, "\",\"arguments\":\"");
+    sb_esc(tc, clean_args.s, clean_args.n);
+    sb_lit(tc, "\"}}");
+    free(tname.s);
+    free(clean_args.s);
+    return !tc->failed;
+}
+
+static int ts_kimi_k3(tool_stream *s, const char *bytes, int n) {
+    head_put(s, bytes, (size_t)n);
+    bool no_tools = s->env && s->env->proto == TP_KIMI_K3_PLAIN;
+    static const char *const K3_START_TAGS[] = {
+        K3_END_TURN, K3_END_MSG, K3_OPEN_THINK, K3_OPEN_RESP, K3_OPEN_TOOLS,
+        "<|open|>message role=\"assistant\"<|sep|>"
+    };
+    static const char *const K3_THINK_ENDS[] = { K3_END_THINK, K3_END_TURN };
+    static const char *const K3_RESP_ENDS[]  = { K3_END_RESP, K3_END_MSG, K3_END_TURN };
+    for (;;) {
+        if (!s->head_n || s->state == TS_DONE) return 0;
+        switch (s->state) {
+        case TS_K3_START: {
+            while (s->head_n && is_mark(s->head[0])) head_drop(s, 1);
+            if (!s->head_n) return 0;
+            if (ts_starts(s, K3_END_TURN)) { s->state = TS_DONE; s->head_n = 0; return 0; }
+            if (ts_starts(s, K3_END_MSG)) { head_drop(s, strlen(K3_END_MSG)); break; }
+            if (ts_starts(s, "<|open|>message role=\"assistant\"<|sep|>")) {
+                head_drop(s, strlen("<|open|>message role=\"assistant\"<|sep|>"));
+                break;
+            }
+            if (ts_starts(s, K3_OPEN_THINK)) {
+                head_drop(s, strlen(K3_OPEN_THINK));
+                s->state = TS_K3_THINK;
+                break;
+            }
+            if (ts_starts(s, K3_OPEN_RESP)) {
+                head_drop(s, strlen(K3_OPEN_RESP));
+                s->state = TS_K3_RESP;
+                break;
+            }
+            if (ts_starts(s, K3_OPEN_TOOLS)) {
+                head_drop(s, strlen(K3_OPEN_TOOLS));
+                if (no_tools) { s->fault = true; s->state = TS_DONE; s->head_n = 0; return 0; }
+                s->state = TS_K3_TOOLS;
+                break;
+            }
+            bool partial = false;
+            for (int m = 0; m < (int)(sizeof K3_START_TAGS / sizeof *K3_START_TAGS); m++)
+                if (ts_partial(s, K3_START_TAGS[m])) { partial = true; break; }
+            if (partial) return 0;
+            // Prompt pre-seeded <|open|>response<|sep|> (THINK_OFF)
+            s->state = TS_K3_RESP;
+            break;
+        }
+        case TS_K3_THINK: {
+            const char *ec = head_find(s, K3_END_THINK);
+            const char *et = head_find(s, K3_END_TURN);
+            const char *hit = ec && (!et || ec < et) ? ec : et;
+            if (hit) {
+                size_t upto = (size_t)(hit - s->head);
+                int rc = upto && s->sink.reasoning
+                       ? s->sink.reasoning(s->sink.ud, s->head, (int)upto) : 0;
+                bool done = (hit == et);
+                head_drop(s, upto + strlen(done ? K3_END_TURN : K3_END_THINK));
+                s->state = done ? TS_DONE : TS_K3_START;
+                if (done) s->head_n = 0;
+                if (rc || done) return rc;
+                break;
+            }
+            size_t keep = ts_tail_keep(s, K3_THINK_ENDS, 2);
+            size_t emit = s->head_n - keep;
+            int rc = emit && s->sink.reasoning
+                   ? s->sink.reasoning(s->sink.ud, s->head, (int)emit) : 0;
+            head_drop(s, emit);
+            return rc;
+        }
+        case TS_K3_RESP: {
+            const char *er = head_find(s, K3_END_RESP);
+            const char *em = head_find(s, K3_END_MSG);
+            const char *et = head_find(s, K3_END_TURN);
+            const char *hit = er;
+            const char *tag = K3_END_RESP;
+            if (em && (!hit || em < hit)) { hit = em; tag = K3_END_MSG; }
+            if (et && (!hit || et < hit)) { hit = et; tag = K3_END_TURN; }
+            if (hit) {
+                size_t upto = (size_t)(hit - s->head);
+                int rc = upto && s->sink.content
+                       ? s->sink.content(s->sink.ud, s->head, (int)upto) : 0;
+                bool done = (hit == et);
+                head_drop(s, upto + strlen(tag));
+                s->state = done ? TS_DONE : TS_K3_START;
+                if (done) s->head_n = 0;
+                if (rc || done) return rc;
+                break;
+            }
+            size_t keep = ts_tail_keep(s, K3_RESP_ENDS, 3);
+            size_t emit = s->head_n - keep;
+            int rc = emit && s->sink.content
+                   ? s->sink.content(s->sink.ud, s->head, (int)emit) : 0;
+            head_drop(s, emit);
+            return rc;
+        }
+        case TS_K3_TOOLS: {
+            while (s->head_n && ts_ws(s->head[0])) head_drop(s, 1);
+            if (!s->head_n) return 0;
+            if (ts_starts(s, K3_END_TOOLS)) {
+                head_drop(s, strlen(K3_END_TOOLS));
+                s->state = TS_K3_START;
+                break;
+            }
+            if (ts_starts(s, K3_END_TURN)) {
+                s->fault = true;
+                s->state = TS_DONE;
+                s->head_n = 0;
+                return 0;
+            }
+            if (ts_partial(s, K3_END_TOOLS) || ts_partial(s, K3_OPEN_CALL)) return 0;
+            if (!ts_starts(s, K3_OPEN_CALL)) {
+                s->fault = true;
+                const char *ct = head_find(s, K3_END_TOOLS);
+                if (ct) {
+                    head_drop(s, (size_t)(ct - s->head) + strlen(K3_END_TOOLS));
+                    s->state = TS_K3_START;
+                    break;
+                }
+                return 0;
+            }
+            const char *ce = head_find(s, K3_END_CALL);
+            if (!ce) return 0;
+            size_t blk_len = (size_t)(ce - s->head) + strlen(K3_END_CALL);
+            sbuf tc = {0};
+            bool past_bound = s->env && s->n_calls >= s->env->max_calls;
+            int rc = 0;
+            if (!past_bound && k3_parse_one_call(s->env, s->head, s->head + blk_len, 0, &tc)) {
+                if (!ts_emit_calls(s, &tc, &rc)) s->fault = true;
+            } else {
+                s->fault = true;
+            }
+            free(tc.s);
+            head_drop(s, blk_len);
+            if (rc) return rc;
+            break;
+        }
+        default:
+            return 0;
+        }
+    }
+}
+
 int tool_stream_feed(tool_stream *s, const char *bytes, int n) {
     if (n <= 0) return 0;
     switch (s->state) {
@@ -11564,6 +12388,10 @@ int tool_stream_feed(tool_stream *s, const char *bytes, int n) {
     case TS_INK_BODY_TEXT:
     case TS_INK_CALL:
     case TS_INK_TEXT:  return ts_inkling(s, bytes, n);
+    case TS_K3_START:
+    case TS_K3_THINK:
+    case TS_K3_RESP:
+    case TS_K3_TOOLS:  return ts_kimi_k3(s, bytes, n);
     case TS_QWEN_START:
     case TS_QWEN_CALLS:
     case TS_QWEN_TEXT: return ts_qwen(s, bytes, n);
@@ -11695,6 +12523,28 @@ int tool_stream_finish_ex(tool_stream *s, bool truncated) {
                 rc = s->sink.reasoning
                        ? s->sink.reasoning(s->sink.ud, s->head, (int)s->head_n) : 0;
             else
+                rc = s->sink.content
+                       ? s->sink.content(s->sink.ud, s->head, (int)s->head_n) : 0;
+        }
+        s->head_n = 0;
+        s->state = TS_DONE;
+        if (s->fault) rc = -1;
+        return rc;
+    }
+    if (s->state == TS_K3_START || s->state == TS_K3_THINK ||
+        s->state == TS_K3_RESP || s->state == TS_K3_TOOLS) {
+        int rc = 0;
+        bool framing = s->state == TS_K3_TOOLS ||
+                       (s->state == TS_K3_START &&
+                        (ts_partial(s, K3_END_TURN) || ts_partial(s, K3_END_MSG) ||
+                         ts_partial(s, K3_OPEN_THINK) || ts_partial(s, K3_OPEN_RESP) ||
+                         ts_partial(s, K3_OPEN_TOOLS)));
+        if (s->state == TS_K3_TOOLS && !truncated) s->fault = true;
+        if (s->head_n && !framing) {
+            if (s->state == TS_K3_THINK)
+                rc = s->sink.reasoning
+                       ? s->sink.reasoning(s->sink.ud, s->head, (int)s->head_n) : 0;
+            else if (s->state == TS_K3_RESP)
                 rc = s->sink.content
                        ? s->sink.content(s->sink.ud, s->head, (int)s->head_n) : 0;
         }

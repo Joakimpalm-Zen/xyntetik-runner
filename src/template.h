@@ -381,6 +381,19 @@ enum { TMPL_CHATML, TMPL_LLAMA2, TMPL_LLAMA3, TMPL_ZEPHYR, TMPL_GEMMA,
        // <tool_output name="...">, and an assistant turn's text before its calls goes to=commentary. Detected from
        // the template's own text (render_muse15). Appended last.
        TMPL_MUSE15,
+       // Moonshot Kimi-Linear / Kimi K2 (moonshotai/Kimi-Linear-48B-A3B-Instruct chat_template.jinja):
+       // <|im_system|>tool_declare<|im_middle|><compact_tojson><|im_end|>,
+       // <|im_user|><name|user><|im_middle|>...<|im_end|>,
+       // <|im_assistant|><name|assistant><|im_middle|>...
+       //   (<|tool_calls_section_begin|>(<|tool_call_begin|>ID<|tool_call_argument_begin|>ARGS<|tool_call_end|>)+<|tool_calls_section_end|>)<|im_end|>,
+       // <|im_system|><name|tool><|im_middle|>## Return of ID\nRESULT<|im_end|>. Appended last.
+       TMPL_KIMI,
+       // Moonshot Kimi-K3 XTML (moonshotai/Kimi-K3 encoding_k3.py):
+       // <|open|>message role="..."<|sep|>...<|close|>message<|sep|><|end_of_msg|>,
+       // <|open|>think<|sep|>...<|close|>think<|sep|><|open|>response<|sep|>...<|close|>response<|sep|>,
+       // <|open|>tools<|sep|><|open|>call tool="NAME" index="1"<|sep|><|open|>argument key="K" type="T"<|sep|>V<|close|>argument<|sep|>...<|close|>call<|sep|><|close|>tools<|sep|>.
+       // Appended last.
+       TMPL_KIMI_K3,
        // Not a family: how many there are, so a test can walk every one (R2.4.8).
        TMPL_COUNT };
 
@@ -546,7 +559,7 @@ size_t py_strip_inplace(char *s, size_t n);   // trims a heap buffer, new length
 // the last-query test (qwen_last_query), so the two read a message's parts alike.
 static inline bool template_joins_parts_bare(int t) {
     return tmpl_lfm2(t) || t == TMPL_QWEN35 || t == TMPL_QWEN35_NOTHINK || t == TMPL_QWEN36 ||
-           t == TMPL_QWEN38 || t == TMPL_MELLUM;
+           t == TMPL_QWEN38 || t == TMPL_MELLUM || t == TMPL_KIMI || t == TMPL_KIMI_K3;
 }
 // The templates whose references trim content and reasoning (the six |trim
 // sites of Qwen 3.5's, 3.6's, ornith's and MiniCPM-V 4.7's
@@ -946,6 +959,9 @@ enum tool_proto {
     TP_INKLING2,      // Inkling 2: <|message_model|>NAME<|content_invoke_tool_json|>{"name":...,"args":{...}}<|end_message|>
     TP_INKLING_PLAIN, // Inkling 2 plain chat: channel demux only, never tool_calls
     TP_MUSE15_PLAIN,  // Muse-Glimmer-1.5 plain chat: its recipient turns demuxed, never tool_calls
+    TP_KIMI,          // Kimi <|tool_calls_section_begin|><|tool_call_begin|>ID<|tool_call_argument_begin|>{JSON}<|tool_call_end|><|tool_calls_section_end|>
+    TP_KIMI_K3,       // Kimi-K3 XTML <|open|>think<|sep|>...<|open|>response<|sep|>...<|open|>tools<|sep|>...
+    TP_KIMI_K3_PLAIN, // Kimi-K3 XTML plain chat channel demux (think -> reasoning, response -> content)
 };
 static inline bool proto_lfm2(int p) {
     return p == TP_LFM2 || p == TP_LFM2_RAW;

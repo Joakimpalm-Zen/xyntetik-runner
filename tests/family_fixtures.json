@@ -104,6 +104,14 @@
       "reasoning": "none",
       "note": "/v1/messages returns 400 until its native Inkling adapter lands; channels/tools run on /v1/chat/completions"
     },
+    "kimi": {
+      "fixture": "plain",
+      "reasoning": "tags"
+    },
+    "kimi-k3": {
+      "fixture": "plain",
+      "reasoning": "tags"
+    },
     "llama2": {
       "fixture": "plain",
       "reasoning": "none"

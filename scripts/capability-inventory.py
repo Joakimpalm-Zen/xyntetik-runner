@@ -58,15 +58,17 @@ SOURCE_RULES = [
                    "iq_decode", "kernel_args", "kq_stage", "metal_admission", "metal_library", "nvfp4_segt", "pmath",
                    "pm_order", "softmax", "upload_report", "gpu_tables", "train_args", "qsa_score", "ple4_trace",
                    "nemochonk_model", "nemochonk_cuda", "nemochonk_ptx", "vision", "vision_metal", "dflash",
+                   "kimi_model", "kimi_cuda", "kimi_ptx", "kimi_uring", "kimi_rans",
                    "inkling2", "inkling2_bwd", "inkling2_gguf", "inkling2_ecache", "inkling2_model",
                    "uring_io", "rans"}),
     ("runtime", {"server", "server_int", "http", "api", "api_anthropic", "api_responses",
                  "schema", "schema_int", "schema_tools", "jsre", "jsonmode", "sample", "template",
                  "template_inkling", "registry", "session", "respstore", "kvsnap", "decide", "clef",
-                 "nemochonk_fit", "vramreg", "hfhub", "model_roster", "fitjson"}),
+                 "nemochonk_fit", "kimi_fit", "vramreg", "hfhub", "model_roster", "fitjson"}),
     ("substrate", {"gguf", "lora_internal", "tokenizer", "unicode_classes", "unicode_nfc", "npy", "json",
                    "compat", "arch", "pe_buildid"}),
-    ("production", {"quantize", "derive", "derive_task", "nemochonk", "nemochonk_derive", "ref_logits", "dpo", "tdn_args", "train_lr"}),
+    ("production", {"quantize", "derive", "derive_task", "nemochonk", "nemochonk_derive",
+                    "kimi", "kimi_derive", "ref_logits", "dpo", "tdn_args", "train_lr"}),
     ("proof", {"receipts", "bundle", "provenance", "envelope", "lineage", "train_record", "oms", "ecdsa",
                "ed25519", "mldsa", "watermark", "build_arch", "micro_sched"}),
     ("shared", {"main", "model", "completion", "runner"}),
@@ -134,6 +136,7 @@ ENV_NAME_RULES = [
     ("execution", re.compile(r"^(ACT_TRACE|ATTN_|CPU_MOE_DEFAULT$|CUDA_(ATTN_DEC|ATTN_TILE|ROUTE)$|DEBUG_(ACT|ROUTE|TIME|VRAM)$|GPU_FALLBACK$|TEST_CUDA_PLE(_CHECK)?$|"
                              r"KV_|TEST_KV_HOST_MAPPED$|LAYER_SIM$|MLA_|MOE_|MTP_|MV_FUSE$|QWEN4_METAL_CPU_ORDER$|QSA_|TEST_QSA_(PAGED|HOT_CACHE)$|TEST_MOE_TRACE_F32$|TEST_MOE_KV_LEND_MIN_ROWS$|TEST_MTP_HEAD_FAIL$|TEST_HEAD_FETCH_FAIL$|"
                              r"NC_(VRAM_FLOOR_MIB|KV_LEND|WARM_PROMOTE)$|TEST_NC_(KV_CHUNK|MQA_PAGED_HOST|ELASTIC_BYTES|MQA_HOT)$|"
+                             r"KIMI_(LRU_EXPERTS|VRAM_MIB)$|"
                              r"REPLAY_DIFFS$|SPEC_BATCH$|"
                              r"TEST_QWEN4_(HOST_DELTA|LORA_LIVE|LORA_TABLE_FAIL|CPU_ORDER_PERTURB|DN_CHECK|ATTN_CHECK)$|"
                              r"TEST_VRAM_FREE_MB$|"
@@ -147,7 +150,7 @@ RECORD_RULES = {
     "runtime": {"session", "kv_snapshot", "cached", "decision", "doctor", "model-tiers",
                 "score", "fit"},
     "production": {"train", "merge", "quant", "derive", "eval", "context-surgery",
-                   "nemochonk-derive", "gold-logits", "ref-logits"},
+                   "nemochonk-derive", "kimi-derive", "gold-logits", "ref-logits"},
     "proof": {"transcript", "verify", "bundle", "envelope", "evidence-pack", "signkey",
               "watermark_key", "watermark.key_id", "watermark_detect", "train.chain",
               "train.sample", "train.images", "sample"},
