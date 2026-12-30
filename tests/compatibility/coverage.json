@@ -998,6 +998,40 @@
    },
    "note": "R4.48.13: tokenizer 721/721 and 197,979 whole-UTF-8 vocab differential pass, 37/37 template conformance token-identical, native TP_INKLING2 protocol/closure/budget/loop-guard/turn-header-stop pass on fixtures"
   },
+  "kimi": {
+   "tool_protocol": {
+    "status": "NOT RUN"
+   },
+   "client_loop": {
+    "status": "NOT RUN"
+   },
+   "sampling_anchor": {
+    "status": "NOT RUN"
+   },
+   "backends": {
+    "cpu": "NOT RUN",
+    "cuda": "NOT RUN",
+    "metal": "NOT RUN"
+   },
+   "note": "Kimi K2 (<|im_user|>/<|im_middle|>/<|im_end|> turns and <|tool_calls_section_begin|> native tool protocol); live weight gates pending"
+  },
+  "kimi-k3": {
+   "tool_protocol": {
+    "status": "NOT RUN"
+   },
+   "client_loop": {
+    "status": "NOT RUN"
+   },
+   "sampling_anchor": {
+    "status": "NOT RUN"
+   },
+   "backends": {
+    "cpu": "NOT RUN",
+    "cuda": "NOT RUN",
+    "metal": "NOT RUN"
+   },
+   "note": "Kimi K3 / K3.1-Pro XTML (<|open|>message/think/response/tools<|sep|>...<|end_of_msg|> framing and TP_KIMI_K3 native XTML tool calls); fixture-gated by test_tools and test_kimi_reference.py while 25-shard live weights finalize"
+  },
   "olmo3": {
    "tool_protocol": {
     "status": "UNSUPPORTED",
@@ -1740,6 +1774,23 @@
    "artifacts": [
     "nemochonk-nano-95b-a7b-preview-q8_0-mxfp4"
    ],
+   "tool_protocol": {
+    "status": "NOT RUN"
+   },
+   "client_loop": {
+    "status": "NOT RUN"
+   },
+   "backends": {
+    "cpu": "NOT RUN",
+    "cuda": "NOT RUN",
+    "metal": "UNSUPPORTED"
+   }
+  },
+  "kimi": {
+   "templates": [
+    "kimi-k3"
+   ],
+   "artifacts": [],
    "tool_protocol": {
     "status": "NOT RUN"
    },

@@ -113,6 +113,10 @@ ARCH_GATE_EXEMPTIONS = {
     # engine in `make test`; the real files' rows (the exact NVFP4 file and UD-Q4_K_XL) join the manifest with their
     # tier-smoke pins in the same item, and this entry goes with them.
     "inkling2_loop": "admission in progress (R4.48.6); fixture-gated by tests/test_inkling2_hardening.py until its pins",
+    # Kimi-K3.1-Pro ("kimi", KDA + Gated DSA + 896-expert LatentMoE + embedded DSpark). Fixture-gated against an
+    # independent float64 PyTorch reference by tests/test_kimi_reference.py and tests/test_kimi.c while the 25-shard
+    # selective Q6_K/IQ3_XXS/DSpark release is finalized for pinning.
+    "kimi": "admission in progress; fixture-gated by tests/test_kimi_reference.py and tests/test_kimi.c until its 25-shard release pin",
 }
 
 # Architectures that LOAD before their admission (arch.h's pending column): --caps lists them apart, under
