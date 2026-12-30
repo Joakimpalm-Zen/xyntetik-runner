@@ -1996,14 +1996,14 @@ static bool vis_linear_cpu(tpool *tp, const gguf_tensor *W, const gguf_tensor *B
 
 static bool vis_layernorm_rows(const float *x, const gguf_tensor *tw, const gguf_tensor *tb,
                                int N, int D, float eps, bool rms, float *y) {
-    float w_stk[8192], b_stk[8192];
+    float w_stk[1024], b_stk[1024];
     float *w_heap = NULL, *b_heap = NULL;
     const float *w = NULL, *b = NULL;
     if (tw) {
         if (tw->type == T_F32) {
             w = (const float *)tw->data;
         } else {
-            float *wd = (D <= 8192) ? w_stk : (w_heap = malloc((size_t)D * sizeof(float)));
+            float *wd = (D <= 1024) ? w_stk : (w_heap = malloc((size_t)D * sizeof(float)));
             if (!wd) return false;
             vis_tensor_to_f32_vec(tw, wd, D);
             w = wd;
@@ -2013,7 +2013,7 @@ static bool vis_layernorm_rows(const float *x, const gguf_tensor *tw, const gguf
         if (tb->type == T_F32) {
             b = (const float *)tb->data;
         } else {
-            float *bd = (D <= 8192) ? b_stk : (b_heap = malloc((size_t)D * sizeof(float)));
+            float *bd = (D <= 1024) ? b_stk : (b_heap = malloc((size_t)D * sizeof(float)));
             if (!bd) { free(w_heap); return false; }
             vis_tensor_to_f32_vec(tb, bd, D);
             b = bd;
@@ -3078,13 +3078,13 @@ int32_t runner_vision_marker_id(const runner_vision_model *vm, tokenizer *tok) {
 }
 
 static int vis_kimi_encode_image_hdr(tokenizer *tok, int orig_w, int orig_h, int32_t out_ids[32]) {
-    if (!tok || !tok->tokens) return 0;
+    if (!tok || !tok->tokens || !tok->encode_fn) return 0;
     char hdr[64];
     if (orig_w > 0 && orig_h > 0)
         snprintf(hdr, sizeof hdr, "image %dx%d", orig_w, orig_h);
     else
         snprintf(hdr, sizeof hdr, "image");
-    int n = tok_encode(tok, hdr, out_ids, 32, false, false);
+    int n = tok->encode_fn(tok, hdr, out_ids, 32, false, false);
     return n > 0 ? n : 0;
 }
 
@@ -4269,14 +4269,14 @@ static inline float vis_gelu_tanh_d(float x) {
 static bool vis_layernorm_rows_bwd(const float *x, const gguf_tensor *tw,
                                    const float *dy, int N, int D, float eps,
                                    bool rms, float *dx, bool accum) {
-    float w_stk[8192];
+    float w_stk[1024];
     float *w_heap = NULL;
     const float *w = NULL;
     if (tw) {
         if (tw->type == T_F32) {
             w = (const float *)tw->data;
         } else {
-            float *wd = (D <= 8192) ? w_stk : (w_heap = malloc((size_t)D * sizeof(float)));
+            float *wd = (D <= 1024) ? w_stk : (w_heap = malloc((size_t)D * sizeof(float)));
             if (!wd) return false;
             vis_tensor_to_f32_vec(tw, wd, D);
             w = wd;
