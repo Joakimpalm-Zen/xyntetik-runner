@@ -5137,51 +5137,33 @@ static jv *kimi_k3_deep_sort(const jv *v) {
     free(tmp.s); return cp;
 }
 
-static bool kimi_k3_emit_text(char *out, size_t cap, size_t *off_io,
-                              const char *txt, size_t len, bool vis_ok) {
-    if (!txt || len == 0 || len >= ((size_t)1 << 48)) return true;
-    const char *ph = "<|kimi_image_placeholder|>";
-    const size_t ph_len = 26u;
+static void kimi_k3_emit_text(char *out, size_t cap, size_t *off_io,
+                              const char *txt, bool vis_ok) {
+    if (!txt || !txt[0]) return;
     if (!vis_ok) {
-        if (txt[len] == '\0') {
-            *off_io = emit(out, cap, *off_io, "%s", txt, NULL);
-            return true;
-        }
-        sbuf sb = {0};
-        sb_put(&sb, txt, len);
-        if (sb.failed) { free(sb.s); return false; }
-        *off_io = emit(out, cap, *off_io, "%s", sb.s ? sb.s : "", NULL);
-        free(sb.s);
-        return true;
+        *off_io = emit(out, cap, *off_io, "%s", txt, NULL);
+        return;
     }
-    size_t pos = 0;
-    while (pos < len) {
-        size_t rem = len - pos;
-        size_t rel = rem;
-        if (rem >= ph_len) {
-            for (size_t j = 0; j <= rem - ph_len; j++) {
-                if (!memcmp(txt + pos + j, ph, ph_len)) { rel = j; break; }
-            }
-        }
-        if (rel > 0) {
-            if (pos + rel == len && txt[len] == '\0') {
-                *off_io = emit(out, cap, *off_io, "%s", txt + pos, NULL);
-            } else {
-                sbuf sb = {0};
-                sb_put(&sb, txt + pos, rel);
-                if (sb.failed) { free(sb.s); return false; }
-                *off_io = emit(out, cap, *off_io, "%s", sb.s ? sb.s : "", NULL);
-                free(sb.s);
-            }
-        }
-        if (rel < rem) {
-            *off_io = emit_raw(out, cap, *off_io, "<|media_pad|>", NULL, NULL);
-            pos += rel + ph_len;
-        } else {
+    const char *ph = "<|kimi_image_placeholder|>";
+    for (;;) {
+        const char *hit = strstr(txt, ph);
+        if (!hit) {
+            if (*txt) *off_io = emit(out, cap, *off_io, "%s", txt, NULL);
             break;
         }
+        size_t n = (size_t)(hit - txt);
+        while (n > 0) {
+            char chunk[256];
+            size_t step = n < 255u ? n : 255u;
+            memcpy(chunk, txt, step);
+            chunk[step] = '\0';
+            *off_io = emit(out, cap, *off_io, "%s", chunk, NULL);
+            txt += step;
+            n -= step;
+        }
+        *off_io = emit_raw(out, cap, *off_io, "<|media_pad|>", NULL, NULL);
+        txt = hit + 26;
     }
-    return true;
 }
 
 static bool kimi_k3_emit_msg_body(char *out, size_t cap, size_t *off_io,
@@ -5197,28 +5179,23 @@ static bool kimi_k3_emit_msg_body(char *out, size_t cap, size_t *off_io,
                 if (tx && *tx) sb_put(&run, tx, strlen(tx));
                 if (run.failed) { free(run.s); return false; }
             } else if (vis_ok && (!strcmp(tp, "image") || !strcmp(tp, "input_image") || !strcmp(tp, "image_url"))) {
-                if (run.n > 0) {
-                    bool ok = kimi_k3_emit_text(out, cap, off_io, run.s, run.n, vis_ok);
+                if (run.n > 0 && run.s) {
+                    kimi_k3_emit_text(out, cap, off_io, run.s, vis_ok);
                     free(run.s);
                     memset(&run, 0, sizeof run);
-                    if (!ok) return false;
                 }
                 *off_io = emit_raw(out, cap, *off_io, "<|media_pad|>", NULL, NULL);
             }
         }
-        if (run.n > 0) {
-            bool ok = kimi_k3_emit_text(out, cap, off_io, run.s, run.n, vis_ok);
-            free(run.s);
-            if (!ok) return false;
-        } else {
-            free(run.s);
-        }
+        if (run.n > 0 && run.s) kimi_k3_emit_text(out, cap, off_io, run.s, vis_ok);
+        free(run.s);
         return true;
     }
     const char *c = m->content ? m->content : "";
     if (uc && uc->type == J_STR) c = uc->str;
     else if (m->source && (!uc || uc->type == J_NULL)) c = "";
-    return kimi_k3_emit_text(out, cap, off_io, c, strlen(c), vis_ok);
+    kimi_k3_emit_text(out, cap, off_io, c, vis_ok);
+    return true;
 }
 
 static size_t render_kimi_k3(int tmpl, const chat_msg *msgs, int n_msgs,
