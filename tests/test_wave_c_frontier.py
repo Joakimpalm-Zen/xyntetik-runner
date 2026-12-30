@@ -1378,6 +1378,9 @@ def test_host_moe_seg_graphs_warm_share_and_vmm_fit_schema(
     _, sc_ws_raw, _ = _run_cli(
         runner_bin, score_args, env={**req_graph_env, "RUNNER_MOE_WARM_SHARE": "0.25"}
     )
+    _, sc_ws_auto_raw, _ = _run_cli(
+        runner_bin, score_args, env={**req_graph_env, "RUNNER_MOE_WARM_SHARE": "auto"}
+    )
     _, sc_vmm_raw, _ = _run_cli(
         runner_bin,
         score_args,
@@ -1386,6 +1389,7 @@ def test_host_moe_seg_graphs_warm_share_and_vmm_fit_schema(
     assert "graph=off" in json.loads(sc_off_raw)["score_route"]["backend_detail"]
     assert "graph=segmented" in json.loads(sc_seg_raw)["score_route"]["backend_detail"]
     assert "graph=segmented" in json.loads(sc_ws_raw)["score_route"]["backend_detail"]
+    assert "graph=segmented" in json.loads(sc_ws_auto_raw)["score_route"]["backend_detail"]
     assert "graph=segmented" in json.loads(sc_vmm_raw)["score_route"]["backend_detail"]
 
     _, out_off, _ = _run_cli(
@@ -1395,6 +1399,9 @@ def test_host_moe_seg_graphs_warm_share_and_vmm_fit_schema(
     _, out_ws, _ = _run_cli(
         runner_bin, base_args, env={**req_graph_env, "RUNNER_MOE_WARM_SHARE": "0.25"}
     )
+    _, out_ws_auto, _ = _run_cli(
+        runner_bin, base_args, env={**req_graph_env, "RUNNER_MOE_WARM_SHARE": "auto"}
+    )
     _, out_vmm, _ = _run_cli(
         runner_bin,
         base_args,
@@ -1402,6 +1409,7 @@ def test_host_moe_seg_graphs_warm_share_and_vmm_fit_schema(
     )
     assert out_seg == out_off
     assert out_ws == out_off
+    assert out_ws_auto == out_off
     assert out_vmm == out_off
 
     # 3. Fault-injected warmShare stream failure after host launch fails the forward cleanly

@@ -891,30 +891,22 @@ static bool km_fetch_streaming_shard(const char *repo, const char *shard_rel,
     snprintf(dl_lock, sizeof(dl_lock), "%s.downloading", out_path);
     snprintf(owned_mark, sizeof(owned_mark), "%s.prefetched", out_path);
     plat_stat_t st;
-    if (plat_stat(out_path, &st) == 0 && st.st_size > 64 && plat_stat(dl_lock, &st) != 0) {
-        if (owned_out) *owned_out = (plat_stat(owned_mark, &st) == 0);
-        if (owned_out && *owned_out) (void)plat_remove(owned_mark);
-        return true;
-    }
-
-    // Wait seamlessly if an async prefetcher is already streaming this shard into <out_path>.downloading
-    bool saw_prefetch = false;
+    // Wait seamlessly if an async prefetcher is still streaming this shard into <out_path>.downloading
     int waited_s = 0;
     while (plat_stat(dl_lock, &st) == 0 && waited_s < 3600) {
-        saw_prefetch = true;
         if (waited_s == 0)
             fprintf(stderr, "derive(kimi): waiting for prefetched shard %s ...\n", shard_rel);
         sleep(1);
         waited_s++;
-        if (plat_stat(out_path, &st) == 0 && st.st_size > 64) {
-            (void)plat_remove(owned_mark);
-            if (owned_out) *owned_out = true;
-            return true;
-        }
+    }
+    if (plat_stat(dl_lock, &st) == 0) {
+        fprintf(stderr, "error: derive(kimi): timed out waiting for %s lock release\n", dl_lock);
+        return false;
     }
     if (plat_stat(out_path, &st) == 0 && st.st_size > 64) {
-        if (owned_out) *owned_out = saw_prefetch || (plat_stat(owned_mark, &st) == 0);
-        if (owned_out && *owned_out) (void)plat_remove(owned_mark);
+        bool has_mark = (plat_stat(owned_mark, &st) == 0);
+        if (has_mark) (void)plat_remove(owned_mark);
+        if (owned_out) *owned_out = has_mark;
         return true;
     }
 

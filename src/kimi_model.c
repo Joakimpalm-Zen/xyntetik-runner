@@ -664,17 +664,10 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
         // Removed once unified host expert cache sizing (`--moe-cache`) covers ARCH_KIMI.
         const char *elru = getenv("RUNNER_KIMI_LRU_EXPERTS");
         int n_cold_max = rt->s.n_expert - (int)rt->s.file_hot[rt->s.n_layers - 1];
-        int lru_pl = 0;
-        if (elru && *elru) {
-            lru_pl = atoi(elru);
-        } else {
-            uint64_t avail_ram = plat_ram_available_bytes();
-            uint64_t reserve = 8ULL * 1024ULL * 1024ULL * 1024ULL;
-            uint64_t budget = avail_ram > reserve ? (avail_ram - reserve) / 2ULL : 0ULL;
-            uint64_t per_l = rt->s.n_moe_blocks > 0 ? (budget / (uint64_t)rt->s.n_moe_blocks) : 0ULL;
-            lru_pl = (int)(per_l / rt->s.cold_bundle_stride);
-            if (lru_pl > 64) lru_pl = 64;
-        }
+        int lru_pl = (elru && *elru)
+                   ? atoi(elru)
+                   : kimi_auto_lru_per_layer(plat_ram_available_bytes(), rt->s.n_moe_blocks,
+                                             rt->s.cold_bundle_stride, n_cold_max);
         if (lru_pl < 0) lru_pl = 0;
         if (lru_pl > n_cold_max) lru_pl = n_cold_max;
         rt->lru_slots_per_layer = lru_pl;
@@ -1138,6 +1131,7 @@ typedef struct {
     int     unpack_slot;  // index in rt->rans_unpack_buf, or -1
     const uint8_t *rans_pkt_ptr;
     uint32_t       rans_pkt_cap;
+    bool           async_deferred;
     const uint8_t *w1_ptr;
     const uint8_t *w3_ptr;
     const uint8_t *w2_ptr;
@@ -1608,10 +1602,21 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
                     }
                 }
             }
+            if (kimi_uring_inflight(layer_ur) > 0) {
+                // Close ring to synchronously quiesce kernel in-flight DMA before failing forward!
+                kimi_uring_close(layer_ur);
+                if (rt->urings && ly->cold_part_idx < rt->n_urings)
+                    rt->urings[ly->cold_part_idx] = NULL;
+                if (rt->uring == layer_ur) rt->uring = NULL;
+                return false;
+            }
         }
         for (int k = 0; k < n_io; k++) {
-            if (rt->async_io && sub > 0 && !io_ready[k]) continue;
             int ui = io_uniq_map[k];
+            if (rt->async_io && sub > 0 && !io_ready[k]) {
+                uniq[ui].async_deferred = true;
+                continue;
+            }
             uint64_t rel_off = 0ULL;
             uint32_t req_len = 0u;
             km_cold_capsule_loc(s, l, uniq[ui].cold_idx, &rel_off, &req_len);
@@ -1650,6 +1655,7 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
                      ? (uint32_t)roundf(rt->pcie_frac * 1024.0f) : 0u;
     for (int ui = 0; ui < n_uniq; ui++) {
         km_uniq_exp *ue = &uniq[ui];
+        if (ue->async_deferred) continue;
         bool hot_on_dev = ue->is_hot && ly->exps_gate_up_hot.dev != 0 && ly->exps_down_hot.dev != 0;
         uint32_t h10 = (uint32_t)((((uint64_t)(uint32_t)ue->slot + 1ULL) * 2654435761ULL >> 22) & 1023ULL);
         bool use_gpu = rt->on_cuda && (hot_on_dev || rt->pcie_frac >= 1.0f || h10 < gpu_thr);
@@ -1804,7 +1810,9 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
             fprintf(stderr, "warning: kimi CUDA expert evaluation failed on layer %d; falling back to CPU\n", l);
             n_gpu_exp = 0;
             n_cpu_exp = 0;
-            for (int ui = 0; ui < n_uniq; ui++) cpu_ids[n_cpu_exp++] = ui;
+            for (int ui = 0; ui < n_uniq; ui++) {
+                if (!uniq[ui].async_deferred) cpu_ids[n_cpu_exp++] = ui;
+            }
         }
     }
 

@@ -1341,11 +1341,20 @@ enum {
     GPU_NC_K_MQA_CELL_NEXT,
     GPU_NC_K_MQA_SPARSE_PAGED_HOT,
     GPU_NC_K_MQA_SPARSE_FAST_PAGED_HOT,
+    GPU_NC_K_RANS_DECODE_PLANE,
+    GPU_NC_K_MV_SX_TILED,
     GPU_NC_K_CUDA_COUNT
 };
 
 gpu_nc *gpu_nc_open(void);
 void    gpu_nc_close(gpu_nc *g);
+bool    gpu_nc_cc(const gpu_nc *g, int *maj_out, int *min_out);
+bool    gpu_nc_rans_decode_capsule(gpu_nc *g, const uint8_t *pkt_host_hdr, uint64_t d_pkt,
+                                   size_t pkt_cap, size_t expect_raw_bytes,
+                                   uint64_t d_dst_raw, int stream_id);
+bool    gpu_nc_matvec_sX_tiled(gpu_nc *g, uint64_t d_W, int wtype, uint64_t d_X, int x_stride,
+                               uint64_t d_Y, int y_stride, int n_in, int n_out, int T,
+                               float beta_dst, int stream_id);
 bool    gpu_nc_activate(gpu_nc *g);
 bool    gpu_nc_fast_ok(const gpu_nc *g);
 bool    gpu_nc_fast_route_ok(void);
@@ -1498,6 +1507,7 @@ int           gpu_verify_max_rows(const model_t *m);
 bool          gpu_kv_compact_tree(model_t *m, int pos_base, const int *idx, int n_keep);
 
 float         gpu_moe_warm_share_frac(void);
+float         gpu_moe_warm_share_qstar(double pcie_gbs, double host_gbs);
 bool          gpu_moe_warm_share_inject_fail(void);
 void          gpu_moe_warm_share_test_reset_seq(void);
 unsigned long gpu_seg_graph_launches(const model_t *m);

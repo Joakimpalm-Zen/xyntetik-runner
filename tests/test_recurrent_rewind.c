@@ -382,6 +382,56 @@ static void test_divergent_round_rollback(void) {
     slot_close(&ref); slot_close(&tst);
 }
 
+static void test_keep_row_restore_and_invalidation(void) {
+    model_params p = base_params();
+    slot ref, tst;
+    if (!slot_open(&ref, &p) || !slot_open(&tst, &p)) {
+        ck(0, "load two instances for the O(1) keep-row restore gate");
+        return;
+    }
+    const int32_t seq[6] = { 10, 20, 30, 40, 50, 60 };
+    const int32_t bad[2] = { 111, 222 };
+
+    float *rl = NULL;
+    for (int i = 0; i < 6; i++) rl = model_forward(&ref.m, seq[i], i);
+    float *ref_l = snap_logits(&ref.m, rl);
+
+    for (int i = 0; i < 4; i++) model_forward(&tst.m, seq[i], i);
+    int32_t drafts[3] = { seq[4], bad[0], bad[1] };
+    ck(model_forward_verify(&tst.m, drafts, 3, 4), "verify-keep forward files per-row recurrent state");
+    ck(!model_recurrent_restore_row(&tst.m, 3), "out-of-range row index declines without clobbering");
+    ck(model_recurrent_restore_row(&tst.m, 0), "O(1) restore_row(0) recovers state after row 0 without refold");
+    ck(!model_recurrent_restore_row(&tst.m, 0), "consumed keep rows cannot be restored twice");
+    float *tl = model_forward(&tst.m, seq[5], 5);
+    float *tst_l = snap_logits(&tst.m, tl);
+    ck(logits_differ(&ref.m, ref_l, tst_l) == 0,
+       "O(1) per-row recurrent restore matches unspeculated reference bit for bit");
+
+    // A normal non-keep forward must invalidate any previously filed keep rows.
+    ck(model_forward_verify(&tst.m, drafts, 2, 4), "second verify-keep forward files 2 rows");
+    (void)model_forward(&tst.m, seq[4], 4);
+    ck(!model_recurrent_restore_row(&tst.m, 0),
+       "normal forward invalidates stale keep-row checkpoints");
+
+    free(ref_l); free(tst_l);
+    slot_close(&ref); slot_close(&tst);
+}
+
+static void test_draft_conf_analytical_bounds(void) {
+    // Analytical anchor 1: uniform 4-way [0,0,0,0] has exact softmax p = 0.25.
+    const float u4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    ck(engine_draft_conf_ok(u4, 4, 0, 0.0f), "conf_min=0 skips work and accepts");
+    ck(engine_draft_conf_ok(u4, 4, 0, 0.25f), "exact equality p == conf_min (0.25) is retained");
+    ck(!engine_draft_conf_ok(u4, 4, 0, 0.2501f), "p = 0.25 < 0.2501 rejects");
+
+    // Analytical anchor 2 (top-2 gap counterexample): [0,0] has p=0.5, while [0,0,0]
+    // has the same top-2 gap (0) yet p=1/3 < 0.40. Full-vocab sum distinguishes them.
+    const float u2[2] = { 0.0f, 0.0f };
+    const float u3[3] = { 0.0f, 0.0f, 0.0f };
+    ck(engine_draft_conf_ok(u2, 2, 0, 0.40f), "[0,0] has p=0.50 >= 0.40");
+    ck(!engine_draft_conf_ok(u3, 3, 0, 0.40f), "[0,0,0] has p=0.3333 < 0.40 despite zero top-2 gap");
+}
+
 static void test_spec_full_accept_identity(void) {
     enum { NP = 4, GEN = 24 };
     model_params p = base_params();
@@ -599,6 +649,8 @@ int main(void) {
     test_truncated_publish_never_mislabels_the_fold();
     test_capped_publish_keeps_no_fold();
     test_divergent_round_rollback();
+    test_keep_row_restore_and_invalidation();
+    test_draft_conf_analytical_bounds();
     test_spec_full_accept_identity();
     test_spec_admission_requires_host_recurrent_fold();
     test_turn_mark_resumes_at_the_prompt_boundary();

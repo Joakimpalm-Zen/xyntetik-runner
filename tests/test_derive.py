@@ -14,6 +14,7 @@ The publisher reference (--reference hf:DIR) runs gold-logits.py; the test
 points RUNNER_GOLD_LOGITS at a stand-in that writes a canned result, so the
 card's pass and fail wording is checked without torch.
 """
+import hashlib
 import json
 import math
 import os
@@ -1402,3 +1403,203 @@ def test_task_reuse_checks_parent_settings_coverage_and_order(runner_bin, tmp_pa
     cases["items"][0]["answer"] = "C"
     task.write_text(json.dumps(cases))
     assert run("invalid")[0] != 0 and not (tmp_path / "invalid.gguf").exists()
+
+
+def _make_moe_parent(tmp: pathlib.Path, name: str = "moe_parent") -> pathlib.Path:
+    out = tmp / f"{name}.gguf"
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts/make-test-model.py"), str(out),
+         "--arch", "deepseek2", "--ds2-moe", "--n-embd", "256", "--n-ff", "256",
+         "--license", "apache-2.0"],
+        check=True, cwd=ROOT, stdout=subprocess.DEVNULL,
+    )
+    return out
+
+
+def test_protect_spine_splits_mixed_moe_blocks_and_refuses_unsafe_floors(runner_bin, tmp_path):
+    moe = _make_moe_parent(tmp_path)
+
+    # 1. Refuses top rung below q6_k and whole-file --quant below q6_k.
+    rc, _, err = derive(runner_bin, moe, tmp_path / "bad_top.gguf",
+                        "--target-size", str(moe.stat().st_size), "--high", "q4_k", "--low", "q3_k",
+                        "--protect-spine")
+    assert rc != 0 and "q6_k" in err
+
+    rc, _, err = derive(runner_bin, moe, tmp_path / "bad_quant.gguf",
+                        "--quant", "q4_k", "--protect-spine")
+    assert rc != 0 and "q6_k" in err
+
+    # 2. Full q8_0 reference size establishes exact mixed-layer target budget (32-block fits all ds2-moe widths under --type-plan-strict).
+    out_q8 = tmp_path / "all_q8_0.gguf"
+    rc, _, err = derive(runner_bin, moe, out_q8, "--quant", "q8_0", "--protect-spine")
+    assert rc == 0, err
+    sz_q8 = out_q8.stat().st_size
+
+    # Budget slightly below all-q8_0 forces demotion inside mixed MoE block:
+    # routed *_exps must demote to q4_0 while MLA/shared/router spine stays Q8_0/F32!
+    target = sz_q8 - 20000
+    out_prot = tmp_path / "prot_2rung.gguf"
+    rc, _, err = derive(runner_bin, moe, out_prot,
+                        "--target-size", str(target), "--high", "q8_0", "--low", "q4_0",
+                        "--protect-spine", "--type-plan-strict")
+    assert rc == 0, err
+    rec = json.loads((tmp_path / "prot_2rung.gguf.derive.json").read_text())
+    assert rec["recipe"]["protect_spine"] is True
+    assert "--protect-spine" in rec["command"]
+    ttypes = rec["file"]["tensor_types"]
+    exps_types = {v for k, v in ttypes.items() if "_exps" in k}
+    spine_2d_types = {v for k, v in ttypes.items()
+                      if "_exps" not in k and ("attn_" in k or "_shexp" in k or "token_embd" in k or k == "output.weight")}
+    assert "Q4_0" in exps_types
+    assert not ({"Q3_K", "Q4_0", "Q4_K", "Q5_K"} & spine_2d_types), f"spine leaked below Q6_K: {spine_2d_types}"
+
+    # 3. Multi-rung ladder (q8_0,q6_k,q4_k): spine may step q8_0 -> q6_k (or Q8_0 fallback on 64-wide rows), never to q4_k/q4_0.
+    out_lad = tmp_path / "prot_ladder.gguf"
+    rc, _, err = derive(runner_bin, moe, out_lad,
+                        "--target-size", str(target),
+                        "--ladder", "q8_0,q6_k,q4_k", "--protect-spine")
+    assert rc == 0, err
+    ltypes = json.loads((tmp_path / "prot_ladder.gguf.derive.json").read_text())["file"]["tensor_types"]
+    spine_lad = {v for k, v in ltypes.items()
+                 if "_exps" not in k and ("attn_" in k or "_shexp" in k or "token_embd" in k or k == "output.weight")}
+    assert not ({"Q4_K", "Q4_0"} & spine_lad), f"ladder spine leaked below Q6_K: {spine_lad}"
+
+    # 4. Lossy sub-q6_k parent spine is refused under BOTH --target-size AND direct --quant.
+    lossy_parent = tmp_path / "lossy_q4k.gguf"
+    rc, _, err = derive(runner_bin, moe, lossy_parent, "--quant", "q4_k")
+    assert rc == 0, err
+    rc, _, err = derive(runner_bin, lossy_parent, tmp_path / "fake_recover.gguf",
+                        "--target-size", str(lossy_parent.stat().st_size * 2),
+                        "--high", "q6_k", "--low", "q3_k", "--protect-spine")
+    assert rc != 0 and "lossy" in err
+    rc, _, err = derive(runner_bin, lossy_parent, tmp_path / "fake_direct_q8.gguf",
+                        "--quant", "q8_0", "--protect-spine")
+    assert rc != 0 and "lossy" in err
+
+
+def test_derive_kld_mode_full_vocab_f64_via_emitted_manifest(runner_bin, tmp_path):
+    bos_parent = make_parent(tmp_path)
+    # Build a no-BOS variant (add_bos_token = False) to exercise n_special == 0 with surplus corpus!
+    pbytes = bos_parent.read_bytes()
+    needle = b"tokenizer.ggml.add_bos_token\x07\x00\x00\x00\x01"
+    assert needle in pbytes
+    parent = tmp_path / "nobos_parent.gguf"
+    parent.write_bytes(pbytes.replace(needle, b"tokenizer.ggml.add_bos_token\x07\x00\x00\x00\x00", 1))
+    hf = tmp_path / "hf_dir"
+    hf.mkdir()
+
+    # Without --reference, --kld-mode is refused.
+    rc, _, err = derive(runner_bin, parent, tmp_path / "no_ref.gguf",
+                        "--quant", "q4_0", "--kld-mode", "full-vocab-f64")
+    assert rc != 0 and "--reference" in err
+
+    # Stand-in gold-logits.py supporting --emit-ref-manifest on a no-BOS parent with surplus corpus (>200 tokens).
+    corpus = tmp_path / "long_corpus.txt"
+    corpus.write_text(CORPUS * 4, encoding="utf-8")
+    pscore_json = tmp_path / "probe.score.json"
+    subprocess.run(
+        [str(runner_bin), "-m", str(parent), "--score", "--score-top", "20",
+         "-f", str(corpus), "--score-out", str(pscore_json), "--score-tokens", "240",
+         "--gpu", "off", "-c", "256", "-t", "2"],
+        check=True, cwd=ROOT,
+    )
+    probe = json.loads(pscore_json.read_text())
+    toks = probe["tokens"]
+    n_spec = probe.get("n_special", 0)
+    assert n_spec == 0 and len(toks) >= 200, "fixture must exercise no-BOS model with surplus corpus tokens"
+    n_vocab = probe["n_vocab"]
+
+    fake_emit = tmp_path / "fake_emit_gold.py"
+    fake_emit.write_text(f"""import hashlib, json, os, struct, sys
+a = sys.argv
+man_path = a[a.index("--emit-ref-manifest") + 1]
+min_p = int(a[a.index("--min-prefix") + 1])
+stride = int(a[a.index("--stride") + 1])
+count = int(a[a.index("--max-positions") + 1])
+cpath = a[a.index("--corpus") + 1]
+csha = hashlib.sha256(open(cpath, "rb").read()).hexdigest()
+toks = {toks!r}
+n_spec = {n_spec}
+V = {n_vocab}
+span = toks[:n_spec + min_p + count * stride + 1]
+scored = [n_spec + min_p + n * stride - 1 for n in range(count)]
+raw_rel = os.path.basename(man_path) + ".logits.f32"
+raw_abs = os.path.join(os.path.dirname(man_path), raw_rel)
+with open(raw_abs, "wb") as rf:
+    for r in scored:
+        row = [4.0 if j == (r % V) else 0.0 for j in range(V)]
+        rf.write(struct.pack(f"<{{V}}f", *row))
+rsha = hashlib.sha256(open(raw_abs, "rb").read()).hexdigest()
+man = {{
+    "schema_version": "xyntetik.runner.ref-logits.v1",
+    "n_vocab": V,
+    "n_special": n_spec,
+    "tokens": span,
+    "corpus": {{"sha256": csha}},
+    "logits": {{"path": raw_rel, "format": "raw-f32", "dtype": "float32",
+               "shape": [len(scored), V], "row_indices": scored, "sha256": rsha}},
+    "reference": {{"repo": "org/fake", "revision": "1" * 40, "class": "FakeForCausalLM",
+                  "dtype": "float32", "device": "cpu", "producer": "scripts/gold-logits.py",
+                  "producer_mode": "float32", "weights_sha256": "a" * 64}},
+}}
+with open(man_path, "w") as mf:
+    json.dump(man, mf)
+""", encoding="utf-8")
+
+    out = tmp_path / "child_full_kl.gguf"
+    rc, _, err = derive(
+        runner_bin, parent, out,
+        "--quant", "q4_0", "--reference", f"hf:{hf}", "--kld-mode", "full-vocab-f64",
+        "--window", "4:4:16", "--corpus", str(corpus),
+        "--base-model", "org/fake@1111111111111111111111111111111111111111",
+        env={"RUNNER_GOLD_LOGITS": str(fake_emit)},
+    )
+    assert rc == 0, err
+    rec = json.loads(pathlib.Path(str(out) + ".derive.json").read_text())
+    assert rec["reference_kind"] == "publisher-float32"
+    assert rec["reference"]["kl_method"] == "full-vocab-f64"
+    assert rec["reference"]["bar_eligible"] is True
+    assert "--kld-mode full-vocab-f64" in rec["command"]
+    card_regen = tmp_path / "regen_full.md"
+    subprocess.run([str(runner_bin), "derive", "--card-from", str(out) + ".derive.json", "-o", str(card_regen)],
+                   check=True, cwd=ROOT)
+    assert "full-vocabulary float64 KL" in card_regen.read_text()
+
+    # Explicit --kld-mode top20-floor2 must be refused against ANY --reference logits: manifest (pooled top-K included).
+    topk_dir = tmp_path / "topk_man"
+    topk_dir.mkdir()
+    csha = hashlib.sha256(corpus.read_bytes()).hexdigest()
+    scored_k = [4 + n * 4 - 1 for n in range(4)]
+    span_k = toks[: 4 + 4 * 4 + 1]
+    K = 8
+    (topk_dir / "vals.f32").write_bytes(struct.pack(f"<{len(scored_k) * K}f", *([1.0] * (len(scored_k) * K))))
+    (topk_dir / "ids.i32").write_bytes(struct.pack(f"<{len(scored_k) * K}i", *([j for _ in scored_k for j in range(K)])))
+    (topk_dir / "tail.f32").write_bytes(struct.pack(f"<{len(scored_k)}f", *([-5.0] * len(scored_k))))
+    topk_man = topk_dir / "manifest.json"
+    topk_man.write_text(json.dumps({
+        "schema_version": "xyntetik.runner.ref-logits.v1",
+        "n_vocab": n_vocab,
+        "n_special": 0,
+        "tokens": span_k,
+        "corpus": {"sha256": csha},
+        "logits": {
+            "path": "vals.f32",
+            "format": "topk",
+            "dtype": "float32",
+            "topk": K,
+            "shape": [len(scored_k), K],
+            "row_indices": scored_k,
+            "sha256": hashlib.sha256((topk_dir / "vals.f32").read_bytes()).hexdigest(),
+            "ids_path": "ids.i32",
+            "ids_sha256": hashlib.sha256((topk_dir / "ids.i32").read_bytes()).hexdigest(),
+            "tail_path": "tail.f32",
+            "tail_sha256": hashlib.sha256((topk_dir / "tail.f32").read_bytes()).hexdigest(),
+        },
+    }), encoding="utf-8")
+    rc, _, err = derive(
+        runner_bin, parent, tmp_path / "bad_top20_on_topk.gguf",
+        "--quant", "q4_0", "--window", "4:4:4",
+        "--reference", f"logits:{topk_man}", "--kld-mode", "top20-floor2",
+        "--corpus", str(corpus),
+    )
+    assert rc != 0 and "top20-floor2" in err

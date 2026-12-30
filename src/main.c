@@ -1768,6 +1768,9 @@ static void usage_to(FILE *f, const char *prog) {
         "  --draft-k N    draft tokens per round (3 for nemochonk MTP,\n"
         "                 otherwise 4, or on full CUDA 7 for lookup and 2\n"
         "                 for the NextN head)\n"
+        "  --draft-conf-min P  halt chained speculative drafting when draft\n"
+        "                 token softmax probability falls below P [0.0..1.0]\n"
+        "                 (default 0 = off; first draft token is always kept)\n"
         "  --draft-required  fail instead of decoding plain if --draft PATH is\n"
         "                 refused (local CLI only; serve mode reports\n"
         "                 draft.active from /v1/capabilities)\n\n"
@@ -3496,6 +3499,7 @@ static const cli_opt CLI_OPTS[] = {
     { "--no-mtp", NULL, OPT_FLAG, false, OPT_AT(bool, mp.no_mtp), OPT_NONE, 0, 0 },
     { "--draft-required", NULL, OPT_FLAG, false, OPT_AT(bool, draft_required), OPT_NONE, 0, 0 },
     { "--draft-k", NULL, OPT_INT, false, OPT_AT(int, draft_k), OPT_NONE, 1, 15 },
+    { "--draft-conf-min", NULL, OPT_FLOAT, false, OPT_AT(float, mp.draft_conf_min), OPT_NONE, 0, 1 },
     { "--draft-lookup", NULL, OPT_FLAG, false, OPT_AT(bool, draft_lookup), OPT_NONE, 0, 0 },
     { "--reasoning-budget", NULL, OPT_INT, false, OPT_AT(int, reasoning_budget), OPT_NONE, 0, INT_MAX },
     { "--reasoning-budget-message", NULL, OPT_STR, false, OPT_AT(const char *, reasoning_budget_message), OPT_NONE, 0, 0 },

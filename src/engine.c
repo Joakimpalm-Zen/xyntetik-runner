@@ -67,6 +67,7 @@ bool engine_init(engine *e, model_t *m, tokenizer *tok, sampler *smp) {
     e->dsnap = -1;
     e->scored_from = INT_MAX;
     e->m = m;
+    e->draft_conf_min = m ? m->draft_conf_min : 0.0f;
     e->tok = tok;
     e->smp = smp;
     e->think_start_id = -1;
@@ -3671,6 +3672,30 @@ static bool gen_turn_done(engine *e) {
     return e->loop_stop;
 }
 
+bool engine_draft_conf_ok(const float *logits, int vocab, int tok, float conf_min) {
+    if (!(conf_min > 0.0f)) return true;
+    if (!logits || vocab <= 0 || tok < 0 || tok >= vocab ||
+        fp_nan_f32(conf_min) || conf_min > 1.0f)
+        return false;
+    if (!fp_finite_f32(logits[tok])) return false;
+    const double z_tok = (double)logits[tok];
+    const double inv_p = 1.0 / (double)conf_min;
+    double denom = 0.0;
+    for (int v = 0; v < vocab; v++) {
+        float lv = logits[v];
+        if (fp_nan_f32(lv)) return false;
+        if (!fp_finite_f32(lv)) {
+            if (lv > 0.0f) return false;
+            continue;
+        }
+        double d = (double)lv - z_tok;
+        if (d >= 88.0) return false;
+        denom += exp(d);
+        if (denom > inv_p) return false;
+    }
+    return denom <= inv_p;
+}
+
 // RUNNER_SPEC_PROF=1: per-phase wall time of the walk. Draft = head and
 // draft-model work, verify = the batched keep-forward, logits = lazy per-row
 // heads, sync = a recurrent fold's rollback, tail = the closing forward.
@@ -3944,19 +3969,41 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
                     model_mtp_reset(m, e->pos + 1);
                 int32_t md[16];
                 int mn = 0;
-                int best = model_mtp_draft_token(m);
-                const float *h = model_mtp_hidden(m);
-                while (best >= 0 && mn < tree_depth_cap && mn < 15 && e->pos + mn + 1 < lim) {
-                    md[mn++] = best;
-                    if (mn >= tree_depth_cap) break;
-                    best = model_mtp_step_token(m, h, best, e->pos + mn);
-                    h = model_mtp_hidden(m);
+                const float cmin = e->draft_conf_min;
+                if (cmin > 0.0f) {
+                    int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
+                    float *ml = model_mtp_draft_logits(m);
+                    int best = ml ? fp_argmax_f32(ml, mv) : -1;
+                    const float *h = model_mtp_hidden(m);
+                    while (best >= 0 && mn < tree_depth_cap && mn < 15 && e->pos + mn + 1 < lim) {
+                        bool conf_ok = engine_draft_conf_ok(ml, mv, best, cmin);
+                        if (mn > 0 && !conf_ok) break;
+                        md[mn++] = best;
+                        if (!conf_ok || mn >= tree_depth_cap || mn >= 15 || e->pos + mn + 1 >= lim) break;
+                        ml = model_mtp_step(m, h, best, e->pos + mn);
+                        best = ml ? fp_argmax_f32(ml, mv) : -1;
+                        h = model_mtp_hidden(m);
+                    }
+                } else {
+                    int best = model_mtp_draft_token(m);
+                    const float *h = model_mtp_hidden(m);
+                    while (best >= 0 && mn < tree_depth_cap && mn < 15 && e->pos + mn + 1 < lim) {
+                        md[mn++] = best;
+                        if (mn >= tree_depth_cap) break;
+                        best = model_mtp_step_token(m, h, best, e->pos + mn);
+                        h = model_mtp_hidden(m);
+                    }
                 }
+                int mn_head = mn;
+                int tcap = h_cap > tree_depth_cap ? h_cap : tree_depth_cap;
                 if (mn > 0 && e->hist && mn < h_cap && h_cap <= 15)
                     mn += spec_lookup_tail_extend(e->hist, e->pos + 1, md, mn, h_cap, 5);
-                if (mn > 0)
-                    spec_tree_insert_chain(&tr, 0, md, mn, 0, true, tree_w_cap,
-                                           h_cap > tree_depth_cap ? h_cap : tree_depth_cap);
+                if (mn_head > 0) {
+                    int ins = spec_tree_insert_chain(&tr, 0, md, mn_head, 0, true, tree_w_cap, tcap);
+                    if (ins == mn_head && mn > mn_head)
+                        spec_tree_insert_chain(&tr, tr.n - 1, md + mn_head, mn - mn_head, 2, true,
+                                               tree_w_cap, tcap);
+                }
                 if (e->hist && tr.n < tree_w_cap) {
                     int lcap = h_cap > tree_depth_cap ? h_cap : tree_depth_cap;
                     if (lcap > 15) lcap = 15;
@@ -3980,26 +4027,39 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
                 int32_t da[16];
                 int na = 0;
                 int alt0 = -1, alt1 = -1;
+                const float cmin = e->draft_conf_min;
                 while (dl && na < tree_depth_cap && na < 15 && e->pos + na + 1 < lim &&
                        e->dpos + 1 < dm->n_ctx) {
                     int best = sample_argmax(dl, dm->n_vocab);
                     if (best >= m->n_vocab) break;
+                    bool conf_ok = engine_draft_conf_ok(dl, dm->n_vocab, best, cmin);
+                    if (na > 0 && !conf_ok) break;
                     if (na == 0) {
                         int s2 = sample_second_argmax(dl, dm->n_vocab, best);
-                        if (s2 >= 0 && s2 < m->n_vocab) alt0 = s2;
+                        if (s2 >= 0 && s2 < m->n_vocab &&
+                            engine_draft_conf_ok(dl, dm->n_vocab, s2, cmin))
+                            alt0 = s2;
                     } else if (na == 1) {
                         int s2 = sample_second_argmax(dl, dm->n_vocab, best);
-                        if (s2 >= 0 && s2 < m->n_vocab) alt1 = s2;
+                        if (s2 >= 0 && s2 < m->n_vocab &&
+                            engine_draft_conf_ok(dl, dm->n_vocab, s2, cmin))
+                            alt1 = s2;
                     }
                     da[na++] = best;
+                    if (cmin > 0.0f && !conf_ok) break;
                     dl = model_forward(dm, best, e->dpos++);
                 }
                 int max_d = h_cap > tree_depth_cap ? h_cap : tree_depth_cap;
                 if (max_d > 15) max_d = 15;
+                int na_head = na;
                 if (na > 0 && e->hist && na < max_d)
                     na += spec_lookup_tail_extend(e->hist, e->pos + 1, da, na, max_d, 5);
-                if (na > 0)
-                    spec_tree_insert_chain(&tr, 0, da, na, 0, true, tree_w_cap, max_d);
+                if (na_head > 0) {
+                    int ins = spec_tree_insert_chain(&tr, 0, da, na_head, 0, true, tree_w_cap, max_d);
+                    if (ins == na_head && na > na_head)
+                        spec_tree_insert_chain(&tr, tr.n - 1, da + na_head, na - na_head, 2, true,
+                                               tree_w_cap, max_d);
+                }
                 if (e->hist && tr.n < tree_w_cap && max_d > 0) {
                     int32_t ld[16];
                     int ln = engine_lookup_draft_min(e->hist, e->pos + 1, 4, 8, max_d, ld);
@@ -4012,7 +4072,10 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
                     int blen0 = 1;
                     if (e->hist && max_d > 1)
                         blen0 += spec_lookup_tail_extend(e->hist, e->pos + 1, br0, 1, max_d, 4);
-                    spec_tree_insert_chain(&tr, 0, br0, blen0, 0, false, tree_w_cap, max_d);
+                    int ins0 = spec_tree_insert_chain(&tr, 0, br0, 1, 0, false, tree_w_cap, max_d);
+                    if (ins0 == 1 && blen0 > 1)
+                        spec_tree_insert_chain(&tr, tr.n - 1, br0 + 1, blen0 - 1, 2, false,
+                                               tree_w_cap, max_d);
                 }
                 if (alt1 >= 0 && na >= 1 && tr.n > 1 && tr.parent[1] == 0 &&
                     tr.tok[1] == da[0] && tr.n < tree_w_cap && tree_depth_cap >= 2) {
@@ -4208,15 +4271,34 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         if (!want_tree && !nd && !worth_paused && !dm && e->mtp_on && k_cap > 0) {
             if (model_mtp_position(m) != e->pos + 1)
                 model_mtp_reset(m, e->pos + 1); // desynced: no draft this round
-            int best = model_mtp_draft_token(m);
-            const float *h = model_mtp_hidden(m);
-            while (best >= 0 && nd < k_cap && e->pos + nd + 1 < lim) {
-                d_src[nd] = 0;
-                d[nd++] = best;
-                e->spec_st.drafted++;
-                if (nd >= k_cap) break;
-                best = model_mtp_step_token(m, h, best, e->pos + nd);
-                h = model_mtp_hidden(m);
+            const float cmin = e->draft_conf_min;
+            if (cmin > 0.0f) {
+                int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
+                float *ml = model_mtp_draft_logits(m);
+                int best = ml ? fp_argmax_f32(ml, mv) : -1;
+                const float *h = model_mtp_hidden(m);
+                while (best >= 0 && nd < k_cap && e->pos + nd + 1 < lim) {
+                    bool conf_ok = engine_draft_conf_ok(ml, mv, best, cmin);
+                    if (nd > 0 && !conf_ok) break;
+                    d_src[nd] = 0;
+                    d[nd++] = best;
+                    e->spec_st.drafted++;
+                    if (!conf_ok || nd >= k_cap || e->pos + nd + 1 >= lim) break;
+                    ml = model_mtp_step(m, h, best, e->pos + nd);
+                    best = ml ? fp_argmax_f32(ml, mv) : -1;
+                    h = model_mtp_hidden(m);
+                }
+            } else {
+                int best = model_mtp_draft_token(m);
+                const float *h = model_mtp_hidden(m);
+                while (best >= 0 && nd < k_cap && e->pos + nd + 1 < lim) {
+                    d_src[nd] = 0;
+                    d[nd++] = best;
+                    e->spec_st.drafted++;
+                    if (nd >= k_cap) break;
+                    best = model_mtp_step_token(m, h, best, e->pos + nd);
+                    h = model_mtp_hidden(m);
+                }
             }
         }
         if (!want_tree && !nd && !worth_paused && dm && dm->dflash && k_cap > 0) {
@@ -4242,13 +4324,17 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
         if (!want_tree && !nd && !worth_paused && dl && dm && !dm->dflash && k_cap > 0 && model_has_recurrent(dm))
             e->dsnap = model_recurrent_snapshot(dm, e->dpos) ? e->dpos : -1;
         // draft up to k_cap tokens greedily (nd == 0 degrades to plain decoding)
+        const float cmin = e->draft_conf_min;
         while (!want_tree && !gr && !worth_paused && dl && dm && !dm->dflash && nd < k_cap && e->pos + nd + 1 < lim &&
                e->dpos + 1 < dm->n_ctx) {
             int best = sample_argmax(dl, dm->n_vocab);
             if (best >= m->n_vocab) break; // padding id the target can't embed
+            bool conf_ok = engine_draft_conf_ok(dl, dm->n_vocab, best, cmin);
+            if (nd > 0 && !conf_ok) break;
             d_src[nd] = 0;
             d[nd++] = best;
             e->spec_st.drafted++;
+            if (cmin > 0.0f && !conf_ok) break;
             dl = model_forward(dm, best, e->dpos++);
         }
         // Hybrid >= 5-gram tail extension / paused fallback for MTP & Draft Model

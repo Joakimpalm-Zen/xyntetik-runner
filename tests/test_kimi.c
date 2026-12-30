@@ -776,6 +776,29 @@ int main(void) {
         km_test_unsetenv("RUNNER_KIMI_CED_THETA");
         fprintf(stderr, "ok: CED-MoE unnormalized cold-tail deferral active (%llu slots deferred)\n",
                 (unsigned long long)st.ced_deferred_slots);
+
+        // 5B. RUNNER_KIMI_ASYNC_IO=1 cold-read / deferral safety on CPU (and CUDA when present)
+        (void)plat_setenv("RUNNER_KIMI_ASYNC_IO", "1");
+        model_t ma;
+        memset(&ma, 0, sizeof(ma));
+        if (!model_load(&ma, gguf_bf16, &mp) || !model_forward_batch(&ma, seq, 6, 0, true)) {
+            fprintf(stderr, "FAIL: RUNNER_KIMI_ASYNC_IO=1 CPU forward failed\n");
+            return 1;
+        }
+        model_free(&ma);
+#ifdef RUNNER_GPU_CUDA
+        if (gpu_available(gname, sizeof(gname))) {
+            model_t mag;
+            memset(&mag, 0, sizeof(mag));
+            model_params mpg = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_AUTO, .pcie_frac = 0.50f };
+            if (!model_load(&mag, gguf_bf16, &mpg) || !model_forward_batch(&mag, seq, 6, 0, true)) {
+                fprintf(stderr, "FAIL: RUNNER_KIMI_ASYNC_IO=1 CUDA forward failed\n");
+                return 1;
+            }
+            model_free(&mag);
+        }
+#endif
+        km_test_unsetenv("RUNNER_KIMI_ASYNC_IO");
     }
 
     // 6. Analytic vs central finite-difference LoRA gradient check across KDA + Gated DSA + SiTU + AttnRes
@@ -1245,7 +1268,49 @@ int main(void) {
             }
         }
         model_free(&ms);
-        fprintf(stderr, "ok: Multipart %d-shard split-GGUF (rANS + single-pass fixed-offset) + kimi-k3.1-pro license + per-shard O_DIRECT io_uring == 0-ULP\n",
+#ifndef _WIN32
+        // Verify unmarked pre-existing scratch shard survives streaming ingest close untouched!
+        {
+            char meta_dir[512], scr_dir[512], src_st[576], dst_st[576], out_scr[576], cp_buf[4096];
+            snprintf(meta_dir, sizeof(meta_dir), "%s/stream_meta", tmp_dir);
+            snprintf(scr_dir,  sizeof(scr_dir),  "%s/stream_scr",  tmp_dir);
+            (void)plat_mkdir_exist_ok(meta_dir);
+            (void)plat_mkdir_exist_ok(scr_dir);
+            const char *mfiles[3] = { "config.json", "tiktoken.model", "tokenizer_config.json" };
+            for (int mi = 0; mi < 3; mi++) {
+                char s_p[576], d_p[576];
+                snprintf(s_p, sizeof(s_p), "%s/%s", kimi_dir, mfiles[mi]);
+                snprintf(d_p, sizeof(d_p), "%s/%s", meta_dir, mfiles[mi]);
+                FILE *fi = plat_fopen(s_p, "rb"), *fo = plat_fopen(d_p, "wb");
+                if (!fi || !fo) return 1;
+                size_t nr;
+                while ((nr = fread(cp_buf, 1, sizeof(cp_buf), fi)) > 0) (void)fwrite(cp_buf, 1, nr, fo);
+                fclose(fi); fclose(fo);
+            }
+            snprintf(src_st, sizeof(src_st), "%s/model.safetensors", kimi_dir);
+            snprintf(dst_st, sizeof(dst_st), "%s/model.safetensors", scr_dir);
+            {
+                FILE *fi = plat_fopen(src_st, "rb"), *fo = plat_fopen(dst_st, "wb");
+                if (!fi || !fo) return 1;
+                size_t nr;
+                while ((nr = fread(cp_buf, 1, sizeof(cp_buf), fi)) > 0) (void)fwrite(cp_buf, 1, nr, fo);
+                fclose(fi); fclose(fo);
+            }
+            snprintf(out_scr, sizeof(out_scr), "%s/kimi_scr_keep.gguf", tmp_dir);
+            kimi_derive_opts oscr = {
+                .src_path = meta_dir, .out_path = out_scr,
+                .stream_repo = "moonshotai/Kimi-K3.1-Pro", .scratch_dir = scr_dir,
+                .license = "Apache-2.0", .dense_quant = T_BF16, .embd_quant = T_BF16,
+                .gate_quant = T_BF16, .warm_quant = T_MXFP4, .hot_experts = 0,
+                .n_threads = 2, .no_dspark = true
+            };
+            if (kimi_derive_ingest(&oscr) != 0 || !plat_file_readable(dst_st)) {
+                fprintf(stderr, "FAIL: unmarked pre-existing scratch shard was deleted or ingest failed\n");
+                return 1;
+            }
+        }
+#endif
+        fprintf(stderr, "ok: Multipart %d-shard split-GGUF (rANS + single-pass fixed-offset) + kimi-k3.1-pro license + per-shard cold streamer == 0-ULP\n",
                 found_n);
     }
 

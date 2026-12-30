@@ -1447,7 +1447,7 @@ int main(void) {
     test_mxfp4_every_code();
     test_mxfp4_vs_c_decode();
     {
-        static const int onehot[] = { T_Q8_0, T_Q4_0, T_IQ4_NL, T_MXFP4, T_IQ3_XXS, T_IQ3_S,
+        static const int onehot[] = { T_Q8_0, T_Q4_0, T_Q3_K, T_IQ4_NL, T_MXFP4, T_IQ3_XXS, T_IQ3_S,
                                       T_IQ2_XXS, T_IQ2_XS, T_IQ2_S };
         for (size_t t = 0; t < sizeof(onehot) / sizeof(onehot[0]); t++)
             test_dot_onehot(onehot[t], 512);
@@ -1749,6 +1749,111 @@ int main(void) {
         }
         CHECK(diff == 0, "vec_dot_f32_tile equals vec_dot_f32_multi bit-for-bit across all tile rows, col counts 1..19, and tails: %ld of %ld differ", diff, checked);
         free(w); free(x); free(yt); free(yr);
+    }
+
+    // Q3_K absolute boundary anchors (exact zero code, min code -4 at max positive
+    // 6-bit scale +31, max code +3 at min negative 6-bit scale -32) + multi-column
+    // no-fallback check (quants_vdm_stats().fallbacks == 0 on T_Q3_K).
+    {
+        block_q3_K blk;
+        float xcols[VEC_DOT_MULTI_MAX][QK_K];
+        const float *xs[VEC_DOT_MULTI_MAX];
+        float out[VEC_DOT_MULTI_MAX];
+        for (int c = 0; c < VEC_DOT_MULTI_MAX; c++) {
+            xs[c] = xcols[c];
+            for (int i = 0; i < QK_K; i++)
+                xcols[c][i] = (float)((c + 1) * ((i & 3) == 0 ? 1 : -1)) * 0.25f + 0.5f;
+        }
+
+        // 1. Exact zero block: low2 = 0, hmask = 0xFF => every weight is 0 - 0 = 0.0f
+        memset(&blk, 0, sizeof blk);
+        memset(blk.hmask, 0xFF, sizeof blk.hmask);
+        memset(blk.scales, 0xFF, sizeof blk.scales); // scale = +31, still 0 * +31 = 0
+        blk.d = f32_to_f16(2.0f);
+        vec_dot_multi(T_Q3_K, &blk, xs, VEC_DOT_MULTI_MAX, QK_K, out);
+        for (int c = 0; c < VEC_DOT_MULTI_MAX; c++) {
+            CHECK(out[c] == 0.0f && vec_dot(T_Q3_K, &blk, xs[c], QK_K) == 0.0f,
+                  "Q3_K zero-code block col=%d must equal exact 0.0, got %.9g", c, (double)out[c]);
+        }
+
+        // 2. Minimum code (-4: qs=0x00, hmask=0x00) at max 6-bit scale (63 => 63-32 = +31), d=0.5f => w = -62.0f
+        memset(&blk, 0, sizeof blk);
+        memset(blk.scales, 0xFF, sizeof blk.scales);
+        blk.d = f32_to_f16(0.5f);
+        vec_dot_multi(T_Q3_K, &blk, xs, VEC_DOT_MULTI_MAX, QK_K, out);
+        for (int c = 0; c < VEC_DOT_MULTI_MAX; c++) {
+            double sx = 0.0;
+            for (int i = 0; i < QK_K; i++) sx += (double)xcols[c][i];
+            float want = (float)(-62.0 * sx);
+            float single = vec_dot(T_Q3_K, &blk, xs[c], QK_K);
+            CHECK(fabsf(out[c] - want) <= 1e-3f && memcmp(&out[c], &single, 4) == 0,
+                  "Q3_K min-code (-4, scale +31) col=%d got %.9g single %.9g want %.9g",
+                  c, (double)out[c], (double)single, (double)want);
+        }
+
+        // 3. Maximum code (+3: qs=0xFF, hmask=0xFF) at min 6-bit scale (0 => 0-32 = -32), d=0.25f => w = -24.0f
+        memset(&blk, 0, sizeof blk);
+        memset(blk.qs, 0xFF, sizeof blk.qs);
+        memset(blk.hmask, 0xFF, sizeof blk.hmask);
+        blk.d = f32_to_f16(0.25f);
+        unsigned long fb_before = vec_dot_multi_fallbacks();
+        vec_dot_multi(T_Q3_K, &blk, xs, VEC_DOT_MULTI_MAX, QK_K, out);
+        unsigned long fb_after = vec_dot_multi_fallbacks();
+        if (VEC_DOT_MULTI_MAX > 0) {
+#if !defined(RUNNER_CANON_KERNELS)
+            CHECK(fb_after == fb_before,
+                  "vec_dot_multi(T_Q3_K) must dispatch native/hoisted multi-dot without fallback (%lu -> %lu)",
+                  fb_before, fb_after);
+#else
+            (void)fb_before; (void)fb_after;
+#endif
+        }
+        for (int c = 0; c < VEC_DOT_MULTI_MAX; c++) {
+            double sx = 0.0;
+            for (int i = 0; i < QK_K; i++) sx += (double)xcols[c][i];
+            float want = (float)(-24.0 * sx);
+            float single = vec_dot(T_Q3_K, &blk, xs[c], QK_K);
+            CHECK(fabsf(out[c] - want) <= 1e-3f && memcmp(&out[c], &single, 4) == 0,
+                  "Q3_K max-code (+3, scale -32) col=%d got %.9g single %.9g want %.9g",
+                  c, (double)out[c], (double)single, (double)want);
+        }
+
+        // 4. n=768 (3 super-blocks), hmask per-bit lane boundaries, and nc=9 (> VEC_DOT_MULTI_MAX)
+        {
+            enum { N3 = 768, NC9 = VEC_DOT_MULTI_MAX + 1 };
+            block_q3_K row3[3];
+            float x9[NC9][N3], out9[NC9];
+            const float *xs9[NC9];
+            memset(row3, 0, sizeof row3);
+            for (int b = 0; b < 3; b++) {
+                row3[b].d = f32_to_f16(0.125f * (float)(b + 1));
+                for (int j = 0; j < 12; j++) row3[b].scales[j] = (uint8_t)((j * 19 + b * 7) & 0xFF);
+                for (int j = 0; j < 32; j++) row3[b].hmask[j] = (uint8_t)(1u << (j & 7));
+                for (int j = 0; j < 64; j++) row3[b].qs[j] = (uint8_t)((j * 37 + b * 13) & 0xFF);
+            }
+            for (int c = 0; c < NC9; c++) {
+                xs9[c] = x9[c];
+                for (int i = 0; i < N3; i++) x9[c][i] = frnd();
+            }
+            for (int nc = 2; nc <= VEC_DOT_MULTI_MAX; nc++) {
+                unsigned long f0 = vec_dot_multi_fallbacks();
+                vec_dot_multi(T_Q3_K, row3, xs9, nc, N3, out9);
+#if !defined(RUNNER_CANON_KERNELS)
+                CHECK(vec_dot_multi_fallbacks() == f0, "Q3_K n=768 nc=%d used fallback", nc);
+#else
+                (void)f0;
+#endif
+                for (int c = 0; c < nc; c++) {
+                    float one = vec_dot(T_Q3_K, row3, xs9[c], N3);
+                    CHECK(memcmp(&out9[c], &one, 4) == 0, "Q3_K n=768 nc=%d col=%d mismatch", nc, c);
+                }
+            }
+            vec_dot_multi(T_Q3_K, row3, xs9, NC9, N3, out9);
+            for (int c = 0; c < NC9; c++) {
+                float one = vec_dot(T_Q3_K, row3, xs9[c], N3);
+                CHECK(memcmp(&out9[c], &one, 4) == 0, "Q3_K n=768 nc=9 guarded fallback col=%d mismatch", c);
+            }
+        }
     }
 
     if (g_fail) { fprintf(stderr, "test_quants_simd: %d FAILURES\n", g_fail); return 1; }

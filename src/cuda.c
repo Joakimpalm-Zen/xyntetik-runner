@@ -128,6 +128,8 @@ static struct {
     CUresult (*PrimaryCtxRetain)(CUcontext *, CUdevice);
     CUresult (*PrimaryCtxRelease)(CUdevice);
     CUresult (*CtxSetCurrent)(CUcontext);
+    CUresult (*CtxGetCurrent)(CUcontext *);   // optional: preserve caller context across probes
+    CUresult (*CtxGetDevice)(CUdevice *);     // optional: key probes per active device
     CUresult (*MemGetInfo)(size_t *, size_t *);
     CUresult (*DeviceGetAttribute)(int *, int, CUdevice);
     CUresult (*MemAlloc)(CUdeviceptr *, size_t);
@@ -266,6 +268,8 @@ static bool cu_load_now(void) {
     cu.PrimaryCtxRetain  = dl_sym(cu.lib, "cuDevicePrimaryCtxRetain");
     cu.PrimaryCtxRelease = sym2("cuDevicePrimaryCtxRelease");
     cu.CtxSetCurrent     = dl_sym(cu.lib, "cuCtxSetCurrent");
+    cu.CtxGetCurrent     = dl_sym(cu.lib, "cuCtxGetCurrent");
+    cu.CtxGetDevice      = dl_sym(cu.lib, "cuCtxGetDevice");
     cu.MemGetInfo        = sym2("cuMemGetInfo");
     // optional: every driver since CUDA 2.0 has it, but treating it as
     // required would brick init over a probe whose absence just means
@@ -1309,12 +1313,120 @@ bool gpu_mem_info(size_t *free_bytes, size_t *total_bytes) {
 
 // ------------------------------------------------ Wave C switches & VMM pool
 
+float gpu_moe_warm_share_qstar(double pcie_gbs, double host_gbs) {
+    if (!(pcie_gbs > 0.0 && host_gbs > 0.0)) return 0.20f;
+    double q = pcie_gbs / (pcie_gbs + host_gbs);
+    if (q < 0.05) q = 0.05;
+    if (q > 0.85) q = 0.85;
+    return (float)q;
+}
+
+enum { WS_CAL_MAX_DEVS = 16 };
+static pthread_mutex_t   g_ws_cal_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool              g_ws_cal_done[WS_CAL_MAX_DEVS];
+static float             g_ws_cal_val[WS_CAL_MAX_DEVS];
+static volatile uint64_t g_ws_cal_sink = 0;
+
+static float cuda_warm_share_auto_frac(void) {
+    pthread_mutex_lock(&g_ws_cal_mu);
+    if (!cu_load() || cu.Init(0) != 0) {
+        pthread_mutex_unlock(&g_ws_cal_mu);
+        return 0.20f;
+    }
+
+    CUcontext prev_ctx = NULL;
+    if (cu.CtxGetCurrent) (void)cu.CtxGetCurrent(&prev_ctx);
+
+    int ndev = 0;
+    CUdevice dev = 0;
+    bool have_dev = false;
+    if (prev_ctx && cu.CtxGetDevice && cu.CtxGetDevice(&dev) == 0 && dev >= 0) {
+        have_dev = true;
+    } else if (cu.DeviceGetCount(&ndev) == 0 && ndev >= 1 && cu.DeviceGet(&dev, 0) == 0) {
+        have_dev = true;
+    }
+    int slot = (have_dev && dev >= 0 && dev < WS_CAL_MAX_DEVS) ? (int)dev : 0;
+    if (g_ws_cal_done[slot]) {
+        float cached = g_ws_cal_val[slot];
+        pthread_mutex_unlock(&g_ws_cal_mu);
+        return cached;
+    }
+
+    float q = 0.20f;
+    if (have_dev) {
+        CUcontext probe_ctx = NULL;
+        bool retained = false;
+        if (cu.PrimaryCtxRetain(&probe_ctx, dev) == 0) {
+            if (cu.CtxSetCurrent(probe_ctx) == 0) {
+                retained = true;
+            } else {
+                cu.PrimaryCtxRelease(dev);
+                probe_ctx = NULL;
+            }
+        }
+        if (probe_ctx && cu.MemAllocHost && cu.MemFreeHost) {
+            const size_t pcie_bytes = 8u * 1024u * 1024u;
+            const size_t host_bytes = 16u * 1024u * 1024u;
+            void *h_pin = NULL;
+            CUdeviceptr d_buf = 0;
+            uint64_t *h_mem = (uint64_t *)malloc(host_bytes);
+            if (h_mem && cu.MemAllocHost(&h_pin, pcie_bytes) == 0 &&
+                cu.MemAlloc(&d_buf, pcie_bytes) == 0) {
+                memset(h_pin, 0x5a, pcie_bytes);
+                const size_t nw = host_bytes / sizeof(uint64_t);
+                for (size_t i = 0; i < nw; i++) h_mem[i] = (uint64_t)i * 2654435761ULL;
+
+                if (cu.MemcpyHtoD(d_buf, h_pin, pcie_bytes) == 0) {
+                    double t0 = plat_now();
+                    bool ok = true;
+                    for (int r = 0; r < 4; r++) {
+                        if (cu.MemcpyHtoD(d_buf, h_pin, pcie_bytes) != 0) { ok = false; break; }
+                    }
+                    double dt_pcie = plat_now() - t0;
+
+                    uint64_t acc = 0;
+                    for (size_t i = 0; i < nw; i += 8) acc ^= h_mem[i];
+                    double t1 = plat_now();
+                    for (int r = 0; r < 4; r++) {
+                        uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                        for (size_t i = 0; i < nw; i += 4) {
+                            s0 += h_mem[i];
+                            s1 += h_mem[i + 1];
+                            s2 += h_mem[i + 2];
+                            s3 += h_mem[i + 3];
+                        }
+                        acc ^= (s0 + s1) ^ (s2 + s3);
+                    }
+                    double dt_host = plat_now() - t1;
+                    g_ws_cal_sink = acc;
+
+                    if (ok && dt_pcie > 1e-6 && dt_host > 1e-6) {
+                        double pcie_gbs = (4.0 * (double)pcie_bytes / 1e9) / dt_pcie;
+                        double host_gbs = (4.0 * (double)host_bytes / 1e9) / dt_host;
+                        q = gpu_moe_warm_share_qstar(pcie_gbs, host_gbs);
+                    }
+                }
+            }
+            if (d_buf) cu.MemFree(d_buf);
+            if (h_pin) cu.MemFreeHost(h_pin);
+            free(h_mem);
+        }
+        if (cu.CtxSetCurrent) (void)cu.CtxSetCurrent(prev_ctx);
+        if (retained) cu.PrimaryCtxRelease(dev);
+    }
+
+    g_ws_cal_val[slot]  = q;
+    g_ws_cal_done[slot] = true;
+    pthread_mutex_unlock(&g_ws_cal_mu);
+    return q;
+}
+
 float gpu_moe_warm_share_frac(void) {
     const char *e = getenv("RUNNER_MOE_WARM_SHARE");
     if (!e || !*e) return 0.0f;
     if (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "false")) return 0.0f;
-    if (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true") || !strcmp(e, "auto"))
-        return 0.20f;
+    if (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true")) return 0.20f;
+    if (!strcmp(e, "auto")) return cuda_warm_share_auto_frac();
     char *end = NULL;
     double v = strtod(e, &end);
     if (!end || end == e || !(v > 0.0)) return 0.0f;
@@ -24342,11 +24454,13 @@ void gpu_ink2_free(gpu_ink2 *h) {
 // NemoChonk ("nemochonk") sm_120 CUDA device context and kernel launcher
 // -----------------------------------------------------------------------------
 #include "nemochonk_ptx.h"
+#include "rans.h"
 
 struct gpu_nc {
     CUdevice   dev;
     CUcontext  ctx;
     CUmodule   mod;
+    int        cc_maj, cc_min;
     CUfunction fn[GPU_NC_K_CUDA_COUNT];
     CUstream   streams[2];
     bool       has_stream[2];
@@ -24361,13 +24475,17 @@ gpu_nc *gpu_nc_open(void) {
     gpu_nc *g = calloc(1, sizeof *g);
     if (!g) return NULL;
     if (cu.DeviceGet(&g->dev, 0) != 0) { free(g); return NULL; }
-    if (!module_cc_ok(g->dev, 12, 0, "g_nemochonk_ptx_src (sm_120)")) {
+    if (!module_cc_ok(g->dev, 8, 6, "g_nemochonk_ptx_src (compute_86)")) {
         free(g);
         return NULL;
     }
+    if (cu.DeviceGetAttribute) {
+        (void)cu.DeviceGetAttribute(&g->cc_maj, CU_DEV_ATTR_CC_MAJOR, g->dev);
+        (void)cu.DeviceGetAttribute(&g->cc_min, CU_DEV_ATTR_CC_MINOR, g->dev);
+    }
     if (cu.PrimaryCtxRetain(&g->ctx, g->dev) != 0) { free(g); return NULL; }
     if (cu.CtxSetCurrent(g->ctx) != 0 ||
-        module_load_noted(&g->mod, g_nemochonk_ptx_src, "g_nemochonk_ptx_src (sm_120)") != 0) {
+        module_load_noted(&g->mod, g_nemochonk_ptx_src, "g_nemochonk_ptx_src (compute_86)") != 0) {
         cu.PrimaryCtxRelease(g->dev);
         free(g);
         return NULL;
@@ -24466,6 +24584,8 @@ gpu_nc *gpu_nc_open(void) {
         [GPU_NC_K_MQA_CELL_NEXT]             = "nc_mqa_cell_next",
         [GPU_NC_K_MQA_SPARSE_PAGED_HOT]      = "nc_mqa_sparse_attn_paged_hot",
         [GPU_NC_K_MQA_SPARSE_FAST_PAGED_HOT] = "nc_mqa_sparse_attn_fast_paged_hot",
+        [GPU_NC_K_RANS_DECODE_PLANE]         = "nc_rans_decode_plane",
+        [GPU_NC_K_MV_SX_TILED]               = "nc_matvec_sX_tiled",
     };
     for (int i = 0; i < GPU_NC_K_CUDA_COUNT; i++) {
         if (!k_names[i]) continue;   // optional / Metal-only kernel slots
@@ -24541,6 +24661,123 @@ bool gpu_nc_fast_route_ok(void) {
 
 bool gpu_nc_fast_ok(const gpu_nc *g) {
     return g != NULL && gpu_nc_fast_route_ok();
+}
+
+bool gpu_nc_cc(const gpu_nc *g, int *maj_out, int *min_out) {
+    if (!g || g->cc_maj <= 0) return false;
+    if (maj_out) *maj_out = g->cc_maj;
+    if (min_out) *min_out = g->cc_min;
+    return true;
+}
+
+bool gpu_nc_rans_decode_capsule(gpu_nc *g, const uint8_t *pkt_host_hdr, uint64_t d_pkt,
+                                size_t pkt_cap, size_t expect_raw_bytes,
+                                uint64_t d_dst_raw, int stream_id) {
+    if (!g || !pkt_host_hdr || !d_pkt || !d_dst_raw || pkt_cap < 32u || expect_raw_bytes == 0)
+        return false;
+    rans_capsule_hdr hdr;
+    memcpy(&hdr, pkt_host_hdr, 32u);
+    if ((size_t)hdr.raw_bytes != expect_raw_bytes) return false;
+    if (hdr.magic == RANS_MAGIC_RAW && hdr.plane_mode == 0xFFu) {
+        if (32u + expect_raw_bytes > pkt_cap) return false;
+        return gpu_nc_dtod_async(g, d_dst_raw, d_pkt + 32u, expect_raw_bytes, stream_id) &&
+               gpu_nc_sync_stream(g, stream_id);
+    }
+    if (hdr.magic != RANS_MAGIC_COMP || hdr.comp_bytes > pkt_cap ||
+        hdr.chunk_shift != RANS_CHUNK_SHIFT)
+        return false;
+
+    if (hdr.plane_mode == 0u && hdr.n_planes == 1u) {
+        if (hdr.plane0_off < 32u || hdr.plane0_off >= hdr.comp_bytes ||
+            (size_t)hdr.plane0_len != expect_raw_bytes)
+            return false;
+        uint32_t rl0 = hdr.plane0_len;
+        uint32_t nc0 = (rl0 + RANS_CHUNK_SYMS - 1u) >> RANS_CHUNK_SHIFT;
+        size_t hdr_b0 = 520u + 4u * ((size_t)nc0 + 1u);
+        size_t plane0_sz = (size_t)hdr.comp_bytes - (size_t)hdr.plane0_off;
+        if (hdr_b0 > plane0_sz) return false;
+        uint32_t pav0 = (uint32_t)(plane0_sz - hdr_b0);
+        uint64_t d_err = 0;
+        if (!gpu_nc_alloc(g, &d_err, sizeof(uint32_t))) return false;
+        uint32_t err_host = 1u;
+        uint64_t p0 = d_pkt + (uint64_t)hdr.plane0_off;
+        int sm0 = 0;
+        void *args0[] = { &p0, &pav0, &rl0, &nc0, &sm0, &d_dst_raw, &d_err };
+        bool ok = gpu_nc_memset_zero(g, d_err, sizeof(uint32_t)) &&
+                  gpu_nc_launch(g, GPU_NC_K_RANS_DECODE_PLANE,
+                                (nc0 + 127u) / 128u, 1, 1, 128, 1, 1, 0, stream_id, args0) &&
+                  gpu_nc_sync_stream(g, stream_id) &&
+                  gpu_nc_dtoh(g, &err_host, d_err, sizeof(uint32_t)) &&
+                  err_host == 0u;
+        gpu_nc_free_ptr(g, d_err);
+        return ok;
+    }
+    if (hdr.plane_mode == 1u && hdr.n_planes == 2u) {
+        if ((expect_raw_bytes % 17u) != 0) return false;
+        size_t n_blk = expect_raw_bytes / 17u;
+        if (hdr.plane0_len != (uint32_t)n_blk || hdr.plane1_len != (uint32_t)(n_blk * 16u))
+            return false;
+        if (hdr.plane0_off < 32u || hdr.plane1_off <= hdr.plane0_off ||
+            hdr.plane1_off >= hdr.comp_bytes)
+            return false;
+        uint32_t rl0 = hdr.plane0_len, rl1 = hdr.plane1_len;
+        uint32_t nc0 = (rl0 + RANS_CHUNK_SYMS - 1u) >> RANS_CHUNK_SHIFT;
+        uint32_t nc1 = (rl1 + RANS_CHUNK_SYMS - 1u) >> RANS_CHUNK_SHIFT;
+        size_t hdr_b0 = 520u + 4u * ((size_t)nc0 + 1u);
+        size_t hdr_b1 = 520u + 4u * ((size_t)nc1 + 1u);
+        size_t plane0_sz = (size_t)hdr.plane1_off - (size_t)hdr.plane0_off;
+        size_t plane1_sz = (size_t)hdr.comp_bytes - (size_t)hdr.plane1_off;
+        if (hdr_b0 > plane0_sz || hdr_b1 > plane1_sz) return false;
+        uint32_t pav0 = (uint32_t)(plane0_sz - hdr_b0);
+        uint32_t pav1 = (uint32_t)(plane1_sz - hdr_b1);
+        uint64_t d_err = 0;
+        if (!gpu_nc_alloc(g, &d_err, sizeof(uint32_t))) return false;
+        uint32_t err_host = 1u;
+        uint64_t p0 = d_pkt + (uint64_t)hdr.plane0_off;
+        uint64_t p1 = d_pkt + (uint64_t)hdr.plane1_off;
+        int sm0 = 1, sm1 = 2;
+        void *args0[] = { &p0, &pav0, &rl0, &nc0, &sm0, &d_dst_raw, &d_err };
+        void *args1[] = { &p1, &pav1, &rl1, &nc1, &sm1, &d_dst_raw, &d_err };
+        bool ok = gpu_nc_memset_zero(g, d_err, sizeof(uint32_t)) &&
+                  gpu_nc_launch(g, GPU_NC_K_RANS_DECODE_PLANE,
+                                (nc0 + 127u) / 128u, 1, 1, 128, 1, 1, 0, stream_id, args0) &&
+                  gpu_nc_launch(g, GPU_NC_K_RANS_DECODE_PLANE,
+                                (nc1 + 127u) / 128u, 1, 1, 128, 1, 1, 0, stream_id, args1) &&
+                  gpu_nc_sync_stream(g, stream_id) &&
+                  gpu_nc_dtoh(g, &err_host, d_err, sizeof(uint32_t)) &&
+                  err_host == 0u;
+        gpu_nc_free_ptr(g, d_err);
+        return ok;
+    }
+    return false;
+}
+
+bool gpu_nc_matvec_sX_tiled(gpu_nc *g, uint64_t d_W, int wtype, uint64_t d_X, int x_stride,
+                            uint64_t d_Y, int y_stride, int n_in, int n_out, int T,
+                            float beta_dst, int stream_id) {
+    if (!g || !d_W || !d_X || !d_Y || n_in <= 0 || n_out <= 0 || T <= 0 || T > 16)
+        return false;
+    if (x_stride < n_in || y_stride < n_out)
+        return false;
+    switch (wtype) {
+        case T_F32:
+        case T_BF16:
+            break;
+        case T_Q8_0:
+        case T_MXFP4:
+            if ((n_in & 31) != 0) return false;
+            break;
+        case T_Q3_K:
+            if ((n_in & 255) != 0) return false;
+            break;
+        default:
+            return false;
+    }
+    void *args[] = { &d_W, &wtype, &d_X, &x_stride, &d_Y, &y_stride,
+                     &n_in, &n_out, &T, &beta_dst };
+    return gpu_nc_launch(g, GPU_NC_K_MV_SX_TILED,
+                         ((unsigned)n_out + 3u) / 4u, 1, 1, 128, 1, 1, 0, stream_id, args) &&
+           gpu_nc_sync_stream(g, stream_id);
 }
 
 bool gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) {

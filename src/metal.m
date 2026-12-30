@@ -17106,6 +17106,30 @@ bool gpu_kv_compact_tree(model_t *m, int pos_base, const int *idx, int n_keep) {
 }
 
 float gpu_moe_warm_share_frac(void) { return 0.0f; }
+bool  gpu_nc_cc(const gpu_nc *g, int *maj_out, int *min_out) {
+    (void)g; if (maj_out) *maj_out = 0; if (min_out) *min_out = 0; return false;
+}
+bool  gpu_nc_rans_decode_capsule(gpu_nc *g, const uint8_t *pkt_host_hdr, uint64_t d_pkt,
+                                 size_t pkt_cap, size_t expect_raw_bytes,
+                                 uint64_t d_dst_raw, int stream_id) {
+    (void)g; (void)pkt_host_hdr; (void)d_pkt; (void)pkt_cap; (void)expect_raw_bytes;
+    (void)d_dst_raw; (void)stream_id;
+    return false;
+}
+bool  gpu_nc_matvec_sX_tiled(gpu_nc *g, uint64_t d_W, int wtype, uint64_t d_X, int x_stride,
+                             uint64_t d_Y, int y_stride, int n_in, int n_out, int T,
+                             float beta_dst, int stream_id) {
+    (void)g; (void)d_W; (void)wtype; (void)d_X; (void)x_stride; (void)d_Y; (void)y_stride;
+    (void)n_in; (void)n_out; (void)T; (void)beta_dst; (void)stream_id;
+    return false;
+}
+float gpu_moe_warm_share_qstar(double pcie_gbs, double host_gbs) {
+    if (!(pcie_gbs > 0.0 && host_gbs > 0.0)) return 0.20f;
+    double q = pcie_gbs / (pcie_gbs + host_gbs);
+    if (q < 0.05) q = 0.05;
+    if (q > 0.85) q = 0.85;
+    return (float)q;
+}
 bool  gpu_moe_warm_share_inject_fail(void) { return false; }
 void  gpu_moe_warm_share_test_reset_seq(void) {}
 unsigned long gpu_seg_graph_launches(const model_t *m) { (void)m; return 0; }
@@ -18603,13 +18627,50 @@ int dflash_propose(dflash_rt *df, model_t *target, int32_t cur_tok, int cur_pos,
     if (!ok) return 0;
 
     const int32_t *raw_out = (const int32_t *)df->out_toks.contents;
+    const float *ulog = (const float *)df->unary_logits.contents;
+    const float conf_min = target->draft_conf_min;
+    const bool pre_cap = (sw->softcap > 0.0f && !sw->softcap_after);
     int nd = 0;
     for (int p = 0; p < P; p++) {
         int32_t tok = raw_out[p];
         if (tok < 0 || tok >= target->n_vocab) break;
         if (!ignore_eos && dflash_is_stop_tok(tok, stop_ids, n_stop, req_stop_ids, n_req_stop))
             break;
+        bool conf_ok = true;
+        if (conf_min > 0.0f) {
+            if (!ulog || df->valid_vocab <= 0 || tok >= df->valid_vocab ||
+                fp_nan_f32(conf_min) || conf_min > 1.0f) {
+                conf_ok = false;
+            } else {
+                const float *row = ulog + (size_t)p * (size_t)df->logit_stride;
+                float zf = row[tok];
+                if (!fp_finite_f32(zf)) {
+                    conf_ok = false;
+                } else {
+                    if (pre_cap) zf = sw->softcap * tanhf(zf / sw->softcap);
+                    const double z_tok = (double)zf;
+                    const double inv_p = 1.0 / (double)conf_min;
+                    double denom = 0.0;
+                    for (int v = 0; v < df->valid_vocab; v++) {
+                        float lv = row[v];
+                        if (fp_nan_f32(lv)) { conf_ok = false; break; }
+                        if (!fp_finite_f32(lv)) {
+                            if (lv > 0.0f) { conf_ok = false; break; }
+                            continue;
+                        }
+                        if (pre_cap) lv = sw->softcap * tanhf(lv / sw->softcap);
+                        double d = (double)lv - z_tok;
+                        if (d >= 88.0) { conf_ok = false; break; }
+                        denom += exp(d);
+                        if (denom > inv_p) { conf_ok = false; break; }
+                    }
+                    if (conf_ok) conf_ok = (denom <= inv_p);
+                }
+            }
+        }
+        if (nd > 0 && !conf_ok) break;
         out_drafts[nd++] = tok;
+        if (conf_min > 0.0f && !conf_ok) break;
     }
     return nd;
     }

@@ -194,6 +194,19 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
                            uint64_t vram_budget, uint64_t ram_budget,
                            kimi_fit_plan *p);
 
+static inline int kimi_auto_lru_per_layer(uint64_t avail_ram_bytes, int n_moe_blocks,
+                                          uint64_t cold_bundle_stride, int max_rem_exp) {
+    if (n_moe_blocks <= 0 || cold_bundle_stride == 0ULL || max_rem_exp <= 0) return 0;
+    const uint64_t reserve = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t budget = avail_ram_bytes > reserve ? (avail_ram_bytes - reserve) / 2ULL : 0ULL;
+    uint64_t per_l = budget / (uint64_t)n_moe_blocks;
+    int lru_pl = (int)(per_l / cold_bundle_stride);
+    if (lru_pl > 64) lru_pl = 64;
+    if (lru_pl > max_rem_exp) lru_pl = max_rem_exp;
+    if (lru_pl < 0) lru_pl = 0;
+    return lru_pl;
+}
+
 int  model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                           const model_params *mp, int slots, struct fj *w);
 

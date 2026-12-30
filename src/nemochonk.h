@@ -28,6 +28,7 @@ typedef struct {
     int         hot_experts;       // trunk hot experts/layer (-1 = auto 60 for 512)
     int         n_threads;         // worker pool threads (<= 0 = auto)
     bool        no_mtp;            // omit block 40 MTP drafter when true
+    bool        protect_spine;     // enforce >= Q6_K/Q8_0 on non-routed spine
 } nemochonk_derive_opts;
 
 typedef struct {

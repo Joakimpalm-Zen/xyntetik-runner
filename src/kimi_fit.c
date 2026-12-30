@@ -674,9 +674,9 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
     p->hot_per_layer = hot_pl;
 
     if (use_gpu) {
-        p->vram_dsa_kv      = 0ULL; // KDA recurrence & Gated DSA KV execute in host RAM
+        p->vram_dsa_kv      = 0ULL; // KDA recurrence, Gated DSA KV, and DSpark layers execute in host RAM
         p->vram_kda_rings   = 0ULL;
-        p->vram_dspark      = p->dspark_on ? s->dspark_bytes : 0ULL;
+        p->vram_dspark      = 0ULL;
         p->vram_exps_hot    = s->routed_hot_bytes;
         p->vram_scratch_dma = 512ULL * 1024ULL * 1024ULL; // 512 MiB compute + FreeToken PCIe H2D double buffer
 
@@ -684,15 +684,16 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
                               p->vram_exps_hot + p->vram_scratch_dma;
         uint64_t eff_vram_cap = vram_budget > 0 ? vram_budget : (16ULL * 1024ULL * 1024ULL * 1024ULL);
         uint64_t avail_for_spine = eff_vram_cap > fixed_vram ? (eff_vram_cap - fixed_vram) : 0ULL;
+        uint64_t host_dsp_b = p->dspark_on ? s->dspark_bytes : 0ULL;
 
         if (s->spine_bytes <= avail_for_spine) {
             p->vram_spine        = s->spine_bytes;
-            p->ram_spine         = dsa_kv_total + kda_active_all;
+            p->ram_spine         = host_dsp_b + dsa_kv_total + kda_active_all;
             p->vram_spine_layers = s->n_layers;
             p->ddr5_spine_layers = 0;
         } else {
             p->vram_spine = avail_for_spine;
-            p->ram_spine  = (s->spine_bytes - avail_for_spine) + dsa_kv_total + kda_active_all;
+            p->ram_spine  = (s->spine_bytes - avail_for_spine) + host_dsp_b + dsa_kv_total + kda_active_all;
             p->vram_spine_layers = (int)((uint64_t)s->n_layers * p->vram_spine /
                                          (s->spine_bytes ? s->spine_bytes : 1ULL));
             p->ddr5_spine_layers = s->n_layers - p->vram_spine_layers;
@@ -715,20 +716,16 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
 
     uint64_t fixed_ram = p->ram_spine + p->ram_worker_scratch + p->ram_uring_staging;
     uint64_t eff_ram_cap = ram_budget > 0 ? ram_budget : (54ULL * 1024ULL * 1024ULL * 1024ULL);
-    uint64_t avail_for_lru = eff_ram_cap > fixed_ram ? (eff_ram_cap - fixed_ram) : 0ULL;
 
     int rem_exp = s->n_moe_blocks > 0 ? (s->n_expert - hot_pl) : 0;
     if (rem_exp > 0 && s->cold_bundle_stride > 0) {
-        // Match runtime RUNNER_KIMI_LRU_EXPERTS override; removed once `--moe-cache` covers ARCH_KIMI.
+        // Match runtime RUNNER_KIMI_LRU_EXPERTS override and shared auto-LRU formula;
+        // removed once `--moe-cache` covers ARCH_KIMI.
         const char *elru = getenv("RUNNER_KIMI_LRU_EXPERTS");
-        int lru_pl = 0;
-        if (elru && *elru) {
-            lru_pl = atoi(elru);
-        } else {
-            uint64_t per_moe_layer_b = avail_for_lru / (uint64_t)s->n_moe_blocks;
-            lru_pl = (int)(per_moe_layer_b / s->cold_bundle_stride);
-            if (lru_pl > 64) lru_pl = 64; // match runtime auto LRU ceiling
-        }
+        int lru_pl = (elru && *elru)
+                   ? atoi(elru)
+                   : kimi_auto_lru_per_layer(eff_ram_cap, s->n_moe_blocks,
+                                             s->cold_bundle_stride, rem_exp);
         if (lru_pl > rem_exp) lru_pl = rem_exp;
         if (lru_pl < 0) lru_pl = 0;
         p->ddr5_lru_per_layer  = lru_pl;
