@@ -724,3 +724,74 @@ def test_gold_logits_pinned_environment_and_release_checklist_step():
     assert "tests/compatibility/gold-logits-requirements.txt" in checklist
     assert "tests/test_gold_logits.py" in checklist
 
+
+def test_full_vocab_f64_detects_tail_reallocation_invisible_to_top20_floor2(tmp_path, monkeypatch, capsys):
+    """Two distributions with identical top-20 logits and identical total tail
+    mass (so reference-top20-floor2 reads 0.0) but different tail allocation
+    across ids 20..V-1 must read exact positive analytical KL under
+    --kld-mode full-vocab-f64."""
+    pytest = __import__("pytest")
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    ckpt, corpus, tok = _tiny_with_tokenizer(tmp_path, torch, transformers)
+    m = transformers.Lfm2ForCausalLM.from_pretrained(ckpt, dtype=torch.float32).eval()
+    ids = tok(corpus.read_text(encoding="utf-8"), add_special_tokens=False)["input_ids"]
+    npos, stride, minp = 10, 2, 4
+    span = ids[: minp + npos * stride + 1]
+    scored = [minp + n * stride - 1 for n in range(npos)]
+    with torch.no_grad():
+        V = int(m(torch.tensor([span])).logits.shape[-1])
+    assert V >= 32
+
+    n_rows = len(span)
+    gold_mat = torch.zeros((n_rows, V), dtype=torch.float32)
+    cand_mat = torch.zeros((n_rows, V), dtype=torch.float32)
+    # Ids 0..19: strictly decreasing top-20 logits [8.0, 7.9, ..., 6.1], identical on both sides!
+    # Ids 20..V-1 (tail): gold has uniform 0.0 across all tail tokens;
+    # cand pairs tail tokens as (+0.5, log(2 - exp(0.5)) ~= -1.046), keeping every tail logit < 6.1
+    # (so cand's top-20 is identical to gold's) AND keeping total tail exp-sum identical!
+    top20 = torch.tensor([8.0 - 0.1 * j for j in range(20)], dtype=torch.float64)
+    n_tail = V - 20
+    n_pairs = n_tail // 2
+    hi_t, lo_t = 0.5, math.log(2.0 - math.exp(0.5))
+    cand_tail = [hi_t if (k < 2 * n_pairs and k % 2 == 0)
+                 else (lo_t if k < 2 * n_pairs else 0.0)
+                 for k in range(n_tail)]
+    gold_one = torch.cat([top20, torch.zeros(n_tail, dtype=torch.float64)]).to(torch.float32)
+    cand_one = torch.cat([top20, torch.tensor(cand_tail, dtype=torch.float64)]).to(torch.float32)
+    for r in range(n_rows):
+        gold_mat[r] = gold_one
+        cand_mat[r] = cand_one
+
+    gold_p = tmp_path / "gold_tail.f32"
+    cand_p = tmp_path / "cand_tail.f32"
+    ids_p = tmp_path / "ids_tail.txt"
+    gold_mat.numpy().astype("<f4").tofile(gold_p)
+    cand_mat.numpy().astype("<f4").tofile(cand_p)
+    ids_p.write_text(" ".join(map(str, span)), encoding="utf-8")
+
+    out_top20 = tmp_path / "top20.json"
+    out_full = tmp_path / "full.json"
+    base_args = [
+        "--hf", str(ckpt), "--corpus", str(corpus),
+        "--min-prefix", "4", "--stride", "2", "--max-positions", str(len(scored)),
+        "--gold-rows", str(gold_p), "--gold-ids", str(ids_p), "--rows-a", str(cand_p),
+        "--threads", "1",
+    ]
+    _run_main(base_args + ["--kld-mode", "top20-floor2", "--out", str(out_top20)], monkeypatch, capsys)
+    _run_main(base_args + ["--kld-mode", "full-vocab-f64", "--out", str(out_full)], monkeypatch, capsys)
+
+    d20 = json.loads(out_top20.read_text())
+    dfull = json.loads(out_full.read_text())
+    assert d20["summary"]["kl_method"] == "reference-top20-floor2"
+    assert dfull["summary"]["kl_method"] == "full-vocab-f64"
+    assert d20["summary"]["sides"]["a"]["mean_kld_vs_gold"] == pytest.approx(0.0, abs=1e-12)
+
+    # Closed-form analytical full-vocab float64 KL on the float32-stored rows:
+    lp_g = torch.log_softmax(gold_one.to(torch.float64), dim=-1)
+    lp_c = torch.log_softmax(cand_one.to(torch.float64), dim=-1)
+    want_kl = float((torch.exp(lp_g) * (lp_g - lp_c)).sum().item())
+    assert want_kl > 5e-4
+    assert dfull["summary"]["sides"]["a"]["mean_kld_vs_gold"] == pytest.approx(want_kl, rel=1e-12, abs=1e-14)
+
+

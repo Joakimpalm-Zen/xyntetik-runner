@@ -2462,7 +2462,15 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
     int gate_quant = opts->gate_quant ? opts->gate_quant : T_BF16;
     int warm_quant = opts->warm_quant ? opts->warm_quant : T_MXFP4;
     int embd_quant = opts->embd_quant ? opts->embd_quant
-                   : ((dense_quant == T_Q4_K || dense_quant == T_Q5_K) ? T_Q6_K : dense_quant);
+                   : (opts->protect_spine && dense_quant == T_Q6_K ? T_Q8_0
+                     : ((dense_quant == T_Q4_K || dense_quant == T_Q5_K) ? T_Q6_K : dense_quant));
+    if (opts->protect_spine && (dense_quant == T_Q4_K || dense_quant == T_Q5_K ||
+                                embd_quant == T_Q4_K || embd_quant == T_Q5_K)) {
+        fprintf(stderr, "error: nemochonk --protect-spine requires bulk dense/shared (--quant) and "
+                "embedding/head (--embd-quant) precision to stay >= q6_k (got %s / %s)\n",
+                ggml_type_name(dense_quant), ggml_type_name(embd_quant));
+        return 1;
+    }
     if (dense_quant != T_Q8_0 && dense_quant != T_BF16 &&
         dense_quant != T_Q6_K && dense_quant != T_Q5_K && dense_quant != T_Q4_K) {
         fprintf(stderr, "error: nemochonk bulk dense/shared quantization supports bf16, q8_0, q6_k, q5_k, or q4_k (got %s)\n",

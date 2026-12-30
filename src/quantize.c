@@ -4979,8 +4979,18 @@ done:
 // candidates as the planner does (NULL for all). With an importance matrix set, a tensor it has no
 // entry for is counted at `top`, where the planner holds it; a type that does not fit a tensor's rows
 // leaves that tensor as it is.
-bool quantize_floor_bytes(const char *in_path, int top, int bottom, const char *match,
-                          long long *now, long long *at_floor) {
+bool quantize_is_routed_expert_name(const char *name) {
+    if (!name) return false;
+    return strstr(name, "_exps") != NULL || strstr(name, ".experts.") != NULL;
+}
+
+bool quantize_type_is_spine_safe(int type) {
+    return type == T_KEEP || type == T_F32 || type == T_F16 ||
+           type == T_BF16 || type == T_Q8_0 || type == T_Q6_K;
+}
+
+bool quantize_floor_bytes_ex(const char *in_path, int top, int bottom, int spine_floor,
+                             const char *match, long long *now, long long *at_floor) {
     gguf_file g;
     if (!gguf_open(&g, in_path)) return false;
     long long n = 0, f = 0;
@@ -4989,7 +4999,9 @@ bool quantize_floor_bytes(const char *in_path, int top, int bottom, const char *
         if (!should_quantize(t) || keep_source_type(t)) continue;
         if (match && *match && !strstr(t->name, match)) continue;
         uint64_t rows = t->ne[1] * t->ne[2] * t->ne[3];
-        int want = g_imx.n && !imatrix_find(t->name) ? top : bottom;
+        int floor_t = (spine_floor != bottom && !quantize_is_routed_expert_name(t->name))
+                    ? spine_floor : bottom;
+        int want = g_imx.n && !imatrix_find(t->name) ? top : floor_t;
         n += (long long)t->nbytes;
         if (want == T_KEEP || (want == T_NVFP4 && !nvfp4_allowed_for_tensor(&g, t))) {
             f += (long long)t->nbytes;
@@ -5012,6 +5024,11 @@ bool quantize_floor_bytes(const char *in_path, int top, int bottom, const char *
     *now = n;
     *at_floor = f;
     return true;
+}
+
+bool quantize_floor_bytes(const char *in_path, int top, int bottom, const char *match,
+                          long long *now, long long *at_floor) {
+    return quantize_floor_bytes_ex(in_path, top, bottom, bottom, match, now, at_floor);
 }
 
 // ---------------------------------------------------------------- error report

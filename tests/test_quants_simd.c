@@ -1817,6 +1817,43 @@ int main(void) {
                   "Q3_K max-code (+3, scale -32) col=%d got %.9g single %.9g want %.9g",
                   c, (double)out[c], (double)single, (double)want);
         }
+
+        // 4. n=768 (3 super-blocks), hmask per-bit lane boundaries, and nc=9 (> VEC_DOT_MULTI_MAX)
+        {
+            enum { N3 = 768, NC9 = VEC_DOT_MULTI_MAX + 1 };
+            block_q3_K row3[3];
+            float x9[NC9][N3], out9[NC9];
+            const float *xs9[NC9];
+            memset(row3, 0, sizeof row3);
+            for (int b = 0; b < 3; b++) {
+                row3[b].d = f32_to_f16(0.125f * (float)(b + 1));
+                for (int j = 0; j < 12; j++) row3[b].scales[j] = (uint8_t)((j * 19 + b * 7) & 0xFF);
+                for (int j = 0; j < 32; j++) row3[b].hmask[j] = (uint8_t)(1u << (j & 7));
+                for (int j = 0; j < 64; j++) row3[b].qs[j] = (uint8_t)((j * 37 + b * 13) & 0xFF);
+            }
+            for (int c = 0; c < NC9; c++) {
+                xs9[c] = x9[c];
+                for (int i = 0; i < N3; i++) x9[c][i] = frnd();
+            }
+            for (int nc = 2; nc <= VEC_DOT_MULTI_MAX; nc++) {
+                unsigned long f0 = vec_dot_multi_fallbacks();
+                vec_dot_multi(T_Q3_K, row3, xs9, nc, N3, out9);
+#if !defined(RUNNER_CANON_KERNELS)
+                CHECK(vec_dot_multi_fallbacks() == f0, "Q3_K n=768 nc=%d used fallback", nc);
+#else
+                (void)f0;
+#endif
+                for (int c = 0; c < nc; c++) {
+                    float one = vec_dot(T_Q3_K, row3, xs9[c], N3);
+                    CHECK(memcmp(&out9[c], &one, 4) == 0, "Q3_K n=768 nc=%d col=%d mismatch", nc, c);
+                }
+            }
+            vec_dot_multi(T_Q3_K, row3, xs9, NC9, N3, out9);
+            for (int c = 0; c < NC9; c++) {
+                float one = vec_dot(T_Q3_K, row3, xs9[c], N3);
+                CHECK(memcmp(&out9[c], &one, 4) == 0, "Q3_K n=768 nc=9 guarded fallback col=%d mismatch", c);
+            }
+        }
     }
 
     if (g_fail) { fprintf(stderr, "test_quants_simd: %d FAILURES\n", g_fail); return 1; }

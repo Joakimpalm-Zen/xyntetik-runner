@@ -460,19 +460,8 @@ def decoder_blocks(model):
     return outer[0] if outer else []
 
 
-def reference_logp(model, span, rows):
-    """The reference's log-probabilities at the scored rows only.
-
-    One forward over the whole span, as before, but the vocabulary
-    projection runs on the rows that are scored: `logits_to_keep` with a
-    tensor of positions (transformers' generation models take it). The full
-    logit tensor is rows x vocabulary in float32, and its log-softmax is a
-    second copy: on MiMo-V2.6-Distill-Qwen-9B (4,509 positions, 248,320
-    tokens) that is 4.5 GB twice on top of 38 GB of float32 weights, and
-    the lab container stopped answering under it (2026-10-29). 300 scored
-    rows are 0.3 GB. A model whose forward refuses the argument, or returns
-    every row anyway, falls back to the full tensor. Returns (logp, index,
-    path): logp[index[row]] is the row, and path says which way it went."""
+def reference_logits(model, span, rows):
+    """The reference's raw float32 logits at the scored rows only."""
     import torch
     keep = sorted(set(rows))
     ids = torch.tensor([span])
@@ -489,8 +478,15 @@ def reference_logp(model, span, rows):
             lg = out.logits[0]
             index = {r: r for r in keep}
             path = "full tensor"
-        logp = torch.log_softmax(lg.float(), dim=-1)
-    return logp, index, path
+        lg_f32 = lg.float()
+    return lg_f32, index, path
+
+
+def reference_logp(model, span, rows):
+    """The reference's log-probabilities at the scored rows only."""
+    import torch
+    lg_f32, index, path = reference_logits(model, span, rows)
+    return torch.log_softmax(lg_f32, dim=-1), index, path
 
 
 def endpoint_prompt(tok, special, body, pos, ids):
@@ -596,9 +592,8 @@ def _rows_map(path, n_ids):
     return np.memmap(path, dtype="<f4", mode="r", shape=(n_ids, size // (4 * n_ids)))
 
 
-def rows_logp(path, n_ids, rows):
-    """The gold from precomputed rows: the scored rows' log-softmax in float32, the same
-    operation reference_logp applies to the model's logits (torch.log_softmax(lg.float()))."""
+def rows_logits(path, n_ids, rows):
+    """Raw float32 [len(keep), V] logits from precomputed rows."""
     import numpy as np
     import torch
     m = _rows_map(path, n_ids)
@@ -606,8 +601,15 @@ def rows_logp(path, n_ids, rows):
     if keep and keep[-1] >= m.shape[0]:
         sys.exit(f"{path}: row {keep[-1]} is scored but the file holds {m.shape[0]}")
     lg = torch.from_numpy(np.array(m[keep], dtype=np.float32))
-    logp = torch.log_softmax(lg.float(), dim=-1)
-    return logp, {r: i for i, r in enumerate(keep)}, f"precomputed rows ({path})"
+    return lg, {r: i for i, r in enumerate(keep)}, f"precomputed rows ({path})"
+
+
+def rows_logp(path, n_ids, rows):
+    """The gold from precomputed rows: the scored rows' log-softmax in float32, the same
+    operation reference_logp applies to the model's logits (torch.log_softmax(lg.float()))."""
+    import torch
+    lg, idx, desc = rows_logits(path, n_ids, rows)
+    return torch.log_softmax(lg.float(), dim=-1), idx, desc
 
 
 class rows_top:
@@ -869,6 +871,13 @@ def main():
     ap.add_argument("--min-prefix", type=int, default=8)
     ap.add_argument("--stride", type=int, default=3)
     ap.add_argument("--top-n", type=int, default=20)
+    ap.add_argument("--kld-mode", choices=("top20-floor2", "full-vocab-f64"),
+                    default="top20-floor2",
+                    help="KL estimator: top-20 reference support with -2 nat floor (default), "
+                         "or exact full-vocabulary float64 KL over --rows-a/--rows-b")
+    ap.add_argument("--emit-ref-manifest",
+                    help="write a pinned xyntetik.runner.ref-logits.v1 sparse float32 manifest "
+                         "and companion .logits.f32 file for the scored window")
     ap.add_argument("--threads", type=int, default=32)
     ap.add_argument("--out")
     ap.add_argument("--trust-remote-code", action="store_true",
@@ -901,8 +910,15 @@ def main():
                          "must see the same prefix or the two are compared "
                          "across a one-token offset.")
     args = ap.parse_args()
-    if sum(map(bool, (args.endpoint_a, args.score_a, args.rows_a))) != 1:
+    has_side_a = sum(map(bool, (args.endpoint_a, args.score_a, args.rows_a)))
+    if args.emit_ref_manifest:
+        if has_side_a not in (0, 1):
+            ap.error("at most one of --endpoint-a, --score-a or --rows-a may accompany --emit-ref-manifest")
+    elif has_side_a != 1:
         ap.error("side a needs exactly one of --endpoint-a/--model-name-a, --score-a or --rows-a")
+    if args.kld_mode == "full-vocab-f64":
+        if args.endpoint_a or args.score_a or args.endpoint_b or args.score_b:
+            ap.error("--kld-mode full-vocab-f64 requires full-row inputs (--rows-a/--rows-b) or --emit-ref-manifest")
     if args.endpoint_a and not args.model_name_a:
         ap.error("--endpoint-a needs --model-name-a")
     if args.endpoint_b and args.score_b:
@@ -910,6 +926,8 @@ def main():
     if args.endpoint_b and not args.model_name_b:
         ap.error("--endpoint-b needs --model-name-b")
     for side in ("a", "b"):
+        if args.emit_ref_manifest and side == "a" and not args.gguf_a:
+            continue
         if bool(getattr(args, f"gguf_{side}")) != bool(getattr(args, f"repo_{side}")):
             ap.error(f"--gguf-{side} and --repo-{side} go together: the record names the file by both")
     if bool(args.offload_dir) != bool(args.max_memory):
@@ -1032,11 +1050,63 @@ def main():
         check_gold_ids(gold_ids, span, args.gold_ids)
     if args.gold_rows:
         stage(f"gold from {args.gold_rows} on {len(gold_ids)} ids")
-        logp, logp_row, logits_path = rows_logp(args.gold_rows, len(gold_ids), scored)
+        raw_lg, logp_row, logits_path = rows_logits(args.gold_rows, len(gold_ids), scored)
     else:
         stage(f"forward over {len(span)} tokens")
-        logp, logp_row, logits_path = reference_logp(model, span, scored)
+        raw_lg, logp_row, logits_path = reference_logits(model, span, scored)
+    logp = (torch.log_softmax(raw_lg.to(torch.float64), dim=-1)
+            if args.kld_mode == "full-vocab-f64"
+            else torch.log_softmax(raw_lg.float(), dim=-1))
     print("reference logits:", logits_path, file=sys.stderr)
+
+    reference_sha = (side_file(args.gold_rows, None)["sha256"] if args.gold_rows
+                     else checkpoint_sha256(args.hf))
+    if args.emit_ref_manifest:
+        keep_sorted = sorted(set(scored))
+        ordered_lg = torch.stack([raw_lg[logp_row[r]].float() for r in keep_sorted], dim=0).cpu().contiguous()
+        if not bool(torch.isfinite(ordered_lg).all()):
+            sys.exit("reference logits contain non-finite values")
+        man_path = os.path.abspath(args.emit_ref_manifest)
+        raw_rel = os.path.basename(man_path) + ".logits.f32"
+        raw_abs = os.path.join(os.path.dirname(man_path), raw_rel)
+        ordered_lg.numpy().astype("<f4").tofile(raw_abs)
+        raw_sha = side_file(raw_abs, None)["sha256"]
+        repo_spec = args.repo_a or os.path.basename(os.path.normpath(args.hf))
+        if "@" in repo_spec:
+            r_repo, r_rev = repo_spec.split("@", 1)
+        else:
+            r_repo, r_rev = repo_spec, (reference_sha or "local")
+        manifest = {
+            "schema_version": "xyntetik.runner.ref-logits.v1",
+            "n_vocab": int(ordered_lg.shape[1]),
+            "n_special": len(special),
+            "tokens": [int(t) for t in span],
+            "corpus": {"sha256": side_file(args.corpus, None)["sha256"]},
+            "logits": {
+                "path": raw_rel,
+                "format": "raw-f32",
+                "dtype": "float32",
+                "shape": [int(ordered_lg.shape[0]), int(ordered_lg.shape[1])],
+                "row_indices": [int(r) for r in keep_sorted],
+                "sha256": raw_sha,
+            },
+            "reference": {
+                "repo": r_repo,
+                "revision": r_rev,
+                "class": reference_class or type(model).__name__,
+                "dtype": upcast or "float32",
+                "device": "cpu",
+                "producer": "scripts/gold-logits.py",
+                "producer_mode": "upcast-at-use" if args.upcast_at_use else (
+                    "disk-offload" if args.offload_dir else "float32"),
+                "weights_sha256": reference_sha,
+            },
+        }
+        with open(man_path, "w", encoding="utf-8") as mf:
+            json.dump(manifest, mf, indent=2)
+            mf.write("\n")
+        if not has_side_a:
+            return
     stage("forward done; scoring the sides")
 
     spell = token_speller(tok)
@@ -1060,10 +1130,40 @@ def main():
     if args.endpoint_b or args.score_b or args.rows_b:
         sides.append(("b", args.endpoint_b or args.score_b or args.rows_b,
                       args.model_name_b or ("rows file" if args.rows_b else "score file")))
+    raw_side_maps = {}
+    if args.kld_mode == "full-vocab-f64":
+        for name, path in (("a", args.rows_a), ("b", args.rows_b)):
+            if path:
+                raw_side_maps[name] = _rows_map(path, len(gold_ids))
     # Exact ids including special tokens, then the actual scored support, in order.
     window = hashlib.sha256(json.dumps([span, scored]).encode())
     for n in range(args.max_positions):
         pos = args.min_prefix + n * args.stride
+        r_idx = len(special) + pos - 1
+        if args.kld_mode == "full-vocab-f64":
+            import numpy as np
+            ref_lp = logp[logp_row[r_idx]]
+            top2 = torch.topk(ref_lp, 2)
+            gold_top1_id = int(top2.indices[0].item())
+            gold_top1 = spell(gold_top1_id)
+            window.update(ref_lp.cpu().numpy().astype("<f8").tobytes())
+            row = {"pos": pos, "gold_top1": gold_top1,
+                   "gold_margin": float((top2.values[0] - top2.values[1]).item())}
+            for name, ep, mn in sides:
+                cand_raw = torch.from_numpy(np.array(raw_side_maps[name][r_idx], dtype=np.float32))
+                cand_lp = torch.log_softmax(cand_raw.to(torch.float64), dim=-1)
+                k = float((torch.exp(ref_lp) * (ref_lp - cand_lp)).sum().item())
+                cand_top1_id = int(torch.argmax(cand_lp).item())
+                cand_top1_sp = spell(cand_top1_id)
+                row[name] = {"kld": k, "top1": cand_top1_sp,
+                             "agree": cand_top1_id == gold_top1_id,
+                             "match": "id", "dropped_gold_mass": 0.0,
+                             "id_spelling_mismatches": 0}
+            rows.append(row)
+            print(f"pos {pos:4d} " + " ".join(
+                f"{k}: kld {row[k]['kld']:.4f} {'ok' if row[k]['agree'] else 'DIFF'}"
+                for k in row if k in ("a", "b")), file=sys.stderr)
+            continue
         prefix, why = position_prefix(tok, special, body, pos, args.endpoint_ids, sides, files)
         if why:
             skipped_prefix += 1
@@ -1097,14 +1197,15 @@ def main():
             f"{k}: kld {row[k]['kld']:.4f} {'ok' if row[k]['agree'] else 'DIFF'}"
             for k in row if k in ("a", "b")), file=sys.stderr)
 
-    reference_sha = (side_file(args.gold_rows, None)["sha256"] if args.gold_rows
-                     else checkpoint_sha256(args.hf))
+    kl_method_str = ("full-vocab-f64" if args.kld_mode == "full-vocab-f64"
+                     else f"reference-top{args.top_n}-floor2")
     summary = {"positions": len(rows), "hf": args.hf, "corpus": args.corpus,
                "reference_sha256": reference_sha, "window_sha256": window.hexdigest(),
                "corpus_sha256": side_file(args.corpus, None)["sha256"],
-               "kl_method": f"reference-top{args.top_n}-floor2", "kl_version": 1,
+               "kl_method": kl_method_str, "kl_version": 1,
                "kl_direction": "reference||candidate",
-               "bar_eligible": bool(reference_sha and not args.gold_rows and args.top_n == 20
+               "bar_eligible": bool(reference_sha and not args.gold_rows
+                                    and (args.kld_mode == "full-vocab-f64" or args.top_n == 20)
                                     and rows and not skipped and not skipped_prefix
                                     and any(r["gold_margin"] > 0.5 for r in rows)
                                     and all(r[side]["match"] == "id" and not r[side]["id_spelling_mismatches"]
