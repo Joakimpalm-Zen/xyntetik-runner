@@ -376,16 +376,21 @@ static void dq_q2_K(const block_q2_K *b, float *y) {
     }
 }
 
-static void dq_q3_K(const block_q3_K *b, float *y) {
-    const uint32_t kmask1 = 0x03030303, kmask2 = 0x0f0f0f0f;
+static inline void unpack_q3_K_scales(const uint8_t *src, int8_t out[16]) {
+    const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
     uint32_t aux[4];
-    const int8_t *scales = (const int8_t *)aux;
-    memcpy(aux, b->scales, 12);
+    memcpy(aux, src, 12);
     uint32_t tmp = aux[2];
     aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
     aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
     aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
     aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    memcpy(out, aux, 16);
+}
+
+static void dq_q3_K(const block_q3_K *b, float *y) {
+    int8_t scales[16];
+    unpack_q3_K_scales(b->scales, scales);
 
     float d_all = f16_to_f32(b->d);
     const uint8_t *q = b->qs, *hm = b->hmask;
@@ -2710,6 +2715,12 @@ static float dot_q4_0_avx2(const block_q4_0 *b, const float *x, int n) {
 // on an M1 (2026-10-21), a different order of the same fp32 terms. The
 // group sums come from the caller (vec_dot_xsums) or are formed here in the
 // same order, so vec_dot_xs, vec_dot and vec_dot_multi stay byte-equal.
+static inline float add_min2_avx2(float msum, float m1, float sx1, float m2, float sx2) {
+    __m128 p1 = _mm_mul_ss(_mm_set_ss(m1), _mm_set_ss(sx1));
+    __m128 p2 = _mm_mul_ss(_mm_set_ss(m2), _mm_set_ss(sx2));
+    return _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(msum), _mm_add_ss(p1, p2)));
+}
+
 static inline float dot_q4_K_avx2_core(const block_q4_K *b, const float *x,
                                        const float *xs, int n, const int own_sums) {
     const __m128i mF = _mm_set1_epi8(0xF);
@@ -2747,7 +2758,7 @@ static inline float dot_q4_K_avx2_core(const block_q4_K *b, const float *x,
             float sx1 = own_sums ? hsum8(s1) : xs[g], sx2 = own_sums ? hsum8(s2) : xs[g + 1];
             acc = _mm256_fmadd_ps(_mm256_set1_ps(d1), t1, acc);
             acc = _mm256_fmadd_ps(_mm256_set1_ps(d2), t2, acc);
-            msum += m1 * sx1 + m2 * sx2;
+            msum = add_min2_avx2(msum, m1, sx1, m2, sx2);
             q += 32; is += 2; xp += 64;
         }
     }
@@ -2806,7 +2817,7 @@ static inline float dot_q5_K_avx2_core(const block_q5_K *b, const float *x,
             float sx1 = own_sums ? hsum8(s1) : xs[g], sx2 = own_sums ? hsum8(s2) : xs[g + 1];
             acc = _mm256_fmadd_ps(_mm256_set1_ps(d1), t1, acc);
             acc = _mm256_fmadd_ps(_mm256_set1_ps(d2), t2, acc);
-            msum += m1 * sx1 + m2 * sx2;
+            msum = add_min2_avx2(msum, m1, sx1, m2, sx2);
             q += 32; is += 2; xp += 64; u1 <<= 2; u2 <<= 2;
         }
     }
@@ -2818,6 +2829,48 @@ static inline float dot_q5_K_avx2_xs(const block_q5_K *b, const float *x,
 }
 static float dot_q5_K_avx2(const block_q5_K *b, const float *x, int n) {
     return dot_q5_K_avx2_xs(b, x, NULL, n);
+}
+
+static inline __m128i q3k_sub16_avx2(__m128i qv, __m128i hv, uint8_t m) {
+    const __m128i m3 = _mm_set1_epi8(3), m4 = _mm_set1_epi8(4), z = _mm_setzero_si128();
+    __m128i mv = _mm_set1_epi8((char)m);
+    return _mm_sub_epi8(_mm_and_si128(qv, m3),
+                        _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(hv, mv), z), m4));
+}
+
+static float dot_q3_K_avx2(const block_q3_K *b, const float *x, int n) {
+    __m256 acc = _mm256_setzero_ps();
+    int8_t sc[16];
+    for (int i = 0; i < n / QK_K; i++, b++) {
+        unpack_q3_K_scales(b->scales, sc);
+        float d = f16_to_f32(b->d);
+        __m128i h0 = _mm_loadu_si128((const __m128i *)b->hmask);
+        __m128i h1 = _mm_loadu_si128((const __m128i *)(b->hmask + 16));
+        const uint8_t *q = b->qs;
+        const float *xp = x + i * QK_K;
+        uint8_t m = 1;
+        int is = 0;
+        for (int half = 0; half < 2; half++) {
+            __m128i q0 = _mm_loadu_si128((const __m128i *)q);
+            __m128i q1 = _mm_loadu_si128((const __m128i *)(q + 16));
+            __m128i p0[4] = { q0, _mm_srli_epi16(q0, 2), _mm_srli_epi16(q0, 4), _mm_srli_epi16(q0, 6) };
+            __m128i p1[4] = { q1, _mm_srli_epi16(q1, 2), _mm_srli_epi16(q1, 4), _mm_srli_epi16(q1, 6) };
+            for (int p = 0; p < 4; p++) {
+                __m128i v0 = q3k_sub16_avx2(p0[p], h0, m);
+                __m128i v1 = q3k_sub16_avx2(p1[p], h1, m);
+                m <<= 1;
+                __m256 a0 = _mm256_mul_ps(i8lo_ps(v0), _mm256_loadu_ps(xp + 32 * p));
+                a0 = _mm256_fmadd_ps(i8hi_ps(v0), _mm256_loadu_ps(xp + 32 * p + 8), a0);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(d * (float)(sc[is++] - 32)), a0, acc);
+                __m256 a1 = _mm256_mul_ps(i8lo_ps(v1), _mm256_loadu_ps(xp + 32 * p + 16));
+                a1 = _mm256_fmadd_ps(i8hi_ps(v1), _mm256_loadu_ps(xp + 32 * p + 24), a1);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(d * (float)(sc[is++] - 32)), a1, acc);
+            }
+            q += 32;
+            xp += 128;
+        }
+    }
+    return hsum8(acc);
 }
 
 static float dot_q6_K_avx2(const block_q6_K *b, const float *x, int n) {
@@ -3381,6 +3434,41 @@ static inline float dot_q5_K_neon_xs(const block_q5_K *b, const float *x,
 }
 static float dot_q5_K_neon(const block_q5_K *b, const float *x, int n) {
     return dot_q5_K_neon_xs(b, x, NULL, n);
+}
+
+static inline int8x16_t q3k_sub16_neon(uint8x16_t qv, uint8x16_t hv, uint8_t m) {
+    const uint8x16_t m3 = vdupq_n_u8(3), m4 = vdupq_n_u8(4), mv = vdupq_n_u8(m);
+    return vsubq_s8(vreinterpretq_s8_u8(vandq_u8(qv, m3)),
+                    vreinterpretq_s8_u8(vandq_u8(vmvnq_u8(vtstq_u8(hv, mv)), m4)));
+}
+
+static float dot_q3_K_neon(const block_q3_K *b, const float *x, int n) {
+    float32x4_t acc = vdupq_n_f32(0);
+    int8_t sc[16];
+    for (int i = 0; i < n / QK_K; i++, b++) {
+        unpack_q3_K_scales(b->scales, sc);
+        float d = f16_to_f32(b->d);
+        uint8x16_t h0 = vld1q_u8(b->hmask), h1 = vld1q_u8(b->hmask + 16);
+        const uint8_t *q = b->qs;
+        const float *xp = x + i * QK_K;
+        uint8_t m = 1;
+        int is = 0;
+        for (int half = 0; half < 2; half++) {
+            uint8x16_t q0 = vld1q_u8(q), q1 = vld1q_u8(q + 16);
+            uint8x16_t p0[4] = { q0, vshrq_n_u8(q0, 2), vshrq_n_u8(q0, 4), vshrq_n_u8(q0, 6) };
+            uint8x16_t p1[4] = { q1, vshrq_n_u8(q1, 2), vshrq_n_u8(q1, 4), vshrq_n_u8(q1, 6) };
+            for (int p = 0; p < 4; p++) {
+                int8x16_t v0 = q3k_sub16_neon(p0[p], h0, m);
+                int8x16_t v1 = q3k_sub16_neon(p1[p], h1, m);
+                m <<= 1;
+                acc = vfmaq_n_f32(acc, dot16(v0, xp + 32 * p), d * (float)(sc[is++] - 32));
+                acc = vfmaq_n_f32(acc, dot16(v1, xp + 32 * p + 16), d * (float)(sc[is++] - 32));
+            }
+            q += 32;
+            xp += 128;
+        }
+    }
+    return vaddvq_f32(acc);
 }
 
 static float dot_q6_K_neon(const block_q6_K *b, const float *x, int n) {
@@ -4180,6 +4268,8 @@ float vec_dot(int type, const void *row, const float *x, int n) {
             return s;
         }
 #if RUNNER_AVX2
+        case T_Q3_K:
+            return dot_q3_K_avx2(row, x, n);
         case T_Q5_K:
             return dot_q5_K_avx2(row, x, n);
         case T_IQ4_NL:
@@ -4187,6 +4277,8 @@ float vec_dot(int type, const void *row, const float *x, int n) {
         case T_IQ4_XS:
             return dot_iq4_xs_avx2(row, x, n);
 #elif RUNNER_NEON
+        case T_Q3_K:
+            return dot_q3_K_neon(row, x, n);
         case T_Q5_K:
             return dot_q5_K_neon(row, x, n);
         case T_IQ4_NL:
@@ -4587,6 +4679,53 @@ static inline __attribute__((always_inline)) void dot_bf16_avx2_multi(const uint
 }
 #endif
 
+static inline __attribute__((always_inline)) void dot_q3_K_avx2_multi(const block_q3_K *b, const float *const *xs, int nc,
+                                int n, float *out) {
+    __m256 acc[VEC_DOT_MULTI_MAX];
+    int8_t sc[16];
+    for (int c = 0; c < nc; c++) acc[c] = _mm256_setzero_ps();
+    for (int i = 0; i < n / QK_K; i++, b++) {
+        unpack_q3_K_scales(b->scales, sc);
+        float d = f16_to_f32(b->d);
+        __m128i h0 = _mm_loadu_si128((const __m128i *)b->hmask);
+        __m128i h1 = _mm_loadu_si128((const __m128i *)(b->hmask + 16));
+        const uint8_t *q = b->qs;
+        uint8_t m = 1;
+        int is = 0, xo = i * QK_K;
+        for (int half = 0; half < 2; half++) {
+            __m128i q0 = _mm_loadu_si128((const __m128i *)q);
+            __m128i q1 = _mm_loadu_si128((const __m128i *)(q + 16));
+            __m128i p0[4] = { q0, _mm_srli_epi16(q0, 2), _mm_srli_epi16(q0, 4), _mm_srli_epi16(q0, 6) };
+            __m128i p1[4] = { q1, _mm_srli_epi16(q1, 2), _mm_srli_epi16(q1, 4), _mm_srli_epi16(q1, 6) };
+            __m256 w[4][2][2];
+            float ds[4][2];
+            for (int p = 0; p < 4; p++) {
+                __m128i v0 = q3k_sub16_avx2(p0[p], h0, m);
+                __m128i v1 = q3k_sub16_avx2(p1[p], h1, m);
+                m <<= 1;
+                w[p][0][0] = i8lo_ps(v0); w[p][0][1] = i8hi_ps(v0);
+                w[p][1][0] = i8lo_ps(v1); w[p][1][1] = i8hi_ps(v1);
+                ds[p][0] = d * (float)(sc[is++] - 32);
+                ds[p][1] = d * (float)(sc[is++] - 32);
+            }
+            for (int c = 0; c < nc; c++) {
+                const float *xp = xs[c] + xo;
+                for (int p = 0; p < 4; p++) {
+                    __m256 a0 = _mm256_mul_ps(w[p][0][0], _mm256_loadu_ps(xp + 32 * p));
+                    a0 = _mm256_fmadd_ps(w[p][0][1], _mm256_loadu_ps(xp + 32 * p + 8), a0);
+                    acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(ds[p][0]), a0, acc[c]);
+                    __m256 a1 = _mm256_mul_ps(w[p][1][0], _mm256_loadu_ps(xp + 32 * p + 16));
+                    a1 = _mm256_fmadd_ps(w[p][1][1], _mm256_loadu_ps(xp + 32 * p + 24), a1);
+                    acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(ds[p][1]), a1, acc[c]);
+                }
+            }
+            q += 32;
+            xo += 128;
+        }
+    }
+    for (int c = 0; c < nc; c++) out[c] = hsum8(acc[c]);
+}
+
 static inline __attribute__((always_inline)) void dot_q4_K_avx2_multi(const block_q4_K *b, const float *const *xs, int nc,
                                 int n, float *out) {
     const __m128i mF = _mm_set1_epi8(0xF);
@@ -4628,7 +4767,7 @@ static inline __attribute__((always_inline)) void dot_q4_K_avx2_multi(const bloc
                 float sx1 = hsum8(s1), sx2 = hsum8(s2);
                 acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(d1), t1, acc[c]);
                 acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(d2), t2, acc[c]);
-                msum[c] += m1 * sx1 + m2 * sx2;
+                msum[c] = add_min2_avx2(msum[c], m1, sx1, m2, sx2);
             }
             q += 32; is += 2; xo += 64;
         }
@@ -4684,7 +4823,7 @@ static inline __attribute__((always_inline)) void dot_q5_K_avx2_multi(const bloc
                 float sx1 = hsum8(s1), sx2 = hsum8(s2);
                 acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(d1), t1, acc[c]);
                 acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(d2), t2, acc[c]);
-                msum[c] += m1 * sx1 + m2 * sx2;
+                msum[c] = add_min2_avx2(msum[c], m1, sx1, m2, sx2);
             }
             q += 32; is += 2; xo += 64; u1 <<= 2; u2 <<= 2;
         }
@@ -4768,6 +4907,47 @@ static void dot_generic_multi(int type, const void *row, const float *const *xs,
 // accumulator order as dot_q*_K_neon), so vec_dot_multi == vec_dot per column.
 // Without them a verify round of eight columns re-widened every block eight
 // times (the generic route is vec_dot per column).
+static void dot_q3_K_neon_multi(const block_q3_K *b, const float *const *xs, int nc,
+                                int n, float *out) {
+    float32x4_t acc[VEC_DOT_MULTI_MAX];
+    int8_t sc[16];
+    for (int c = 0; c < nc; c++) acc[c] = vdupq_n_f32(0);
+    for (int i = 0; i < n / QK_K; i++, b++) {
+        unpack_q3_K_scales(b->scales, sc);
+        float d = f16_to_f32(b->d);
+        uint8x16_t h0 = vld1q_u8(b->hmask), h1 = vld1q_u8(b->hmask + 16);
+        const uint8_t *q = b->qs;
+        uint8_t m = 1;
+        int is = 0, xo = i * QK_K;
+        for (int half = 0; half < 2; half++) {
+            uint8x16_t q0 = vld1q_u8(q), q1 = vld1q_u8(q + 16);
+            uint8x16_t p0[4] = { q0, vshrq_n_u8(q0, 2), vshrq_n_u8(q0, 4), vshrq_n_u8(q0, 6) };
+            uint8x16_t p1[4] = { q1, vshrq_n_u8(q1, 2), vshrq_n_u8(q1, 4), vshrq_n_u8(q1, 6) };
+            float32x4_t f0[4][4], f1[4][4];
+            float ds[4][2];
+            for (int p = 0; p < 4; p++) {
+                int8x16_t v0 = q3k_sub16_neon(p0[p], h0, m);
+                int8x16_t v1 = q3k_sub16_neon(p1[p], h1, m);
+                m <<= 1;
+                i8_to_f32x4(v0, f0[p]);
+                i8_to_f32x4(v1, f1[p]);
+                ds[p][0] = d * (float)(sc[is++] - 32);
+                ds[p][1] = d * (float)(sc[is++] - 32);
+            }
+            for (int c = 0; c < nc; c++) {
+                const float *xp = xs[c] + xo;
+                for (int p = 0; p < 4; p++) {
+                    acc[c] = vfmaq_n_f32(acc[c], dot16f(f0[p], xp + 32 * p), ds[p][0]);
+                    acc[c] = vfmaq_n_f32(acc[c], dot16f(f1[p], xp + 32 * p + 16), ds[p][1]);
+                }
+            }
+            q += 32;
+            xo += 128;
+        }
+    }
+    for (int c = 0; c < nc; c++) out[c] = vaddvq_f32(acc[c]);
+}
+
 static void dot_q4_K_neon_multi(const block_q4_K *b, const float *const *xs, int nc,
                                 int n, float *out) {
     const uint8x16_t mF = vdupq_n_u8(0xF);
@@ -5705,6 +5885,7 @@ void vec_dot_multi(int type, const void *row, const float *const *xs, int nc,
 #else
         case T_BF16:    AVX2_MULTI(dot_bf16_avx2_multi, row, xs, nc, n, out);    return;
 #endif
+        case T_Q3_K:    AVX2_MULTI(dot_q3_K_avx2_multi, row, xs, nc, n, out);    return;
         case T_Q4_K:    AVX2_MULTI(dot_q4_K_avx2_multi, row, xs, nc, n, out);    return;
         case T_Q5_K:    AVX2_MULTI(dot_q5_K_avx2_multi, row, xs, nc, n, out);    return;
         case T_Q6_K:    AVX2_MULTI(dot_q6_K_avx2_multi, row, xs, nc, n, out);    return;
@@ -5720,6 +5901,7 @@ void vec_dot_multi(int type, const void *row, const float *const *xs, int nc,
         case T_IQ4_XS:  dot_iq4_xs_neon_multi(row, xs, nc, n, out);  return;
         case T_Q2_0:    dot_q2_0_neon_multi(row, xs, nc, n, out);    return;
         case T_BF16:    dot_bf16_neon_multi(row, xs, nc, n, out);    return;
+        case T_Q3_K:    dot_q3_K_neon_multi(row, xs, nc, n, out);    return;
         case T_Q4_K:    dot_q4_K_neon_multi(row, xs, nc, n, out);    return;
         case T_Q5_K:    dot_q5_K_neon_multi(row, xs, nc, n, out);    return;
         case T_Q6_K:    dot_q6_K_neon_multi(row, xs, nc, n, out);    return;
@@ -5727,9 +5909,11 @@ void vec_dot_multi(int type, const void *row, const float *const *xs, int nc,
         case T_IQ3_S:   dot_iq3_s_neon_multi(row, xs, nc, n, out);   return;
 #endif
         // the types vec_dot sends down its generic dequant-per-block route
+        case T_Q2_K:
         case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S:
         case T_IQ1_S: case T_IQ1_M:
 #if !RUNNER_AVX2 && !RUNNER_NEON
+        case T_Q3_K:
         case T_IQ4_NL: case T_IQ4_XS: case T_Q2_0: case T_IQ3_XXS: case T_IQ3_S:
 #endif
             dot_generic_multi(type, row, xs, nc, n, out);
