@@ -58,7 +58,8 @@ SOURCE_RULES = [
                    "iq_decode", "kernel_args", "kq_stage", "metal_admission", "metal_library", "nvfp4_segt", "pmath",
                    "pm_order", "softmax", "upload_report", "gpu_tables", "train_args", "qsa_score", "ple4_trace",
                    "nemochonk_model", "nemochonk_cuda", "nemochonk_ptx", "vision", "vision_metal", "dflash",
-                   "inkling2", "inkling2_bwd", "inkling2_gguf", "inkling2_ecache", "inkling2_model"}),
+                   "inkling2", "inkling2_bwd", "inkling2_gguf", "inkling2_ecache", "inkling2_model",
+                   "uring_io", "rans"}),
     ("runtime", {"server", "server_int", "http", "api", "api_anthropic", "api_responses",
                  "schema", "schema_int", "schema_tools", "jsre", "jsonmode", "sample", "template",
                  "template_inkling", "registry", "session", "respstore", "kvsnap", "decide", "clef",
@@ -88,7 +89,7 @@ CLI_RULES = {
     "execution": {
         "--hot-experts", "--mtp-vocab", "--no-mtp", "--pcie-frac", "--context", "--ctx",
         "-t", "-b", "-c", "--gpu", "--gpu-route", "--kv", "--kv-ring", "--rope", "--cpu-moe",
-        "--moe-prefetch", "--mlock", "--draft", "--draft-k", "--draft-required",
+        "--moe-prefetch", "--mlock", "--draft", "--draft-k", "--draft-conf-min", "--draft-required",
         "--bench-json",
     },
     "substrate": {"-m", "--mmproj", "--no-mmproj", "--lora", "--lora-scale", "--adapter", "--no-bos"},

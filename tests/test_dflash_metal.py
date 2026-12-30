@@ -408,6 +408,25 @@ def test_dflash2_end_to_end_proposals_and_ineligible_qwen4_decline(runner_bin, t
                     drafted = int(part.strip().split()[0])
     assert drafted > 0, err_txt
 
+    # --draft-conf-min 0.9999 truncates DFlash2 chains after the mandatory first proposal (drafted == rounds)
+    # while keeping greedy output byte-for-byte identical to solo.
+    conf_spec = subprocess.run([runner_bin, "-m", str(q4), "--draft", str(df_dir), "--draft-conf-min", "0.9999",
+                                "-c", "256", "-p", "hello world test", "-n", "24", "--temp", "0"],
+                               capture_output=True, check=True,
+                               env={**q4_env, "RUNNER_SPEC_ALWAYS": "1"})
+    assert solo.stdout == conf_spec.stdout
+    conf_err = conf_spec.stderr.decode("utf-8", "replace")
+    conf_rounds, conf_drafted = 0, 0
+    for ln in conf_err.splitlines():
+        if ln.startswith("spec: ") and "drafted" in ln:
+            for part in ln.split(","):
+                s = part.strip()
+                if s.startswith("spec: "):
+                    conf_rounds = int(s[len("spec: "):].split()[0])
+                elif "drafted" in s:
+                    conf_drafted = int(s.split()[0])
+    assert 0 < conf_drafted == conf_rounds < drafted, conf_err
+
     # Explicit --draft-k 15 on a block_size=8 DFlash2 checkpoint clamps reported & effective width to 7
     capped = subprocess.run([runner_bin, "-m", str(q4), "--draft", str(df_dir), "--draft-k", "15",
                              "-c", "256", "-p", "hello world test", "-n", "12", "--temp", "0"],

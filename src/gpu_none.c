@@ -889,6 +889,30 @@ bool gpu_kv_compact_tree(model_t *m, int pos_base, const int *idx, int n_keep) {
 }
 
 float gpu_moe_warm_share_frac(void) { return 0.0f; }
+bool  gpu_nc_cc(const gpu_nc *g, int *maj_out, int *min_out) {
+    (void)g; if (maj_out) *maj_out = 0; if (min_out) *min_out = 0; return false;
+}
+bool  gpu_nc_rans_decode_capsule(gpu_nc *g, const uint8_t *pkt_host_hdr, uint64_t d_pkt,
+                                 size_t pkt_cap, size_t expect_raw_bytes,
+                                 uint64_t d_dst_raw, int stream_id) {
+    (void)g; (void)pkt_host_hdr; (void)d_pkt; (void)pkt_cap; (void)expect_raw_bytes;
+    (void)d_dst_raw; (void)stream_id;
+    return false;
+}
+bool  gpu_nc_matvec_sX_tiled(gpu_nc *g, uint64_t d_W, int wtype, uint64_t d_X, int x_stride,
+                             uint64_t d_Y, int y_stride, int n_in, int n_out, int T,
+                             float beta_dst, int stream_id) {
+    (void)g; (void)d_W; (void)wtype; (void)d_X; (void)x_stride; (void)d_Y; (void)y_stride;
+    (void)n_in; (void)n_out; (void)T; (void)beta_dst; (void)stream_id;
+    return false;
+}
+float gpu_moe_warm_share_qstar(double pcie_gbs, double host_gbs) {
+    if (!(pcie_gbs > 0.0 && host_gbs > 0.0)) return 0.20f;
+    double q = pcie_gbs / (pcie_gbs + host_gbs);
+    if (q < 0.05) q = 0.05;
+    if (q > 0.85) q = 0.85;
+    return (float)q;
+}
 bool  gpu_moe_warm_share_inject_fail(void) { return false; }
 void  gpu_moe_warm_share_test_reset_seq(void) {}
 unsigned long gpu_seg_graph_launches(const model_t *m) { (void)m; return 0; }

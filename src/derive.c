@@ -27,6 +27,7 @@
 #include "quants.h"
 #include "ref_logits.h"
 #include "runner.h"
+#include "tokenizer.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdint.h>
@@ -65,6 +66,9 @@ typedef struct {
     int start, stride, count;
     bool corpus_given;
     bool type_plan_strict;
+    bool protect_spine;
+    bool full_vocab_kl;
+    bool kld_mode_given;
     // --target-size: a plan ranked from --quant-error (sized_plan)
     long long target_size;
     const char *high, *low, *match;
@@ -95,6 +99,8 @@ typedef struct {
     char **held;              // tensors the imatrix has no entry for, held at the top (R4.34.2)
     int n_held;
     long long held_bytes;     // what those tensors take at the top rung
+    int n_protected_spine;    // non-routed spine tensors held >= q6_k by --protect-spine
+    long long protected_spine_bytes;
 } sized_result;
 
 // A 95% interval for the two numbers the bar is stated on (R4.46). A mean
@@ -130,6 +136,7 @@ static void derive_usage(FILE *f) {
         "recipe (at least one; each is the --rewrite flag of the same name):\n"
         "  --quant TYPE  --type-plan PLAN  --imatrix FILE  --prune-experts PLAN\n"
         "  --type-plan-strict  reject declined rules or fallbacks before writing\n"
+        "  --protect-spine  keep non-routed spine tensors >= q6_k (demote routed experts only below q6_k)\n"
         "  --remove-sublayer LIST  --merge-lora ADAPTER\n"
         "  --target-size BYTES --high T --low T [--mid T] [--match S] [--group block|tensor]\n"
         "  --target-size BYTES --ladder T1,T2,...,Tn [--match S] [--group block|tensor]\n"
@@ -153,6 +160,8 @@ static void derive_usage(FILE *f) {
         "                 Only eligible publisher runs get a bar verdict.\n"
         "                 Default: the parent file in Runner's arithmetic, named so\n"
         "                 on the card, with no bar verdict\n"
+        "  --kld-mode top20-floor2|full-vocab-f64  with --reference: top-20 floored KL\n"
+        "                 (default for hf:DIR) or exact full-vocabulary float64 KL\n"
         "  --ram-cap BYTES  fail fast before scoring if file size + streaming buffer\n"
         "                 exceeds BYTES (accepts M/MiB/G/GiB suffix)\n"
         "  --reference-arg ARG  with --reference: pass ARG to gold-logits.py as\n"
@@ -225,6 +234,7 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
         const char *a = argv[i];
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) { derive_usage(stdout); return 0; }
         if (!strcmp(a, "--type-plan-strict")) { o->type_plan_strict = true; continue; }
+        if (!strcmp(a, "--protect-spine")) { o->protect_spine = true; continue; }
         if (!strcmp(a, "--no-mtp")) { o->no_mtp = true; continue; }
         if (i + 1 >= argc) {
             fprintf(stderr, "error: runner derive: %s needs a value (runner derive --help)\n", a);
@@ -319,6 +329,17 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
                 fprintf(stderr, "error: --reference takes hf:DIR or logits:MANIFEST.json\n");
                 return 1;
             }
+        } else if (!strcmp(a, "--kld-mode")) {
+            if (!strcmp(v, "top20-floor2")) {
+                o->full_vocab_kl = false;
+                o->kld_mode_given = true;
+            } else if (!strcmp(v, "full-vocab-f64")) {
+                o->full_vocab_kl = true;
+                o->kld_mode_given = true;
+            } else {
+                fprintf(stderr, "error: --kld-mode is top20-floor2 or full-vocab-f64 (got %s)\n", v);
+                return 1;
+            }
         } else if (!strcmp(a, "--window")) {
             if (!parse_window(v, o)) {
                 fprintf(stderr, "error: --window is START:STRIDE:COUNT, each at least 1 "
@@ -342,6 +363,10 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
     if (o->n_ref_args && !o->reference_hf) {
         fprintf(stderr, "error: --reference-arg passes arguments to scripts/gold-logits.py and "
                 "needs --reference hf:DIR\n");
+        return 1;
+    }
+    if (o->kld_mode_given && !o->reference_hf && !o->reference_logits) {
+        fprintf(stderr, "error: --kld-mode needs --reference hf:DIR or --reference logits:MANIFEST.json\n");
         return 1;
     }
     if (!o->parent || !o->out) {
@@ -402,6 +427,19 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
     if (o->type_plan_strict && !o->recipe[1] && !o->target_size) {
         fprintf(stderr, "error: --type-plan-strict needs --type-plan or --target-size\n");
         return 1;
+    }
+    if (o->protect_spine && !o->target_size && !o->recipe[0] && !nemochonk_derive_is_checkpoint(o->parent)) {
+        fprintf(stderr, "error: --protect-spine needs --target-size, --quant, or a checkpoint foundry parent\n");
+        return 1;
+    }
+    if (o->protect_spine && o->recipe[0] && !nemochonk_derive_is_checkpoint(o->parent)) {
+        int dq = quantize_type_from_name(o->recipe[0]);
+        if (!quantize_type_is_spine_safe(dq)) {
+            fprintf(stderr, "error: --protect-spine refuses --quant %s (< q6_k) across the non-routed spine; "
+                    "use --target-size --high q6_k --low %s --protect-spine to demote only routed experts\n",
+                    o->recipe[0], o->recipe[0]);
+            return 1;
+        }
     }
     bool any = o->target_size > 0 || nemochonk_derive_is_checkpoint(o->parent);
     for (int k = 0; k < N_RECIPE; k++) any |= o->recipe[k] != NULL;
@@ -867,7 +905,7 @@ static bool gold_measure(const derive_opts *o, const char *script, const char *f
 // A float32 storage type alone says nothing about the model that produced it.
 // The manifest is a provenance declaration. Its digest binds all its side files.
 static bool logits_eligible(const ref_logits_manifest *m, int qualified) {
-    return !m->topk && qualified > 0 && m->ref_dtype && !strcmp(m->ref_dtype, "float32") &&
+    return !m->topk && qualified > 0 && m->ref_dtype && !strncmp(m->ref_dtype, "float32", 7) &&
            m->ref_repo && *m->ref_repo && m->ref_revision && *m->ref_revision &&
            envelope_is_sha256_hex(m->ref_weights_sha256) && *m->corpus_sha256;
 }
@@ -1092,6 +1130,8 @@ typedef struct {
     long long bytes[DERIVE_MAX_RUNGS];
     double err[DERIVE_MAX_RUNGS];
     int at;                   // the rung it sits on (0: the top)
+    int max_rung;             // lowest rung allowed (nr - 1, or spine_max_rung under --protect-spine)
+    bool is_spine;            // non-routed spine group counted in protected_spine_bytes at final rung
     bool weighted, unweighted;
     double cost;              // two rungs: added error per byte saved
     long long saved;          // two rungs: bytes at the top minus at the bottom
@@ -1166,7 +1206,7 @@ static int cmp_guard(const void *a, const void *b) {
 // The guard rules for the report's tensors, written into b; false on a
 // failed read or allocation. dem/dem_type are the demoted tensors and rungs.
 static bool plan_guards(const char *report, char **dem, const char **dem_type, int n_dem,
-                        const char *top, sbuf *b, bool *first) {
+                        const char *match, const char *top, sbuf *b, bool *first) {
     size_t len = 0;
     char *text = plat_read_file(report, 0, &len);
     if (!text) return false;
@@ -1192,7 +1232,8 @@ static bool plan_guards(const char *report, char **dem, const char **dem_type, i
                 if (!grown) ok = false;
                 else { gd = grown; cap = ncap; }
             }
-            if (ok && (gd[ng].name = strdup(tn))) gd[ng++].type = type ? type : top;
+            const char *keep_or_top = (match && *match && !strstr(tn, match)) ? "keep" : top;
+            if (ok && (gd[ng].name = strdup(tn))) gd[ng++].type = type ? type : keep_or_top;
             else ok = false;
         }
         jv_free(row);
@@ -1234,21 +1275,40 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
         return false;
     }
     {
+        int ttop = quantize_type_from_name(top), tbot = quantize_type_from_name(bottom);
+        int spine_max_rung = nr - 1;
+        if (o->protect_spine) {
+            if (!quantize_type_is_spine_safe(ttop)) {
+                fprintf(stderr, "error: --protect-spine requires a top rung of at least q6_k "
+                        "(q6_k, q8_0, bf16, f16, f32, or keep; got %s)\n", top);
+                return false;
+            }
+            spine_max_rung = 0;
+            for (int r = 1; r < nr; r++) {
+                if (quantize_type_is_spine_safe(quantize_type_from_name(o->rungs[r])))
+                    spine_max_rung = r;
+                else
+                    break;
+            }
+        }
+        int tspine = quantize_type_from_name(o->rungs[spine_max_rung]);
         // what the lowest rung can reach is known from the header: refuse an unreachable target
         // before costing anything (the costing took 80 minutes to say so on a 27B parent)
-        int ttop = quantize_type_from_name(top), tbot = quantize_type_from_name(bottom);
         long long now = 0, fl = 0, at_top = 0;
         if (o->recipe[2] && !quantize_set_imatrix(o->recipe[2])) return false;
         bool known = (ttop >= 0 || ttop == T_KEEP) && tbot >= 0 && pbytes > 0 &&
-                     quantize_floor_bytes(o->parent, ttop, tbot, o->match, &now, &fl) &&
-                     quantize_floor_bytes(o->parent, ttop, ttop, o->match, &now, &at_top);
+                     quantize_floor_bytes_ex(o->parent, ttop, tbot, o->protect_spine ? tspine : tbot,
+                                             o->match, &now, &fl) &&
+                     quantize_floor_bytes_ex(o->parent, ttop, ttop, ttop, o->match, &now, &at_top);
         quantize_set_imatrix(NULL);
         if (known && pbytes - now + fl > o->target_size) {
             // as the later refusal leaves it: what would have had to be saved from the top rung
             res->save_bytes = pbytes - now + at_top - o->target_size;
-            fprintf(stderr, "error: --target-size %lld is out of reach: with every candidate at %s the "
-                    "file is about %lld bytes. Add a lower rung than %s, or raise the target to at "
-                    "least that\n", o->target_size, bottom, pbytes - now + fl, bottom);
+            fprintf(stderr, "error: --target-size %lld is out of reach%s: with every eligible candidate at "
+                    "its floor (%s) the file is about %lld bytes. Add a lower rung than %s, or raise the "
+                    "target to at least that\n",
+                    o->target_size, o->protect_spine ? " under --protect-spine" : "",
+                    bottom, pbytes - now + fl, bottom);
             return false;
         }
     }
@@ -1279,10 +1339,35 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
         return false;
     }
     const char *match = o->match ? o->match : "";
+    int spine_max_rung = nr - 1;
+    if (o->protect_spine) {
+        spine_max_rung = 0;
+        for (int r = 1; r < nr; r++) {
+            if (quantize_type_is_spine_safe(quantize_type_from_name(o->rungs[r])))
+                spine_max_rung = r;
+            else
+                break;
+        }
+        // Check all non-routed spine tensors in the parent header (even outside --match)
+        // so a sub-Q6_K parent spine is never silently kept or re-quantized up as "protected".
+        for (uint64_t ti = 0; ti < g.n_tensors; ti++) {
+            const gguf_tensor *pt = &g.tensors[ti];
+            if (pt->n_dims < 2 || quantize_is_routed_expert_name(pt->name)) continue;
+            if (!quantize_type_is_spine_safe(pt->type)) {
+                fprintf(stderr, "error: --protect-spine refuses %s: parent already stores it as lossy %s (< q6_k)\n",
+                        pt->name, ggml_type_name(pt->type));
+                gguf_close(&g);
+                free(text);
+                return false;
+            }
+        }
+    }
     dgroup *gs = NULL;
     int ng = 0, gcap = 0;
     char **held = NULL;    // candidates the imatrix has no entry for (R4.34.2)
     int nh = 0, hcap = 0;
+    int n_prot = 0;
+    long long prot_bytes = 0;
     long long delta = 0;   // all candidates at the top rung, against the parent
     long long held_bytes = 0;
     bool ok = true, oom = false;
@@ -1317,6 +1402,18 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
                 fprintf(stderr, "error: the report names %s and the parent has no such tensor\n", tn);
                 ok = false;
             } else {
+                const bool is_routed = quantize_is_routed_expert_name(tn);
+                if (o->protect_spine && !is_routed && !top_keep &&
+                    t->type != T_F32 && t->type != T_F16 && t->type != T_BF16 &&
+                    rb[0] > (double)t->nbytes) {
+                    fprintf(stderr, "error: --protect-spine refuses %s: top rung %s (%lld B) would inflate "
+                            "already-quantized %s (%llu B) without recovering precision; use --high keep or <= %s\n",
+                            tn, top, (long long)rb[0], ggml_type_name(t->type),
+                            (unsigned long long)t->nbytes, ggml_type_name(t->type));
+                    ok = false;
+                    jv_free(row);
+                    break;
+                }
                 delta += (long long)rb[0] - (long long)t->nbytes;
                 if (o->recipe[2] && !jv_bool(jv_get(row, "weighted"), false)) {
                     // no calibration data for this tensor (llama.cpp's imatrix
@@ -1339,15 +1436,29 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
                     jv_free(row);
                     continue;
                 }
+                if (o->protect_spine && !is_routed) {
+                    n_prot++;
+                    if (spine_max_rung == 0) {
+                        prot_bytes += (long long)rb[0];
+                        jv_free(row);
+                        continue;
+                    }
+                }
                 // the group: "blk.N" for a ^blk\.(\d+)\. name (the digits as
-                // spelled), else the tensor itself
+                // spelled), else the tensor itself; under --protect-spine a
+                // mixed block splits its routed experts from its spine so each
+                // obeys its own precision floor.
                 char key[160];
                 size_t dig = 4;
                 while (!strncmp(tn, "blk.", 4) && tn[dig] >= '0' && tn[dig] <= '9') dig++;
-                if (!o->group_tensor && dig > 4 && tn[dig] == '.')
-                    snprintf(key, sizeof key, "%.*s", (int)dig, tn);
-                else
+                if (!o->group_tensor && dig > 4 && tn[dig] == '.') {
+                    if (o->protect_spine)
+                        snprintf(key, sizeof key, "%.*s.%s", (int)dig, tn, is_routed ? "exps" : "spine");
+                    else
+                        snprintf(key, sizeof key, "%.*s", (int)dig, tn);
+                } else {
                     snprintf(key, sizeof key, "%s", tn);
+                }
                 int gi = -1;
                 for (int k = 0; k < ng; k++) if (!strcmp(gs[k].name, key)) gi = k;
                 if (gi < 0) {
@@ -1360,6 +1471,8 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
                     }
                     memset(&gs[ng], 0, sizeof gs[ng]);
                     if (!(gs[ng].name = strdup(key))) { ok = false; oom = true; jv_free(row); break; }
+                    gs[ng].max_rung = (o->protect_spine && !is_routed) ? spine_max_rung : (nr - 1);
+                    gs[ng].is_spine = (o->protect_spine && !is_routed);
                     gi = ng++;
                 }
                 dgroup *d = &gs[gi];
@@ -1384,9 +1497,15 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
     }
     gguf_close(&g);
     free(text);
-    if (!ok || !ng) {
+    res->n_protected_spine = n_prot;
+    res->protected_spine_bytes = prot_bytes;
+    if (!ok || (!ng && !(o->protect_spine && n_prot > 0 && pbytes + delta <= o->target_size))) {
         if (oom)
             fprintf(stderr, "error: runner derive: out of memory reading %s\n", res->report);
+        else if (ok && o->protect_spine && n_prot > 0 && !ng)
+            fprintf(stderr, "error: --target-size %lld is out of reach under --protect-spine: "
+                    "no routed expert candidates match '%s' and the protected spine at %s leaves %lld bytes\n",
+                    o->target_size, match, top, pbytes + delta);
         else if (ok && nh)
             fprintf(stderr, "error: the imatrix has no entry for any of the %d candidate tensors; give one "
                     "that covers them or narrow --match\n", nh);
@@ -1411,7 +1530,7 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
     long long at_high = pbytes + delta;
     res->save_bytes = at_high > o->target_size ? at_high - o->target_size : 0;
     long long saved = 0;
-    int *order = calloc((size_t)ng, sizeof *order), nd = 0;
+    int *order = calloc((size_t)(ng ? ng : 1), sizeof *order), nd = 0;
     if (!order) {
         fprintf(stderr, "error: runner derive: out of memory ranking %d groups\n", ng);
         groups_free(gs, ng);
@@ -1424,18 +1543,19 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
     if (nr == 2) {
         // two rungs: straight down, cheapest group first (the rung-less ranking)
         for (int k = 0; k < ng; k++) {
-            gs[k].saved = gs[k].bytes[0] - gs[k].bytes[1];
+            int mr = gs[k].max_rung;
+            gs[k].saved = gs[k].bytes[0] - gs[k].bytes[mr];
             if (gs[k].saved <= 0) {
-                fprintf(stderr, "error: demoting %s to %s saves no bytes\n", gs[k].name, bottom);
+                fprintf(stderr, "error: demoting %s to %s saves no bytes\n", gs[k].name, o->rungs[mr]);
                 free(order);
                 groups_free(gs, ng);
                 return false;
             }
-            gs[k].cost = (gs[k].err[1] - gs[k].err[0]) / (double)gs[k].saved;
+            gs[k].cost = (gs[k].err[mr] - gs[k].err[0]) / (double)gs[k].saved;
         }
         qsort(gs, (size_t)ng, sizeof *gs, cmp_group);
         while (nd < ng && saved < res->save_bytes) {
-            gs[nd].at = 1;
+            gs[nd].at = gs[nd].max_rung;
             saved += gs[nd].saved;
             order[nd] = nd;
             nd++;
@@ -1444,8 +1564,9 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
         for (int k = 0; k < ng; k++) {
             double c;
             int to;
-            if (!next_step(&gs[k], nr, &c, &to)) {
-                fprintf(stderr, "error: demoting %s to %s saves no bytes\n", gs[k].name, bottom);
+            if (!next_step(&gs[k], gs[k].max_rung + 1, &c, &to)) {
+                fprintf(stderr, "error: demoting %s to %s saves no bytes\n",
+                        gs[k].name, o->rungs[gs[k].max_rung]);
                 free(order);
                 groups_free(gs, ng);
                 return false;
@@ -1458,7 +1579,7 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
             for (int k = 0; k < ng; k++) {
                 double c;
                 int to;
-                if (!next_step(&gs[k], nr, &c, &to)) continue;
+                if (!next_step(&gs[k], gs[k].max_rung + 1, &c, &to)) continue;
                 if (best < 0 || c < best_c || (c == best_c && strcmp(gs[k].name, gs[best].name) < 0)) {
                     best = k; best_c = c; best_to = to;
                 }
@@ -1483,6 +1604,8 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
         groups_free(gs, ng);
         return false;
     }
+    for (int k = 0; k < ng; k++)
+        if (gs[k].is_spine) res->protected_spine_bytes += gs[k].bytes[gs[k].at];
     sbuf b = {0};
     sb_lit(&b, "{\"default\":");
     sb_str(&b, *match ? "keep" : top);
@@ -1511,7 +1634,7 @@ static bool sized_plan(const char *self, const derive_opts *o, long long pbytes,
                 dem[i] = gs[order[k]].tensors[t];
                 dem_type[i] = o->rungs[gs[order[k]].at];
             }
-        guarded = guarded && plan_guards(res->report, dem, dem_type, n_dem, top, &b, &first);
+        guarded = guarded && plan_guards(res->report, dem, dem_type, n_dem, match, top, &b, &first);
         free(dem);
         free(dem_type);
         if (!guarded) {
@@ -2248,6 +2371,7 @@ static void put_command(sbuf *b, const derive_opts *o) {
     for (int k = 0; k < N_RECIPE; k++)
         if (o->recipe[k]) sb_fmt(b, " %s %s", RECIPE[k].flag, plat_path_base(o->recipe[k]));
     if (o->type_plan_strict) sb_lit(b, " --type-plan-strict");
+    if (o->protect_spine) sb_lit(b, " --protect-spine");
     if (o->target_size) {
         if (o->n_rungs > 2) {
             sb_fmt(b, " --target-size %lld --ladder ", o->target_size);
@@ -2268,6 +2392,7 @@ static void put_command(sbuf *b, const derive_opts *o) {
     sb_fmt(b, " --window %d:%d:%d", o->start, o->stride, o->count);
     if (o->reference_hf) sb_fmt(b, " --reference hf:%s", plat_path_base(o->reference_hf));
     else if (o->reference_logits) sb_fmt(b, " --reference logits:%s", plat_path_base(o->reference_logits));
+    if (o->kld_mode_given) sb_fmt(b, " --kld-mode %s", o->full_vocab_kl ? "full-vocab-f64" : "top20-floor2");
     if (o->ram_cap) sb_fmt(b, " --ram-cap %lld", o->ram_cap);
     for (int i = 0; i < o->n_ref_args; i++)
         sb_fmt(b, " --reference-arg %s", plat_path_base(o->ref_args[i]));
@@ -2343,7 +2468,7 @@ typedef struct {
     sbuf identity;
     char parent_sha[65];
     char *dir, *self, *default_corpus, *gold_script;
-    char *quant_rec, *ref_score, *file_score, *gold_out, *rec_path, *card_path;
+    char *quant_rec, *ref_score, *file_score, *gold_out, *emit_manifest, *rec_path, *card_path;
     jv *ref, *run;         // the reference's score and the file's
     sized_result sz;       // what sized_plan decided (--target-size)
     derive_measure m;      // what the comparison measured
@@ -2399,6 +2524,26 @@ static bool task_number(const char *text, bool context, int *out) {
     return true;
 }
 
+static bool check_parent_spine_floor(const char *parent_path) {
+    gguf_file g;
+    if (!gguf_open(&g, parent_path)) {
+        fprintf(stderr, "error: cannot open parent %s to verify --protect-spine floor\n", parent_path);
+        return false;
+    }
+    for (uint64_t ti = 0; ti < g.n_tensors; ti++) {
+        const gguf_tensor *pt = &g.tensors[ti];
+        if (pt->n_dims < 2 || quantize_is_routed_expert_name(pt->name)) continue;
+        if (!quantize_type_is_spine_safe(pt->type)) {
+            fprintf(stderr, "error: --protect-spine refuses %s: parent already stores it as lossy %s (< q6_k)\n",
+                    pt->name, ggml_type_name(pt->type));
+            gguf_close(&g);
+            return false;
+        }
+    }
+    gguf_close(&g);
+    return true;
+}
+
 static bool derive_setup(derive_run *d) {
     d->dir = plat_executable_dir();
     d->self = plat_executable_path();
@@ -2421,6 +2566,7 @@ static bool derive_setup(derive_run *d) {
         if (!d->task) return false;
     }
     if (!read_parent(d->o.parent, d->o.license, &d->pm)) return false;
+    if (d->o.protect_spine && !check_parent_spine_floor(d->o.parent)) return false;
     const char *gold_env = getenv("RUNNER_GOLD_LOGITS");
     d->gold_script = gold_env && *gold_env ? strdup(gold_env) : join(d->dir, BESIDE_GOLD);
     if (d->o.reference_hf && !gold_ready(d->gold_script, !(gold_env && *gold_env))) return false;
@@ -2429,6 +2575,7 @@ static bool derive_setup(derive_run *d) {
     d->ref_score = suffixed(d->o.out, ".parent.score.json");
     d->file_score = suffixed(d->o.out, ".score.json");
     d->gold_out = suffixed(d->o.out, ".gold.json");
+    d->emit_manifest = suffixed(d->o.out, ".ref.json");
     d->rec_path = suffixed(d->o.out, ".derive.json");
     d->card_path = suffixed(d->o.out, ".README.md");
     // the window's tokens and a BOS: everything the measurement reads
@@ -2471,6 +2618,17 @@ static bool derive_reference(derive_run *d) {
                                       why, sizeof why)) {
             fprintf(stderr, "error: --reference logits: %s\n", why);
             return false;
+        }
+        if (d->o.kld_mode_given) {
+            if (d->o.full_vocab_kl && d->ref_man.topk > 0) {
+                fprintf(stderr, "error: --kld-mode full-vocab-f64 refuses pooled top-%d reference manifest\n",
+                        (int)d->ref_man.topk);
+                return false;
+            }
+            if (!d->o.full_vocab_kl) {
+                fprintf(stderr, "error: --kld-mode top20-floor2 is incompatible with --reference logits: manifests\n");
+                return false;
+            }
         }
         if (d->o.n_compares && !logits_eligible(&d->ref_man, 1)) {
             fprintf(stderr, "error: --compare requires eligible publisher logits\n");
@@ -2517,8 +2675,65 @@ static bool derive_make(derive_run *d) {
     return true;
 }
 
+static bool gold_emit_ref_manifest(const derive_opts *o, const char *script,
+                                   bool force_bos, const char *manifest_out) {
+    char s[16], t[16], c[16];
+    snprintf(s, sizeof s, "%d", o->start);
+    snprintf(t, sizeof t, "%d", o->stride);
+    snprintf(c, sizeof c, "%d", o->count);
+    const char *a[44];
+    int n = 0;
+    a[n++] = gold_python(); a[n++] = script; a[n++] = "--hf"; a[n++] = o->reference_hf;
+    a[n++] = "--corpus"; a[n++] = o->corpus;
+    a[n++] = "--min-prefix"; a[n++] = s; a[n++] = "--stride"; a[n++] = t;
+    a[n++] = "--max-positions"; a[n++] = c;
+    a[n++] = "--emit-ref-manifest"; a[n++] = manifest_out;
+    if (o->base_model) { a[n++] = "--repo-a"; a[n++] = o->base_model; }
+    if (o->threads) { a[n++] = "--threads"; a[n++] = o->threads; }
+    if (force_bos) a[n++] = "--force-bos";
+    for (int i = 0; i < o->n_ref_args; i++) a[n++] = o->ref_args[i];
+    a[n] = NULL;
+    int rc = plat_spawn_wait(a);
+    if (rc != 0) {
+        fprintf(stderr, "error: the publisher reference manifest run failed (exit %d)\n", rc);
+        return false;
+    }
+    return true;
+}
+
 static bool derive_measure_file(derive_run *d) {
     // 3. measure it
+    const char *score_ref_path = d->o.reference_logits;
+    if (d->o.reference_hf && d->o.full_vocab_kl) {
+        gguf_file gh;
+        if (!gguf_open_header(&gh, d->o.out)) {
+            fprintf(stderr, "error: cannot read header of %s\n", d->o.out);
+            return false;
+        }
+        tokenizer tok;
+        memset(&tok, 0, sizeof tok);
+        bool tok_ok = tokenizer_init(&tok, &gh);
+        bool force_bos = tok_ok && tok.add_bos && tok.bos_id >= 0;
+        if (tok_ok) tokenizer_free(&tok);
+        gguf_close(&gh);
+        if (!tok_ok) {
+            fprintf(stderr, "error: cannot load tokenizer of %s\n", d->o.out);
+            return false;
+        }
+        if (!gold_emit_ref_manifest(&d->o, d->gold_script, force_bos, d->emit_manifest))
+            return false;
+        char why[512] = "";
+        if (!ref_logits_load_manifest(d->emit_manifest, true, &d->ref_man, why, sizeof why)) {
+            fprintf(stderr, "error: emitted reference manifest: %s\n", why);
+            return false;
+        }
+        d->have_ref_man = true;
+        if (!ref_logits_covers_window(&d->ref_man, d->o.start, d->o.stride, d->o.count, why, sizeof why)) {
+            fprintf(stderr, "error: emitted reference manifest: %s\n", why);
+            return false;
+        }
+        score_ref_path = d->emit_manifest;
+    }
     if (d->o.ram_cap > 0) {
         long long ob = file_bytes(d->o.out);
         long long extra = d->have_ref_man ? (long long)d->ref_man.n_vocab * 4LL : 0LL;
@@ -2528,10 +2743,12 @@ static bool derive_measure_file(derive_run *d) {
             return false;
         }
     }
-    if (!score(d->self, &d->o, d->o.out, d->file_score, d->n_tokens, d->o.reference_logits) ||
+    int score_tokens = (d->have_ref_man && d->ref_man.n_tokens < d->n_tokens)
+                     ? d->ref_man.n_tokens : d->n_tokens;
+    if (!score(d->self, &d->o, d->o.out, d->file_score, score_tokens, score_ref_path) ||
         !(d->run = read_json(d->file_score)))
         return false;
-    if (d->o.reference_logits) {
+    if (d->o.reference_logits || (d->o.reference_hf && d->o.full_vocab_kl)) {
         if (!window_fits(&d->o, d->run)) {
             plat_remove(d->o.out);
             plat_remove(d->quant_rec);
@@ -2568,14 +2785,15 @@ static bool derive_record(derive_run *d) {
     }
     long long pbytes = parent_bytes(d->o.parent), fbytes = file_bytes(d->o.out);
     bool publisher = d->o.reference_hf != NULL || d->o.reference_logits != NULL;
-    bool eligible = d->o.reference_hf || logits_eligible(&d->ref_man, d->m.qualified);
+    bool eligible = (d->o.reference_hf && !d->o.full_vocab_kl) ||
+                    (d->have_ref_man && logits_eligible(&d->ref_man, d->m.qualified));
     int verdict = bar_verdict(d->m.mean_kld, d->m.mq_top1_pct, &d->m.ci);
     sb_lit(&d->r, "{\"schema_version\":\"xyntetik.runner.derive.v1\",\"runner_version\":");
     sb_str(&d->r, RUNNER_VERSION);
     sb_lit(&d->r, ",\"reference_kind\":");
     sb_str(&d->r, eligible ? "publisher-float32" : publisher ? "pinned-logits" : "parent-file");
     sb_lit(&d->r, ",\"reference\":{");
-    if (d->o.reference_hf) {
+    if (d->o.reference_hf && !d->o.full_vocab_kl) {
         sb_lit(&d->r, "\"hf\":"); put_dir_name(&d->r, d->o.reference_hf);
         put_kl(&d->r, TOP_KL, true);
         sb_fmt(&d->r, ",\"reference_sha256\":\"%s\",\"window_sha256\":\"%s\"",
@@ -2588,8 +2806,13 @@ static bool derive_record(derive_run *d) {
             sb_str(&d->r, d->o.ref_args[i]);
         }
         sb_lit(&d->r, "]");
-    } else if (d->o.reference_logits) {
-        sb_lit(&d->r, "\"logits_manifest\":"); sb_str(&d->r, plat_path_base(d->o.reference_logits));
+    } else if (d->o.reference_logits || (d->o.reference_hf && d->o.full_vocab_kl)) {
+        const char *man_path = d->o.reference_logits ? d->o.reference_logits : d->emit_manifest;
+        if (d->o.reference_hf) {
+            sb_lit(&d->r, "\"hf\":"); put_dir_name(&d->r, d->o.reference_hf);
+            sb_lit(&d->r, ",");
+        }
+        sb_lit(&d->r, "\"logits_manifest\":"); sb_str(&d->r, plat_path_base(man_path));
         sb_fmt(&d->r, ",\"manifest_sha256\":\"%s\"", d->ref_man.manifest_sha256);
         sb_lit(&d->r, ",\"logits_file\":"); sb_str(&d->r, plat_path_base(d->ref_man.logits_path));
         sb_fmt(&d->r, ",\"logits_sha256\":\"%s\"", d->ref_man.logits_sha256);
@@ -2604,6 +2827,14 @@ static bool derive_record(derive_run *d) {
         sb_lit(&d->r, ",\"producer\":"); sb_str(&d->r, d->ref_man.ref_producer);
         sb_lit(&d->r, ",\"producer_mode\":"); sb_str(&d->r, d->ref_man.ref_producer_mode);
         sb_lit(&d->r, ",\"weights_sha256\":"); sb_str(&d->r, d->ref_man.ref_weights_sha256);
+        if (d->o.reference_hf) {
+            sb_lit(&d->r, ",\"script\":\"scripts/gold-logits.py\",\"args\":[");
+            for (int i = 0; i < d->o.n_ref_args; i++) {
+                if (i) sb_lit(&d->r, ",");
+                sb_str(&d->r, d->o.ref_args[i]);
+            }
+            sb_lit(&d->r, "]");
+        }
     } else {
         sb_lit(&d->r, "\"file\":"); sb_str(&d->r, plat_path_base(d->o.parent));
         sb_fmt(&d->r, ",\"sha256\":\"%s\",\"arithmetic\":\"runner, %s\",\"backend\":",
@@ -2639,6 +2870,13 @@ static bool derive_record(derive_run *d) {
     }
     if (d->o.type_plan_strict) {
         sb_fmt(&d->r, "%s\"type_plan_strict\":true", first ? "" : ",");
+        first = false;
+    }
+    if (d->o.protect_spine) {
+        sb_fmt(&d->r, "%s\"protect_spine\":true", first ? "" : ",");
+        if (d->o.target_size)
+            sb_fmt(&d->r, ",\"protected_spine_tensors\":%d,\"protected_spine_bytes\":%lld",
+                   d->sz.n_protected_spine, d->sz.protected_spine_bytes);
         first = false;
     }
     if (quantize_kquant_refine_on()) {
@@ -2798,7 +3036,7 @@ static void derive_release(derive_run *d) {
     free((void *)d->m.reference_class); free((void *)d->m.reference_dtype);
     free(d->dir); free(d->self); free(d->default_corpus); free(d->gold_script);
     free(d->quant_rec); free(d->ref_score); free(d->file_score); free(d->gold_out);
-    free(d->rec_path); free(d->card_path);
+    free(d->emit_manifest); free(d->rec_path); free(d->card_path);
     if (d->have_ref_man) ref_logits_manifest_free(&d->ref_man);
 }
 
@@ -2860,6 +3098,7 @@ int derive_main(int argc, char **argv) {
             .hot_experts = d.o.hot_experts_given ? d.o.hot_experts : -1,
             .n_threads = d.o.threads ? atoi(d.o.threads) : 0,
             .no_mtp = d.o.no_mtp,
+            .protect_spine = d.o.protect_spine,
         };
         return nemochonk_derive_ingest(&nco);
     }

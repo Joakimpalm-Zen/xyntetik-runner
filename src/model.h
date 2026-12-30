@@ -338,6 +338,7 @@ typedef struct {
     void     *ink2;
     void     *nemochonk;
     int       mtp_vocab;
+    float     draft_conf_min;
     // R6.68.29: a plan made for --info fit (model_plan): its binders keep the
     // first refusal here (bind_err) and print no informational line; a load
     // clears it before its own plan
@@ -588,6 +589,7 @@ typedef struct {
     // (the device path keeps its own, gpu_recurrent_restore_row)
     float *ssm_conv_keep, *ssm_state_keep;  // [spec_batch][buffer]
     int    ssm_keep_n;                      // rows the last keep-forward filed (0: none)
+    bool   ssm_keep_failed;                 // latched for the forward if lazy keep calloc failed
     int    ssm_snap_pos;                   // position that snapshot is valid at, -1 = none
     // Turn mark (tracer 7): a second, independent checkpoint of the same two
     // buffers, taken at a request's prompt boundary so the NEXT request on the
@@ -1443,6 +1445,7 @@ typedef struct {
     bool  hot_experts_given;
     float pcie_frac;   // --pcie-frac F: dual-bus async PCIe 5.0 x8 warm-expert stream fraction [0, 1]
     int   mtp_vocab;   // --mtp-vocab N: optional draft LM-head vocabulary prefix trim (0 = full vocab)
+    float draft_conf_min; // --draft-conf-min P: minimum draft softmax probability [0, 1] to chain drafts (0 = off)
     // --mtp-file: a companion GGUF carrying the NextN/MTP block the main file
     // was exported without (llama.cpp's MTP-only layout: the same arch and
     // depth, nextn_predict_layers 1, the block at index n_layer). Implies mtp.

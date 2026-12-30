@@ -110,6 +110,10 @@ void  quantize_set_threads(int n);
 // The least a --target-size plan can reach, from the header: see quantize.c.
 bool  quantize_floor_bytes(const char *in_path, int top, int bottom, const char *match,
                             long long *now, long long *at_floor);
+bool  quantize_floor_bytes_ex(const char *in_path, int top, int bottom, int spine_floor,
+                              const char *match, long long *now, long long *at_floor);
+bool  quantize_is_routed_expert_name(const char *name);
+bool  quantize_type_is_spine_safe(int type);
 // R4.7.3: --quant-error. One JSON line per tensor a rewrite would quantize:
 // for each of `types`, its bytes and the (imatrix-weighted, when one is
 // set) squared round-trip error of the writer a rewrite would use. Writes

@@ -87,6 +87,7 @@ struct slot_s {
     // transfer one pre-parsed request. finishing marks the brief post-generate
     // response/cleanup window so a fast follow-up Turn 2 waits for draining.
     bool            parked;
+    bool            woken_q;
     bool            draining;
     bool            finishing;
     bool            wake_ready;

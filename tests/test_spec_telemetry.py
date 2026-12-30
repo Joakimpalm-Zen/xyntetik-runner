@@ -136,3 +136,135 @@ def test_spec_prof_prints_when_a_constrained_document_completes(tmp_path):
     assert p.returncode == 0, err
     assert "a" in json.loads(p.stdout.decode(errors="replace"))
     assert "spec: " in err and "spec-prof: draft " in err, err[-800:]
+
+
+def _parse_spec_line(stderr_text: str) -> dict[str, int]:
+    import re
+    m = re.search(
+        r"spec:\s*(\d+)\s*rounds,\s*(\d+)\s*drafted,\s*(\d+)\s*accepted.*?"
+        r"grammar\s*(\d+)/(\d+),\s*lookup\s*(\d+)/(\d+),\s*draft catch-up\s*(\d+)",
+        stderr_text,
+    )
+    assert m is not None, f"missing spec summary line in:\n{stderr_text[-800:]}"
+    return {
+        "rounds": int(m.group(1)),
+        "drafted": int(m.group(2)),
+        "accepted": int(m.group(3)),
+        "gr_accepted": int(m.group(4)),
+        "gr_drafted": int(m.group(5)),
+        "lk_accepted": int(m.group(6)),
+        "lk_drafted": int(m.group(7)),
+        "draft_fed": int(m.group(8)),
+    }
+
+
+@pytest.mark.parametrize("source", ["model", "mtp"])
+@pytest.mark.parametrize("tree_mode", ["0", "1"])
+def test_draft_conf_min_first_token_rule_zero_parity_and_target_identity(
+    tmp_path, source, tree_mode
+):
+    """--draft-conf-min 0 matches omitted byte-for-byte; a threshold above the
+    fixture's near-uniform softmax (~1/V) enforces the first-token rule (1 head/model
+    draft per round, keeping lookup tail counts independent) while preserving
+    exact greedy target output across linear and tree verification."""
+    import os
+
+    model = tmp_path / "mtp_fixture.gguf"
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts/make-test-model.py"), "--mtp-layers", "1", str(model)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    runner = str(find_runner(ROOT))
+    draft_flags = ["--mtp", "--draft-k", "4"] if source == "mtp" else ["--draft", str(model), "--draft-k", "4"]
+    env = dict(os.environ, RUNNER_SPEC_STATS="1", RUNNER_SPEC_ALWAYS="1", RUNNER_SPEC_TREE=tree_mode)
+
+    # 1. Short prompt/horizon (< 5 tokens before completion): zero n-gram lookup hits,
+    # proving the first-token rule directly (total drafted == rounds).
+    short_cmd = [runner, "-m", str(model), "-p", "ab", "-n", "4", "--temp", "0", "--gpu", "off", "-t", "2"]
+    short_omitted = subprocess.run(
+        [*short_cmd, *draft_flags], cwd=ROOT, env=env, capture_output=True, timeout=60, check=True
+    )
+    short_strict = subprocess.run(
+        [*short_cmd, *draft_flags, "--draft-conf-min", "0.9999"],
+        cwd=ROOT, env=env, capture_output=True, timeout=60, check=True,
+    )
+    st_short_omitted = _parse_spec_line(short_omitted.stderr.decode(errors="replace"))
+    st_short_strict = _parse_spec_line(short_strict.stderr.decode(errors="replace"))
+    assert st_short_strict["lk_drafted"] == 0
+    assert st_short_strict["rounds"] > 0
+    assert st_short_strict["drafted"] == st_short_strict["rounds"], st_short_strict
+    assert st_short_omitted["drafted"] > st_short_omitted["rounds"], st_short_omitted
+
+    # 2. Longer horizon where hybrid 5-gram lookup tail also engages independently:
+    # omitted vs --draft-conf-min 0 match identically, output matches plain greedy
+    # byte-for-byte, lookup drafts stay independent, and head/model drafts equal 1/round.
+    prompt = "alpha beta gamma delta epsilon zeta"
+    base_cmd = [
+        runner, "-m", str(model), "-p", prompt, "-n", "16",
+        "--temp", "0", "--gpu", "off", "-t", "2",
+    ]
+    plain = subprocess.run(base_cmd, cwd=ROOT, env=env, capture_output=True, timeout=60, check=True)
+    omitted = subprocess.run(
+        [*base_cmd, *draft_flags], cwd=ROOT, env=env, capture_output=True, timeout=60, check=True
+    )
+    zero = subprocess.run(
+        [*base_cmd, *draft_flags, "--draft-conf-min", "0"],
+        cwd=ROOT, env=env, capture_output=True, timeout=60, check=True,
+    )
+    strict = subprocess.run(
+        [*base_cmd, *draft_flags, "--draft-conf-min", "0.9999"],
+        cwd=ROOT, env=env, capture_output=True, timeout=60, check=True,
+    )
+
+    assert omitted.stdout == plain.stdout
+    assert zero.stdout == plain.stdout
+    assert strict.stdout == plain.stdout
+
+    st_omitted = _parse_spec_line(omitted.stderr.decode(errors="replace"))
+    st_zero = _parse_spec_line(zero.stderr.decode(errors="replace"))
+    st_strict = _parse_spec_line(strict.stderr.decode(errors="replace"))
+
+    assert st_zero == st_omitted
+    head_omitted = st_omitted["drafted"] - st_omitted["lk_drafted"] - st_omitted["gr_drafted"]
+    head_strict = st_strict["drafted"] - st_strict["lk_drafted"] - st_strict["gr_drafted"]
+    assert st_strict["rounds"] > 0
+    assert st_strict["lk_drafted"] > 0, st_strict
+    assert head_omitted > st_omitted["rounds"], st_omitted
+    assert 0 < head_strict <= st_strict["rounds"], st_strict
+    assert head_strict < head_omitted, (st_strict, st_omitted)
+
+
+def test_draft_conf_min_persists_across_server_unload_reload(tmp_path):
+    """SV.mp.draft_conf_min survives POST /unload and lazy target/draft reload."""
+    model = tmp_path / "reload_mtp.gguf"
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts/make-test-model.py"), "--mtp-layers", "1", str(model)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    payload = {"prompt": "ab", "max_tokens": 4, "temperature": 0, "seed": 1}
+    with RunnerServer(
+        find_runner(ROOT),
+        model,
+        ctx=256,
+        parallel=1,
+        extra_args=["--gpu", "off", "-t", "2", "--mtp", "--draft-k", "4"],
+    ) as unclamped_srv:
+        unclamped = _http(unclamped_srv, "/v1/completions", payload)["runner_telemetry"]["speculation"]
+        assert unclamped["drafted"] > unclamped["rounds"], unclamped
+
+    with RunnerServer(
+        find_runner(ROOT),
+        model,
+        ctx=256,
+        parallel=1,
+        extra_args=["--gpu", "off", "-t", "2", "--mtp", "--draft-k", "4", "--draft-conf-min", "0.9999"],
+    ) as srv:
+        first = _http(srv, "/v1/completions", payload)["runner_telemetry"]["speculation"]
+        assert first["rounds"] > 0
+        assert first["drafted"] == first["rounds"], first
+        assert first["drafted"] < unclamped["drafted"]
+        assert _http(srv, "/unload")["status"] == "ok"
+        second = _http(srv, "/v1/completions", payload)["runner_telemetry"]["speculation"]
+        assert second == first

@@ -228,7 +228,9 @@ def nemochonk_cuda(world, where, architecture="nemochonk"):
 
 
 @pytest.mark.parametrize("where", ["cuda(sm_120)+cpu(warm)",   # hot experts on the device, warm on the CPU
-                                   "cuda(sm_120)"])            # every expert hot: the device's alone
+                                   "cuda(sm_120)",             # every expert hot: the device's alone
+                                   "cuda(sm_86)+cpu(warm)",    # Ampere sm_86 multi-arch unpack route
+                                   "cuda(sm_89)"])             # Ada sm_89 full-device route
 def test_the_nemochonk_load_summary_records_a_cuda_cell(world, where):
     env = nemochonk_cuda(world, where)
     assert smoke(world, "--backend", "cuda", "--pin", env=env).returncode == 0
