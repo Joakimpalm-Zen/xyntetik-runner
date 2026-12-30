@@ -8,7 +8,7 @@
 // none can fill: eos, the file's declared eog ids, the turn ends Runner knows
 // by spelling, and the longest per-architecture list (flint's three).
 // tok_stop_ids asserts the two lists' lengths against these.
-enum { TOK_EOG_MAX = 32, TOK_STOP_SPELLINGS = 12, TOK_STOP_ARCH_MAX = 3,
+enum { TOK_EOG_MAX = 32, TOK_STOP_SPELLINGS = 13, TOK_STOP_ARCH_MAX = 3,
        TOK_STOP_MAX = 1 + TOK_EOG_MAX + TOK_STOP_SPELLINGS + TOK_STOP_ARCH_MAX };
 
 enum { TOK_SPM, TOK_BPE, TOK_BPE_SPM }; // BPE_SPM: gemma4 (spaces to U+2581, raw-UTF-8 BPE)
@@ -36,7 +36,11 @@ enum { TOK_PRE_GPT2, TOK_PRE_LLAMA3, TOK_PRE_QWEN2, TOK_PRE_SMOLLM, TOK_PRE_AFMO
        TOK_PRE_FLINT, TOK_PRE_DEEPSEEK_LLM,
        // Mistral Tekken v15 / n4-v6 (NemoChonk): tekken's regex with right-aligned
        // 3-digit \p{N} grouping (\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2})
-       TOK_PRE_TEKKEN_NUM3 };
+       TOK_PRE_TEKKEN_NUM3,
+       // Moonshot Kimi K2 / Kimi-Linear / Kimi-K3 (tokenization_kimi.py):
+       // [\p{Han}]+ isolated first, tekken case-transition non-Han letters with
+       // caseless contractions, \p{N}{1,3}, and ?[^\s\p{L}\p{N}]+[\r\n]*
+       TOK_PRE_KIMI_K2 };
 
 typedef struct { const char *key; uint32_t klen; int32_t val; } hmap_ent;
 typedef struct { hmap_ent *e; size_t cap; } hmap;

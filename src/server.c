@@ -339,8 +339,9 @@ static char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool last,
         // a result is a <tool_response> block in a user turn, not a plain one
         tool_result_wrap(tmpl, txt.s ? txt.s : "", &b);
     } else if ((tmpl == TMPL_MISTRAL || tmpl == TMPL_MISTRAL_NEMO ||
-                tmpl == TMPL_MISTRAL_SYS || tmpl == TMPL_MISTRAL_V15) && !strcmp(role, "tool")) {
-        // Mistral's result block names the call it answers
+                tmpl == TMPL_MISTRAL_SYS || tmpl == TMPL_MISTRAL_V15 ||
+                tmpl == TMPL_KIMI) && !strcmp(role, "tool")) {
+        // Mistral's and Kimi's result blocks name the call they answer
         tool_result_wrap_id(tmpl, txt.s ? txt.s : "",
                             jv_str(jv_get(msg, "tool_call_id"), NULL), &b);
     } else {
@@ -2294,12 +2295,12 @@ static void handle_embeddings(slot_t *s, sock_t fd, jv *req) {
     // inkling2_loop and nemochonk keep their hidden rows inside their own
     // engines: there is no readout to pool, and reading the dense model's
     // rows served whatever they held. Refused by name.
-    if (m->ink2 || m->nemochonk) {
+    if (m->ink2 || m->nemochonk || m->kimi) {
         char msg[160];
         snprintf(msg, sizeof msg,
                  "this model (%s) has no embedding readout: "
                  "/v1/embeddings needs a model whose hidden states Runner can pool",
-                 m->ink2 ? "inkling2_loop" : "nemochonk");
+                 m->ink2 ? "inkling2_loop" : (m->nemochonk ? "nemochonk" : "kimi"));
         send_error_detail(fd, 400, msg, "input", "embeddings_unsupported");
         return;
     }

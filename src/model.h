@@ -337,6 +337,7 @@ typedef struct {
     // layer state below is allocated
     void     *ink2;
     void     *nemochonk;
+    void     *kimi;
     int       mtp_vocab;
     // R6.68.29: a plan made for --info fit (model_plan): its binders keep the
     // first refusal here (bind_err) and print no informational line; a load

@@ -1,0 +1,810 @@
+// End-to-end unit, sm_120 CUDA, O_DIRECT io_uring, embedded DSpark 7-token
+// speculative rollback, and analytic vs finite-difference LoRA gradient gate
+// for moonshotai/Kimi-K3.1-Pro (ARCH_KIMI / "kimi").
+#include "test_stdout.h"
+#include "kimi.h"
+#include "kimi_model.h"
+#include "engine.h"
+#include "fitjson.h"
+#include "fp16.h"
+#include "gguf.h"
+#include "gpu.h"
+#include "lora_internal.h"
+#include "model.h"
+#include "quants.h"
+#include "sample.h"
+#include "tokenizer.h"
+#include "compat.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static uint64_t splitmix64(uint64_t *s) {
+    uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static float rand_uniform(uint64_t *s, float scale) {
+    double u = (double)(splitmix64(s) >> 11) * (1.0 / 9007199254740992.0);
+    return (float)((2.0 * u - 1.0) * (double)scale);
+}
+
+static uint16_t f32_to_bf16_rne(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+typedef struct {
+    char     name[192];
+    char     dtype[16];
+    int      ndims;
+    uint64_t shape[3];
+    uint8_t *bytes;
+    size_t   nbytes;
+} st_item;
+
+typedef struct {
+    st_item *items;
+    int      n;
+    int      cap;
+} st_builder;
+
+static void stb_add_raw(st_builder *b, const char *name, const char *dtype,
+                        int ndims, uint64_t d0, uint64_t d1, uint64_t d2,
+                        const void *data, size_t nbytes) {
+    if (b->n == b->cap) {
+        b->cap = b->cap ? b->cap * 2 : 256;
+        b->items = (st_item *)realloc(b->items, (size_t)b->cap * sizeof(st_item));
+    }
+    st_item *it = &b->items[b->n++];
+    memset(it, 0, sizeof(*it));
+    snprintf(it->name, sizeof(it->name), "%s", name);
+    snprintf(it->dtype, sizeof(it->dtype), "%s", dtype);
+    it->ndims = ndims;
+    it->shape[0] = d0; it->shape[1] = d1; it->shape[2] = d2;
+    it->bytes = (uint8_t *)malloc(nbytes ? nbytes : 1u);
+    if (nbytes) memcpy(it->bytes, data, nbytes);
+    it->nbytes = nbytes;
+}
+
+static void stb_add_bf16_1d(st_builder *b, const char *name, int n, uint64_t *rng, float base, float sc) {
+    uint16_t *buf = (uint16_t *)malloc((size_t)n * 2u);
+    for (int i = 0; i < n; i++) buf[i] = f32_to_bf16_rne(base + rand_uniform(rng, sc));
+    stb_add_raw(b, name, "BF16", 1, (uint64_t)n, 0, 0, buf, (size_t)n * 2u);
+    free(buf);
+}
+
+static void stb_add_f32_1d(st_builder *b, const char *name, int n, uint64_t *rng, float base, float sc) {
+    float *buf = (float *)malloc((size_t)n * 4u);
+    for (int i = 0; i < n; i++) buf[i] = base + rand_uniform(rng, sc);
+    stb_add_raw(b, name, "F32", 1, (uint64_t)n, 0, 0, buf, (size_t)n * 4u);
+    free(buf);
+}
+
+static void stb_add_bf16_2d(st_builder *b, const char *name, int rows, int cols, uint64_t *rng, float sc) {
+    size_t cnt = (size_t)rows * (size_t)cols;
+    uint16_t *buf = (uint16_t *)malloc(cnt * 2u);
+    for (size_t i = 0; i < cnt; i++) buf[i] = f32_to_bf16_rne(rand_uniform(rng, sc));
+    stb_add_raw(b, name, "BF16", 2, (uint64_t)rows, (uint64_t)cols, 0, buf, cnt * 2u);
+    free(buf);
+}
+
+static void stb_add_bf16_conv(st_builder *b, const char *name, int dim, int k, uint64_t *rng, float sc) {
+    size_t cnt = (size_t)dim * (size_t)k;
+    uint16_t *buf = (uint16_t *)malloc(cnt * 2u);
+    for (size_t i = 0; i < cnt; i++) buf[i] = f32_to_bf16_rne(rand_uniform(rng, sc));
+    stb_add_raw(b, name, "BF16", 3, (uint64_t)dim, 1, (uint64_t)k, buf, cnt * 2u);
+    free(buf);
+}
+
+// Synthesize compressed-tensors MXFP4 consecutive-pair weight_packed [rows, cols/2] + weight_scale [rows, cols/32]
+static void stb_add_ct_mxfp4(st_builder *b, const char *prefix, int rows, int cols, uint64_t *rng) {
+    int nblk = cols / 32;
+    uint8_t *wp = (uint8_t *)malloc((size_t)rows * (size_t)(cols / 2));
+    uint8_t *ws = (uint8_t *)malloc((size_t)rows * (size_t)nblk);
+    for (int r = 0; r < rows; r++) {
+        for (int blk = 0; blk < nblk; blk++) {
+            // E8M0 biased exponent around 2^-5 .. 2^-3 (122 .. 124)
+            ws[r * nblk + blk] = (uint8_t)(122 + (splitmix64(rng) % 3));
+            uint8_t *dst = wp + (size_t)r * (size_t)(cols / 2) + (size_t)blk * 16u;
+            for (int j = 0; j < 16; j++) {
+                uint8_t nib0 = (uint8_t)(splitmix64(rng) & 0x0Fu);
+                uint8_t nib1 = (uint8_t)(splitmix64(rng) & 0x0Fu);
+                dst[j] = (uint8_t)(nib0 | (uint8_t)(nib1 << 4));
+            }
+        }
+    }
+    char nm[224];
+    snprintf(nm, sizeof(nm), "%s.weight_packed", prefix);
+    stb_add_raw(b, nm, "U8", 2, (uint64_t)rows, (uint64_t)(cols / 2), 0,
+                wp, (size_t)rows * (size_t)(cols / 2));
+    snprintf(nm, sizeof(nm), "%s.weight_scale", prefix);
+    stb_add_raw(b, nm, "U8", 2, (uint64_t)rows, (uint64_t)nblk, 0,
+                ws, (size_t)rows * (size_t)nblk);
+    free(wp);
+    free(ws);
+}
+
+static bool stb_write_safetensors(const st_builder *b, const char *path) {
+    size_t hdr_cap = (size_t)b->n * 256u + 4096u;
+    char *hdr = (char *)malloc(hdr_cap);
+    size_t pos = 0;
+    pos += (size_t)snprintf(hdr + pos, hdr_cap - pos, "{");
+    uint64_t off = 0;
+    for (int i = 0; i < b->n; i++) {
+        const st_item *it = &b->items[i];
+        char sh[96];
+        if (it->ndims == 1)
+            snprintf(sh, sizeof(sh), "[%llu]", (unsigned long long)it->shape[0]);
+        else if (it->ndims == 2)
+            snprintf(sh, sizeof(sh), "[%llu,%llu]",
+                     (unsigned long long)it->shape[0], (unsigned long long)it->shape[1]);
+        else
+            snprintf(sh, sizeof(sh), "[%llu,%llu,%llu]",
+                     (unsigned long long)it->shape[0], (unsigned long long)it->shape[1],
+                     (unsigned long long)it->shape[2]);
+        uint64_t end = off + (uint64_t)it->nbytes;
+        pos += (size_t)snprintf(hdr + pos, hdr_cap - pos,
+                                "%s\"%s\":{\"dtype\":\"%s\",\"shape\":%s,\"data_offsets\":[%llu,%llu]}",
+                                i ? "," : "", it->name, it->dtype, sh,
+                                (unsigned long long)off, (unsigned long long)end);
+        off = end;
+    }
+    pos += (size_t)snprintf(hdr + pos, hdr_cap - pos, "}");
+    while ((pos & 7u) != 0u) hdr[pos++] = ' ';
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { free(hdr); return false; }
+    uint64_t hlen = (uint64_t)pos;
+    bool ok = fwrite(&hlen, 8, 1, fp) == 1 && fwrite(hdr, 1, pos, fp) == pos;
+    for (int i = 0; ok && i < b->n; i++) {
+        if (b->items[i].nbytes > 0)
+            ok = fwrite(b->items[i].bytes, 1, b->items[i].nbytes, fp) == b->items[i].nbytes;
+    }
+    fclose(fp);
+    free(hdr);
+    return ok;
+}
+
+static void stb_free(st_builder *b) {
+    for (int i = 0; i < b->n; i++) free(b->items[i].bytes);
+    free(b->items);
+    memset(b, 0, sizeof(*b));
+}
+
+static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static void b64_encode(const uint8_t *in, size_t len, char *out) {
+    size_t j = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16;
+        if (i + 1 < len) v |= (uint32_t)in[i + 1] << 8;
+        if (i + 2 < len) v |= (uint32_t)in[i + 2];
+        out[j++] = B64[(v >> 18) & 63u];
+        out[j++] = B64[(v >> 12) & 63u];
+        out[j++] = (i + 1 < len) ? B64[(v >> 6) & 63u] : '=';
+        out[j++] = (i + 2 < len) ? B64[v & 63u] : '=';
+    }
+    out[j] = '\0';
+}
+
+static bool build_synthetic_kimi_checkpoints(const char *kimi_dir, const char *dsp_dir) {
+    mkdir(kimi_dir, 0755);
+    mkdir(dsp_dir, 0755);
+
+    const int V = 264; // 256 byte tokens + 8 XTML special tokens
+    const int D = 64, FFD = 128, L = 3;
+    const int KH = 2, KD = 32, KCK = 4, KGR = 32;
+    const int NH = 2, QNOPE = 32, QROPE = 32, VHD = 32, QLR = 64, KVLR = 64;
+    const int IH = 2, ID = 32, ITOPK = 4;
+    const int NE = 8, K = 3, NSH = 1, FFE = 64, LAT = 64;
+
+    char p[512];
+    snprintf(p, sizeof(p), "%s/config.json", kimi_dir);
+    FILE *fc = fopen(p, "wb");
+    if (!fc) return false;
+    fprintf(fc,
+        "{\n"
+        "  \"architectures\": [\"KimiK31ForConditionalGeneration\"],\n"
+        "  \"model_type\": \"kimi_k31\",\n"
+        "  \"text_config\": {\n"
+        "    \"model_type\": \"kimi_k31_text\",\n"
+        "    \"hidden_size\": %d,\n"
+        "    \"intermediate_size\": %d,\n"
+        "    \"num_hidden_layers\": %d,\n"
+        "    \"vocab_size\": %d,\n"
+        "    \"max_position_embeddings\": 2048,\n"
+        "    \"rms_norm_eps\": 1e-5,\n"
+        "    \"attn_res_block_size\": 2,\n"
+        "    \"activation_situ_beta\": 4.0,\n"
+        "    \"activation_situ_linear_beta\": 25.0,\n"
+        "    \"first_k_dense_replace\": 1,\n"
+        "    \"moe_layer_freq\": 1,\n"
+        "    \"kda_gate_rank\": %d,\n"
+        "    \"linear_attn_config\": {\n"
+        "      \"num_heads\": %d,\n"
+        "      \"head_dim\": %d,\n"
+        "      \"short_conv_kernel_size\": %d,\n"
+        "      \"gate_lower_bound\": -5.0,\n"
+        "      \"full_attn_layers\": [3]\n"
+        "    },\n"
+        "    \"num_attention_heads\": %d,\n"
+        "    \"qk_nope_head_dim\": %d,\n"
+        "    \"qk_rope_head_dim\": %d,\n"
+        "    \"v_head_dim\": %d,\n"
+        "    \"q_lora_rank\": %d,\n"
+        "    \"kv_lora_rank\": %d,\n"
+        "    \"mla_use_nope\": true,\n"
+        "    \"mla_use_output_gate\": true,\n"
+        "    \"dsa_config\": {\n"
+        "      \"dsa_layers\": [3],\n"
+        "      \"index_num_heads\": %d,\n"
+        "      \"index_head_dim\": %d,\n"
+        "      \"index_topk\": %d\n"
+        "    },\n"
+        "    \"num_experts\": %d,\n"
+        "    \"num_experts_per_token\": %d,\n"
+        "    \"num_shared_experts\": %d,\n"
+        "    \"moe_intermediate_size\": %d,\n"
+        "    \"routed_expert_hidden_size\": %d,\n"
+        "    \"latent_moe_use_norm\": true,\n"
+        "    \"moe_renormalize\": true,\n"
+        "    \"routed_scaling_factor\": 1.0\n"
+        "  }\n"
+        "}\n",
+        D, FFD, L, V, KGR, KH, KD, KCK,
+        NH, QNOPE, QROPE, VHD, QLR, KVLR,
+        IH, ID, ITOPK, NE, K, NSH, FFE, LAT);
+    fclose(fc);
+
+    // Write tiktoken.model (256 single-byte tokens) + tokenizer_config.json (8 XTML control tokens)
+    snprintf(p, sizeof(p), "%s/tiktoken.model", kimi_dir);
+    FILE *ft = fopen(p, "wb");
+    if (!ft) return false;
+    for (int b = 0; b < 256; b++) {
+        uint8_t ch = (uint8_t)b;
+        char b64[16];
+        b64_encode(&ch, 1, b64);
+        fprintf(ft, "%s %d\n", b64, b);
+    }
+    fclose(ft);
+
+    snprintf(p, sizeof(p), "%s/tokenizer_config.json", kimi_dir);
+    FILE *ftc = fopen(p, "wb");
+    if (!ftc) return false;
+    fprintf(ftc,
+        "{\n"
+        "  \"add_bos_token\": false,\n"
+        "  \"bos_token\": \"[BOS]\",\n"
+        "  \"eos_token\": \"[EOS]\",\n"
+        "  \"added_tokens_decoder\": {\n"
+        "    \"256\": {\"content\": \"[BOS]\", \"special\": true},\n"
+        "    \"257\": {\"content\": \"[EOS]\", \"special\": true},\n"
+        "    \"258\": {\"content\": \"<|open|>\", \"special\": true},\n"
+        "    \"259\": {\"content\": \"<|close|>\", \"special\": true},\n"
+        "    \"260\": {\"content\": \"<|attr|>\", \"special\": true},\n"
+        "    \"261\": {\"content\": \"<|content|>\", \"special\": true},\n"
+        "    \"262\": {\"content\": \"<|delim|>\", \"special\": true},\n"
+        "    \"263\": {\"content\": \"<|mask|>\", \"special\": true}\n"
+        "  }\n"
+        "}\n");
+    fclose(ftc);
+
+    uint64_t rng = 0x202612304B494D49ULL;
+    st_builder sb = {0};
+    stb_add_bf16_2d(&sb, "language_model.model.embed_tokens.weight", V, D, &rng, 0.12f);
+    stb_add_bf16_1d(&sb, "language_model.model.norm.weight", D, &rng, 1.0f, 0.15f);
+    stb_add_bf16_2d(&sb, "language_model.lm_head.weight", V, D, &rng, 0.12f);
+    stb_add_bf16_1d(&sb, "language_model.model.output_attn_res_norm.weight", D, &rng, 1.0f, 0.10f);
+    stb_add_bf16_2d(&sb, "language_model.model.output_attn_res_proj.weight", 1, D, &rng, 0.15f);
+
+    char nm[224];
+    for (int l = 0; l < L; l++) {
+        #define KN(suf) (snprintf(nm, sizeof(nm), "language_model.model.layers.%d." suf, l), nm)
+        stb_add_bf16_1d(&sb, KN("input_layernorm.weight"), D, &rng, 1.0f, 0.12f);
+        stb_add_bf16_1d(&sb, KN("post_attention_layernorm.weight"), D, &rng, 1.0f, 0.12f);
+        stb_add_bf16_1d(&sb, KN("self_attention_res_norm.weight"), D, &rng, 1.0f, 0.10f);
+        stb_add_bf16_2d(&sb, KN("self_attention_res_proj.weight"), 1, D, &rng, 0.15f);
+        stb_add_bf16_1d(&sb, KN("mlp_res_norm.weight"), D, &rng, 1.0f, 0.10f);
+        stb_add_bf16_2d(&sb, KN("mlp_res_proj.weight"), 1, D, &rng, 0.15f);
+
+        if (l != 2) {
+            int kdim = KH * KD;
+            stb_add_bf16_2d(&sb, KN("self_attn.q_proj.weight"), kdim, D, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, KN("self_attn.k_proj.weight"), kdim, D, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, KN("self_attn.v_proj.weight"), kdim, D, &rng, 0.12f);
+            stb_add_bf16_conv(&sb, KN("self_attn.q_conv1d.weight"), kdim, KCK, &rng, 0.20f);
+            stb_add_bf16_conv(&sb, KN("self_attn.k_conv1d.weight"), kdim, KCK, &rng, 0.20f);
+            stb_add_bf16_conv(&sb, KN("self_attn.v_conv1d.weight"), kdim, KCK, &rng, 0.20f);
+            stb_add_bf16_2d(&sb, KN("self_attn.f_a_proj.weight"), KGR, D, &rng, 0.15f);
+            stb_add_bf16_2d(&sb, KN("self_attn.f_b_proj.weight"), kdim, KGR, &rng, 0.15f);
+            stb_add_f32_1d (&sb, KN("self_attn.dt_bias"), kdim, &rng, 0.05f, 0.10f);
+            stb_add_f32_1d (&sb, KN("self_attn.A_log"), kdim, &rng, -0.5f, 0.25f);
+            stb_add_bf16_2d(&sb, KN("self_attn.b_proj.weight"), KH, D, &rng, 0.15f);
+            stb_add_bf16_2d(&sb, KN("self_attn.g_proj.weight"), kdim, D, &rng, 0.15f);
+            stb_add_f32_1d (&sb, KN("self_attn.o_norm.weight"), KD, &rng, 1.0f, 0.10f);
+            stb_add_bf16_2d(&sb, KN("self_attn.o_proj.weight"), D, kdim, &rng, 0.12f);
+        } else {
+            stb_add_bf16_2d(&sb, KN("self_attn.q_a_proj.weight"), QLR, D, &rng, 0.15f);
+            stb_add_bf16_1d(&sb, KN("self_attn.q_a_layernorm.weight"), QLR, &rng, 1.0f, 0.10f);
+            stb_add_bf16_2d(&sb, KN("self_attn.q_b_proj.weight"), NH * (QNOPE + QROPE), QLR, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, KN("self_attn.kv_a_proj_with_mqa.weight"), KVLR + QROPE, D, &rng, 0.15f);
+            stb_add_bf16_1d(&sb, KN("self_attn.kv_a_layernorm.weight"), KVLR, &rng, 1.0f, 0.10f);
+            stb_add_bf16_2d(&sb, KN("self_attn.kv_b_proj.weight"), NH * (QNOPE + VHD), KVLR, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, KN("self_attn.g_proj.weight"), NH * VHD, D, &rng, 0.15f);
+            stb_add_bf16_2d(&sb, KN("self_attn.o_proj.weight"), D, NH * VHD, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, KN("self_attn.indexer.wq_b.weight"), IH * ID, QLR, &rng, 0.15f);
+            stb_add_bf16_2d(&sb, KN("self_attn.indexer.wk.weight"), ID, D, &rng, 0.15f);
+            stb_add_bf16_1d(&sb, KN("self_attn.indexer.k_norm.weight"), ID, &rng, 1.0f, 0.10f);
+            stb_add_bf16_1d(&sb, KN("self_attn.indexer.k_norm.bias"), ID, &rng, 0.0f, 0.05f);
+            stb_add_bf16_2d(&sb, KN("self_attn.indexer.weights_proj.weight"), IH, D, &rng, 0.15f);
+        }
+
+        if (l == 0) {
+            stb_add_bf16_2d(&sb, KN("mlp.gate_proj.weight"), FFD, D, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, KN("mlp.up_proj.weight"), FFD, D, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, KN("mlp.down_proj.weight"), D, FFD, &rng, 0.12f);
+        } else {
+            stb_add_bf16_2d(&sb, KN("block_sparse_moe.gate.weight"), NE, D, &rng, 0.25f);
+            stb_add_f32_1d (&sb, KN("block_sparse_moe.gate.e_score_correction_bias"), NE, &rng, 0.0f, 0.08f);
+            stb_add_bf16_2d(&sb, KN("block_sparse_moe.shared_experts.gate_proj.weight"), NSH * FFE, D, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, KN("block_sparse_moe.shared_experts.up_proj.weight"), NSH * FFE, D, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, KN("block_sparse_moe.shared_experts.down_proj.weight"), D, NSH * FFE, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, KN("block_sparse_moe.routed_expert_down_proj.weight"), LAT, D, &rng, 0.15f);
+            stb_add_bf16_2d(&sb, KN("block_sparse_moe.routed_expert_up_proj.weight"), D, LAT, &rng, 0.15f);
+            stb_add_bf16_1d(&sb, KN("block_sparse_moe.routed_expert_norm.weight"), LAT, &rng, 1.0f, 0.10f);
+            for (int e = 0; e < NE; e++) {
+                char ep[200];
+                snprintf(ep, sizeof(ep), "language_model.model.layers.%d.block_sparse_moe.experts.%d.w1", l, e);
+                stb_add_ct_mxfp4(&sb, ep, FFE, LAT, &rng);
+                snprintf(ep, sizeof(ep), "language_model.model.layers.%d.block_sparse_moe.experts.%d.w3", l, e);
+                stb_add_ct_mxfp4(&sb, ep, FFE, LAT, &rng);
+                snprintf(ep, sizeof(ep), "language_model.model.layers.%d.block_sparse_moe.experts.%d.w2", l, e);
+                stb_add_ct_mxfp4(&sb, ep, LAT, FFE, &rng);
+            }
+        }
+        #undef KN
+    }
+    snprintf(p, sizeof(p), "%s/model.safetensors", kimi_dir);
+    bool ok = stb_write_safetensors(&sb, p);
+    stb_free(&sb);
+    if (!ok) return false;
+
+    // Synthesize DSpark checkpoint
+    snprintf(p, sizeof(p), "%s/config.json", dsp_dir);
+    FILE *fd = fopen(p, "wb");
+    if (!fd) return false;
+    fprintf(fd,
+        "{\n"
+        "  \"architectures\": [\"DSparkModel\"],\n"
+        "  \"block_size\": 7,\n"
+        "  \"markov_rank\": 32,\n"
+        "  \"mask_token_id\": 263,\n"
+        "  \"enable_confidence_head\": true,\n"
+        "  \"aux_hidden_state_layer_ids\": [1, 3],\n"
+        "  \"transformer_layer_config\": {\n"
+        "    \"num_hidden_layers\": 2,\n"
+        "    \"num_attention_heads\": 4,\n"
+        "    \"num_key_value_heads\": 2,\n"
+        "    \"head_dim\": 16,\n"
+        "    \"intermediate_size\": 128,\n"
+        "    \"sliding_window\": 64,\n"
+        "    \"rms_norm_eps\": 1e-5,\n"
+        "    \"rope_parameters\": {\"rope_theta\": 10000.0}\n"
+        "  }\n"
+        "}\n");
+    fclose(fd);
+
+    st_builder dsb = {0};
+    stb_add_bf16_2d(&dsb, "fc.weight", D, 2 * D, &rng, 0.12f);
+    stb_add_bf16_1d(&dsb, "hidden_norm.weight", D, &rng, 1.0f, 0.10f);
+    stb_add_bf16_1d(&dsb, "norm.weight", D, &rng, 1.0f, 0.10f);
+    stb_add_bf16_2d(&dsb, "markov_head.markov_w1.weight", V, 32, &rng, 0.12f);
+    stb_add_bf16_2d(&dsb, "markov_head.markov_w2.weight", V, 32, &rng, 0.12f);
+    stb_add_bf16_2d(&dsb, "confidence_head.proj.weight", 1, D + 32, &rng, 0.15f);
+    stb_add_bf16_1d(&dsb, "confidence_head.proj.bias", 1, &rng, 0.0f, 0.05f);
+    for (int dl = 0; dl < 2; dl++) {
+        #define DN(suf) (snprintf(nm, sizeof(nm), "layers.%d." suf, dl), nm)
+        stb_add_bf16_1d(&dsb, DN("input_layernorm.weight"), D, &rng, 1.0f, 0.10f);
+        stb_add_bf16_2d(&dsb, DN("self_attn.q_proj.weight"), 4 * 16, D, &rng, 0.12f);
+        stb_add_bf16_2d(&dsb, DN("self_attn.k_proj.weight"), 2 * 16, D, &rng, 0.12f);
+        stb_add_bf16_2d(&dsb, DN("self_attn.v_proj.weight"), 2 * 16, D, &rng, 0.12f);
+        stb_add_bf16_1d(&dsb, DN("self_attn.q_norm.weight"), 16, &rng, 1.0f, 0.10f);
+        stb_add_bf16_1d(&dsb, DN("self_attn.k_norm.weight"), 16, &rng, 1.0f, 0.10f);
+        stb_add_bf16_2d(&dsb, DN("self_attn.o_proj.weight"), D, 4 * 16, &rng, 0.12f);
+        stb_add_bf16_1d(&dsb, DN("post_attention_layernorm.weight"), D, &rng, 1.0f, 0.10f);
+        stb_add_bf16_2d(&dsb, DN("mlp.gate_proj.weight"), 128, D, &rng, 0.12f);
+        stb_add_bf16_2d(&dsb, DN("mlp.up_proj.weight"), 128, D, &rng, 0.12f);
+        stb_add_bf16_2d(&dsb, DN("mlp.down_proj.weight"), D, 128, &rng, 0.12f);
+        #undef DN
+    }
+    snprintf(p, sizeof(p), "%s/model.safetensors", dsp_dir);
+    ok = stb_write_safetensors(&dsb, p);
+    stb_free(&dsb);
+    return ok;
+}
+
+static float max_abs_diff(const float *a, const float *b, int n) {
+    float mx = 0.0f;
+    for (int i = 0; i < n; i++) {
+        float d = fabsf(a[i] - b[i]);
+        if (d > mx) mx = d;
+    }
+    return mx;
+}
+
+static int argmax_f32(const float *x, int n) {
+    int best = 0;
+    for (int i = 1; i < n; i++) if (x[i] > x[best]) best = i;
+    return best;
+}
+
+static int capture_cb(void *ud, const char *piece, int n) {
+    (void)ud; (void)piece; (void)n;
+    return 0;
+}
+
+int main(void) {
+    test_stdout_by_line();
+    char tmp_dir[256];
+    snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/test_kimi_%ld", (long)getpid());
+    mkdir(tmp_dir, 0755);
+
+    char kimi_dir[320], dsp_dir[320], gguf_bf16[320], gguf_dsp[320];
+    snprintf(kimi_dir,  sizeof(kimi_dir),  "%s/kimi_ckpt", tmp_dir);
+    snprintf(dsp_dir,   sizeof(dsp_dir),   "%s/dspark_ckpt", tmp_dir);
+    snprintf(gguf_bf16, sizeof(gguf_bf16), "%s/kimi_bf16.gguf", tmp_dir);
+    snprintf(gguf_dsp,  sizeof(gguf_dsp),  "%s/kimi_dspark.gguf", tmp_dir);
+
+    if (!build_synthetic_kimi_checkpoints(kimi_dir, dsp_dir)) {
+        fprintf(stderr, "FAIL: build_synthetic_kimi_checkpoints\n");
+        return 1;
+    }
+    if (!kimi_derive_is_checkpoint(kimi_dir)) {
+        fprintf(stderr, "FAIL: kimi_derive_is_checkpoint returned false\n");
+        return 1;
+    }
+
+    // 1. Ingest BF16 + MXFP4 cold O_DIRECT bundles (hot_experts = 0)
+    kimi_derive_opts o1 = {
+        .src_path = kimi_dir, .out_path = gguf_bf16,
+        .license = "Apache-2.0", .base_model = "moonshotai/Kimi-K3.1-Pro@test",
+        .dense_quant = T_BF16, .embd_quant = T_BF16, .gate_quant = T_BF16,
+        .warm_quant = T_MXFP4, .hot_experts = 0, .n_threads = 4, .no_dspark = true
+    };
+    if (kimi_derive_ingest(&o1) != 0) {
+        fprintf(stderr, "FAIL: kimi_derive_ingest(bf16) failed\n");
+        return 1;
+    }
+
+    // 2. Ingest Protected Spine + hot_experts=2 + cold bundles + embedded DSpark
+    kimi_derive_opts o2 = {
+        .src_path = kimi_dir, .out_path = gguf_dsp, .dspark_path = dsp_dir,
+        .license = "Apache-2.0", .base_model = "moonshotai/Kimi-K3.1-Pro@test",
+        .dense_quant = T_BF16, .embd_quant = T_BF16, .gate_quant = T_BF16,
+        .warm_quant = T_MXFP4, .hot_experts = 2, .n_threads = 4, .no_dspark = false
+    };
+    if (kimi_derive_ingest(&o2) != 0) {
+        fprintf(stderr, "FAIL: kimi_derive_ingest(dspark) failed\n");
+        return 1;
+    }
+
+    // Check GGUF header validation & 4096-byte O_DIRECT alignment + fit planner
+    {
+        gguf_file gf;
+        if (!gguf_open_header(&gf, gguf_dsp)) {
+            fprintf(stderr, "FAIL: gguf_open_header\n");
+            return 1;
+        }
+        kimi_shape sh;
+        char why[256] = "";
+        if (kimi_validate_gguf_header(&gf, &sh, -1, true, why, sizeof(why)) != 0) {
+            fprintf(stderr, "FAIL: kimi_validate_gguf_header: %s\n", why);
+            return 1;
+        }
+        if ((sh.cold_bundle_stride % 4096ULL) != 0ULL || (sh.cold_region_offset % 4096ULL) != 0ULL ||
+            sh.n_dspark_layers != 2 || sh.dspark_block_size != 7) {
+            fprintf(stderr, "FAIL: unexpected kimi_shape geometry\n");
+            return 1;
+        }
+        gguf_close(&gf);
+        fprintf(stderr, "ok: GGUF header validation + 4096-byte O_DIRECT cold bundle alignment\n");
+    }
+
+    // 3. CPU == sm_120 CUDA == O_DIRECT io_uring (LRU=0 vs LRU=4 vs pread) parity
+    int32_t seq[14] = { 17, 42, 99, 12, 201, 65, 88, 130, 7, 54, 19, 77, 144, 23 };
+    const int V = 264;
+    float cpu_prefill[264], cpu_dec[4][264];
+
+    {
+        setenv("RUNNER_KIMI_LRU_EXPERTS", "0", 1);
+        model_t mc;
+        memset(&mc, 0, sizeof(mc));
+        model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
+        if (!model_load(&mc, gguf_bf16, &mp)) {
+            fprintf(stderr, "FAIL: model_load(CPU)\n");
+            return 1;
+        }
+        float *lg = model_forward_batch(&mc, seq, 10, 0, true);
+        if (!lg) { fprintf(stderr, "FAIL: CPU prefill forward\n"); return 1; }
+        memcpy(cpu_prefill, lg, sizeof(cpu_prefill));
+        for (int s = 0; s < 4; s++) {
+            lg = model_forward(&mc, seq[10 + s], 10 + s);
+            if (!lg) { fprintf(stderr, "FAIL: CPU decode step %d\n", s); return 1; }
+            memcpy(cpu_dec[s], lg, sizeof(cpu_dec[s]));
+        }
+        kimi_runtime_stats st;
+        model_kimi_get_stats(&mc, &st);
+        if (st.nvme_cold_reads == 0) {
+            fprintf(stderr, "FAIL: expected cold O_DIRECT io_uring reads when hot=0, lru=0\n");
+            return 1;
+        }
+        model_free(&mc);
+    }
+
+    // Compare DDR5 LRU=4 + pread fallback on CPU: must be bit-identical (0-ULP)!
+    {
+        setenv("RUNNER_KIMI_LRU_EXPERTS", "4", 1);
+        setenv("RUNNER_KIMI_FORCE_PREAD", "1", 1);
+        model_t mp_m;
+        memset(&mp_m, 0, sizeof(mp_m));
+        model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
+        if (!model_load(&mp_m, gguf_bf16, &mp)) return 1;
+        float *lg = model_forward_batch(&mp_m, seq, 10, 0, true);
+        if (max_abs_diff(lg, cpu_prefill, V) != 0.0f) {
+            fprintf(stderr, "FAIL: LRU/pread CPU prefill differed from O_DIRECT io_uring\n");
+            return 1;
+        }
+        for (int s = 0; s < 4; s++) {
+            lg = model_forward(&mp_m, seq[10 + s], 10 + s);
+            if (max_abs_diff(lg, cpu_dec[s], V) != 0.0f) {
+                fprintf(stderr, "FAIL: LRU/pread CPU decode %d differed\n", s);
+                return 1;
+            }
+        }
+        kimi_runtime_stats st;
+        model_kimi_get_stats(&mp_m, &st);
+        if (st.ddr5_lru_hits == 0) {
+            fprintf(stderr, "FAIL: expected DDR5 LRU cache hits when lru=4\n");
+            return 1;
+        }
+        model_free(&mp_m);
+        unsetenv("RUNNER_KIMI_FORCE_PREAD");
+        fprintf(stderr, "ok: O_DIRECT io_uring == DDR5 LRU == pread 0-ULP bit-exact\n");
+    }
+
+    // Compare sm_120 CUDA + FreeToken dual-bus split against CPU reference!
+    char gname[128] = "";
+    if (gpu_available(gname, sizeof(gname))) {
+        setenv("RUNNER_KIMI_LRU_EXPERTS", "2", 1);
+        model_t mg;
+        memset(&mg, 0, sizeof(mg));
+        model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_AUTO, .pcie_frac = 0.50f };
+        if (!model_load(&mg, gguf_bf16, &mp)) {
+            fprintf(stderr, "FAIL: model_load(CUDA)\n");
+            return 1;
+        }
+        if (!model_kimi_cuda(&mg)) {
+            fprintf(stderr, "FAIL: expected sm_120 CUDA active on %s\n", gname);
+            return 1;
+        }
+        float *lg = model_forward_batch(&mg, seq, 10, 0, true);
+        float d0 = max_abs_diff(lg, cpu_prefill, V);
+        if (d0 > 1e-4f || argmax_f32(lg, V) != argmax_f32(cpu_prefill, V)) {
+            fprintf(stderr, "FAIL: CUDA vs CPU prefill max_diff=%g\n", (double)d0);
+            return 1;
+        }
+        float max_dec_d = d0;
+        for (int s = 0; s < 4; s++) {
+            lg = model_forward(&mg, seq[10 + s], 10 + s);
+            float ds = max_abs_diff(lg, cpu_dec[s], V);
+            if (ds > max_dec_d) max_dec_d = ds;
+            if (ds > 1e-4f || argmax_f32(lg, V) != argmax_f32(cpu_dec[s], V)) {
+                fprintf(stderr, "FAIL: CUDA vs CPU decode[%d] max_diff=%g\n", s, (double)ds);
+                return 1;
+            }
+        }
+        kimi_runtime_stats st;
+        model_kimi_get_stats(&mg, &st);
+        if (st.ddr5_gpu_split == 0 || st.ddr5_cpu_split == 0) {
+            fprintf(stderr, "FAIL: expected FreeToken dual-bus GPU+CPU expert split active\n");
+            return 1;
+        }
+        model_free(&mg);
+        fprintf(stderr, "ok: sm_120 CUDA + FreeToken dual-bus == CPU (max_diff=%.3g, 100%% top-1)\n",
+                (double)max_dec_d);
+    }
+
+    // 4. Speculative verify + 10-slot O(1) KDA rollback + Embedded DSpark 7-token drafter
+    {
+        int32_t plain_hist[64], spec_hist[64];
+        int plain_n = 0, spec_n = 0;
+        for (int arm = 0; arm < 2; arm++) {
+            model_t m;
+            memset(&m, 0, sizeof(m));
+            model_params mp = {
+                .n_ctx = 128, .n_batch = 32, .n_threads = 4,
+                .gpu_mode = gpu_available(gname, sizeof(gname)) ? GPU_AUTO : GPU_OFF,
+                .no_mtp = (arm == 0)
+            };
+            if (!model_load(&m, gguf_dsp, &mp)) return 1;
+            tokenizer tok;
+            if (!tokenizer_init(&tok, &m.gf)) return 1;
+            sampler smp;
+            memset(&smp, 0, sizeof(smp));
+            smp.temp = 0.0f; smp.top_p = 1.0f; smp.repeat_penalty = 1.0f; smp.rng = 12345ULL;
+            engine e;
+            if (!engine_init(&e, &m, &tok, &smp)) return 1;
+            e.ignore_eos = true;
+            e.mtp_on = (arm == 1);
+
+            float *lg = engine_feed(&e, seq, 8);
+            if (!lg) return 1;
+            int ng = engine_generate(&e, lg, 16, capture_cb, NULL, NULL);
+            if (ng != 16) {
+                fprintf(stderr, "FAIL: arm %d generated %d != 16 tokens\n", arm, ng);
+                return 1;
+            }
+            if (arm == 0) {
+                plain_n = ng;
+                memcpy(plain_hist, e.hist + 8, (size_t)ng * sizeof(int32_t));
+            } else {
+                spec_n = ng;
+                memcpy(spec_hist, e.hist + 8, (size_t)ng * sizeof(int32_t));
+                if (e.spec_st.drafted < 7 || e.spec_st.rounds < 1) {
+                    fprintf(stderr, "FAIL: DSpark drafter did not propose 7-token blocks (drafted=%d)\n",
+                            e.spec_st.drafted);
+                    return 1;
+                }
+            }
+            engine_release(&e);
+            tokenizer_free(&tok);
+            model_free(&m);
+        }
+        if (plain_n != spec_n || memcmp(plain_hist, spec_hist, (size_t)plain_n * sizeof(int32_t)) != 0) {
+            for (int k = 0; k < plain_n && k < spec_n; k++) {
+                fprintf(stderr, "  hist[%2d]: plain=%d spec=%d%s\n", k,
+                        plain_hist[k], spec_hist[k], plain_hist[k] != spec_hist[k] ? " <-- DIFF" : "");
+            }
+            fprintf(stderr, "FAIL: DSpark W=8 speculative verify + KDA 10-slot rollback != plain decode!\n");
+            return 1;
+        }
+        fprintf(stderr, "ok: Embedded DSpark 7-token parallel drafter + 10-slot KDA rollback == plain decode bit-for-bit\n");
+    }
+
+    // 5. CED-MoE unnormalized prefix-mass cold-tail deferral check
+    {
+        setenv("RUNNER_KIMI_LRU_EXPERTS", "0", 1);
+        setenv("RUNNER_KIMI_CED_THETA", "0.25", 1);
+        model_t mc;
+        memset(&mc, 0, sizeof(mc));
+        model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
+        if (!model_load(&mc, gguf_bf16, &mp)) return 1;
+        float *lg = model_forward_batch(&mc, seq, 8, 0, true);
+        if (!lg) return 1;
+        kimi_runtime_stats st;
+        model_kimi_get_stats(&mc, &st);
+        if (st.ced_deferred_slots == 0) {
+            fprintf(stderr, "FAIL: expected CED-MoE to defer cold tail picks at theta=0.25\n");
+            return 1;
+        }
+        model_free(&mc);
+        unsetenv("RUNNER_KIMI_CED_THETA");
+        fprintf(stderr, "ok: CED-MoE unnormalized cold-tail deferral active (%llu slots deferred)\n",
+                (unsigned long long)st.ced_deferred_slots);
+    }
+
+    // 6. Analytic vs central finite-difference LoRA gradient check across KDA + Gated DSA + SiTU + AttnRes
+    {
+        model_t mt;
+        memset(&mt, 0, sizeof(mt));
+        model_params mp = { .n_ctx = 64, .n_batch = 16, .n_threads = 2, .gpu_mode = GPU_OFF, .train = true };
+        if (!model_load(&mt, gguf_bf16, &mp)) return 1;
+        if (!model_lora_train_init(&mt, 2, 4.0f, 4242ULL)) {
+            fprintf(stderr, "FAIL: model_lora_train_init on kimi\n");
+            return 1;
+        }
+        // Populate non-zero B weights as well so both ga AND gb receive non-zero first-step gradients!
+        uint64_t grng = 0x123456789ABCDEF0ULL;
+        int nl = model_layer_count(&mt);
+        for (int l = 0; l < nl; l++) {
+            for (int s = 0; s < LW_SLOTS; s++) {
+                struct lora_w *lw = &mt.lora[(size_t)l * LW_SLOTS + s];
+                if (!lw->r) continue;
+                gguf_tensor *bt = model_kimi_slot_base(&mt, l, s);
+                if (!bt) continue;
+                size_t na = (size_t)lw->r * (size_t)bt->ne[0];
+                size_t nb = (size_t)bt->ne[1] * (size_t)lw->r;
+                for (size_t i = 0; i < na; i++) lw->a[i] = rand_uniform(&grng, 0.08f);
+                for (size_t i = 0; i < nb; i++) lw->b[i] = rand_uniform(&grng, 0.08f);
+            }
+        }
+
+        int32_t ttoks[8] = { 17, 42, 99, 12, 201, 65, 88, 130 };
+        float pos_w[7] = { 1.0f, 0.5f, 1.0f, 1.25f, 0.75f, 1.0f, 1.0f };
+        model_lora_grad_zero(&mt);
+        double loss0 = 0.0;
+        if (!model_kimi_lora_backward(&mt, ttoks, 8, pos_w, &loss0) || !isfinite(loss0)) {
+            fprintf(stderr, "FAIL: model_kimi_lora_backward failed\n");
+            return 1;
+        }
+
+        const float eps_fd = 3e-3f;
+        double max_rel = 0.0;
+        int checked = 0;
+        for (int l = 0; l < nl; l++) {
+            static const int probe_slots[] = {
+                LW_Q, LW_K, LW_V, LW_O, LW_ZGATE, LW_ALPHA, LW_BETA, LW_KVA, LW_GATE, LW_UP, LW_DOWN
+            };
+            for (size_t si = 0; si < sizeof(probe_slots) / sizeof(probe_slots[0]); si++) {
+                int s = probe_slots[si];
+                struct lora_w *lw = &mt.lora[(size_t)l * LW_SLOTS + s];
+                if (!lw->r || !lw->ga || !lw->gb) continue;
+                for (int side = 0; side < 2; side++) {
+                    float *param = (side == 0) ? lw->a : lw->b;
+                    const float *grad = (side == 0) ? lw->ga : lw->gb;
+                    int idx = (l * 7 + s * 3 + side * 5) % 13;
+                    float orig = param[idx];
+                    double ana = (double)grad[idx];
+
+                    param[idx] = orig + eps_fd;
+                    double lp = 0.0;
+                    float *lg_buf = (float *)malloc(7u * (size_t)V * sizeof(float));
+                    if (!model_kimi_train_logits(&mt, ttoks, 7, lg_buf)) return 1;
+                    for (int t = 0; t < 7; t++) {
+                        const float *lt = lg_buf + (size_t)t * (size_t)V;
+                        float mx = lt[0];
+                        for (int v = 1; v < V; v++) if (lt[v] > mx) mx = lt[v];
+                        double sm = 0.0;
+                        for (int v = 0; v < V; v++) sm += exp((double)lt[v] - (double)mx);
+                        lp += (double)pos_w[t] * (-((double)lt[ttoks[t + 1]] - (double)mx - log(sm)));
+                    }
+
+                    param[idx] = orig - eps_fd;
+                    double lm = 0.0;
+                    if (!model_kimi_train_logits(&mt, ttoks, 7, lg_buf)) return 1;
+                    for (int t = 0; t < 7; t++) {
+                        const float *lt = lg_buf + (size_t)t * (size_t)V;
+                        float mx = lt[0];
+                        for (int v = 1; v < V; v++) if (lt[v] > mx) mx = lt[v];
+                        double sm = 0.0;
+                        for (int v = 0; v < V; v++) sm += exp((double)lt[v] - (double)mx);
+                        lm += (double)pos_w[t] * (-((double)lt[ttoks[t + 1]] - (double)mx - log(sm)));
+                    }
+                    free(lg_buf);
+                    param[idx] = orig;
+
+                    double num = (lp - lm) / (2.0 * (double)eps_fd);
+                    double denom = fmax(0.1, fmax(fabs(ana), fabs(num)));
+                    double rel = fabs(ana - num) / denom;
+                    if (rel > max_rel) max_rel = rel;
+                    if (rel > 5e-3) {
+                        fprintf(stderr, "FAIL: LoRA grad mismatch L%d slot %d side %d: ana=%.8g num=%.8g rel=%.4g\n",
+                                l, s, side, ana, num, rel);
+                        return 1;
+                    }
+                    checked++;
+                }
+            }
+        }
+        model_free(&mt);
+        fprintf(stderr, "ok: Analytic vs central-FD LoRA gradients matched across %d KDA/DSA/SiTU/AttnRes coordinates (max_rel=%.3g)\n",
+                checked, max_rel);
+    }
+
+    char rm_cmd[320];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf \"%s\"", tmp_dir);
+    int rm_rc = system(rm_cmd);
+    (void)rm_rc;
+    printf("test-kimi: ALL CHECKS PASSED\n");
+    return 0;
+}

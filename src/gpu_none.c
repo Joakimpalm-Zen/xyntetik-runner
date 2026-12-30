@@ -958,3 +958,48 @@ bool gpu_nc_vmm_check_invariants(const gpu_vmm_pool *vp, int *out_kv_pages, int 
     if (out_moe_pages) *out_moe_pages = 0;
     return false;
 }
+
+#ifndef RUNNER_GPU_METAL
+gpu_kimi *gpu_kimi_open(void) { return NULL; }
+void      gpu_kimi_close(gpu_kimi *g) { (void)g; }
+bool      gpu_kimi_activate(gpu_kimi *g) { (void)g; return false; }
+bool      gpu_kimi_alloc(gpu_kimi *g, uint64_t *dptr, size_t nbytes) {
+    (void)g; (void)nbytes; if (dptr) *dptr = 0; return false;
+}
+void      gpu_kimi_free_ptr(gpu_kimi *g, uint64_t dptr) { (void)g; (void)dptr; }
+void     *gpu_kimi_host_alloc(gpu_kimi *g, size_t nbytes, bool *pinned_out) {
+    (void)g; if (pinned_out) *pinned_out = false; return nbytes ? malloc(nbytes) : NULL;
+}
+void      gpu_kimi_host_free(gpu_kimi *g, void *ptr, bool pinned) {
+    (void)g; (void)pinned; free(ptr);
+}
+bool      gpu_kimi_host_register(gpu_kimi *g, void *ptr, size_t nbytes) {
+    (void)g; (void)ptr; (void)nbytes; return false;
+}
+void      gpu_kimi_host_unregister(gpu_kimi *g, void *ptr) {
+    (void)g; (void)ptr;
+}
+bool      gpu_kimi_htod(gpu_kimi *g, uint64_t dst, const void *src, size_t nbytes) {
+    (void)g; (void)dst; (void)src; (void)nbytes; return false;
+}
+bool      gpu_kimi_htod_async(gpu_kimi *g, uint64_t dst, const void *src, size_t nbytes, int stream_id) {
+    (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false;
+}
+bool      gpu_kimi_dtoh(gpu_kimi *g, void *dst, uint64_t src, size_t nbytes) {
+    (void)g; (void)dst; (void)src; (void)nbytes; return false;
+}
+bool      gpu_kimi_dtoh_async(gpu_kimi *g, void *dst, uint64_t src, size_t nbytes, int stream_id) {
+    (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false;
+}
+bool      gpu_kimi_memset_zero(gpu_kimi *g, uint64_t dst, size_t nbytes) {
+    (void)g; (void)dst; (void)nbytes; return false;
+}
+bool      gpu_kimi_launch(gpu_kimi *g, int kid, unsigned gx, unsigned gy, unsigned gz,
+                          unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                          int stream_id, void **args) {
+    (void)g; (void)kid; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
+    (void)smem; (void)stream_id; (void)args; return false;
+}
+bool      gpu_kimi_sync_stream(gpu_kimi *g, int stream_id) { (void)g; (void)stream_id; return false; }
+bool      gpu_kimi_sync(gpu_kimi *g) { (void)g; return false; }
+#endif

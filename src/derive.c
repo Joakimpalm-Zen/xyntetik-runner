@@ -18,6 +18,7 @@
 #include "derive.h"
 #include "derive_task.h"
 #include "nemochonk.h"
+#include "kimi.h"
 #include <limits.h>
 #include "compat.h"
 #include "gguf.h"
@@ -178,6 +179,14 @@ static void derive_usage(FILE *f) {
         "  --gate-quant bf16|q8_0 precision for GDP alpha/beta & Sparse-MQA indexers (bf16)\n"
         "  --warm-quant TYPE      precision for DDR5 warm experts (mxfp4|iq3_xxs|iq3_s)\n"
         "  --no-mtp               omit Depth-3 MTP block 40 from text-only build\n\n"
+        "kimi (Kimi-K3.1-Pro) safetensors foundry (-m CHECKPOINT_DIR -o OUT.gguf):\n"
+        "  --quant TYPE           Protected Spine precision (default q4_k; or q6_k|q8_0|bf16)\n"
+        "  --embd-quant TYPE      precision for token_embd & output (auto q6_k for q4_k)\n"
+        "  --gate-quant q8_0|bf16 precision for KDA gates & Gated DSA indexers (default q8_0)\n"
+        "  --warm-quant TYPE      cold O_DIRECT expert bundle codec (iq3_xxs|dual_e8|mxfp4|q2_k|q4_k|bf16)\n"
+        "  --hot-experts N        VRAM hot routed experts/layer (default 0: full 31.5 GiB spine priority)\n"
+        "  --no-mtp               omit embedded Kimi-K3.1-Pro-DSpark speculative drafter\n"
+        "  (streaming & DSpark env: RUNNER_KIMI_DSPARK_DIR, RUNNER_KIMI_STREAM_REPO, RUNNER_KIMI_SCRATCH_DIR)\n\n"
         "The parent must declare general.license: the card copies it.\n\n"
         "  runner derive --card-from OUT.derive.json [-o CARD.md]\n"
         "                 rewrite a card from its record alone (no measurement)\n\n"
@@ -403,7 +412,8 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
         fprintf(stderr, "error: --type-plan-strict needs --type-plan or --target-size\n");
         return 1;
     }
-    bool any = o->target_size > 0 || nemochonk_derive_is_checkpoint(o->parent);
+    bool any = o->target_size > 0 || nemochonk_derive_is_checkpoint(o->parent) ||
+               kimi_derive_is_checkpoint(o->parent);
     for (int k = 0; k < N_RECIPE; k++) any |= o->recipe[k] != NULL;
     if (!any) {
         fprintf(stderr, "error: runner derive needs a recipe (--quant, --type-plan, --imatrix, "
@@ -2862,6 +2872,61 @@ int derive_main(int argc, char **argv) {
             .no_mtp = d.o.no_mtp,
         };
         return nemochonk_derive_ingest(&nco);
+    }
+    if (kimi_derive_is_checkpoint(d.o.parent)) {
+        if (d.o.task) {
+            fprintf(stderr, "error: --task needs a GGUF parent\n");
+            return 1;
+        }
+        int dq = T_Q4_K;
+        if (d.o.recipe[0]) {
+            dq = quantize_type_from_name(d.o.recipe[0]);
+            if (dq < 0) {
+                fprintf(stderr, "error: unknown --quant type '%s'\n", d.o.recipe[0]);
+                return 1;
+            }
+        }
+        int gq = T_Q8_0;
+        if (d.o.gate_quant) {
+            gq = quantize_type_from_name(d.o.gate_quant);
+            if (gq < 0) {
+                fprintf(stderr, "error: unknown --gate-quant type '%s'\n", d.o.gate_quant);
+                return 1;
+            }
+        }
+        int eq = 0;
+        if (d.o.embd_quant) {
+            eq = quantize_type_from_name(d.o.embd_quant);
+            if (eq < 0) {
+                fprintf(stderr, "error: unknown --embd-quant type '%s'\n", d.o.embd_quant);
+                return 1;
+            }
+        }
+        int wq = T_IQ3_XXS;
+        if (d.o.warm_quant) {
+            wq = (!strcmp(d.o.warm_quant, "dual_e8") || !strcmp(d.o.warm_quant, "e8"))
+               ? KIMI_EXP_DUAL_E8
+               : quantize_type_from_name(d.o.warm_quant);
+            if (wq < 0) {
+                fprintf(stderr, "error: unknown --warm-quant type '%s'\n", d.o.warm_quant);
+                return 1;
+            }
+        }
+        kimi_derive_opts kmo = {
+            .src_path = d.o.parent,
+            .out_path = d.o.out,
+            .hot_profile_path = d.o.hot_profile,
+            .license = d.o.license,
+            .base_model = d.o.base_model,
+            .dense_quant = dq,
+            .embd_quant = eq,
+            .gate_quant = gq,
+            .warm_quant = wq,
+            .hot_experts = d.o.hot_experts_given ? d.o.hot_experts : -1,
+            .n_threads = d.o.threads ? atoi(d.o.threads) : 0,
+            .no_dspark = d.o.no_mtp,
+        };
+        return kimi_derive_ingest(&kmo);
     }
     bool ok = derive_setup(&d) && derive_reference(&d) && derive_make(&d) &&
               derive_measure_file(&d) && derive_record(&d);

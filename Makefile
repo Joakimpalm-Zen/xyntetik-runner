@@ -418,6 +418,7 @@ TEST_NEMOCHONK_M2 = $(TEST_BATCH:test-batch%=test-nemochonk-m2-bin%)
 TEST_NEMOCHONK_M3 = $(TEST_BATCH:test-batch%=test-nemochonk-m3-bin%)
 TEST_NEMOCHONK_M4 = $(TEST_BATCH:test-batch%=test-nemochonk-m4-bin%)
 TEST_NEMOCHONK_M5 = $(TEST_BATCH:test-batch%=test-nemochonk-m5-bin%)
+TEST_KIMI = $(TEST_BATCH:test-batch%=test-kimi-bin%)
 TEST_VISION_ENCODERS = $(TEST_BATCH:test-batch%=test-vision-encoders-bin%)
 TEST_VISION_LORA_GRAD = $(TEST_BATCH:test-batch%=test-vision-lora-grad-bin%)
 
@@ -497,8 +498,8 @@ $(QUANTS_OBJ): src/quants.c $(HDR)
 # claim is a serial, uncontracted float32 order (bit for bit against the publisher's reference), so these build with
 # fast-math off and contraction off, as the engine's own test targets do; the rest of the binary keeps -ffast-math.
 INKLING2_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES
-INKLING2_SRC = src/inkling2.c src/inkling2_bwd.c src/inkling2_gguf.c src/inkling2_ecache.c src/inkling2_model.c src/nemochonk_fit.c src/nemochonk_model.c src/vision.c
-INKLING2_OBJS = $(OBJDIR)/inkling2.o $(OBJDIR)/inkling2_bwd.o $(OBJDIR)/inkling2_gguf.o $(OBJDIR)/inkling2_ecache.o $(OBJDIR)/inkling2_model.o $(OBJDIR)/nemochonk_fit.o $(OBJDIR)/nemochonk_model.o $(OBJDIR)/vision.o
+INKLING2_SRC = src/inkling2.c src/inkling2_bwd.c src/inkling2_gguf.c src/inkling2_ecache.c src/inkling2_model.c src/nemochonk_fit.c src/nemochonk_model.c src/kimi_uring.c src/kimi_fit.c src/kimi_model.c src/vision.c
+INKLING2_OBJS = $(OBJDIR)/inkling2.o $(OBJDIR)/inkling2_bwd.o $(OBJDIR)/inkling2_gguf.o $(OBJDIR)/inkling2_ecache.o $(OBJDIR)/inkling2_model.o $(OBJDIR)/nemochonk_fit.o $(OBJDIR)/nemochonk_model.o $(OBJDIR)/kimi_uring.o $(OBJDIR)/kimi_fit.o $(OBJDIR)/kimi_model.o $(OBJDIR)/vision.o
 $(OBJDIR)/inkling2.o: src/inkling2.c $(HDR)
 	mkdir -p $(dir $@)
 	$(CC) $(INKLING2_CFLAGS) -I src -c src/inkling2.c -o $@
@@ -530,6 +531,22 @@ $(OBJDIR)/nemochonk_fit.o: src/nemochonk_fit.c $(HDR) Makefile
 $(OBJDIR)/nemochonk_model.o: src/nemochonk_model.c $(HDR) Makefile
 	mkdir -p $(dir $@)
 	$(CC) $(INKLING2_CFLAGS) -I src -c src/nemochonk_model.c -o $@
+
+$(OBJDIR)/kimi_derive.o: src/kimi_derive.c $(HDR) Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(QUANTIZE_CFLAGS) -I src -c src/kimi_derive.c -o $@
+
+$(OBJDIR)/kimi_uring.o: src/kimi_uring.c $(HDR) Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(INKLING2_CFLAGS) -I src -c src/kimi_uring.c -o $@
+
+$(OBJDIR)/kimi_fit.o: src/kimi_fit.c $(HDR) Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(INKLING2_CFLAGS) -I src -c src/kimi_fit.c -o $@
+
+$(OBJDIR)/kimi_model.o: src/kimi_model.c $(HDR) Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(INKLING2_CFLAGS) -I src -c src/kimi_model.c -o $@
 
 $(OBJDIR)/vision.o: src/vision.c $(HDR) Makefile
 	mkdir -p $(dir $@)
@@ -649,6 +666,18 @@ $(TEST_NEMOCHONK_M5): $(TEST_NEMOCHONK_M5_SRC) $(HDR)
 
 test-nemochonk-m5: $(TEST_NEMOCHONK_M5)
 	./$(TEST_NEMOCHONK_M5)
+
+TEST_KIMI_SRC = tests/test_kimi.c $(OBJDIR)/kimi_derive.o \
+                $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o \
+                $(OBJDIR)/sample.o $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/engine.o \
+                $(OBJDIR)/vramreg.o $(OBJDIR)/json.o $(OBJDIR)/envelope.o \
+                $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(QUANTS_OBJ) $(PMATH_OBJ) $(GPU_OBJ)
+$(TEST_KIMI): $(TEST_KIMI_SRC) $(HDR)
+	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_KIMI_SRC) -o $@ $(LDFLAGS)
+
+.PHONY: test-kimi
+test-kimi: $(TEST_KIMI)
+	./$(TEST_KIMI)
 
 TEST_VISION_ENCODERS_SRC = tests/test_vision_encoders.c $(OBJDIR)/npy.o $(filter-out tests/test_nemochonk_m3.c,$(TEST_NEMOCHONK_M3_SRC))
 $(TEST_VISION_ENCODERS): $(TEST_VISION_ENCODERS_SRC) tests/test_stdout.h $(HDR)
@@ -798,7 +827,7 @@ $(OBJDIR)/mldsa_%.o: src/mldsa/%.c $(wildcard src/mldsa/*.h) src/mldsa.h
 
 # cuda.c embeds kernels_ptx.h, metal.m the shader headers: a regenerated
 # header must rebuild the backend object (the same rule `runner` carries)
-$(OBJDIR)/cuda.o: src/cuda.c $(HDR) src/kernels_ptx.h
+$(OBJDIR)/cuda.o: src/cuda.c $(HDR) src/kernels_ptx.h src/kimi_ptx.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
 $(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h src/kernels_metal_ink2.h src/kernels_metal_nc.h src/kernels_metal_mpp.h
@@ -811,7 +840,7 @@ $(OBJDIR)/vision_metal.o: src/vision_metal.m $(HDR) src/kernels_metal_vision.h
 SRC = src/gguf.c src/compat.c $(QUANTS_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) src/tokenizer.c src/model.c src/sample.c src/dpo.c \
       src/vramreg.c src/npy.c src/ref_logits.c \
       src/template.c src/jsonmode.c $(SCHEMA_SRC) $(QUANTIZE_OBJ) $(TRAIN_LR_OBJ) src/engine.c src/decide.c src/clef.c src/json.c src/envelope.c src/ed25519.c $(MLDSA_SRC) src/ecdsa.c src/oms.c src/http.c src/registry.c src/provenance.c src/lineage.c src/train_record.c src/respstore.c src/receipts.c src/watermark.c src/kvsnap.c src/session.c src/scheduler.c src/completion.c src/api_responses.c src/api_anthropic.c src/server.c src/hfhub.c src/bundle.c \
-      src/nemochonk_derive.c src/derive_task.c src/derive.c src/main.c $(GPU_SRC)
+      src/nemochonk_derive.c src/kimi_derive.c src/derive_task.c src/derive.c src/main.c $(GPU_SRC)
 
 # Cross-compile a static riscv64 binary with zig (no toolchain install;
 # https://ziglang.org, `ZIG=path/to/zig`): the bit-exact configuration from
@@ -7120,7 +7149,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
     $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) $(TEST_METAL_SOFTF64) $(TEST_METAL_DN_SUBNORMAL) \
-    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_NC_METAL_SPANS) $(TEST_VISION_ENCODERS) $(TEST_VISION_LORA_GRAD) $(TEST_VISION_METAL) $(TEST_VISION_LORA_METAL) $(TEST_NC_METAL_MIXED)
+    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_KIMI) $(TEST_NC_METAL_SPANS) $(TEST_VISION_ENCODERS) $(TEST_VISION_LORA_GRAD) $(TEST_VISION_METAL) $(TEST_VISION_LORA_METAL) $(TEST_NC_METAL_MIXED)
 # The wait: make compares whole seconds, so a root binary of the old
 # configuration linked in the second the stamp is written (and not rebuilt by
 # the run that switched) would be as new as the stamp and called up to date in

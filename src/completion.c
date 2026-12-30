@@ -2346,7 +2346,8 @@ static int envelope_map_buffered(const tool_envelope *env, gen_ctx *g, sbuf *tc,
         // void the turn: the valid calls and the prose are the model's real
         // output and are kept; the finish reason names the fault.
         bool keep_reason = env->proto == TP_INKLING2 || env->proto == TP_INKLING_PLAIN ||
-                           env->proto == TP_MUSE15_PLAIN;
+                           env->proto == TP_MUSE15_PLAIN ||
+                           env->proto == TP_KIMI_K3 || env->proto == TP_KIMI_K3_PLAIN;
         int n_calls = 0;
         int rc = tool_stream_map_channels_ex(env, doc, doc_n, truncated,
                                              keep_reason ? &mapped_reason : NULL,
@@ -5363,6 +5364,10 @@ static const tool_envelope MUSE15_PLAIN_ENV = {
     .proto = TP_MUSE15_PLAIN,
     .parse_only = true,
 };
+static const tool_envelope KIMI_K3_PLAIN_ENV = {
+    .proto = TP_KIMI_K3_PLAIN,
+    .parse_only = true,
+};
 
 // Phase 1 of a turn: the prompt into the model inside one device turn, reusing
 // what the slot or the shared store holds (the slot's KV is free; the store
@@ -5585,6 +5590,8 @@ static bool turn_open(turn_result *t) {
         ? &INKLING_PLAIN_ENV
         : chat && s->tmpl == TMPL_MUSE15 && !q->schema && !q->json_mode
         ? &MUSE15_PLAIN_ENV
+        : chat && s->tmpl == TMPL_KIMI_K3 && !q->schema && !q->json_mode
+        ? &KIMI_K3_PLAIN_ENV
         : q->stream && chat && is_muse(s->tmpl) && q->schema
         ? &MUSE_PLAIN_ENV : NULL;
     // A protocol whose own demultiplexer follows the channels (Harmony,
@@ -5595,7 +5602,9 @@ static bool turn_open(turn_result *t) {
                            stream_env->proto == TP_GEMMA4 ||
                            stream_env->proto == TP_INKLING2 ||
                            stream_env->proto == TP_INKLING_PLAIN ||
-                           stream_env->proto == TP_MUSE15_PLAIN);
+                           stream_env->proto == TP_MUSE15_PLAIN ||
+                           stream_env->proto == TP_KIMI_K3 ||
+                           stream_env->proto == TP_KIMI_K3_PLAIN);
     t->primed = t->reasoning_open && !demux_channels;
     // ...and that demultiplexer, streamed and buffered, reads the turn from
     // the opener the prompt wrote, as the model does: a Gemma 4 or Inkling

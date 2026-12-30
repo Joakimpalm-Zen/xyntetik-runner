@@ -33,6 +33,8 @@
 #include "derive.h"
 #include "nemochonk.h"
 #include "nemochonk_model.h"
+#include "kimi.h"
+#include "kimi_model.h"
 #include "vision.h"
 
 #include <ctype.h>
@@ -568,7 +570,7 @@ static bool train_example_append(train_ex **exs, int *n_ex,
 static int train_eot_id(tokenizer *tok, int tmpl) {
     const char *s = NULL;
     switch (tmpl) {
-    case TMPL_CHATML: case TMPL_TRINITY: case TMPL_CHATML_THINK: case TMPL_MELLUM: case TMPL_MINICPM5: case TMPL_MIMO: case TMPL_HERMES4: case TMPL_QWEN38: case TMPL_QWEN3_CODER: case TMPL_LFM2: case TMPL_LFM2_8B: case TMPL_LFM2_24B: s = "<|im_end|>"; break;
+    case TMPL_CHATML: case TMPL_TRINITY: case TMPL_CHATML_THINK: case TMPL_MELLUM: case TMPL_MINICPM5: case TMPL_MIMO: case TMPL_HERMES4: case TMPL_QWEN38: case TMPL_QWEN3_CODER: case TMPL_LFM2: case TMPL_LFM2_8B: case TMPL_LFM2_24B: case TMPL_KIMI: s = "<|im_end|>"; break;
     case TMPL_LLAMA3: s = "<|eot_id|>"; break;
     case TMPL_SPARK: case TMPL_SPARK25: s = "<｜end▁of▁sentence｜>"; break;
     case TMPL_K2H: s = "<|ifm|im_end|>"; break;
@@ -578,6 +580,7 @@ static int train_eot_id(tokenizer *tok, int tmpl) {
     case TMPL_PHI3: case TMPL_PHI4: s = "<|end|>"; break;
     case TMPL_HARMONY: s = "<|return|>"; break;
     case TMPL_INKLING2: s = "<|content_model_end_sampling|>"; break;
+    case TMPL_KIMI_K3: s = "<|end_of_msg|>"; break;
     default: break;
     }
     int id = s ? tok_find(tok, s) : -1;
@@ -2457,6 +2460,11 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     }
     if (!strcmp(gguf_get_str(&g, "general.architecture", ""), "nemochonk")) {
         int rc = model_nemochonk_fit_print(&g, path, n_ctx_want, mp, n_seq, w);
+        gguf_close(&g);
+        return rc;
+    }
+    if (!strcmp(gguf_get_str(&g, "general.architecture", ""), "kimi")) {
+        int rc = model_kimi_fit_print(&g, path, n_ctx_want, mp, n_seq, w);
         gguf_close(&g);
         return rc;
     }
@@ -6123,6 +6131,7 @@ static int run_adapt_info(const cli_opts *o, cli_run *rt) {
         can_device = nc_probe != NULL;
         if (nc_probe) gpu_nc_close(nc_probe);
     }
+    if (rt->m.kimi) can_device = false;
 #ifdef RUNNER_GPU_METAL
     // Metal can serve the direct query projection, but not the split q-lora pair.
     if (rt->m.deepseek2 && rt->m.mla_q_lora) can_device = false;
@@ -6398,6 +6407,21 @@ static bool cli_engine_setup(cli_opts *o, cli_run *rt, bool wm_on, wm_state *cli
             return false;
         }
     }
+    // Receipts & replay honesty: non-deterministic async io_uring timing on Kimi is UNVERIFIABLE
+    if (rt->m.kimi && model_kimi_async_unverifiable(&rt->m) &&
+        (o->transcript_path || o->receipts_dir || o->record_path)) {
+        fprintf(stderr, "error: --record is refused when RUNNER_KIMI_ASYNC_IO=1 makes Kimi "
+                        "cold-expert substitution timing non-deterministic (UNVERIFIABLE)\n");
+        return false;
+    }
+    // Auto-enable embedded Kimi-K3.1-Pro-DSpark 7-token parallel drafter unless explicitly suppressed
+    if (rt->m.kimi && model_kimi_mtp_ready(&rt->m) &&
+        !o->verify_path && !o->mtp_on && !o->draft_off && !o->mp.no_mtp &&
+        !o->draft_path && !o->draft_lookup && !o->train_path && !o->dpo_path &&
+        !o->replay_train && !o->score && !o->session_out && !o->resume_path && !o->suspend_after) {
+        o->mtp_on = true;
+        o->mtp_default = true;
+    }
     // a --verify replay binds its record's source (R3.39.4); where this
     // route cannot draft from it, the replay decodes plain, which emits the
     // same tokens, and the route check then names the difference
@@ -6540,6 +6564,20 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
             refusal = "supports cross-entropy only (omit --train-teacher and --train-dpo)";
         if (refusal) {
             fprintf(stderr, "error: nemochonk LoRA training %s\n", refusal);
+            return false;
+        }
+    }
+    if (rt->m.kimi) {
+        const char *refusal = NULL;
+        const char *tg = getenv("RUNNER_TRAIN_GPU");
+        if (o->train_gpu || (tg && *tg && strcmp(tg, "0")))
+            refusal = "runs on the CPU route (omit --train-gpu and RUNNER_TRAIN_GPU)";
+        else if (o->train_full)
+            refusal = "trains adapters only (omit --train-full)";
+        else if (o->train_teacher || o->dpo_path)
+            refusal = "supports cross-entropy only (omit --train-teacher and --train-dpo)";
+        if (refusal) {
+            fprintf(stderr, "error: kimi LoRA training %s\n", refusal);
             return false;
         }
     }
@@ -8983,6 +9021,12 @@ static int run_verify_replay(cli_opts *o, cli_run *rt, cli_verify *vr, const cha
     int expected_window = 64;
     if (expected_window_v && !jv_int(expected_window_v, &expected_window))
         expected_window = -1;
+    if (rt->m.kimi && model_kimi_async_unverifiable(&rt->m)) {
+        fprintf(stderr, "UNVERIFIABLE: RUNNER_KIMI_ASYNC_IO=1 alters cold-expert substitution timing; "
+                        "replay is non-deterministic\n");
+        jv_free(vr->rec);
+        return 3;
+    }
     int got_window = gpu_prompt_window(&rt->m);
     if (rt->m.n_ctx != expected_ctx || rt->m.n_batch != expected_batch ||
         tpool_size(rt->m.tp) != expected_threads || rt->m.kv_q8 != expected_q8 ||
@@ -11440,6 +11484,15 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     }
 
     if (o->serve) {
+        if (!registry && rt->m.kimi && model_kimi_async_unverifiable(&rt->m) &&
+            (o->receipts_dir || o->record_path)) {
+            fprintf(stderr, "error: --record is refused under --serve when RUNNER_KIMI_ASYNC_IO=1 "
+                            "makes Kimi cold-expert timing non-deterministic (UNVERIFIABLE)\n");
+            cli_cleanup(NULL, NULL, &rt->tok, &rt->m);
+            runner_vision_free(vis_loaded);
+            free(o->mmproj_auto_owned);
+            return 1;
+        }
         int src = run_serve(o, rt, &wmk, wm_on, registry, tmpl_override, &signing);
         server_set_vision(NULL);
         runner_vision_free(vis_loaded);

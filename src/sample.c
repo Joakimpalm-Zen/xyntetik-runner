@@ -990,6 +990,16 @@ static const sampler_preset PRESETS[] = {
     { "nemochonk", "Mistral 5 Nano Preview / NemoChonk model card (temperature 1.0, top_p 1.0, min_p 0.005 pre-temp)",
       1.00f, 1.00f, 0.005f, 1.00f, 0 },
 
+    // moonshotai/Kimi-Linear-48B-A3B-Instruct and Kimi-K2-Instruct model cards:
+    // recommended instruct temperature 0.6, top_p 1.0, no repetition penalty.
+    { "kimi", "Moonshot Kimi-Linear / Kimi K2 model card (temperature 0.6, top_p 1.0)",
+      0.60f, 1.00f, 0.00f, 1.00f, 0 },
+
+    // moonshotai/Kimi-K3.1-Pro model card: "Unless otherwise specified, all
+    // Kimi K3.1 Pro results use reasoning effort max, temperature = 1.0, and top-p = 0.95."
+    { "kimi-k3", "Moonshot Kimi-K3.1-Pro model card (temperature 1.0, top_p 0.95)",
+      1.00f, 0.95f, 0.00f, 1.00f, 0 },
+
     // google/gemma-3-4b-it generation_config.json: top_k 64, top_p 0.95,
     // do_sample, and NO temperature or repetition_penalty key (transformers'
     // defaults, 1.0 and 1.0); the Gemma team's stated optimum adds min_p 0.0
@@ -1197,6 +1207,7 @@ const sampler_preset *sampler_preset_for(const char *arch, const char *name,
 
     // Architectures that name exactly one family.
     if (id == ARCH_NEMOCHONK) return by_name("nemochonk");
+    if (id == ARCH_KIMI)      return by_name("kimi-k3");
     if (id == ARCH_GPT_OSS) return by_name("gpt-oss");
     if (id == ARCH_QWEN3)   return by_name("qwen3");
     if (id == ARCH_QWEN2)   return by_name("qwen2.5");
@@ -1230,6 +1241,8 @@ const sampler_preset *sampler_preset_for(const char *arch, const char *name,
     // Nemo export whose name lost either "mistral" or "nemo" got the plain
     // Mistral preset at 0.7 while being rendered with the Nemo template.
     if (tmpl == TMPL_MISTRAL_V15) return by_name("nemochonk");
+    if (tmpl == TMPL_KIMI_K3) return by_name("kimi-k3");
+    if (tmpl == TMPL_KIMI) return by_name("kimi");
     if (tmpl == TMPL_MISTRAL_NEMO) return by_name("mistral-nemo");
     if (tmpl == TMPL_MISTRAL || tmpl == TMPL_MISTRAL_V1)
         return by_name("mistral");
@@ -1247,6 +1260,7 @@ const sampler_preset *sampler_preset_for(const char *arch, const char *name,
     // Nemo needs BOTH tokens: "nemotron" (NVIDIA) contains "nemo" and must
     // not land on Mistral's temperature recommendation.
     if (has(lname, "nemochonk")) return by_name("nemochonk");
+    if (has(lname, "kimi")) return by_name("kimi");
     if (has(lname, "mistral") && has(lname, "nemo"))
         return by_name("mistral-nemo");
     if (has(lname, "lucie"))      return by_name("lucie");

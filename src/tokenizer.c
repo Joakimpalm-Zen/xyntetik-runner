@@ -719,6 +719,8 @@ bool tokenizer_init(tokenizer *t, gguf_file *g) {
     else if (strcmp(pre, "tekken") == 0) t->pre = TOK_PRE_TEKKEN;
     else if (strcmp(pre, "tekken-num3") == 0 || strcmp(pre, "tekken-v15") == 0 ||
              strcmp(pre, "nemochonk") == 0) t->pre = TOK_PRE_TEKKEN_NUM3;
+    else if (strcmp(pre, "kimi-k2") == 0 || strcmp(pre, "kimi") == 0)
+        t->pre = TOK_PRE_KIMI_K2;
     // pixtral: llama.cpp's name for the Tekken regex with its Unicode letter
     // classes, the one TOK_PRE_TEKKEN implements; NVIDIA's Nemotron 3.5
     // Lightning ships it (its tokenizer.json carries exactly that regex).
@@ -803,6 +805,7 @@ bool tokenizer_init(tokenizer *t, gguf_file *g) {
         (strcmp(pre, "llama-bpe") == 0 || strcmp(pre, "llama4") == 0 ||
          strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "inkling2") == 0 ||
          strcmp(pre, "tekken") == 0 || t->pre == TOK_PRE_TEKKEN_NUM3 ||
+         t->pre == TOK_PRE_KIMI_K2 ||
          strcmp(pre, "pixtral") == 0 || strcmp(pre, "lfm2") == 0 ||
          strcmp(pre, "qwen4") == 0);
     // Qwen4's content rule: its encoder reads a control spelling in text as
@@ -1480,6 +1483,96 @@ static int tekken_num3_split_next(const uint32_t *cp, int i, int ncp) {
     return tekken_split_next(cp, i, ncp);
 }
 
+// Moonshot Kimi K2 / Kimi-Linear / Kimi-K3 (TikTokenTokenizer.pat_str):
+//   [\p{Han}]+
+//   | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+//   | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+//   | \p{N}{1,3} | ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+static bool cp_kimi_han(uint32_t c) {
+    return (c >= 0x2E80 && c <= 0x2E99) ||
+           (c >= 0x2E9B && c <= 0x2EF3) ||
+           (c >= 0x2F00 && c <= 0x2FD5) ||
+           c == 0x3005 || c == 0x3007 ||
+           (c >= 0x3021 && c <= 0x3029) ||
+           (c >= 0x3038 && c <= 0x303B) ||
+           (c >= 0x3400 && c <= 0x4DBF) ||
+           (c >= 0x4E00 && c <= 0x9FFF) ||
+           (c >= 0xF900 && c <= 0xFA6D) ||
+           (c >= 0xFA70 && c <= 0xFAD9) ||
+           (c >= 0x16FE2 && c <= 0x16FE3) ||
+           (c >= 0x16FF0 && c <= 0x16FF6) ||
+           (c >= 0x20000 && c <= 0x2A6DF) ||
+           (c >= 0x2A700 && c <= 0x2B81E) ||
+           (c >= 0x2B820 && c <= 0x2CEAD) ||
+           (c >= 0x2CEB0 && c <= 0x2EBE0) ||
+           (c >= 0x2EBF0 && c <= 0x2EE5D) ||
+           (c >= 0x2F800 && c <= 0x2FA1D) ||
+           (c >= 0x30000 && c <= 0x3134A) ||
+           (c >= 0x31350 && c <= 0x33479);
+}
+static int kimi_case_alt1(const uint32_t *cp, int s, int ncp) {
+    int u = s;
+    while (u < ncp && cp_letter_upperish(cp[u]) && !cp_kimi_han(cp[u])) u++;
+    for (int p = u; p >= s; p--) {
+        if (p < ncp && cp_letter_lowerish(cp[p]) && !cp_kimi_han(cp[p])) {
+            int q = p;
+            while (q < ncp && cp_letter_lowerish(cp[q]) && !cp_kimi_han(cp[q])) q++;
+            return q;
+        }
+    }
+    return s;
+}
+static int kimi_case_alt2(const uint32_t *cp, int s, int ncp) {
+    int u = s;
+    while (u < ncp && cp_letter_upperish(cp[u]) && !cp_kimi_han(cp[u])) u++;
+    if (u == s) return s;
+    while (u < ncp && cp_letter_lowerish(cp[u]) && !cp_kimi_han(cp[u])) u++;
+    return u;
+}
+static int kimi_k2_split_next(const uint32_t *cp, int i, int ncp) {
+    if (cp_kimi_han(cp[i])) {
+        int j = i + 1;
+        while (j < ncp && cp_kimi_han(cp[j])) j++;
+        return j;
+    }
+    {
+        bool lead = !cp_letter(cp[i]) && !cp_digit(cp[i]) && cp[i] != '\r' &&
+                    cp[i] != '\n' && i + 1 < ncp;
+        int e;
+        if (lead && (e = kimi_case_alt1(cp, i + 1, ncp)) > i + 1)
+            return e + contraction_len(cp, e, ncp);
+        if ((e = kimi_case_alt1(cp, i, ncp)) > i)
+            return e + contraction_len(cp, e, ncp);
+        if (lead && (e = kimi_case_alt2(cp, i + 1, ncp)) > i + 1)
+            return e + contraction_len(cp, e, ncp);
+        if ((e = kimi_case_alt2(cp, i, ncp)) > i)
+            return e + contraction_len(cp, e, ncp);
+    }
+    if (cp_digit(cp[i])) {
+        int j = i;
+        while (j < ncp && cp_digit(cp[j]) && j - i < 3) j++;
+        return j;
+    }
+    {
+        int j = (cp[i] == ' ' && i + 1 < ncp && cp_other(cp[i + 1])) ? i + 1 : i;
+        if (j < ncp && cp_other(cp[j])) {
+            while (j < ncp && cp_other(cp[j])) j++;
+            while (j < ncp && (cp[j] == '\r' || cp[j] == '\n')) j++;
+            return j;
+        }
+    }
+    {
+        int j = i;
+        while (j < ncp && cp_space(cp[j])) j++;
+        int last_nl = -1;
+        for (int k = i; k < j; k++)
+            if (cp[k] == '\r' || cp[k] == '\n') last_nl = k;
+        if (last_nl >= 0) return last_nl + 1;
+        if (j < ncp && j - i > 1) j--;
+        return j;
+    }
+}
+
 
 // One pre-token of the o200k-family regex (llama.cpp maps pre "llama4" onto
 // PRE_TYPE_GPT4O; Muse Glimmer ships this):
@@ -2081,6 +2174,7 @@ static int bpe_encode_split(tokenizer *t, const char *text, size_t n,
     for (int i = 0; i < ncp; ) {
         int end = t->pre == TOK_PRE_TEKKEN    ? tekken_split_next(cp, i, ncp)
                 : t->pre == TOK_PRE_TEKKEN_NUM3 ? tekken_num3_split_next(cp, i, ncp)
+                : t->pre == TOK_PRE_KIMI_K2   ? kimi_k2_split_next(cp, i, ncp)
                 : t->pre == TOK_PRE_LLAMA4    ? llama4_split_next(cp, i, ncp)
                 : max_digits                  ? pre_split_next(cp, i, ncp, max_digits, marks_join, digit_ends)
                 : t->pre == TOK_PRE_SMOLLM    ? smollm_split_next(cp, i, ncp)
@@ -2377,7 +2471,9 @@ int tok_stop_ids(tokenizer *t, const char *arch, int *out, int cap) {
                                    // <|ifm|im_end|>; its declared eos is
                                    // <|ifm|endoftext|> (the publisher's
                                    // generation_config lists both)
-                                   "<|ifm|im_end|>" };
+                                   "<|ifm|im_end|>",
+                                   // Kimi-K3 XTML closes every turn with <|end_of_msg|>
+                                   "<|end_of_msg|>" };
     _Static_assert(sizeof(stops) / sizeof(*stops) == TOK_STOP_SPELLINGS,
                    "TOK_STOP_SPELLINGS counts the spelling list");
     // gpt-oss / Harmony inverts one of these. <|end|> terminates a NON-final

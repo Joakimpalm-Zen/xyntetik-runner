@@ -3,6 +3,7 @@
 #include "engine.h"
 #include "dflash.h"
 #include "inkling2_model.h"
+#include "kimi_model.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 #include "fpclass.h"   // cl_capture: a probed row that is not finite
 #include "compat.h"
@@ -630,11 +631,11 @@ static uint64_t model_identity(const model_t *m, const tokenizer *tok, bool prio
 // while pfx_tier_serves serves the in-memory shared prefix tier across slots
 // (including Qwen4 with live QSA sidecar and inkling2_loop).
 static bool pfx_pin_serves(const model_t *m) {
-    return m && !m->ink2 && !m->nemochonk && !model_qsa_state_live(m);
+    return m && !m->ink2 && !m->nemochonk && !m->kimi && !model_qsa_state_live(m);
 }
 
 static bool pfx_tier_serves(const model_t *m) {
-    return m && !m->nemochonk && (!m->ink2 || model_inkling2_prefix_serves(m));
+    return m && !m->nemochonk && !m->kimi && (!m->ink2 || model_inkling2_prefix_serves(m));
 }
 
 bool engine_pfx_tier_serves(const model_t *m) {
@@ -4694,6 +4695,14 @@ int engine_draft_k(const engine *e) {
         if (e->draft_k > 0) return e->draft_k < cap ? e->draft_k : cap;
         return cap; // Depth-3 MTP / 5-slot GDP ring -> W <= 4 (1 + 3) verify
     }
+    if (e->m && e->m->kimi) {
+        int cap = model_spec_rollback_max_rows(e->m) - 1;
+        if (cap < 1) cap = 1;
+        int def_k = model_kimi_mtp_default_k(e->m);
+        if (def_k > cap) def_k = cap;
+        if (e->draft_k > 0) return e->draft_k < cap ? e->draft_k : cap;
+        return def_k; // DSpark block_size = 7 / 10-slot KDA ring -> W <= 8 (1 + 7) verify
+    }
     if (e->dm && e->dm->dflash) {
         int max_k = dflash_max_k(e->dm->dflash);
         int k = e->draft_k > 0 ? e->draft_k : dflash_default_k(e->dm->dflash);
@@ -4709,7 +4718,7 @@ int engine_draft_k(const engine *e) {
 
 bool engine_cuda_full(const engine *e) {
     const model_t *m = e->m;
-    return m && !m->ink2 && !m->nemochonk && !strcmp(model_backend_name(m), "cuda") && m->gpu_layers >= m->n_layer;
+    return m && !m->ink2 && !m->nemochonk && !m->kimi && !strcmp(model_backend_name(m), "cuda") && m->gpu_layers >= m->n_layer;
 }
 
 void engine_note_draft_route(engine *e) {

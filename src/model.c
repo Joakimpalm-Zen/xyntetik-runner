@@ -2,6 +2,7 @@
 #include "model.h"
 #include "inkling2_model.h"
 #include "nemochonk_model.h"
+#include "kimi_model.h"
 #include "vision.h"
 #include "dflash.h"
 #include "lora_internal.h"
@@ -3262,6 +3263,9 @@ bool model_weights_on_device(const model_t *m) {
     if (m->nemochonk) {
         return model_nemochonk_cuda(m) && model_nemochonk_moe_host_layers(m) == 0;
     }
+    if (m->kimi) {
+        return model_kimi_cuda(m) && model_kimi_moe_host_layers(m) == 0;
+    }
     if (!m->gpu || m->gpu_layers < m->n_layer) return false;
     if (m->cpu_moe && m->moe_host)
         for (int l = 0; l < m->n_layer; l++)
@@ -3766,6 +3770,25 @@ static struct model_lock_span *weights_lock_spans(const model_t *m, uint32_t *n_
         *n_out = n;
         return s;
     }
+    if (m->kimi && model_kimi_cuda(m)) {
+        size_t size = 0;
+        uint8_t *map = gguf_map_part(&m->gf, 0, &size);
+        struct nc_host_lock_ctx hc = { map, size, 0, 0 };
+        model_kimi_each_host_range(m, nc_host_lock_cb, &hc);
+        if (hc.len > 0) {
+            size_t lo = (hc.off / page) * page;
+            size_t hi = hc.off + hc.len;
+            size_t rem = hi % page;
+            if (rem && hi + (page - rem) <= size) hi += page - rem;
+            if (hi > size) hi = size;
+            if (hi > lo) {
+                s[n++] = (struct model_lock_span){ 0, lo, hi - lo };
+                *hot = hi - lo;
+            }
+        }
+        *n_out = n;
+        return s;
+    }
     for (uint32_t i = 0; i < parts; i++) {
         size_t size;
         uint8_t *map = gguf_map_part(&m->gf, i, &size);
@@ -3926,6 +3949,10 @@ static void pop_each_range(const model_t *m, pop_range_fn fn, void *ctx) {
     }
     if (m->nemochonk) {
         model_nemochonk_each_host_range(m, fn, ctx);
+        return;
+    }
+    if (m->kimi) {
+        model_kimi_each_host_range(m, fn, ctx);
         return;
     }
     if (!m->gpu) {
@@ -4510,7 +4537,7 @@ static bool model_load_inner(model_t *m, const char *path, const model_params *p
         // Same if the record itself cannot be allocated: sharing is an
         // optimization and must never be the reason a load fails.
         // an inkling2_loop instance holds its engine's mutable caches: it is loaded per instance, never shared
-        if (id_ok && !m->ink2 && !m->nemochonk && (w = calloc(1, sizeof(*w))) != NULL) {
+        if (id_ok && !m->ink2 && !m->nemochonk && !m->kimi && (w = calloc(1, sizeof(*w))) != NULL) {
             w->refs       = 1;
             w->proto      = *m;   // the per-instance fields are all still zero
             w->fsize      = size;
@@ -4529,6 +4556,7 @@ static bool model_load_inner(model_t *m, const char *path, const model_params *p
     pthread_mutex_unlock(&g_weights_mu);
     if (m->ink2) return model_inkling2_runtime(m, p);
     if (m->nemochonk) return model_nemochonk_runtime(m, p);
+    if (m->kimi) return model_kimi_runtime(m, p);
     return model_alloc_runtime(m, model_default_placement(m, p));
 }
 
@@ -8099,8 +8127,8 @@ static bool bind_arch_meta(model_t *m, gguf_file *g, const char *arch, bool late
     case ARCH_LLAMA: case ARCH_QWEN2: case ARCH_STABLELM: case ARCH_PHI3:
     case ARCH_MISTRAL3: case ARCH_UNKNOWN:
         return true;
-    // inkling2_loop and nemochonk bind through their own sources before any plan, so they never reach here
-    case ARCH_INKLING2_LOOP: case ARCH_NEMOCHONK:
+    // inkling2_loop, nemochonk and kimi bind through their own sources before any plan, so they never reach here
+    case ARCH_INKLING2_LOOP: case ARCH_NEMOCHONK: case ARCH_KIMI:
         return false;
     // refused at admission, never bound
     case ARCH_GEMMA: case ARCH_GEMMA2: case ARCH_COUNT:
@@ -8300,6 +8328,14 @@ static bool model_bind_weights(model_t *m, const char *path, const model_params 
         memcpy(m->path, path, n);
         model_record_file_id(m, path);
         return model_nemochonk_bind(m, p);
+    }
+    if (!strcmp(gguf_get_str(g, "general.architecture", ""), "kimi")) {
+        size_t n = strlen(path) + 1;
+        m->path = malloc(n);
+        if (!m->path) return false;
+        memcpy(m->path, path, n);
+        model_record_file_id(m, path);
+        return model_kimi_bind(m, p);
     }
     m->plan_only = false;   // a load's plan always speaks (bind_err, bind_note)
     // the plan first, its agent-profile check first of all (R6.68.50): a file
@@ -9443,7 +9479,7 @@ static tpool *mv_pool_create(int threads, int width) {
     return tp;
 }
 tpool *model_tpool_create(const model_t *m, int threads) {
-    if (m->ink2 || m->nemochonk) return tpool_create(threads);  // its own dot path never calls mv_rows
+    if (m->ink2 || m->nemochonk || m->kimi) return tpool_create(threads);  // its own dot path never calls mv_rows
     return mv_pool_create(threads, mv_max_width(&m->gf));
 }
 
@@ -9798,6 +9834,7 @@ void model_free(model_t *m) {
     model_lora_free(m);
     if (m && m->ink2) model_inkling2_free(m);
     if (m && m->nemochonk) model_nemochonk_free(m);
+    if (m && m->kimi) model_kimi_free(m);
     free(m->moe_host);
     m->moe_host = NULL;
     free(m->moe_hot_slot);
@@ -11191,18 +11228,21 @@ static const char *route_backend(const model_t *m) {
 const char *model_backend_name(const model_t *m) { return route_backend(m); }
 
 bool model_uses_gpu(const model_t *m) {
-    return m && (m->gpu || m->metal_products || model_inkling2_cuda(m) || model_nemochonk_cuda(m));
+    return m && (m->gpu || m->metal_products || model_inkling2_cuda(m) ||
+                 model_nemochonk_cuda(m) || model_kimi_cuda(m));
 }
 
 int model_layer_count(const model_t *m) {
     if (!m) return 0;
     if (m->nemochonk) return model_nemochonk_n_block(m);
+    if (m->kimi) return model_kimi_n_block(m);
     return m->ink2 ? model_inkling2_n_block(m) : m->n_layer;
 }
 
 int model_gpu_layer_count(const model_t *m) {
     if (!m) return 0;
     if (m->nemochonk) return model_nemochonk_cuda(m) ? model_nemochonk_n_block(m) : 0;
+    if (m->kimi) return model_kimi_cuda(m) ? model_kimi_n_block(m) : 0;
     if (m->ink2) return model_inkling2_cuda(m) ? model_inkling2_n_block(m) : 0;
     return m->gpu ? m->gpu_layers : 0;
 }
@@ -11349,6 +11389,12 @@ static void route_collect(const model_t *m, route_facts *r) {
         r->moe_hot = model_nemochonk_moe_hot_total(m);
         r->detail = model_nemochonk_route_detail(m);
         snprintf(r->act, sizeof r->act, "q8_canon");
+    } else if (m->kimi) {
+        r->moe_layers = model_kimi_moe_layers(m);
+        r->moe_host = model_kimi_moe_host_layers(m);
+        r->moe_hot = model_kimi_moe_hot_total(m);
+        r->detail = model_kimi_route_detail(m);
+        snprintf(r->act, sizeof r->act, "f32");
     } else {
         for (int l = 0; l < m->n_layer; l++)
             if (m->layers[l].is_moe) {
@@ -14542,8 +14588,8 @@ int model_experts_on_host(const model_t *m, int *total) {
 }
 
 bool model_has_recurrent(const model_t *m) {
-    // The two dedicated engines manage their own recurrent state and turn marks.
-    if (m && (m->ink2 || m->nemochonk)) return true;
+    // The dedicated engines manage their own recurrent state and turn marks.
+    if (m && (m->ink2 || m->nemochonk || m->kimi)) return true;
     return m && (m->qwen35 || m->granite_hybrid || m->nemotron_h || m->lfm2) &&
            m->ssm_conv_state && m->ssm_state_mem;
 }
@@ -14552,7 +14598,7 @@ bool model_has_recurrent(const model_t *m) {
 // the way; its histories live in its own cache (ink2_cache), and it has no SSM heads to size a fold by (R4.48.21: the
 // blob save divided by them and a context pin on a served inkling2_loop file died of SIGFPE). One predicate, so a
 // fold function cannot forget the exclusion.
-static bool rec_fold(const model_t *m) { return model_has_recurrent(m) && !m->ink2 && !m->nemochonk; }
+static bool rec_fold(const model_t *m) { return model_has_recurrent(m) && !m->ink2 && !m->nemochonk && !m->kimi; }
 // R4.48.57: whether a session image of this model can be resumed at all, the ONE predicate the image's reader
 // (engine_state_load) and every writer (engine_state_save, --session-out / --suspend-after at the start, the server's
 // POST /v1/runner/sessions) ask, so they cannot drift apart: no recurrent state the image does not carry (inkling2_loop's short-convolution histories live in its own cache: rec_fold). A ring with a gap
@@ -14629,6 +14675,7 @@ bool model_qsa_blob_load(model_t *m, const uint8_t *src, int n) {
 void model_recurrent_reset(model_t *m) {
     if (m && m->ink2) { m->ssm_mark_pos = -1; return; }
     if (m && m->nemochonk) { model_nemochonk_recurrent_reset(m); return; }
+    if (m && m->kimi) { model_kimi_recurrent_reset(m); return; }
     if (!rec_fold(m)) return;
     memset(m->ssm_conv_state, 0, recurrent_conv_bytes(m));
     memset(m->ssm_state_mem, 0, recurrent_state_bytes(m));
@@ -14640,6 +14687,7 @@ void model_recurrent_reset(model_t *m) {
 
 bool model_recurrent_snapshot(model_t *m, int pos) {
     if (m && m->nemochonk) return model_nemochonk_recurrent_snapshot(m, pos);
+    if (m && m->kimi) return model_kimi_recurrent_snapshot(m, pos);
     if (!rec_fold(m) || !m->ssm_conv_snap || !m->ssm_state_snap)
         return false;
     size_t pb = recurrent_ple_bytes(m);
@@ -14659,6 +14707,7 @@ bool model_recurrent_snapshot(model_t *m, int pos) {
 
 bool model_recurrent_restore(model_t *m, int pos) {
     if (m && m->nemochonk) return model_nemochonk_recurrent_restore(m, pos);
+    if (m && m->kimi) return model_kimi_recurrent_restore(m, pos);
     if (!rec_fold(m) || !m->ssm_conv_snap || !m->ssm_state_snap)
         return false;
     if (pos < 0 || m->ssm_snap_pos != pos) return false;   // fold not sliceable
@@ -14675,6 +14724,7 @@ bool model_recurrent_restore(model_t *m, int pos) {
 
 bool model_recurrent_restore_row(model_t *m, int r) {
     if (m && m->nemochonk) return model_nemochonk_recurrent_restore_row(m, r);
+    if (m && m->kimi) return model_kimi_recurrent_restore_row(m, r);
     if (!rec_fold(m) || r < 0) return false;
     if (recurrent_ple_bytes(m) && (!m->ple4_hist_keep || r >= m->ple4_keep_n)) return false;
     if (m->gpu) {
@@ -14766,6 +14816,7 @@ bool model_recurrent_blob_load(model_t *m, const uint8_t *src,
 bool model_recurrent_mark(model_t *m, int pos) {
     if (m && m->ink2) return model_inkling2_recurrent_mark(m, pos, false);
     if (m && m->nemochonk) return model_nemochonk_recurrent_mark(m, pos, false);
+    if (m && m->kimi) return model_kimi_recurrent_mark(m, pos, false);
     if (!rec_fold(m) || pos < 0) return false;
     if (!m->ssm_conv_mark || !m->ssm_state_mark) {
         free(m->ssm_conv_mark); free(m->ssm_state_mark);
@@ -14790,7 +14841,7 @@ bool model_recurrent_mark(model_t *m, int pos) {
 }
 
 int model_recurrent_mark_pos(const model_t *m) {
-    if (m && (m->ink2 || m->nemochonk)) return m->ssm_mark_pos;
+    if (m && (m->ink2 || m->nemochonk || m->kimi)) return m->ssm_mark_pos;
     if (!rec_fold(m) || !m->ssm_conv_mark || !m->ssm_state_mark)
         return -1;
     return m->ssm_mark_pos;
@@ -14800,6 +14851,7 @@ bool model_recurrent_restore_mark(model_t *m) {
     if (model_recurrent_mark_pos(m) < 0) return false;
     if (m->ink2) return model_inkling2_recurrent_mark(m, m->ssm_mark_pos, true);
     if (m->nemochonk) return model_nemochonk_recurrent_mark(m, m->ssm_mark_pos, true);
+    if (m->kimi) return model_kimi_recurrent_mark(m, m->ssm_mark_pos, true);
     memcpy(m->ssm_conv_state, m->ssm_conv_mark, recurrent_conv_bytes(m));
     memcpy(m->ssm_state_mem, m->ssm_state_mark, recurrent_state_bytes(m));
     if (recurrent_ple_bytes(m) && m->ple4_hist_mark)
@@ -14836,6 +14888,8 @@ static const char *lora_slot_label(const model_t *m, int l, int s) {
     // nemochonk's MoE blocks: their up/down slots are the shared expert's, ffn_up_shexp and ffn_down_shexp
     if (m->nemochonk && (s == LW_UP || s == LW_DOWN) && model_nemochonk_block_moe(m, l))
         return s == LW_UP ? "ffn_up_shexp" : "ffn_down_shexp";
+    if (m->kimi && (s == LW_GATE || s == LW_UP || s == LW_DOWN) && model_kimi_block_moe(m, l))
+        return s == LW_GATE ? "ffn_gate_shexp" : (s == LW_UP ? "ffn_up_shexp" : "ffn_down_shexp");
     if (m->lfm2 && l >= 0 && l < m->n_layer && m->layers[l].recurrent) {
         if (s == LW_SSMI) return "shortconv.in_proj";
         if (s == LW_SSMO) return "shortconv.out_proj";
@@ -15148,6 +15202,7 @@ static void lora_hook(model_t *m, int l, int slot, float *y, int ys,
 
 static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
     if (m->nemochonk) return model_nemochonk_slot_base(m, l, s);   // its own engine's blocks (no layer table)
+    if (m->kimi) return model_kimi_slot_base(m, l, s);
     const layer_t *ly = &m->layers[l];
     // the DeltaNet slots exist only on a qwen35 recurrent layer: afmoe and
     // Qwen-G1 carry an attn_gate of their own (an attention output gate)
@@ -15182,7 +15237,10 @@ static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
 }
 
 static int lora_n_layer(const model_t *m) {
-    return m->ink2 ? model_inkling2_n_block(m) : m->nemochonk ? model_nemochonk_n_block(m) : m->n_layer;
+    return m->ink2 ? model_inkling2_n_block(m)
+         : m->nemochonk ? model_nemochonk_n_block(m)
+         : m->kimi ? model_kimi_n_block(m)
+         : m->n_layer;
 }
 
 static bool lora_slot_dims(const model_t *m, int l, int s, int64_t *n_in,
@@ -15265,6 +15323,10 @@ bool model_lora_serve_supported(const model_t *m, char *why, size_t cap) {
     if (m->nemochonk && model_nemochonk_cuda(m) && !model_nemochonk_device_lora(m)) {
         snprintf(why, cap, "--lora on nemochonk is served on the CPU route; this load runs on the device, which "
                  "applies no adapter yet (load with --gpu off)");
+        return false;
+    }
+    if (m->kimi && model_kimi_cuda(m)) {
+        snprintf(why, cap, "--lora on kimi is served on the CPU route; this load runs on the device (load with --gpu off)");
         return false;
     }
 #ifdef RUNNER_GPU_CUDA
@@ -15376,6 +15438,13 @@ static bool lora_parse_tensor(model_t *m, struct lora_w *tab, gguf_tensor *t,
         if (!strcmp(pname, "ffn_up_shexp")) s = moe ? LW_UP : -1;
         else if (!strcmp(pname, "ffn_down_shexp")) s = moe ? LW_DOWN : -1;
         else if ((s == LW_UP || s == LW_DOWN) && moe) s = -1;
+    }
+    if (!shortconv && m->kimi) {
+        const bool moe = model_kimi_block_moe(m, l);
+        if (!strcmp(pname, "ffn_gate_shexp")) s = moe ? LW_GATE : -1;
+        else if (!strcmp(pname, "ffn_up_shexp")) s = moe ? LW_UP : -1;
+        else if (!strcmp(pname, "ffn_down_shexp")) s = moe ? LW_DOWN : -1;
+        else if ((s == LW_GATE || s == LW_UP || s == LW_DOWN) && moe) s = -1;
     }
     if (!shortconv && m->lfm2 && (s == LW_SSMI || s == LW_SSMO)) s = -1;   // no alias of shortconv.* on lfm2
     int64_t s_nin = 0, s_nout = 0;
@@ -15608,7 +15677,7 @@ bool model_lora_append(model_t *m, const char *path, float user_scale) {
         fprintf(stderr, "error: at most %d stacked --lora adapters per model\n", MODEL_MAX_LORAS);
         return false;
     }
-    if (m->ink2 || m->nemochonk) {
+    if (m->ink2 || m->nemochonk || m->kimi) {
         fprintf(stderr, "error: multiple stacked --lora adapters are not supported on %s; merge first with --merge-lora\n",
                 m->arch);
         return false;
@@ -16510,6 +16579,17 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
             return false;
         }
 #endif
+        return true;
+    }
+    if (m->kimi) {
+        if (model_kimi_cuda(m)) {
+            if (why) snprintf(why, cap, "LoRA training on kimi runs on the CPU route; load with --gpu off");
+            return false;
+        }
+        if (m->train_gpu) {
+            if (why) snprintf(why, cap, "kimi LoRA training runs on the CPU route (omit --train-gpu)");
+            return false;
+        }
         return true;
     }
     if (m->hyper_conn) {
@@ -20079,7 +20159,7 @@ void model_lora_tape_end(model_t *m) {
 // and its forward product (k_tmmw) decodes the weights once per 32 columns
 // of a round instead of once per 16.
 static int lora_fw_rows(const model_t *m) {
-    if (m->gpu || m->ink2 || m->nemochonk) return 1;
+    if (m->gpu || m->ink2 || m->nemochonk || m->kimi) return 1;
     return train_fw_rows(m->n_batch, m->train_dev);
 }
 
@@ -20646,6 +20726,13 @@ static bool lora_backward(model_t *m, const int32_t *toks, int T,
             return false;
         }
         return model_nemochonk_lora_backward(m, toks, T, pos_w, loss_out);
+    }
+    if (m->kimi) {
+        if (tch) {
+            fprintf(stderr, "error: teacher distillation (KD) does not cover kimi yet\n");
+            return false;
+        }
+        return model_kimi_lora_backward(m, toks, T, pos_w, loss_out);
     }
     if (m->ink2) {
         if (tch) {
@@ -23858,6 +23945,12 @@ float *model_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
             route_ran(m, n == 1 ? RP_SOLO : RP_BATCH, n);
         return lg;
     }
+    if (m->kimi) {
+        float *lg = model_kimi_forward(m, tokens, n, pos, want_logits, false);
+        if (lg || (!want_logits && model_kimi_last_ok(m)))
+            route_ran(m, n == 1 ? RP_SOLO : RP_BATCH, n);
+        return lg;
+    }
     int path = n > 0 && m->spec_want_all >= n ? RP_KEEP : n == 1 ? RP_SOLO : RP_BATCH;
     model_t *previous = mv_metal_scope(m);
     float *lg = forward_batch_run(m, tokens, n, pos, want_logits);
@@ -23898,6 +23991,7 @@ float *model_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
 bool model_spec_verify_ok(const model_t *m) {
     if (m->ink2) return model_inkling2_verify_enabled(m);   // internal C feasibility gate only
     if (m->nemochonk) return true;
+    if (m->kimi) return true;
     if (!m->gpu) return true;
     // Full offload: only a backend whose hidden states and per-row logits
     // are host-readable (unified memory) can serve the verify walk.
@@ -23941,6 +24035,13 @@ bool model_forward_batch_keep(model_t *m, const int32_t *tokens, int n, int pos)
         }
         return false;
     }
+    if (m->kimi) {
+        if (n <= m->n_batch && model_kimi_forward(m, tokens, n, pos, true, true) != NULL) {
+            route_ran(m, RP_KEEP, n);
+            return true;
+        }
+        return false;
+    }
     if (!model_spec_verify_ok(m)) return false;
     if (!m->all_logits)
         m->all_logits = malloc(sizeof(float) * (size_t)m->spec_batch * m->n_vocab);
@@ -23967,6 +24068,11 @@ bool model_forward_verify(model_t *m, const int32_t *tokens, int n, int pos) {
         route_ran(m, RP_KEEP, n);
         return true;
     }
+    if (m->kimi) {
+        if (!model_kimi_verify(m, tokens, n, pos)) return false;
+        route_ran(m, RP_KEEP, n);
+        return true;
+    }
     m->spec_exact = true;
     t_mv_exact = true;
     bool ok = model_forward_batch_keep(m, tokens, n, pos);
@@ -23980,12 +24086,16 @@ int model_spec_rollback_max_rows(const model_t *m) {
     // NemoChonk's 5-slot GDP recurrent ring holds 1 committed + 4 verify slots;
     // n > 4 overwrites the round-start snapshot and forces an O(pos) re-prefill.
     if (m->nemochonk) return m->spec_batch < 4 ? m->spec_batch : 4;
+    if (m->kimi) {
+        int r = model_kimi_rollback_max_rows(m);
+        return m->spec_batch < r ? m->spec_batch : r;
+    }
     return m->spec_batch > 0 ? m->spec_batch : 1;
 }
 
 bool model_spec_tree_ok(const model_t *m) {
     if (!m || !model_spec_verify_ok(m)) return false;
-    if (m->ink2 || m->nemochonk || m->qsa || m->qsa_kraw != NULL) return false;
+    if (m->ink2 || m->nemochonk || m->kimi || m->qsa || m->qsa_kraw != NULL) return false;
     if (m->hyper_conn || m->ple4_layer >= 0 || m->ple4_prev != NULL) return false;
     if (model_has_recurrent(m)) return false;
     for (int l = 0; l < m->n_layer; l++)
@@ -24094,6 +24204,7 @@ float *model_spec_row_logits(model_t *m, int b) {
         return model_head_fetch_full_row(m, b);
     if (m->ink2) return model_inkling2_row(m, b);
     if (m->nemochonk) return model_nemochonk_row(m, b);
+    if (m->kimi) return model_kimi_row(m, b);
     if (!mv_begin(m)) return NULL;
     // Fully offloaded target on a unified-memory backend: the forward already
     // emitted this row's head into the backend's logits buffer (spec_want_all)
@@ -24127,6 +24238,7 @@ bool model_head_readout_ok(const model_t *m, model_head_readout_mode mode) {
     if (!m || mode == HEAD_READOUT_FULL) return false;
     if (m->ink2) return model_inkling2_head_readout_ok(m, mode);
     if (m->nemochonk) return model_nemochonk_head_readout_ok(m, mode);
+    if (m->kimi) return false;
     return gpu_head_readout_ok(m);
 }
 
@@ -24165,7 +24277,7 @@ float *model_head_fetch_full_row(model_t *m, int row) {
 // hold (Qwen4's DeltaNet fold is 60 MB a row). Chunked --score's wide route
 // (RUNNER_SCORE_ROWS). NULL where the rows are not on the host.
 float *model_score_row_logits(model_t *m, int b) {
-    if (m->ink2 || m->nemochonk || m->gpu || b < 0 || b >= m->n_batch || !mv_begin(m)) return NULL;
+    if (m->ink2 || m->nemochonk || m->kimi || m->gpu || b < 0 || b >= m->n_batch || !mv_begin(m)) return NULL;
 #ifdef RUNNER_GPU_METAL
     if (m->metal_products && gpu_qwen4_metal_head_rows(m, b, 1, m->logits)) {
         apply_head_transforms(m, m->logits);
@@ -24189,7 +24301,7 @@ float *model_score_row_logits(model_t *m, int b) {
 // transform, the head transforms after (raw logits without).
 static bool rows_logits(model_t *m, int n, float *out, bool transform) {
     int xdim = m->xdim, V = m->n_vocab;
-    if (m->ink2 || m->nemochonk || m->gpu || !mv_begin(m)) return false;
+    if (m->ink2 || m->nemochonk || m->kimi || m->gpu || !mv_begin(m)) return false;
     if (n < 1) return true;   // an empty round has no heads to compute
 #ifdef RUNNER_GPU_METAL
     if (m->metal_products && gpu_qwen4_metal_head_rows(m, 0, n, out)) {
@@ -24492,6 +24604,7 @@ static bool mtp_alloc(model_t *m) {
 
 bool model_mtp_ready(const model_t *m) {
     if (m && m->nemochonk) return model_nemochonk_mtp_ready(m);
+    if (m && m->kimi) return model_kimi_mtp_ready(m);
     // The head reads the backbone's residual rows: on the host out of m->x /
     // m->x_hc, on a device through gpu_mtp_note_row on a full split.
     return m->mtp_ready && !m->mtp_alloc_failed && (!m->gpu || gpu_mtp_bound(m));
@@ -24501,6 +24614,7 @@ bool model_mtp_ready(const model_t *m) {
 // that just ran: a host pointer on the CPU path, a device copy otherwise.
 void model_mtp_note_row(model_t *m, int b) {
     if (m && m->nemochonk) { model_nemochonk_mtp_note_row(m, b); return; }
+    if (m && m->kimi) { model_kimi_mtp_note_row(m, b); return; }
     if (!m->mtp_ready) return;
     if (m->gpu && gpu_mtp_bound(m)) {
         if (!mtp_alloc(m)) return;
@@ -24512,6 +24626,7 @@ void model_mtp_note_row(model_t *m, int b) {
 
 void model_mtp_reset(model_t *m, int pos) {
     if (m && m->nemochonk) { model_nemochonk_mtp_reset(m, pos); return; }
+    if (m && m->kimi) { model_kimi_mtp_reset(m, pos); return; }
     if (!m->mtp_ready || !mtp_alloc(m)) return;
     m->mtp_qn = 0;
     m->mtp_pos = pos;
@@ -24645,6 +24760,7 @@ static bool mtp_drain(model_t *m, bool want_logits) {
 
 bool model_mtp_feed(model_t *m, int32_t tok) {
     if (m && m->nemochonk) return model_nemochonk_mtp_feed(m, tok);
+    if (m && m->kimi) return model_kimi_mtp_feed(m, tok);
     if (!m->mtp_ready || !mtp_alloc(m)) return false;
     if (m->mtp_qn == m->n_batch && !mtp_drain(m, false)) return false;
     if (m->mtp_pos + m->mtp_qn >= m->n_ctx) return false;
@@ -24660,6 +24776,7 @@ bool model_mtp_feed(model_t *m, int32_t tok) {
 
 void model_mtp_note_hidden(model_t *m, const float *h) {
     if (m && m->nemochonk) { model_nemochonk_mtp_note_hidden(m, h); return; }
+    if (m && m->kimi) { model_kimi_mtp_note_hidden(m, h); return; }
     if (!m->mtp_ready || !h || !mtp_alloc(m)) return;
     memcpy(m->mtp_pending, h, sizeof(float) * (size_t)m->mtp_hw);
 }
@@ -24699,6 +24816,11 @@ float *model_mtp_draft_logits(model_t *m) {
         if (lg) route_ran(m, RP_MTP, 1);
         return lg;
     }
+    if (m && m->kimi) {
+        float *lg = model_kimi_mtp_draft_logits(m);
+        if (lg) route_ran(m, RP_MTP, 1);
+        return lg;
+    }
     if (!model_mtp_ready(m) || !mtp_alloc(m)) return NULL;
     if (m->mtp_qn > 0 && !mtp_drain(m, true)) return NULL;
     float *lg = m->mtp_logits_pos == m->mtp_pos ? m->mtp_logits : NULL;
@@ -24728,6 +24850,11 @@ float *model_mtp_step(model_t *m, const float *h, int32_t tok, int pos) {
         if (lg) route_ran(m, RP_MTP, 1);
         return lg;
     }
+    if (m && m->kimi) {
+        float *lg = model_kimi_mtp_step(m, h, tok, pos);
+        if (lg) route_ran(m, RP_MTP, 1);
+        return lg;
+    }
     float *lg = mtp_step_run(m, h, tok, pos);
     if (lg) route_ran(m, RP_MTP, 1);
     return lg;
@@ -24741,6 +24868,11 @@ int model_mtp_draft_token(model_t *m) {
     if (!m) return -1;
     if (m->nemochonk) {
         int tok = model_nemochonk_mtp_draft_token(m);
+        if (tok >= 0) route_ran(m, RP_MTP, 1);
+        return tok;
+    }
+    if (m->kimi) {
+        int tok = model_kimi_mtp_draft_token(m);
         if (tok >= 0) route_ran(m, RP_MTP, 1);
         return tok;
     }
@@ -24777,6 +24909,11 @@ int model_mtp_step_token(model_t *m, const float *h, int32_t tok, int pos) {
         if (best >= 0) route_ran(m, RP_MTP, 1);
         return best;
     }
+    if (m->kimi) {
+        int best = model_kimi_mtp_step_token(m, h, tok, pos);
+        if (best >= 0) route_ran(m, RP_MTP, 1);
+        return best;
+    }
     int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
     if (m->gpu && gpu_mtp_bound(m) && model_mtp_ready(m) && h &&
         m->mtp_qn == 0 && !mtp_dump_fp()) {
@@ -24796,7 +24933,7 @@ int model_mtp_step_token(model_t *m, const float *h, int32_t tok, int pos) {
 // on the Qwen4 products route the head's products and attention, each on Metal or on the host as counted at the work;
 // else the device head's runs (gpu_mtp_bound), or the host head
 void model_mtp_route_report(const model_t *m) {
-    if (!m || m->nemochonk || !m->mtp_ready) return;
+    if (!m || m->nemochonk || m->kimi || !m->mtp_ready) return;
     const unsigned long hr = mtp_host_runs, hf = mtp_host_failed;
     if (m->metal_products)
         fprintf(stderr, "mtp-head: Qwen4 products route: %lu runs, %lu failed; projections %lu on Metal, %lu on the "
@@ -24817,10 +24954,12 @@ void model_mtp_route_report(const model_t *m) {
 
 const float *model_mtp_hidden(const model_t *m) {
     if (m && m->nemochonk) return model_nemochonk_mtp_hidden(m);
+    if (m && m->kimi) return model_kimi_mtp_hidden(m);
     return m->mtp_hid;
 }
 int model_mtp_position(const model_t *m) {
     if (m && m->nemochonk) return model_nemochonk_mtp_position(m);
+    if (m && m->kimi) return model_kimi_mtp_position(m);
     return m->mtp_pos + m->mtp_qn;
 }
 
@@ -24836,13 +24975,15 @@ float *model_forward(model_t *m, int token, int pos) {
 bool model_forward_failed(const model_t *m) {
     return m && (m->cpu_mv_failed || m->kv_sync_failed || m->head_fetch_failed ||
                  (m->ink2 && model_inkling2_device_failed(m)) ||
-                 (m->nemochonk && model_nemochonk_device_failed(m)));
+                 (m->nemochonk && model_nemochonk_device_failed(m)) ||
+                 (m->kimi && model_kimi_device_failed(m)));
 }
 
 bool model_forward_errored(const model_t *m) {
     return m && (m->cpu_mv_failed || m->kv_sync_failed || m->head_fetch_failed ||
                  (m->ink2 && !model_inkling2_last_ok(m)) ||
-                 (m->nemochonk && !model_nemochonk_last_ok(m)));
+                 (m->nemochonk && !model_nemochonk_last_ok(m)) ||
+                 (m->kimi && !model_kimi_last_ok(m)));
 }
 
 // ------------------------------------------------ continuous batching (Phase 6)
@@ -24898,10 +25039,10 @@ model_batch *model_batch_create(model_t **seqs, int n) {
     // A NULL gb is not a failure: it means this build, backend or model has
     // no microbatch, and every decode falls through to the sequential path.
     // These engines own their device state even when m->gpu is NULL.
-    if (seqs[0] && (seqs[0]->ink2 || seqs[0]->nemochonk)) {
+    if (seqs[0] && (seqs[0]->ink2 || seqs[0]->nemochonk || seqs[0]->kimi)) {
         snprintf(b->decline_why, sizeof(b->decline_why),
                  "%s runs one stream at a time (no decode microbatch)",
-                 seqs[0]->ink2 ? "Inkling 2" : "NemoChonk");
+                 seqs[0]->ink2 ? "Inkling 2" : (seqs[0]->nemochonk ? "NemoChonk" : "Kimi"));
         return b;
     }
     // R4.40: two LongRoPE sequences can be on different factor sets. A
@@ -25129,7 +25270,7 @@ bool model_embed(model_t *m, const int32_t *toks, int n, float *out,
                  bool (*stop)(void *), void *stop_ud) {
     // inkling2_loop has no hidden rows here: its engine keeps its own, and
     // m->x is never written (the server refuses the request before this)
-    if (m->ink2 || m->nemochonk || n <= 0 || n > m->n_ctx || !model_pooling_supported(m)) return false;
+    if (m->ink2 || m->nemochonk || m->kimi || n <= 0 || n > m->n_ctx || !model_pooling_supported(m)) return false;
     model_rope_for_len(m, n);   // R4.40: one sequence of n tokens
     bool last = m->pooling_type == MODEL_POOL_LAST;
     memset(out, 0, sizeof(float) * m->n_embd);
@@ -25176,7 +25317,7 @@ bool model_embed(model_t *m, const int32_t *toks, int n, float *out,
 // layer, through the output norm, from the device or the CPU as
 // hidden_rows_begin decides.
 bool model_hidden_states(model_t *m, const int32_t *toks, int n, float *out) {
-    if (m->ink2 || m->nemochonk) return false;   // no hidden rows here (model_embed)
+    if (m->ink2 || m->nemochonk || m->kimi) return false;   // no hidden rows here (model_embed)
     if (n <= 0 || n > m->n_ctx || m->hyper_conn) return false;
     model_rope_for_len(m, n);   // R4.40: one sequence of n tokens
     void *save_gpu = NULL;

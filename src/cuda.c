@@ -25935,3 +25935,203 @@ bool gpu_cuda_vmm_fit_estimate(const model_t *pm, int n_ctx, int gpu_layers,
     if (va_one_out) *va_one_out = phys_one + moe_va_b;
     return true;
 }
+
+// -----------------------------------------------------------------------------
+// Kimi-K3.1-Pro ("kimi") sm_120 CUDA device context and kernel launcher
+// -----------------------------------------------------------------------------
+#include "kimi_ptx.h"
+
+struct gpu_kimi {
+    CUdevice   dev;
+    CUcontext  ctx;
+    CUmodule   mod;
+    CUfunction fn[GPU_KIMI_K_COUNT];
+    CUstream   streams[2];
+    bool       has_stream[2];
+};
+
+gpu_kimi *gpu_kimi_open(void) {
+    int n = 0;
+    if (!cu_load() || cu.Init(0) != 0 || cu.DeviceGetCount(&n) != 0 || n < 1)
+        return NULL;
+    gpu_kimi *g = calloc(1, sizeof(*g));
+    if (!g) return NULL;
+    if (cu.DeviceGet(&g->dev, 0) != 0) { free(g); return NULL; }
+    if (!module_cc_ok(g->dev, 12, 0, "g_kimi_ptx_src (sm_120)")) {
+        free(g);
+        return NULL;
+    }
+    if (cu.PrimaryCtxRetain(&g->ctx, g->dev) != 0) { free(g); return NULL; }
+    if (cu.CtxSetCurrent(g->ctx) != 0 ||
+        module_load_noted(&g->mod, g_kimi_ptx_src, "g_kimi_ptx_src (sm_120)") != 0) {
+        cu.PrimaryCtxRelease(g->dev);
+        free(g);
+        return NULL;
+    }
+    static const char *const k_names[GPU_KIMI_K_COUNT] = {
+        [GPU_KIMI_K_RMSNORM]              = "km_rmsnorm_rows",
+        [GPU_KIMI_K_LAYERNORM]            = "km_layernorm_rows",
+        [GPU_KIMI_K_ATTN_RES_MIX]         = "km_attn_res_mix",
+        [GPU_KIMI_K_SITU_MUL]             = "km_situ_mul",
+        [GPU_KIMI_K_SILU_MUL]             = "km_silu_mul",
+        [GPU_KIMI_K_VEC_ADD_SCALE]        = "km_vec_add_scale",
+        [GPU_KIMI_K_KDA_CONV_SILU]        = "km_kda_conv_silu",
+        [GPU_KIMI_K_KDA_RECUR_STEP]       = "km_kda_recur_step",
+        [GPU_KIMI_K_KDA_RMSNORM_GATED]    = "km_kda_rmsnorm_gated",
+        [GPU_KIMI_K_DSA_CACHE_STORE]      = "km_dsa_cache_store",
+        [GPU_KIMI_K_DSA_IDX_SCORE]        = "km_dsa_idx_score",
+        [GPU_KIMI_K_DSA_MLA_ABSORBED_CTX] = "km_dsa_mla_absorbed_ctx",
+        [GPU_KIMI_K_MLA_APPLY_GATE]       = "km_mla_apply_gate",
+        [GPU_KIMI_K_MATVEC_UNIVERSAL]     = "km_matvec_universal",
+        [GPU_KIMI_K_DSPARK_QKNORM_ROPE]   = "km_dspark_qknorm_rope",
+        [GPU_KIMI_K_DSPARK_SWA_GQA]       = "km_dspark_swa_gqa",
+        [GPU_KIMI_K_DSPARK_STORE_KV]      = "km_dspark_store_kv",
+    };
+    for (int i = 0; i < GPU_KIMI_K_COUNT; i++) {
+        if (cu.ModuleGetFunction(&g->fn[i], g->mod, k_names[i]) != 0 || !g->fn[i]) {
+            gpu_kimi_close(g);
+            return NULL;
+        }
+    }
+    if (cu.StreamCreate) {
+        for (int s = 0; s < 2; s++) {
+            if (cu.StreamCreate(&g->streams[s], 0u) == 0)
+                g->has_stream[s] = true;
+        }
+    }
+    return g;
+}
+
+void gpu_kimi_close(gpu_kimi *g) {
+    if (!g) return;
+    if (cu.CtxSetCurrent(g->ctx) == 0) {
+        for (int s = 0; s < 2; s++) {
+            if (g->has_stream[s] && cu.StreamDestroy)
+                cu.StreamDestroy(g->streams[s]);
+        }
+        if (g->mod) cu.ModuleUnload(g->mod);
+    }
+    cu.PrimaryCtxRelease(g->dev);
+    free(g);
+}
+
+bool gpu_kimi_activate(gpu_kimi *g) {
+    return g && cu.CtxSetCurrent(g->ctx) == 0;
+}
+
+bool gpu_kimi_alloc(gpu_kimi *g, uint64_t *dptr, size_t nbytes) {
+    if (!dptr) return false;
+    *dptr = 0;
+    if (!g || nbytes == 0 || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    CUdeviceptr p = 0;
+    if (cu.MemAlloc(&p, nbytes) != 0) return false;
+    *dptr = (uint64_t)p;
+    return true;
+}
+
+void gpu_kimi_free_ptr(gpu_kimi *g, uint64_t dptr) {
+    if (!g || !dptr) return;
+    if (cu.CtxSetCurrent(g->ctx) == 0)
+        cu.MemFree((CUdeviceptr)dptr);
+}
+
+void *gpu_kimi_host_alloc(gpu_kimi *g, size_t nbytes, bool *pinned_out) {
+    if (pinned_out) *pinned_out = false;
+    if (nbytes == 0) return NULL;
+    if (g && cu.MemAllocHost && cu.CtxSetCurrent(g->ctx) == 0) {
+        void *p = NULL;
+        if (cu.MemAllocHost(&p, nbytes) == 0 && p) {
+            if (pinned_out) *pinned_out = true;
+            return p;
+        }
+    }
+    return malloc(nbytes);
+}
+
+void gpu_kimi_host_free(gpu_kimi *g, void *ptr, bool pinned) {
+    if (!ptr) return;
+    if (pinned && g && cu.MemFreeHost && cu.CtxSetCurrent(g->ctx) == 0) {
+        cu.MemFreeHost(ptr);
+        return;
+    }
+    free(ptr);
+}
+
+bool gpu_kimi_host_register(gpu_kimi *g, void *ptr, size_t nbytes) {
+    if (!g || !ptr || nbytes == 0 || !cu.MemHostRegister || !cu.MemHostUnregister) return false;
+    return cu.CtxSetCurrent(g->ctx) == 0 && cu.MemHostRegister(ptr, nbytes, 0u) == 0;
+}
+
+void gpu_kimi_host_unregister(gpu_kimi *g, void *ptr) {
+    if (!g || !ptr || !cu.MemHostUnregister) return;
+    if (cu.CtxSetCurrent(g->ctx) == 0)
+        (void)cu.MemHostUnregister(ptr);
+}
+
+bool gpu_kimi_htod(gpu_kimi *g, uint64_t dst, const void *src, size_t nbytes) {
+    if (!nbytes) return true;
+    if (!g || !dst || !src || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    if (g->has_stream[0] && cu.MemcpyHtoDAsync && cu.StreamSynchronize) {
+        return cu.MemcpyHtoDAsync((CUdeviceptr)dst, src, nbytes, g->streams[0]) == 0 &&
+               cu.StreamSynchronize(g->streams[0]) == 0;
+    }
+    return cu.MemcpyHtoD((CUdeviceptr)dst, src, nbytes) == 0 &&
+           cu.CtxSynchronize() == 0;
+}
+
+bool gpu_kimi_htod_async(gpu_kimi *g, uint64_t dst, const void *src, size_t nbytes, int stream_id) {
+    if (!nbytes) return true;
+    if (!g || !dst || !src || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (cu.MemcpyHtoDAsync && g->has_stream[sid])
+        return cu.MemcpyHtoDAsync((CUdeviceptr)dst, src, nbytes, g->streams[sid]) == 0;
+    return cu.MemcpyHtoD((CUdeviceptr)dst, src, nbytes) == 0;
+}
+
+bool gpu_kimi_dtoh(gpu_kimi *g, void *dst, uint64_t src, size_t nbytes) {
+    if (!nbytes) return true;
+    if (!g || !dst || !src || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    if (g->has_stream[0] && cu.StreamSynchronize) {
+        if (cu.StreamSynchronize(g->streams[0]) != 0) return false;
+    }
+    return cu.MemcpyDtoH(dst, (CUdeviceptr)src, nbytes) == 0;
+}
+
+bool gpu_kimi_dtoh_async(gpu_kimi *g, void *dst, uint64_t src, size_t nbytes, int stream_id) {
+    if (!nbytes) return true;
+    if (!g || !dst || !src || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (cu.MemcpyDtoHAsync && g->has_stream[sid])
+        return cu.MemcpyDtoHAsync(dst, (CUdeviceptr)src, nbytes, g->streams[sid]) == 0;
+    return cu.MemcpyDtoH(dst, (CUdeviceptr)src, nbytes) == 0;
+}
+
+bool gpu_kimi_memset_zero(gpu_kimi *g, uint64_t dst, size_t nbytes) {
+    if (!nbytes) return true;
+    return g && dst && cu.CtxSetCurrent(g->ctx) == 0 &&
+           cu.MemsetD8((CUdeviceptr)dst, 0, nbytes) == 0 &&
+           cu.CtxSynchronize() == 0;
+}
+
+bool gpu_kimi_launch(gpu_kimi *g, int kid, unsigned gx, unsigned gy, unsigned gz,
+                     unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                     int stream_id, void **args) {
+    if (!g || kid < 0 || kid >= GPU_KIMI_K_COUNT || !g->fn[kid]) return false;
+    if (gx == 0 || gy == 0 || gz == 0) return true;
+    if (cu.CtxSetCurrent(g->ctx) != 0) return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    CUstream st = g->has_stream[sid] ? g->streams[sid] : NULL;
+    return cu.LaunchKernel(g->fn[kid], gx, gy, gz, bx, by, bz, smem, st, args, NULL) == 0;
+}
+
+bool gpu_kimi_sync_stream(gpu_kimi *g, int stream_id) {
+    if (!g || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (g->has_stream[sid] && cu.StreamSynchronize)
+        return cu.StreamSynchronize(g->streams[sid]) == 0;
+    return cu.CtxSynchronize() == 0;
+}
+
+bool gpu_kimi_sync(gpu_kimi *g) {
+    return g && cu.CtxSetCurrent(g->ctx) == 0 && cu.CtxSynchronize() == 0;
+}
