@@ -59,7 +59,7 @@ SOURCE_RULES = [
                    "pm_order", "softmax", "upload_report", "gpu_tables", "train_args", "qsa_score", "ple4_trace",
                    "nemochonk_model", "nemochonk_cuda", "nemochonk_ptx", "vision", "vision_metal", "dflash",
                    "inkling2", "inkling2_bwd", "inkling2_gguf", "inkling2_ecache", "inkling2_model",
-                   "uring_io"}),
+                   "uring_io", "rans"}),
     ("runtime", {"server", "server_int", "http", "api", "api_anthropic", "api_responses",
                  "schema", "schema_int", "schema_tools", "jsre", "jsonmode", "sample", "template",
                  "template_inkling", "registry", "session", "respstore", "kvsnap", "decide", "clef",

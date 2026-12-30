@@ -113,7 +113,7 @@ INKLING_BANNER_RE = re.compile(
 # the card. On the host route the same line says backend=cpu, which is no
 # statement that a device took the model.
 NEMOCHONK_BANNER_RE = re.compile(
-    r"^nemochonk: [^\r\n]*, backend=(cuda)\(sm_120\)(?:\+cpu\(warm\))?, [^\r\n]*$", re.M)
+    r"^nemochonk: [^\r\n]*, backend=(cuda)\(sm_(?:8[6-9]|9[0-9]|1[0-9]{2})\+?\)(?:\+cpu\(warm\))?, [^\r\n]*$", re.M)
 # The Metal pin runs the entire trunk and every routed expert on the device.
 # A generic GPU banner or the mixed backend cannot establish that placement.
 NEMOCHONK_METAL_BANNER_RE = re.compile(

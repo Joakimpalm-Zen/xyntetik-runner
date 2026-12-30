@@ -542,3 +542,5 @@ test-inkling2-provider-bin
 /test-cuda-vmm-bin*
 /test-tpool-spin-bin*
 /test-tpool-spin-tsan-bin*
+/test-uring-ecache*
+/test-rans*

@@ -3011,9 +3011,9 @@ static void nc_pack_all_dense(nc_rt *rt, nc_arena_packer *pk) {
 #define NC_DEV_BANNER "metal+cpu(warm)"
 
 #else
-#define NC_DEV_ROUTE  "sm_120"
-#define NC_DEV_NAME   "cuda(sm_120)"
-#define NC_DEV_BANNER "cuda(sm_120)+cpu(warm)"
+#define NC_DEV_ROUTE  "sm_86+"
+#define NC_DEV_NAME   "cuda(sm_86+)"
+#define NC_DEV_BANNER "cuda(sm_86+)+cpu(warm)"
 #endif
 
 _Static_assert(sizeof(nc_q8_block) == NC_LAYOUT_Q8_BLOCK_BYTES, "nemochonk_layout_compute's Q8 block size");
@@ -4927,18 +4927,29 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
         exp_dev += hot;
         exp_cpu += (long)sh->n_expert - hot;
     }
+    char dev_route[24] = NC_DEV_ROUTE;
+    char dev_name[32] = NC_DEV_NAME;
+    char dev_banner[40] = NC_DEV_BANNER;
+#ifndef RUNNER_GPU_METAL
+    int cc_maj = 0, cc_min = 0;
+    if (rt->on_cuda && gpu_nc_cc(rt->gpu, &cc_maj, &cc_min)) {
+        snprintf(dev_route, sizeof dev_route, "sm_%d%d", cc_maj, cc_min);
+        snprintf(dev_name, sizeof dev_name, "cuda(sm_%d%d)", cc_maj, cc_min);
+        snprintf(dev_banner, sizeof dev_banner, "cuda(sm_%d%d)+cpu(warm)", cc_maj, cc_min);
+    }
+#endif
     char mtp_place[64] = "";
     if (rt->mtp_bound)
         snprintf(mtp_place, sizeof mtp_place, "; MTP block: %d on the %s", sh->n_expert, rt->on_cuda ? "device" : "CPU");
     snprintf(rt->route_detail, sizeof rt->route_detail,
              "%s,mxfp4_q8_canon,fp8_dsa,host_mx=%s",
-             rt->on_cuda ? NC_DEV_ROUTE : "cpu", exp_cpu ? nc_host_mx_kernel() : "none");
+             rt->on_cuda ? dev_route : "cpu", exp_cpu ? nc_host_mx_kernel() : "none");
     fprintf(stderr, "nemochonk: %d trunk blocks (%d GDP, %d MQA, %d DenseFFN, %d Shortcut-MoE), "
                     "backend=%s, hot=%d/%d experts, -c %d -b %d -t %d, routed experts: %ld on the device, %ld on "
                     "the CPU (%d MoE layers x %d)%s\n",
             sh->n_trunk, sh->n_gdp_blocks, sh->n_mqa_blocks,
             sh->n_dense_ffn_blocks, sh->n_moe_blocks,
-            rt->on_cuda ? (exp_cpu > 0 ? NC_DEV_BANNER : NC_DEV_NAME) : "cpu",
+            rt->on_cuda ? (exp_cpu > 0 ? dev_banner : dev_name) : "cpu",
             hot_rep, sh->n_expert, rt->n_ctx, rt->n_batch, rt->n_threads,
             exp_dev, exp_cpu, sh->n_moe_blocks, sh->n_expert, mtp_place);
 #ifdef RUNNER_GPU_CUDA
