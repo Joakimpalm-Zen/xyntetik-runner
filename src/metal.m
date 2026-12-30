@@ -18603,13 +18603,50 @@ int dflash_propose(dflash_rt *df, model_t *target, int32_t cur_tok, int cur_pos,
     if (!ok) return 0;
 
     const int32_t *raw_out = (const int32_t *)df->out_toks.contents;
+    const float *ulog = (const float *)df->unary_logits.contents;
+    const float conf_min = target->draft_conf_min;
+    const bool pre_cap = (sw->softcap > 0.0f && !sw->softcap_after);
     int nd = 0;
     for (int p = 0; p < P; p++) {
         int32_t tok = raw_out[p];
         if (tok < 0 || tok >= target->n_vocab) break;
         if (!ignore_eos && dflash_is_stop_tok(tok, stop_ids, n_stop, req_stop_ids, n_req_stop))
             break;
+        bool conf_ok = true;
+        if (conf_min > 0.0f) {
+            if (!ulog || df->valid_vocab <= 0 || tok >= df->valid_vocab ||
+                fp_nan_f32(conf_min) || conf_min > 1.0f) {
+                conf_ok = false;
+            } else {
+                const float *row = ulog + (size_t)p * (size_t)df->logit_stride;
+                float zf = row[tok];
+                if (!fp_finite_f32(zf)) {
+                    conf_ok = false;
+                } else {
+                    if (pre_cap) zf = sw->softcap * tanhf(zf / sw->softcap);
+                    const double z_tok = (double)zf;
+                    const double inv_p = 1.0 / (double)conf_min;
+                    double denom = 0.0;
+                    for (int v = 0; v < df->valid_vocab; v++) {
+                        float lv = row[v];
+                        if (fp_nan_f32(lv)) { conf_ok = false; break; }
+                        if (!fp_finite_f32(lv)) {
+                            if (lv > 0.0f) { conf_ok = false; break; }
+                            continue;
+                        }
+                        if (pre_cap) lv = sw->softcap * tanhf(lv / sw->softcap);
+                        double d = (double)lv - z_tok;
+                        if (d >= 88.0) { conf_ok = false; break; }
+                        denom += exp(d);
+                        if (denom > inv_p) { conf_ok = false; break; }
+                    }
+                    if (conf_ok) conf_ok = (denom <= inv_p);
+                }
+            }
+        }
+        if (nd > 0 && !conf_ok) break;
         out_drafts[nd++] = tok;
+        if (conf_min > 0.0f && !conf_ok) break;
     }
     return nd;
     }

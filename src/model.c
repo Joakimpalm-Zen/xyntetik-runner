@@ -4655,6 +4655,7 @@ bool model_load(model_t *m, const char *path, const model_params *p) {
         model_free(m);
         return false;
     }
+    m->draft_conf_min = p->draft_conf_min;
     if (p->vision) {
         if (!runner_vision_arch_compatible(m->arch, p->vision)) {
             if (p->vision_auto) {
@@ -13107,6 +13108,7 @@ static void lfm2_shortconv(model_t *m, layer_t *ly, int layer, int n, int xdim) 
     matvec_b(m->tp, m->ssm_qkv, 3 * E, ly->ssm_in, m->xb, xdim, E, 3 * E, NULL, n);
     // an adapter's shortconv.in_proj delta on [B | C | x] before the gates read any of it
     lora_hook(m, layer, LW_SSMI, m->ssm_qkv, 3 * E, m->xb, xdim, E, 3 * E, n);
+    bool keep = recurrent_keep_begin(m, n);
     float *ring = m->ssm_conv_state + model_rec_slot(m, layer) * histn * E;
     const float *w = ly->ssm_conv_w;          // [E][K]
     for (int b = 0; b < n; b++) {
@@ -13123,6 +13125,11 @@ static void lfm2_shortconv(model_t *m, layer_t *ly, int layer, int n, int xdim) 
                 ring[(size_t)k * E + c] = ring[(size_t)(k + 1) * E + c];
             ring[(size_t)(histn - 1) * E + c] = bx;
             y[c] = Cv[c] * sum;
+        }
+        if (keep && histn > 0) {
+            size_t cb = (size_t)histn * (size_t)E;
+            memcpy(m->ssm_conv_keep + ((size_t)b * model_rec_count(m) + model_rec_slot(m, layer)) * cb,
+                   ring, sizeof(float) * cb);
         }
     }
     matvec_b(m->tp, m->xb, xdim, ly->ssm_out, m->ssm_z, E, E, E, NULL, n);
@@ -14680,8 +14687,8 @@ bool model_recurrent_restore_row(model_t *m, int r) {
     if (m->gpu) {
         if (!gpu_recurrent_restore_row(m, r)) return false;
     } else {
-        if (!(m->qwen35 || m->granite_hybrid || m->nemotron_h) || !m->ssm_conv_keep ||
-            r >= m->ssm_keep_n)
+        if (!(m->qwen35 || m->granite_hybrid || m->nemotron_h || m->lfm2) ||
+            !m->ssm_conv_keep || r >= m->ssm_keep_n)
             return false;
         size_t cb = recurrent_conv_bytes(m), sb = recurrent_state_bytes(m);
         memcpy(m->ssm_conv_state, (const char *)m->ssm_conv_keep + (size_t)r * cb, cb);
@@ -23836,6 +23843,7 @@ static float *forward_batch_run_inner(model_t *m, const int32_t *tokens, int n, 
 
 static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int pos,
                                 bool want_logits) {
+    m->ssm_keep_n = 0;
     tpool_forward_begin(m->tp);
     float *lg = forward_batch_run_inner(m, tokens, n, pos, want_logits);
     tpool_forward_end(m->tp);

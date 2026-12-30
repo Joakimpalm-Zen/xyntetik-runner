@@ -88,7 +88,7 @@ CLI_RULES = {
     "execution": {
         "--hot-experts", "--mtp-vocab", "--no-mtp", "--pcie-frac", "--context", "--ctx",
         "-t", "-b", "-c", "--gpu", "--gpu-route", "--kv", "--kv-ring", "--rope", "--cpu-moe",
-        "--moe-prefetch", "--mlock", "--draft", "--draft-k", "--draft-required",
+        "--moe-prefetch", "--mlock", "--draft", "--draft-k", "--draft-conf-min", "--draft-required",
         "--bench-json",
     },
     "substrate": {"-m", "--mmproj", "--no-mmproj", "--lora", "--lora-scale", "--adapter", "--no-bos"},

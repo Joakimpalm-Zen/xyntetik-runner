@@ -6,21 +6,21 @@ Every public surface of Runner and the one component that owns it. The component
 
 | surface | Runtime | Execution | Model substrate | Model production | Proof | total |
 |---|---:|---:|---:|---:|---:|---:|
-| Command line | 61 | 21 | 7 | 15 | 28 | 132 |
+| Command line | 61 | 22 | 7 | 15 | 28 | 133 |
 | HTTP routes | 22 |  |  |  | 1 | 23 |
 | `RUNNER_*` switches | 34 | 218 | 16 | 24 |  | 292 |
 | Record formats | 9 |  |  | 9 | 14 | 32 |
 | Python client | 14 |  |  |  |  | 14 |
 | TypeScript client | 18 |  |  |  | 7 | 25 |
 
-## Command line (132)
+## Command line (133)
 
 Every option `runner --help` declares, the subcommands, and the `runner attest` verbs.
 
 | owner | count | surfaces |
 |---|---:|---|
 | Runtime | 61 | `--bare-recipients`, `--chat-template`, `--decide`, `--doctor-include-text`, `--fit`, `--fork-seed`, `--format`, `--help`, `--ignore-eos`, `--image`, `--info`, `--json`, `--kv-snapshots`, `--kv-snapshots-auto`, `--loop-guard`, `--memory`, `--min-p`, `--parallel`, `--parent-pid`, `--port`, `--pull`, `--ram-share`, `--reasoning-budget`, `--reasoning-budget-message`, `--reasoning-effort`, `--reasoning-temp`, `--repeat-penalty`, `--reserve`, `--resume`, `--roster`, `--score`, `--score-ids`, `--score-out`, `--score-ref`, `--score-tokens`, `--serve`, `--session-out`, `--sessions`, `--sizes-only`, `--suspend-after`, `--system`, `--systemone`, `--temp`, `--think`, `--top-k`, `--top-p`, `--ttl`, `--version`, `--vram-priority`, `--wait-for-vram`, `--yield-on-request`, `-f`, `-h`, `-hf`, `-i`, `-n`, `-p`, `-s`, `-v`, `runner cached`, `runner recommend` |
-| Execution | 21 | `--bench-json`, `--context`, `--cpu-moe`, `--ctx`, `--draft`, `--draft-k`, `--draft-required`, `--gpu`, `--gpu-route`, `--hot-experts`, `--kv`, `--kv-ring`, `--mlock`, `--moe-prefetch`, `--mtp-vocab`, `--no-mtp`, `--pcie-frac`, `--rope`, `-b`, `-c`, `-t` |
+| Execution | 22 | `--bench-json`, `--context`, `--cpu-moe`, `--ctx`, `--draft`, `--draft-conf-min`, `--draft-k`, `--draft-required`, `--gpu`, `--gpu-route`, `--hot-experts`, `--kv`, `--kv-ring`, `--mlock`, `--moe-prefetch`, `--mtp-vocab`, `--no-mtp`, `--pcie-frac`, `--rope`, `-b`, `-c`, `-t` |
 | Model substrate | 7 | `--adapter`, `--lora`, `--lora-scale`, `--mmproj`, `--no-bos`, `--no-mmproj`, `-m` |
 | Model production | 15 | `--context-surgery`, `--imatrix`, `--merge-allow-erased`, `--merge-lora`, `--prune-experts`, `--quant`, `--quant-error`, `--remove-sublayer`, `--rewrite`, `--type-plan`, `--type-plan-show`, `--type-plan-strict`, `--vision-lora`, `runner derive`, `runner train` |
 | Proof | 28 | `--force-uncertified`, `--lora-sig`, `--model-pubkey`, `--model-sig`, `--record`, `--record-keep`, `--record-prev`, `--require-eval`, `--require-signed`, `--require-signed-model`, `--sign-key`, `--trust-key`, `--verify`, `--watermark`, `runner attest`, `runner attest bundle`, `runner attest check`, `runner attest check-bundle`, `runner attest check-pack`, `runner attest detect`, `runner attest keygen`, `runner attest lineage`, `runner attest pack`, `runner attest replay`, `runner attest sign`, `runner attest sign-model`, `runner attest unlearn`, `runner attest watermark-keygen` |

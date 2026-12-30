@@ -293,6 +293,7 @@ typedef struct {
     int      dsnap;        // a recurrent draft's fold snapshot position, -1 none
                            // (R3.3.8: a rejection restores it, not position 0)
     int      draft_k;      // drafts per round; 0 = the default (engine_draft_k)
+    float    draft_conf_min; // minimum draft softmax probability [0, 1] to chain drafts; 0 = off
     // NextN/MTP head drafts: no draft model; the target's own predictor
     // block proposes draft_k tokens per round (model_mtp_* in model.h).
     // The engine feeds the head every token the target consumes, so the
@@ -401,6 +402,7 @@ bool engine_wants_spec(const engine *e);
 // The draft width a round takes: draft_k when the caller set one, else the
 // default for this backend and draft source (R3.3.7; engine.c).
 int engine_draft_k(const engine *e);
+bool engine_draft_conf_ok(const float *logits, int vocab, int tok, float conf_min);
 
 // True when the target runs on CUDA with every layer on the device: the one
 // scope the measured draft rows cover (R3.3.7, R3.39.4).
