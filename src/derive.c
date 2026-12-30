@@ -3118,7 +3118,7 @@ int derive_main(int argc, char **argv) {
             fprintf(stderr, "error: --task needs a GGUF parent\n");
             return 1;
         }
-        int dq = d.o.protect_spine ? T_Q6_K : T_Q4_K;
+        int dq = 0;
         if (d.o.recipe[0]) {
             dq = quantize_type_from_name(d.o.recipe[0]);
             if (dq < 0) {
@@ -3179,6 +3179,7 @@ int derive_main(int argc, char **argv) {
             .no_dspark = d.o.no_mtp,
             .cold_rans = cold_rans,
             .protect_spine = d.o.protect_spine,
+            .dense_quant_given = d.o.recipe[0] != NULL,
         };
         return kimi_derive_ingest(&kmo);
     }

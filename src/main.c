@@ -934,6 +934,7 @@ static bool train_row_attach_mm(runner_vision_model *vm, tokenizer *tok, int n_v
             int hn = snprintf(hdr_buf, sizeof hdr_buf, "rgba|%dx%d|%s", raw.width, raw.height, px_sha);
             envelope_data_sha256(hdr_buf, (size_t)hn, imgs[k].rgba_sha256);
         }
+        int orig_w = raw.width, orig_h = raw.height;
         runner_vision_image_free(&raw);
         int ph = imgs[k].img_h / vm->patch_size;
         int pw = imgs[k].img_w / vm->patch_size;
@@ -946,6 +947,8 @@ static bool train_row_attach_mm(runner_vision_model *vm, tokenizer *tok, int n_v
         stub[k].merged_w = mw;
         stub[k].n_tokens = mh * mw;
         stub[k].proj_dim = vm->proj_dim;
+        stub[k].orig_w   = orig_w;
+        stub[k].orig_h   = orig_h;
     }
 
     int32_t *orig = *tokens_io;
@@ -1567,8 +1570,9 @@ static void usage_to(FILE *f, const char *prog) {
         "  --require-signed-model  refuse to load -m unless its OMS signature\n"
         "                 verifies with --model-pubkey\n"
         "  --mmproj F     multimodal vision projector GGUF (Inkling 2, Qwen4,\n"
-        "                 NemoChonk / Pixtral, Muse-Glimmer-1.5; auto-detected\n"
-        "                 when a unique *mmproj*.gguf sits beside the model)\n"
+        "                 NemoChonk / Pixtral, Muse-Glimmer-1.5, Kimi-K3.1-Pro;\n"
+        "                 auto-detected when a unique *mmproj*.gguf sits beside\n"
+        "                 the model)\n"
         "  --no-mmproj    disable automatic *mmproj*.gguf companion discovery\n"
         "  --vision-lora M  vision LoRA scope for runner train with --mmproj:\n"
         "                 all (default: ViT + projector), projector, or off\n"

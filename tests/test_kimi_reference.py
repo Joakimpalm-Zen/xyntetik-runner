@@ -11,6 +11,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.request
+import zlib
 from pathlib import Path
 
 try:
@@ -22,6 +24,8 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
+sys.path.insert(0, str(ROOT / "tests" / "conformance"))
+from harness import RunnerServer  # noqa: E402
 
 
 def _write_safetensors(tensors, path):
@@ -94,13 +98,16 @@ def _situ(gate, up, beta=4.0, lin_beta=25.0):
     return g_act * u_act
 
 
-def _pytorch_kimi_forward(tokens_idx, cfg, W):
+def _pytorch_kimi_forward(tokens_idx, cfg, W, mm_overrides=None):
     T = len(tokens_idx)
     D = cfg["hidden_size"]
     eps = cfg["rms_norm_eps"]
     bs = cfg["attn_res_block_size"]
 
     prefix = W["embed"][tokens_idx].clone()  # [T, D]
+    if mm_overrides:
+        for pos_start, vis_emb in mm_overrides.items():
+            prefix[pos_start : pos_start + vis_emb.shape[0]] = vis_emb.to(torch.float64)
     blocks = []
 
     for l in range(cfg["num_hidden_layers"]):
@@ -529,7 +536,523 @@ def test_kimi_pytorch_reference_and_replay_and_lora_determinism(tmp_path):
     assert shas[0] == shas[1], f"LoRA training runs were not byte-identical: {shas}"
 
 
+def _write_rgba_png(path: Path, width: int, height: int):
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    raw = bytearray()
+    rgba = torch.zeros((height, width, 4), dtype=torch.uint8)
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            r = (37 * x + 19 * y + 41) & 0xFF
+            g = (73 * x + 53 * y + 97) & 0xFF
+            b = (11 * x + 89 * y + 163) & 0xFF
+            a = 255 if ((x + y) % 3 == 0) else (96 + ((29 * x + 17 * y) % 140))
+            raw.extend((r, g, b, a))
+            rgba[y, x] = torch.tensor([r, g, b, a], dtype=torch.uint8)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + chunk(b"IEND", b"")
+    )
+    path.write_bytes(png)
+    return rgba
+
+
+def _pytorch_moonvit_v2_forward(rgba_u8: torch.Tensor, vcfg: dict, VW: dict) -> torch.Tensor:
+    H, W = rgba_u8.shape[0], rgba_u8.shape[1]
+    P = vcfg["patch_size"]
+    M = vcfg["merge_kernel_size"][0]
+    D = vcfg["vt_hidden_size"]
+    QD = vcfg["qkv_hidden_size"]
+    NH = vcfg["vt_num_attention_heads"]
+    HD = QD // NH
+    vit_eps = float(torch.finfo(torch.float32).eps)
+    proj_eps = float(vcfg["projector_ln_eps"])
+
+    # 1. NaViT geometry (scale=1.0 for small images) + post-resize 8x8 255/180 chessboard alpha + 0 right/bottom pad
+    factor = P * M
+    pad_h = (factor - (H % factor)) % factor
+    pad_w = (factor - (W % factor)) % factor
+    th, tw = H + pad_h, W + pad_w
+
+    chw = torch.full((3, th, tw), -1.0, dtype=torch.float64)  # (0.0 - 0.5) / 0.5 == -1.0
+    for y in range(H):
+        for x in range(W):
+            af = float(int(rgba_u8[y, x, 3])) / 255.0
+            bg = 180.0 if (((y // 8) + (x // 8)) % 2 == 1) else 255.0
+            for c in range(3):
+                comp_u8 = int(math.floor(af * float(int(rgba_u8[y, x, c])) + (1.0 - af) * bg)) & 0xFF
+                vf = float(comp_u8) / 255.0
+                chw[c, y, x] = (vf - 0.5) / 0.5
+
+    # 2. Patch Conv2d + bilinear pos_emb (align_corners=False)
+    hp, wp = th // P, tw // P
+    hm, wm = hp // M, wp // M
+    patches = F.conv2d(chw.unsqueeze(0), VW["patch_proj"], stride=P)[0]  # [D, hp, wp]
+    patches = patches.permute(1, 2, 0).reshape(hp * wp, D)
+
+    pos_src = VW["pos_emb"].permute(2, 0, 1).unsqueeze(0)  # [1, D, pos_h, pos_w]
+    pos_interp = F.interpolate(pos_src, size=(hp, wp), mode="bilinear", align_corners=False)[0]
+    hidden = patches + pos_interp.permute(1, 2, 0).reshape(hp * wp, D)
+
+    # 3. Interleaved (x_cis, y_cis) 2D RoPE (Rope2DPosEmbRepeated)
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, HD, 4, dtype=torch.float64) / float(HD)))
+    rows = torch.arange(hp, dtype=torch.float64).repeat_interleave(wp)
+    cols = torch.arange(wp, dtype=torch.float64).repeat(hp)
+    ang_x = torch.outer(cols, inv_freq)  # [N, HD//4]
+    ang_y = torch.outer(rows, inv_freq)  # [N, HD//4]
+    # Pair 2*m rotates by column x; pair 2*m+1 rotates by row y
+    cos_pairs = torch.stack([ang_x.cos(), ang_y.cos()], dim=-1).reshape(hp * wp, HD // 2)
+    sin_pairs = torch.stack([ang_x.sin(), ang_y.sin()], dim=-1).reshape(hp * wp, HD // 2)
+
+    def apply_rope2d(t_nhd):
+        t_even = t_nhd[:, :, 0::2]
+        t_odd = t_nhd[:, :, 1::2]
+        c = cos_pairs[:, None, :]
+        s = sin_pairs[:, None, :]
+        out = torch.empty_like(t_nhd)
+        out[:, :, 0::2] = t_even * c - t_odd * s
+        out[:, :, 1::2] = t_odd * c + t_even * s
+        return out
+
+    # 4. MoonViT transformer blocks (QD != D, RMSNorm(FLT_EPSILON), gelu_tanh)
+    for blk in VW["blocks"]:
+        xn = _rmsnorm(hidden, blk["norm0"], vit_eps)
+        qkv = F.linear(xn, blk["wqkv"])  # [N, 3*QD]
+        q, k, v = qkv.split(QD, dim=-1)
+        q = apply_rope2d(q.view(-1, NH, HD)).permute(1, 0, 2)  # [NH, N, HD]
+        k = apply_rope2d(k.view(-1, NH, HD)).permute(1, 0, 2)
+        v = v.view(-1, NH, HD).permute(1, 0, 2)
+        scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(HD)
+        att = torch.matmul(scores.softmax(dim=-1), v).permute(1, 0, 2).reshape(-1, QD)
+        hidden = hidden + F.linear(att, blk["wo"])
+
+        xm = _rmsnorm(hidden, blk["norm1"], vit_eps)
+        ff = F.gelu(F.linear(xm, blk["fc0"]), approximate="tanh")
+        hidden = hidden + F.linear(ff, blk["fc1"])
+
+    hidden = _rmsnorm(hidden, VW["final_ln"], vit_eps)
+
+    # 5. sd2_tpool: raster (hp, wp, D) -> (hm, wm, M, M, D)
+    merged = (
+        hidden.view(hm, M, wm, M, D)
+        .permute(0, 2, 1, 3, 4)
+        .reshape(hm * wm, D * M * M)
+    )
+
+    # 6. PatchMergerMLPV2: Linear -> exact GELU -> Linear -> RMSNorm(proj_eps)
+    p0 = F.gelu(F.linear(merged, VW["mm0"]), approximate="none")
+    p2 = F.linear(p0, VW["mm2"])
+    return _rmsnorm(p2, VW["mm_post_norm"], proj_eps)
+
+
+def test_kimi_moonvit_v2_pytorch_reference_multimodal_and_vision_lora(tmp_path):
+    assert RUNNER.exists(), "Build ./runner before running test_kimi_reference.py"
+
+    ckpt = tmp_path / "kimi_vlm_ckpt"
+    ckpt.mkdir()
+    specials = [
+        "[BOS]",
+        "[EOS]",
+        "<|open|>",
+        "<|close|>",
+        "<|sep|>",
+        "<|end_of_msg|>",
+        "<|media_begin|>",
+        "<|media_content|>",
+        "<|media_end|>",
+        "<|media_pad|>",
+        "<|kimi_image_placeholder|>",
+    ]
+    V, D, FFD = 256 + len(specials), 64, 128
+    vcfg = {
+        "model_type": "moonvit",
+        "vt_num_hidden_layers": 2,
+        "vt_hidden_size": 16,
+        "qkv_hidden_size": 24,  # exercises non-square QKV projection (QD=24 != D=16, head_dim=12)!
+        "vt_num_attention_heads": 2,
+        "vt_intermediate_size": 32,
+        "text_hidden_size": D,
+        "patch_size": 4,
+        "init_pos_emb_height": 4,
+        "init_pos_emb_width": 4,
+        "merge_kernel_size": [2, 2],
+        "projector_ln_eps": 1e-5,
+    }
+    cfg = {
+        "architectures": ["KimiK31ForConditionalGeneration"],
+        "model_type": "kimi_k31",
+        "hidden_size": D,
+        "intermediate_size": FFD,
+        "num_hidden_layers": 3,
+        "vocab_size": V,
+        "max_position_embeddings": 2048,
+        "rms_norm_eps": 1e-5,
+        "attn_res_block_size": 2,
+        "activation_situ_beta": 4.0,
+        "activation_situ_linear_beta": 25.0,
+        "first_k_dense_replace": 1,
+        "moe_layer_freq": 1,
+        "kda_gate_rank": 32,
+        "linear_attn_config": {
+            "num_heads": 2,
+            "head_dim": 32,
+            "short_conv_kernel_size": 4,
+            "gate_lower_bound": -5.0,
+            "full_attn_layers": [3],
+        },
+        "num_attention_heads": 2,
+        "qk_nope_head_dim": 32,
+        "qk_rope_head_dim": 32,
+        "v_head_dim": 32,
+        "q_lora_rank": 64,
+        "kv_lora_rank": 64,
+        "mla_use_nope": True,
+        "mla_use_output_gate": True,
+        "dsa_config": {"dsa_layers": [3], "index_num_heads": 2, "index_head_dim": 32, "index_topk": 4},
+        "num_experts": 8,
+        "num_experts_per_token": 3,
+        "num_shared_experts": 1,
+        "moe_intermediate_size": 64,
+        "routed_expert_hidden_size": 64,
+        "latent_moe_use_norm": True,
+        "moe_renormalize": True,
+        "routed_scaling_factor": 1.0,
+        "vision_config": vcfg,
+    }
+    (ckpt / "config.json").write_text(json.dumps(cfg))
+    (ckpt / "preprocessor_config.json").write_text(
+        json.dumps({"media_proc_cfg": {"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}})
+    )
+    lines = [f"{base64.b64encode(bytes([b])).decode()} {b}" for b in range(256)]
+    (ckpt / "tiktoken.model").write_text("\n".join(lines) + "\n")
+    tok_id = {tok: 256 + i for i, tok in enumerate(specials)}
+    (ckpt / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "add_bos_token": False,
+                "bos_token": "[BOS]",
+                "eos_token": "<|end_of_msg|>",
+                "added_tokens_decoder": {
+                    str(256 + i): {"content": tok, "special": True} for i, tok in enumerate(specials)
+                },
+            }
+        )
+    )
+
+    gen = torch.Generator().manual_seed(20261231)
+    st = {}
+    W = {"layers": []}
+    W["embed"], st["language_model.model.embed_tokens.weight"] = _bf16_tensor(gen, (V, D))
+    W["out_norm"], st["language_model.model.norm.weight"] = _bf16_tensor(gen, (D,), 0.1, 1.0)
+    W["lm_head"], st["language_model.lm_head.weight"] = _bf16_tensor(gen, (V, D))
+    W["out_res_norm"], st["language_model.model.output_attn_res_norm.weight"] = _bf16_tensor(gen, (D,), 0.1, 1.0)
+    t_orp, st["language_model.model.output_attn_res_proj.weight"] = _bf16_tensor(gen, (1, D), 0.15)
+    W["out_res_proj"] = t_orp.squeeze(0)
+
+    for l in range(3):
+        p = f"language_model.model.layers.{l}"
+        lw = {}
+        lw["in_norm"], st[f"{p}.input_layernorm.weight"] = _bf16_tensor(gen, (D,), 0.1, 1.0)
+        lw["post_norm"], st[f"{p}.post_attention_layernorm.weight"] = _bf16_tensor(gen, (D,), 0.1, 1.0)
+        lw["attn_res_norm"], st[f"{p}.self_attention_res_norm.weight"] = _bf16_tensor(gen, (D,), 0.1, 1.0)
+        t_arp, st[f"{p}.self_attention_res_proj.weight"] = _bf16_tensor(gen, (1, D), 0.15)
+        lw["attn_res_proj"] = t_arp.squeeze(0)
+        lw["ffn_res_norm"], st[f"{p}.mlp_res_norm.weight"] = _bf16_tensor(gen, (D,), 0.1, 1.0)
+        t_mrp, st[f"{p}.mlp_res_proj.weight"] = _bf16_tensor(gen, (1, D), 0.15)
+        lw["ffn_res_proj"] = t_mrp.squeeze(0)
+
+        if l != 2:
+            lw["q"], st[f"{p}.self_attn.q_proj.weight"] = _bf16_tensor(gen, (64, D))
+            lw["k"], st[f"{p}.self_attn.k_proj.weight"] = _bf16_tensor(gen, (64, D))
+            lw["v"], st[f"{p}.self_attn.v_proj.weight"] = _bf16_tensor(gen, (64, D))
+            for cn in ("q", "k", "v"):
+                t, item = _bf16_tensor(gen, (64, 1, 4), 0.2)
+                lw[f"{cn}_conv"] = t[:, 0, :]
+                st[f"{p}.self_attn.{cn}_conv1d.weight"] = item
+            lw["fa"], st[f"{p}.self_attn.f_a_proj.weight"] = _bf16_tensor(gen, (32, D))
+            lw["fb"], st[f"{p}.self_attn.f_b_proj.weight"] = _bf16_tensor(gen, (64, 32))
+            lw["dt_bias"], st[f"{p}.self_attn.dt_bias"] = _f32_tensor(gen, (64,), 0.1, 0.05)
+            lw["a_log"], st[f"{p}.self_attn.A_log"] = _f32_tensor(gen, (2,), 0.2, -0.5)
+            lw["b"], st[f"{p}.self_attn.b_proj.weight"] = _bf16_tensor(gen, (2, D))
+            lw["g"], st[f"{p}.self_attn.g_proj.weight"] = _bf16_tensor(gen, (64, D))
+            lw["o_norm"], st[f"{p}.self_attn.o_norm.weight"] = _f32_tensor(gen, (32,), 0.1, 1.0)
+            lw["o"], st[f"{p}.self_attn.o_proj.weight"] = _bf16_tensor(gen, (D, 64))
+        else:
+            lw["q_a"], st[f"{p}.self_attn.q_a_proj.weight"] = _bf16_tensor(gen, (64, D))
+            lw["q_a_norm"], st[f"{p}.self_attn.q_a_layernorm.weight"] = _bf16_tensor(gen, (64,), 0.1, 1.0)
+            lw["q_b"], st[f"{p}.self_attn.q_b_proj.weight"] = _bf16_tensor(gen, (128, 64))
+            lw["kv_a"], st[f"{p}.self_attn.kv_a_proj_with_mqa.weight"] = _bf16_tensor(gen, (96, D))
+            lw["kv_a_norm"], st[f"{p}.self_attn.kv_a_layernorm.weight"] = _bf16_tensor(gen, (64,), 0.1, 1.0)
+            lw["kv_b"], st[f"{p}.self_attn.kv_b_proj.weight"] = _bf16_tensor(gen, (128, 64))
+            lw["g"], st[f"{p}.self_attn.g_proj.weight"] = _bf16_tensor(gen, (64, D))
+            lw["o"], st[f"{p}.self_attn.o_proj.weight"] = _bf16_tensor(gen, (D, 64))
+            lw["idx_wq_b"], st[f"{p}.self_attn.indexer.wq_b.weight"] = _bf16_tensor(gen, (64, 64))
+            lw["idx_wk"], st[f"{p}.self_attn.indexer.wk.weight"] = _bf16_tensor(gen, (32, D))
+            lw["idx_kn_w"], st[f"{p}.self_attn.indexer.k_norm.weight"] = _bf16_tensor(gen, (32,), 0.1, 1.0)
+            lw["idx_kn_b"], st[f"{p}.self_attn.indexer.k_norm.bias"] = _bf16_tensor(gen, (32,), 0.05)
+            lw["idx_w"], st[f"{p}.self_attn.indexer.weights_proj.weight"] = _bf16_tensor(gen, (2, D))
+
+        if l == 0:
+            lw["fg"], st[f"{p}.mlp.gate_proj.weight"] = _bf16_tensor(gen, (FFD, D))
+            lw["fu"], st[f"{p}.mlp.up_proj.weight"] = _bf16_tensor(gen, (FFD, D))
+            lw["fd"], st[f"{p}.mlp.down_proj.weight"] = _bf16_tensor(gen, (D, FFD))
+        else:
+            mp = f"{p}.block_sparse_moe"
+            lw["gate"], st[f"{mp}.gate.weight"] = _bf16_tensor(gen, (8, D), 0.25)
+            lw["bias"], st[f"{mp}.gate.e_score_correction_bias"] = _f32_tensor(gen, (8,), 0.05)
+            lw["sh_g"], st[f"{mp}.shared_experts.gate_proj.weight"] = _bf16_tensor(gen, (64, D))
+            lw["sh_u"], st[f"{mp}.shared_experts.up_proj.weight"] = _bf16_tensor(gen, (64, D))
+            lw["sh_d"], st[f"{mp}.shared_experts.down_proj.weight"] = _bf16_tensor(gen, (D, 64))
+            lw["lat_down"], st[f"{mp}.routed_expert_down_proj.weight"] = _bf16_tensor(gen, (64, D))
+            lw["lat_up"], st[f"{mp}.routed_expert_up_proj.weight"] = _bf16_tensor(gen, (D, 64))
+            lw["lat_norm"], st[f"{mp}.routed_expert_norm.weight"] = _bf16_tensor(gen, (64,), 0.1, 1.0)
+            lw["exps"] = []
+            for e in range(8):
+                w1, p1, s1 = _ct_mxfp4_tensor(gen, 64, 64)
+                w3, p3, s3 = _ct_mxfp4_tensor(gen, 64, 64)
+                w2, p2, s2 = _ct_mxfp4_tensor(gen, 64, 64)
+                st[f"{mp}.experts.{e}.w1.weight_packed"], st[f"{mp}.experts.{e}.w1.weight_scale"] = p1, s1
+                st[f"{mp}.experts.{e}.w3.weight_packed"], st[f"{mp}.experts.{e}.w3.weight_scale"] = p3, s3
+                st[f"{mp}.experts.{e}.w2.weight_packed"], st[f"{mp}.experts.{e}.w2.weight_scale"] = p2, s2
+                lw["exps"].append((w1, w3, w2))
+        W["layers"].append(lw)
+
+    # MoonViT-V2 + PatchMergerMLPV2 weights (QD=24 != D_vt=16, mdim=64)
+    D_vt, QD_vt, FF_vt = 16, 24, 32
+    mdim = D_vt * 4
+    VW = {"blocks": []}
+    VW["patch_proj"], st["vision_tower.patch_embed.proj.weight"] = _bf16_tensor(gen, (D_vt, 3, 4, 4), 0.18)
+    VW["pos_emb"], st["vision_tower.patch_embed.pos_emb.weight"] = _bf16_tensor(gen, (4, 4, D_vt), 0.08)
+    for b in range(2):
+        vp = f"vision_tower.encoder.blocks.{b}"
+        vb = {}
+        vb["norm0"], st[f"{vp}.norm0.weight"] = _bf16_tensor(gen, (D_vt,), 0.1, 1.0)
+        vb["wqkv"], st[f"{vp}.wqkv.weight"] = _bf16_tensor(gen, (3 * QD_vt, D_vt), 0.16)
+        vb["wo"], st[f"{vp}.wo.weight"] = _bf16_tensor(gen, (D_vt, QD_vt), 0.16)
+        vb["norm1"], st[f"{vp}.norm1.weight"] = _bf16_tensor(gen, (D_vt,), 0.1, 1.0)
+        vb["fc0"], st[f"{vp}.mlp.fc0.weight"] = _bf16_tensor(gen, (FF_vt, D_vt), 0.16)
+        vb["fc1"], st[f"{vp}.mlp.fc1.weight"] = _bf16_tensor(gen, (D_vt, FF_vt), 0.16)
+        VW["blocks"].append(vb)
+    VW["final_ln"], st["vision_tower.encoder.final_layernorm.weight"] = _bf16_tensor(gen, (D_vt,), 0.1, 1.0)
+    VW["mm0"], st["mm_projector.proj.0.weight"] = _bf16_tensor(gen, (mdim, mdim), 0.15)
+    VW["mm2"], st["mm_projector.proj.2.weight"] = _bf16_tensor(gen, (D, mdim), 0.15)
+    VW["mm_post_norm"], st["mm_projector.post_norm.weight"] = _bf16_tensor(gen, (D,), 0.1, 1.0)
+
+    _write_safetensors(st, ckpt / "model.safetensors")
+
+    out_dir = tmp_path / "kimi_mm_bundle"
+    out_dir.mkdir()
+    base_gguf = out_dir / "kimi_vlm.gguf"
+    mmproj_gguf = out_dir / "kimi_vlm-mmproj-BF16.gguf"
+
+    subprocess.run(
+        [
+            str(RUNNER),
+            "derive",
+            "-m",
+            str(ckpt),
+            "-o",
+            str(base_gguf),
+            "--quant",
+            "bf16",
+            "--embd-quant",
+            "bf16",
+            "--gate-quant",
+            "bf16",
+            "--warm-quant",
+            "mxfp4",
+            "--license",
+            "Apache-2.0",
+        ],
+        check=True,
+    )
+    # Automatic MoonViT-V2 mmproj conversion when -o contains 'mmproj'
+    subprocess.run(
+        [str(RUNNER), "derive", "-m", str(ckpt), "-o", str(mmproj_gguf)],
+        check=True,
+    )
+    assert mmproj_gguf.is_file() and mmproj_gguf.stat().st_size > 1024
+
+    # Non-multiple-of-8 RGBA PNG (19x13 -> padded to 24x16 -> 6x4 patches -> 3x2 = 6 visual tokens)
+    img_path = tmp_path / "alpha_19x13.png"
+    rgba_u8 = _write_rgba_png(img_path, 19, 13)
+    img_b64 = "data:image/png;base64," + base64.b64encode(img_path.read_bytes()).decode("ascii")
+    ref_vis = _pytorch_moonvit_v2_forward(rgba_u8, vcfg, VW)
+    assert ref_vis.shape == (6, D)
+
+    def encode_xtml(parts):
+        ids = []
+        for item in parts:
+            if isinstance(item, int):
+                ids.append(item)
+            elif item in tok_id:
+                ids.append(tok_id[item])
+            else:
+                ids.extend(item.encode("utf-8"))
+        return ids
+
+    # 1. Exact PyTorch FP64 multimodal parity on HTTP /v1/chat/completions (render_kimi_k3 + MoonViT-V2)
+    #    with --no-think (reasoning_effort="none") across CPU (--gpu off) and GPU (--gpu auto),
+    #    using sibling *mmproj*.gguf auto-discovery (no explicit --mmproj passed!).
+    chat_parts_pre = [
+        "<|open|>",
+        'message role="user"',
+        "<|sep|>",
+        "<|media_begin|>",
+        "image 19x13",
+        "<|media_content|>",
+    ]
+    pre_ids = encode_xtml(chat_parts_pre)
+    pos_start = len(pre_ids)
+    full_ids = (
+        pre_ids
+        + [tok_id["<|media_pad|>"]] * 6
+        + encode_xtml(
+            [
+                "<|media_end|>",
+                "What?",
+                "<|close|>",
+                "message",
+                "<|sep|>",
+                "<|end_of_msg|>",
+                "<|open|>",
+                'message role="assistant"',
+                "<|sep|>",
+                "<|open|>",
+                "response",
+                "<|sep|>",
+            ]
+        )
+    )
+    ref_logits_last = _pytorch_kimi_forward(full_ids, cfg, W, mm_overrides={pos_start: ref_vis})[-1]
+    ref_logp_last = F.log_softmax(ref_logits_last, dim=-1)
+    ref_top1 = int(ref_logits_last.argmax())
+
+    for gpu_flag in ("off", "auto"):
+        with RunnerServer(
+            str(RUNNER),
+            base_gguf,
+            ctx=256,
+            parallel=1,
+            extra_args=["--gpu", gpu_flag, "-t", "2"],
+        ) as srv:
+            with urllib.request.urlopen(srv.base_url + "/v1/models", timeout=30) as r:
+                mid = json.load(r)["data"][0]["id"]
+            req = urllib.request.Request(
+                srv.base_url + "/v1/chat/completions",
+                data=json.dumps(
+                    {
+                        "model": mid,
+                        "max_tokens": 1,
+                        "temperature": 0,
+                        "enable_thinking": False,
+                        "logprobs": True,
+                        "top_logprobs": 8,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "image_url", "image_url": {"url": img_b64}},
+                                    {"type": "text", "text": "What?"},
+                                ],
+                            }
+                        ],
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=60) as r:
+                doc = json.load(r)
+            assert doc["usage"]["prompt_tokens"] == len(full_ids), (
+                f"prompt_tokens {doc['usage']['prompt_tokens']} != {len(full_ids)} on gpu={gpu_flag}"
+            )
+            top_list = doc["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+            # Verify top-1 byte/token and tight logprob match against PyTorch FP64 MoonViT-V2 + Kimi-K3.1-Pro!
+            got_tok0 = top_list[0]["token"]
+            exp_tok0 = specials[ref_top1 - 256] if ref_top1 >= 256 else bytes([ref_top1]).decode("latin-1")
+            if ref_top1 < 128 and 32 <= ref_top1 < 127:
+                assert got_tok0 == exp_tok0, f"top1 token {got_tok0!r} != {exp_tok0!r} on gpu={gpu_flag}"
+            max_dlp = abs(float(top_list[0]["logprob"]) - float(ref_logp_last[ref_top1]))
+            assert max_dlp < 5e-4, f"multimodal top-1 logprob diff {max_dlp} >= 5e-4 on gpu={gpu_flag}"
+
+    # 2. Joint Vision + Text LoRA training (--vision-lora all) through Kimi-K3.1-Pro AttnRes:
+    #    descending loss, v.blk.* + mm.* + blk.* adaptation, 2-run byte-identical SHA-256, and VERIFIED replay!
+    vlm_jsonl = tmp_path / "kimi_vlm_train.jsonl"
+    vlm_jsonl.write_text(
+        json.dumps({"image": str(img_path), "prompt": "What?", "completion": " Kimi logo"}) + "\n" * 1
+        + json.dumps({"image": img_b64, "prompt": "Check", "completion": " MoonViT ok"}) + "\n",
+        encoding="utf-8",
+    )
+    vlm_shas = []
+    for run_idx in range(2):
+        ad_out = tmp_path / f"kimi_vlm_lora_{run_idx}.gguf"
+        tr = subprocess.run(
+            [
+                str(RUNNER),
+                "train",
+                str(vlm_jsonl),
+                "-m",
+                str(base_gguf),
+                "--mmproj",
+                str(mmproj_gguf),
+                "--vision-lora",
+                "all",
+                "--out",
+                str(ad_out),
+                "--steps",
+                "4",
+                "--lora-rank",
+                "2",
+                "--lr",
+                "5e-3",
+                "--ctx",
+                "192",
+                "-t",
+                "2",
+                "-s",
+                "2026",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        step_docs = [json.loads(ln) for ln in tr.stdout.splitlines() if ln.strip().startswith("{") and '"loss"' in ln]
+        assert len(step_docs) == 4
+        assert step_docs[2]["loss"] < step_docs[0]["loss"] and step_docs[3]["loss"] < step_docs[1]["loss"], step_docs
+        vlm_shas.append(hashlib.sha256(ad_out.read_bytes()).hexdigest())
+
+    assert vlm_shas[0] == vlm_shas[1], f"Multimodal Vision+Text LoRA runs were not byte-identical: {vlm_shas}"
+    rep = subprocess.run(
+        [
+            str(RUNNER),
+            "attest",
+            "replay",
+            str(tmp_path / "kimi_vlm_lora_0.gguf.train.json"),
+            "-m",
+            str(base_gguf),
+            "--mmproj",
+            str(mmproj_gguf),
+            "--data",
+            str(vlm_jsonl),
+            "--allow-same-binary",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "VERIFIED" in (rep.stdout + rep.stderr)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
-        test_kimi_pytorch_reference_and_replay_and_lora_determinism(Path(td))
+        (Path(td) / "t1").mkdir()
+        test_kimi_pytorch_reference_and_replay_and_lora_determinism(Path(td) / "t1")
+        (Path(td) / "t2").mkdir()
+        test_kimi_moonvit_v2_pytorch_reference_multimodal_and_vision_lora(Path(td) / "t2")
     print("test_kimi_reference.py: ALL CHECKS PASSED")

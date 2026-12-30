@@ -1208,7 +1208,7 @@ static void handle_chat_render_ex(slot_t *s, sock_t fd, jv *req,
                                     .effort = req_inkling_effort(req) };
             continue;
         }
-        if (s->tmpl == TMPL_MISTRAL_V15) {
+        if (s->tmpl == TMPL_MISTRAL_V15 || s->tmpl == TMPL_KIMI_K3) {
             cm[n_cm++] = (chat_msg){ .role = role, .content = "", .name = turn_name,
                                     .source = msgs->items[i] };
             continue;

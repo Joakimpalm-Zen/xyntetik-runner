@@ -4,6 +4,7 @@
 //   2) qwen3vl_merger   (2D rotate_half RoPE, fused QKV, tanh GELU ViT, exact GELU mm.0 + mm.2)
 //   3) pixtral          (2D adjacent-pair RoPE, RMSNorm, SwiGLU ViT, mm.input_norm + mm.patch_merger + mm.1 + mm.2)
 //   4) muse-glimmer-1.5 (32x32 window attention + permute, 2D RoPE, exact GELU mm.0 + mm.1 + mm.2 + trailing RMSNorm)
+//   5) kimi-k3          (MoonViT-V2 qkv_dim != n_embd, interleaved 2D RoPE, RMSNorm, tanh GELU ViT, sd2_tpool + PatchMergerMLPV2)
 //
 // Constructs tiny deterministic F32 mmproj GGUF files in a scratch directory,
 // populates non-zero LoRA A and B across every ViT block and projector site so
@@ -108,6 +109,7 @@ static void gw_kv_af3(FILE *f, const char *k, float a, float b, float c) {
 
 static void write_mmproj_fixture(const char *path, runner_vision_kind kind) {
     const uint32_t D = 16, FF = 32, NH = 2, PROJ = 20, PATCH = 4, MERGE = 2, DEPTH = 2, SIDE = 4;
+    const uint32_t QD = (kind == RUNNER_VIS_KIMI_K3) ? 24 : D;
     const uint32_t MDIM = D * MERGE * MERGE;
     syn_gguf g;
     memset(&g, 0, sizeof g);
@@ -116,6 +118,7 @@ static void write_mmproj_fixture(const char *path, runner_vision_kind kind) {
     const char *ptype = kind == RUNNER_VIS_INKLING2V ? "inkling2v"
                       : kind == RUNNER_VIS_QWEN3VL   ? "qwen3vl_merger"
                       : kind == RUNNER_VIS_PIXTRAL   ? "pixtral"
+                      : kind == RUNNER_VIS_KIMI_K3   ? "kimi-k3"
                       : "muse-glimmer-1.5";
 
     syn_add(&g, "v.patch_embd.weight", 4, PATCH, PATCH, 3, D, 2, 0.25f);
@@ -137,6 +140,8 @@ static void write_mmproj_fixture(const char *path, runner_vision_kind kind) {
         syn_add(&g, "v.pre_ln.bias",   1, D, 1, 1, 1, 2, 0.05f);
         syn_add(&g, "v.post_ln.weight", 1, D, 1, 1, 1, 1, 1.0f);
         syn_add(&g, "v.post_ln.bias",   1, D, 1, 1, 1, 2, 0.05f);
+    } else if (kind == RUNNER_VIS_KIMI_K3) {
+        syn_add(&g, "v.post_ln.weight", 1, D, 1, 1, 1, 1, 1.0f);
     } else {
         syn_add(&g, "v.post_ln.weight", 1, D, 1, 1, 1, 1, 1.0f);
         syn_add(&g, "v.post_ln.bias",   1, D, 1, 1, 1, 2, 0.05f);
@@ -147,7 +152,7 @@ static void write_mmproj_fixture(const char *path, runner_vision_kind kind) {
         #define BNAME(s) (snprintf(nm, sizeof nm, "v.blk.%u.%s", b, (s)), nm)
         syn_add(&g, BNAME("ln1.weight"), 1, D, 1, 1, 1, 1, 1.0f);
         syn_add(&g, BNAME("ln2.weight"), 1, D, 1, 1, 1, 1, 1.0f);
-        if (kind != RUNNER_VIS_PIXTRAL) {
+        if (kind != RUNNER_VIS_PIXTRAL && kind != RUNNER_VIS_KIMI_K3) {
             syn_add(&g, BNAME("ln1.bias"), 1, D, 1, 1, 1, 2, 0.05f);
             syn_add(&g, BNAME("ln2.bias"), 1, D, 1, 1, 1, 2, 0.05f);
         }
@@ -155,9 +160,10 @@ static void write_mmproj_fixture(const char *path, runner_vision_kind kind) {
             syn_add(&g, BNAME("ls1.weight"), 1, D, 1, 1, 1, 1, 0.7f);
             syn_add(&g, BNAME("ls2.weight"), 1, D, 1, 1, 1, 1, 0.8f);
         }
-        if (kind == RUNNER_VIS_QWEN3VL) {
-            syn_add(&g, BNAME("attn_qkv.weight"), 2, D, 3 * D, 1, 1, 2, 0.22f);
-            syn_add(&g, BNAME("attn_qkv.bias"),   1, 3 * D, 1, 1, 1, 2, 0.04f);
+        if (kind == RUNNER_VIS_QWEN3VL || kind == RUNNER_VIS_KIMI_K3) {
+            syn_add(&g, BNAME("attn_qkv.weight"), 2, D, 3 * QD, 1, 1, 2, 0.22f);
+            if (kind == RUNNER_VIS_QWEN3VL)
+                syn_add(&g, BNAME("attn_qkv.bias"), 1, 3 * QD, 1, 1, 1, 2, 0.04f);
         } else {
             syn_add(&g, BNAME("attn_q.weight"), 2, D, D, 1, 1, 2, 0.22f);
             syn_add(&g, BNAME("attn_k.weight"), 2, D, D, 1, 1, 2, 0.22f);
@@ -168,11 +174,14 @@ static void write_mmproj_fixture(const char *path, runner_vision_kind kind) {
                 syn_add(&g, BNAME("attn_v.bias"), 1, D, 1, 1, 1, 2, 0.04f);
             }
         }
-        syn_add(&g, BNAME("attn_out.weight"), 2, D, D, 1, 1, 2, 0.22f);
-        if (kind != RUNNER_VIS_PIXTRAL)
+        syn_add(&g, BNAME("attn_out.weight"), 2, QD, D, 1, 1, 2, 0.22f);
+        if (kind != RUNNER_VIS_PIXTRAL && kind != RUNNER_VIS_KIMI_K3)
             syn_add(&g, BNAME("attn_out.bias"), 1, D, 1, 1, 1, 2, 0.04f);
         if (kind == RUNNER_VIS_PIXTRAL) {
             syn_add(&g, BNAME("ffn_gate.weight"), 2, D, FF, 1, 1, 2, 0.22f);
+            syn_add(&g, BNAME("ffn_up.weight"),   2, D, FF, 1, 1, 2, 0.22f);
+            syn_add(&g, BNAME("ffn_down.weight"), 2, FF, D, 1, 1, 2, 0.22f);
+        } else if (kind == RUNNER_VIS_KIMI_K3) {
             syn_add(&g, BNAME("ffn_up.weight"),   2, D, FF, 1, 1, 2, 0.22f);
             syn_add(&g, BNAME("ffn_down.weight"), 2, FF, D, 1, 1, 2, 0.22f);
         } else {
@@ -200,6 +209,10 @@ static void write_mmproj_fixture(const char *path, runner_vision_kind kind) {
         syn_add(&g, "mm.1.bias",   1, FF, 1, 1, 1, 2, 0.04f);
         syn_add(&g, "mm.2.weight", 2, FF, PROJ, 1, 1, 2, 0.22f);
         syn_add(&g, "mm.2.bias",   1, PROJ, 1, 1, 1, 2, 0.04f);
+    } else if (kind == RUNNER_VIS_KIMI_K3) {
+        syn_add(&g, "mm.0.weight", 2, MDIM, MDIM, 1, 1, 2, 0.22f);
+        syn_add(&g, "mm.2.weight", 2, MDIM, PROJ, 1, 1, 2, 0.22f);
+        syn_add(&g, "mm.post_norm.weight", 1, PROJ, 1, 1, 1, 1, 1.0f);
     } else {
         syn_add(&g, "mm.0.weight", 2, MDIM, FF, 1, 1, 2, 0.22f);
         syn_add(&g, "mm.1.weight", 2, FF, FF, 1, 1, 2, 0.22f);
@@ -211,7 +224,7 @@ static void write_mmproj_fixture(const char *path, runner_vision_kind kind) {
     fwrite("GGUF", 1, 4, f);
     gw_u32(f, 3);
     gw_u64(f, (uint64_t)g.n);
-    gw_u64(f, 16);
+    gw_u64(f, kind == RUNNER_VIS_KIMI_K3 ? 19 : 16);
     gw_kv_str(f, "general.architecture", "clip");
     gw_kv_str(f, "general.type", "mmproj");
     gw_kv_bool(f, "clip.has_vision_encoder", 1);
@@ -220,6 +233,11 @@ static void write_mmproj_fixture(const char *path, runner_vision_kind kind) {
     gw_kv_u32(f, "clip.vision.image_size", SIDE * PATCH);
     gw_kv_u32(f, "clip.vision.patch_size", PATCH);
     gw_kv_u32(f, "clip.vision.embedding_length", D);
+    if (kind == RUNNER_VIS_KIMI_K3) {
+        gw_kv_u32(f, "clip.vision.attention.qkv_length", QD);
+        gw_kv_bool(f, "clip.vision.use_rms_norm", 1);
+        gw_kv_f32(f, "clip.vision.projector_layer_norm_epsilon", 1e-5f);
+    }
     gw_kv_u32(f, "clip.vision.feed_forward_length", FF);
     gw_kv_u32(f, "clip.vision.block_count", DEPTH);
     gw_kv_u32(f, "clip.vision.attention.head_count", NH);
@@ -527,6 +545,7 @@ int main(void) {
     check_family(dir, RUNNER_VIS_QWEN3VL,   "qwen3vl_merger");
     check_family(dir, RUNNER_VIS_PIXTRAL,   "pixtral");
     check_family(dir, RUNNER_VIS_MUSE15,    "muse-glimmer-1.5");
+    check_family(dir, RUNNER_VIS_KIMI_K3,   "kimi-k3");
 
     plat_rmdir(dir);
     puts("vision lora gradient and device parity tests ok");

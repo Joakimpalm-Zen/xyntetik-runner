@@ -724,6 +724,10 @@ static bool km_encode_f32_row(int qtype, const float *src, uint8_t *dst, int n_i
     if (qtype == T_F32) {
         memcpy(dst, src, (size_t)n_in * 4u);
         return true;
+    } else if (qtype == T_F16) {
+        uint16_t *out = (uint16_t *)dst;
+        for (int i = 0; i < n_in; i++) out[i] = f32_to_f16_soft(src[i]);
+        return true;
     } else if (qtype == T_BF16) {
         uint16_t *out = (uint16_t *)dst;
         for (int i = 0; i < n_in; i++) out[i] = km_f32_to_bf16(src[i]);
@@ -1168,6 +1172,10 @@ static bool km_build_synthetic_vocab(int n_vocab, km_vocab *v) {
         else if (off == 3) { snprintf(buf, sizeof(buf), "<|open|>");       v->token_type[i] = 4; }
         else if (off == 4) { snprintf(buf, sizeof(buf), "<|close|>");      v->token_type[i] = 4; }
         else if (off == 5) { snprintf(buf, sizeof(buf), "<|sep|>");        v->token_type[i] = 4; }
+        else if (n_spec >= 16 && off == 6) { snprintf(buf, sizeof(buf), "<|media_begin|>");   v->token_type[i] = 3; }
+        else if (n_spec >= 16 && off == 7) { snprintf(buf, sizeof(buf), "<|media_content|>"); v->token_type[i] = 3; }
+        else if (n_spec >= 16 && off == 8) { snprintf(buf, sizeof(buf), "<|media_end|>");     v->token_type[i] = 3; }
+        else if (n_spec >= 16 && off == 9) { snprintf(buf, sizeof(buf), "<|media_pad|>");     v->token_type[i] = 3; }
         else if (i == n_vocab - 2) { snprintf(buf, sizeof(buf), "[UNK]");  v->unk_id = i; v->token_type[i] = 3; }
         else if (i == n_vocab - 1) { snprintf(buf, sizeof(buf), "[PAD]");  v->pad_id = i; v->token_type[i] = 3; }
         else { snprintf(buf, sizeof(buf), "<|reserved_token_%d|>", i);     v->token_type[i] = 3; }
@@ -1729,14 +1737,396 @@ static bool km_is_spine_safe_quant(int q) {
     return q == T_F32 || q == T_F16 || q == T_BF16 || q == T_Q8_0 || q == T_Q6_K;
 }
 
+static bool km_path_is_mmproj_target(const char *path) {
+    if (!path || !*path) return false;
+    const char *base = path;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    for (const char *p = base; *p; p++) {
+        if ((p[0] == 'm' || p[0] == 'M') &&
+            (p[1] == 'm' || p[1] == 'M') &&
+            (p[2] == 'p' || p[2] == 'P') &&
+            (p[3] == 'r' || p[3] == 'R') &&
+            (p[4] == 'o' || p[4] == 'O') &&
+            (p[5] == 'j' || p[5] == 'J'))
+            return true;
+    }
+    return false;
+}
+
+typedef struct {
+    char     name[128];
+    char     st_key[192];
+    int      type;
+    int      n_dims;
+    uint64_t ne[4];
+    uint64_t nbytes;
+    uint64_t offset;
+} km_mm_tensor;
+
+static const km_st_entry *km_find_vis_entry(km_st_shard *cur, const char *src_dir,
+                                            jv *weight_map, const char *key,
+                                            const char *stream_repo, const char *scratch_dir) {
+    char alt[224];
+    snprintf(alt, sizeof(alt), "model.%s", key);
+    const char *cand_keys[2] = { key, alt };
+    for (int a = 0; a < 2; a++) {
+        const char *k = cand_keys[a];
+        const char *sh_rel = "model.safetensors";
+        if (weight_map && weight_map->type == J_OBJ) {
+            const char *s = jv_str(jv_get(weight_map, k), NULL);
+            if (!s) continue;
+            sh_rel = s;
+        }
+        if (!km_ensure_shard(cur, src_dir, sh_rel, stream_repo, scratch_dir))
+            continue;
+        const km_st_entry *se = km_st_find(cur, k);
+        if (se) return se;
+    }
+    return NULL;
+}
+
+// Standalone MoonViT-V2 + PatchMergerMLPV2 -> GGUF mmproj converter (`clip.vision.projector_type = "kimi-k3"`).
+// Invoked automatically when `runner derive -m <Kimi-K3.1-Pro-dir> -o <*mmproj*.gguf>` targets an mmproj filename.
+static int km_derive_mmproj(const kimi_derive_opts *opts) {
+    f16_init();
+    int lin_q = (opts->dense_quant_given || opts->dense_quant != 0)
+              ? opts->dense_quant : T_BF16;
+    if (lin_q != T_BF16 && lin_q != T_F16 && lin_q != T_F32 &&
+        lin_q != T_Q8_0 && lin_q != T_Q6_K && lin_q != T_Q4_K) {
+        fprintf(stderr, "error: derive(kimi-mmproj): --quant supports bf16, f16, f32, q8_0, q6_k, or q4_k\n");
+        return 1;
+    }
+    int emb_q = (lin_q == T_F32 || lin_q == T_F16) ? lin_q : T_BF16;
+
+    const char *stream_repo = (opts->stream_repo && *opts->stream_repo)
+                            ? opts->stream_repo : getenv("RUNNER_KIMI_STREAM_REPO");
+    const char *scratch_dir = (opts->scratch_dir && *opts->scratch_dir)
+                            ? opts->scratch_dir : getenv("RUNNER_KIMI_SCRATCH_DIR");
+
+    char cfg_path[1024];
+    snprintf(cfg_path, sizeof(cfg_path), "%s/config.json", opts->src_path);
+    size_t cfg_len = 0;
+    char *cfg_txt = plat_read_file(cfg_path, 4ULL * 1024ULL * 1024ULL, &cfg_len);
+    if (!cfg_txt) {
+        fprintf(stderr, "error: derive(kimi-mmproj): cannot read %s\n", cfg_path);
+        return 1;
+    }
+    jv *cfg_root = json_parse(cfg_txt, cfg_len);
+    free(cfg_txt);
+    if (!cfg_root || cfg_root->type != J_OBJ) {
+        jv_free(cfg_root);
+        fprintf(stderr, "error: derive(kimi-mmproj): malformed %s\n", cfg_path);
+        return 1;
+    }
+    jv *vc = jv_get(cfg_root, "vision_config");
+    jv *tc = jv_get(cfg_root, "text_config");
+    if (!vc || vc->type != J_OBJ) {
+        jv_free(cfg_root);
+        fprintf(stderr, "error: derive(kimi-mmproj): %s lacks a vision_config object\n", cfg_path);
+        return 1;
+    }
+
+    int vt_layers = (int)jv_num(jv_get(vc, "vt_num_hidden_layers"), 27);
+    int vt_embd   = (int)jv_num(jv_get(vc, "vt_hidden_size"),
+                                jv_num(jv_get(vc, "mm_hidden_size"), 1024));
+    int vt_qkv    = (int)jv_num(jv_get(vc, "qkv_hidden_size"), vt_embd);
+    int vt_heads  = (int)jv_num(jv_get(vc, "vt_num_attention_heads"), 12);
+    int vt_ff     = (int)jv_num(jv_get(vc, "vt_intermediate_size"), 4096);
+    int proj_dim  = (int)jv_num(jv_get(vc, "text_hidden_size"),
+                                tc ? jv_num(jv_get(tc, "hidden_size"), 7168) : 7168);
+    int patch_sz  = (int)jv_num(jv_get(vc, "patch_size"), 14);
+    int pos_h     = (int)jv_num(jv_get(vc, "init_pos_emb_height"), 64);
+    int pos_w     = (int)jv_num(jv_get(vc, "init_pos_emb_width"), pos_h);
+    float proj_eps = (float)jv_num(jv_get(vc, "projector_ln_eps"), 1e-5);
+    int merge_sz  = 2;
+    jv *mks = jv_get(vc, "merge_kernel_size");
+    if (mks && mks->type == J_ARR && mks->n >= 1)
+        merge_sz = (int)jv_num(mks->items[0], 2);
+    else if (mks && mks->type == J_NUM)
+        merge_sz = (int)jv_num(mks, 2);
+    jv_free(cfg_root);
+
+    if (vt_layers <= 0 || vt_layers > 64 || vt_embd <= 0 || vt_qkv <= 0 ||
+        vt_heads <= 0 || (vt_qkv % vt_heads) != 0 || vt_ff <= 0 || proj_dim <= 0 ||
+        patch_sz <= 0 || pos_h <= 0 || pos_h != pos_w || merge_sz <= 0) {
+        fprintf(stderr, "error: derive(kimi-mmproj): invalid vision_config geometry\n");
+        return 1;
+    }
+
+    float img_mean[3] = { 0.5f, 0.5f, 0.5f };
+    float img_std[3]  = { 0.5f, 0.5f, 0.5f };
+    {
+        char pp_path[1024];
+        snprintf(pp_path, sizeof(pp_path), "%s/preprocessor_config.json", opts->src_path);
+        size_t pplen = 0;
+        char *pptxt = plat_read_file(pp_path, 1ULL << 20, &pplen);
+        if (pptxt) {
+            jv *ppr = json_parse(pptxt, pplen);
+            free(pptxt);
+            jv *mpc = ppr ? jv_get(ppr, "media_proc_cfg") : NULL;
+            if (!mpc || mpc->type != J_OBJ) mpc = ppr;
+            jv *jm = mpc ? jv_get(mpc, "image_mean") : NULL;
+            jv *js = mpc ? jv_get(mpc, "image_std")  : NULL;
+            if (jm && jm->type == J_ARR && jm->n >= 3)
+                for (int c = 0; c < 3; c++) img_mean[c] = (float)jv_num(jm->items[c], 0.5);
+            if (js && js->type == J_ARR && js->n >= 3)
+                for (int c = 0; c < 3; c++) img_std[c]  = (float)jv_num(js->items[c], 0.5);
+            jv_free(ppr);
+        }
+    }
+
+    char idx_path[1024];
+    snprintf(idx_path, sizeof(idx_path), "%s/model.safetensors.index.json", opts->src_path);
+    jv *idx_root = NULL;
+    jv *wmap = NULL;
+    if (plat_file_readable(idx_path)) {
+        size_t idx_len = 0;
+        char *idx_txt = plat_read_file(idx_path, 256ULL * 1024ULL * 1024ULL, &idx_len);
+        idx_root = idx_txt ? json_parse(idx_txt, idx_len) : NULL;
+        free(idx_txt);
+        wmap = idx_root ? jv_get(idx_root, "weight_map") : NULL;
+        if (!wmap || wmap->type != J_OBJ) {
+            jv_free(idx_root);
+            fprintf(stderr, "error: derive(kimi-mmproj): failed to read or parse %s\n", idx_path);
+            return 1;
+        }
+    }
+
+    int max_t = vt_layers * 6 + 8;
+    km_mm_tensor *ts = (km_mm_tensor *)calloc((size_t)max_t, sizeof(km_mm_tensor));
+    if (!ts) { jv_free(idx_root); return 1; }
+    int nt = 0;
+
+    #define ADD_MM_T(gname, skey, qt, nd, d0, d1, d2, d3) do { \
+        km_mm_tensor *_t = &ts[nt++]; \
+        snprintf(_t->name, sizeof(_t->name), "%s", (gname)); \
+        snprintf(_t->st_key, sizeof(_t->st_key), "%s", (skey)); \
+        _t->type = (qt); _t->n_dims = (nd); \
+        _t->ne[0] = (uint64_t)(d0); _t->ne[1] = (uint64_t)(d1); \
+        _t->ne[2] = (uint64_t)(d2); _t->ne[3] = (uint64_t)(d3); \
+        uint64_t _rows = ((nd) >= 2 ? _t->ne[1] : 1ULL) * \
+                         ((nd) >= 3 ? _t->ne[2] : 1ULL) * \
+                         ((nd) >= 4 ? _t->ne[3] : 1ULL); \
+        _t->nbytes = (uint64_t)ggml_row_size(_t->type, (int64_t)_t->ne[0]) * _rows; \
+    } while (0)
+
+    int q_d   = km_resolve_row_qtype(lin_q, vt_embd);
+    int q_qkv = km_resolve_row_qtype(lin_q, vt_qkv);
+    int q_ff  = km_resolve_row_qtype(lin_q, vt_ff);
+    int mdim  = vt_embd * merge_sz * merge_sz;
+    int q_mm0 = km_resolve_row_qtype(lin_q, mdim);
+
+    ADD_MM_T("v.patch_embd.weight", "vision_tower.patch_embed.proj.weight",
+             emb_q, 4, patch_sz, patch_sz, 3, vt_embd);
+    ADD_MM_T("v.position_embd.weight", "vision_tower.patch_embed.pos_emb.weight",
+             emb_q, 2, vt_embd, pos_h * pos_w, 1, 1);
+
+    for (int b = 0; b < vt_layers; b++) {
+        char gn[128], sk[192];
+        snprintf(gn, sizeof(gn), "v.blk.%d.ln1.weight", b);
+        snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.norm0.weight", b);
+        ADD_MM_T(gn, sk, T_F32, 1, vt_embd, 1, 1, 1);
+
+        snprintf(gn, sizeof(gn), "v.blk.%d.attn_qkv.weight", b);
+        snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.wqkv.weight", b);
+        ADD_MM_T(gn, sk, q_d, 2, vt_embd, 3 * vt_qkv, 1, 1);
+
+        snprintf(gn, sizeof(gn), "v.blk.%d.attn_out.weight", b);
+        snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.wo.weight", b);
+        ADD_MM_T(gn, sk, q_qkv, 2, vt_qkv, vt_embd, 1, 1);
+
+        snprintf(gn, sizeof(gn), "v.blk.%d.ln2.weight", b);
+        snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.norm1.weight", b);
+        ADD_MM_T(gn, sk, T_F32, 1, vt_embd, 1, 1, 1);
+
+        snprintf(gn, sizeof(gn), "v.blk.%d.ffn_up.weight", b);
+        snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.mlp.fc0.weight", b);
+        ADD_MM_T(gn, sk, q_d, 2, vt_embd, vt_ff, 1, 1);
+
+        snprintf(gn, sizeof(gn), "v.blk.%d.ffn_down.weight", b);
+        snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.mlp.fc1.weight", b);
+        ADD_MM_T(gn, sk, q_ff, 2, vt_ff, vt_embd, 1, 1);
+    }
+
+    ADD_MM_T("v.post_ln.weight", "vision_tower.encoder.final_layernorm.weight",
+             T_F32, 1, vt_embd, 1, 1, 1);
+    ADD_MM_T("mm.0.weight", "mm_projector.proj.0.weight",
+             q_mm0, 2, mdim, mdim, 1, 1);
+    ADD_MM_T("mm.2.weight", "mm_projector.proj.2.weight",
+             q_mm0, 2, mdim, proj_dim, 1, 1);
+    ADD_MM_T("mm.post_norm.weight", "mm_projector.post_norm.weight",
+             T_F32, 1, proj_dim, 1, 1, 1);
+    #undef ADD_MM_T
+
+    km_gw gw = {0};
+    km_gw_u32(&gw, 0x46554747u);
+    km_gw_u32(&gw, 3u);
+    km_gw_u64(&gw, (uint64_t)nt);
+    size_t n_kv_pos = gw.pos;
+    km_gw_u64(&gw, 0ULL);
+
+    bool custom_kimi_lic = !(opts->license && *opts->license) ||
+                           !strcmp(opts->license, "kimi-k3.1-pro") ||
+                           !strcmp(opts->license, "other");
+    const char *lic  = custom_kimi_lic ? "other" : opts->license;
+    const char *repo = (opts->base_model && *opts->base_model)
+                     ? opts->base_model
+                     : "https://huggingface.co/moonshotai/Kimi-K3.1-Pro";
+    uint32_t ftype = lin_q == T_BF16 ? 32u : lin_q == T_F16 ? 1u : lin_q == T_F32 ? 0u :
+                     lin_q == T_Q8_0 ? 7u  : lin_q == T_Q6_K ? 18u : 15u;
+
+    km_gw_kv_str (&gw, "general.architecture", "clip");
+    km_gw_kv_str (&gw, "general.type", "mmproj");
+    km_gw_kv_str (&gw, "general.name", "Kimi-K3.1-Pro-MoonViT-V2");
+    km_gw_kv_str (&gw, "general.license", lic);
+    if (custom_kimi_lic) {
+        km_gw_kv_str(&gw, "general.license.name", "kimi-k3.1-pro");
+        km_gw_kv_str(&gw, "general.license.link", "LICENSE.md");
+    }
+    km_gw_kv_u32 (&gw, "general.base_model.count", 1u);
+    km_gw_kv_str (&gw, "general.base_model.0.name", "Kimi K3.1 Pro");
+    km_gw_kv_str (&gw, "general.base_model.0.organization", "Moonshot AI");
+    km_gw_kv_str (&gw, "general.base_model.0.repo_url", repo);
+    km_gw_kv_u32 (&gw, "general.alignment", 32u);
+    km_gw_kv_u32 (&gw, "general.file_type", ftype);
+
+    km_gw_kv_bool(&gw, "clip.has_vision_encoder", true);
+    km_gw_kv_str (&gw, "clip.vision.projector_type", "kimi-k3");
+    km_gw_kv_u32 (&gw, "clip.vision.block_count", (uint32_t)vt_layers);
+    km_gw_kv_u32 (&gw, "clip.vision.embedding_length", (uint32_t)vt_embd);
+    km_gw_kv_u32 (&gw, "clip.vision.attention.qkv_length", (uint32_t)vt_qkv);
+    km_gw_kv_u32 (&gw, "clip.vision.attention.head_count", (uint32_t)vt_heads);
+    km_gw_kv_u32 (&gw, "clip.vision.feed_forward_length", (uint32_t)vt_ff);
+    km_gw_kv_u32 (&gw, "clip.vision.projection_dim", (uint32_t)proj_dim);
+    km_gw_kv_u32 (&gw, "clip.vision.patch_size", (uint32_t)patch_sz);
+    km_gw_kv_u32 (&gw, "clip.vision.image_size", (uint32_t)(pos_h * patch_sz));
+    km_gw_kv_u32 (&gw, "clip.vision.spatial_merge_size", (uint32_t)merge_sz);
+    km_gw_kv_bool(&gw, "clip.vision.use_rms_norm", true);
+    km_gw_kv_f32 (&gw, "clip.vision.attention.layer_norm_epsilon", FLT_EPSILON);
+    km_gw_kv_f32 (&gw, "clip.vision.projector_layer_norm_epsilon", proj_eps);
+    km_gw_kv_f32 (&gw, "clip.vision.rope_freq_base", 10000.0f);
+    km_gw_kv_arr_f32(&gw, "clip.vision.image_mean", img_mean, 3ULL);
+    km_gw_kv_arr_f32(&gw, "clip.vision.image_std",  img_std,  3ULL);
+    memcpy(gw.buf + n_kv_pos, &gw.n_kv, 8);
+
+    uint64_t dir_bytes = 0;
+    for (int i = 0; i < nt; i++) {
+        dir_bytes += 8ULL + strlen(ts[i].name) + 4ULL + (uint64_t)ts[i].n_dims * 8ULL + 4ULL + 8ULL;
+    }
+    uint64_t data_start = (gw.pos + dir_bytes + 31ULL) & ~31ULL;
+    uint64_t cur_off = 0ULL;
+    for (int i = 0; i < nt; i++) {
+        cur_off = (cur_off + 31ULL) & ~31ULL;
+        ts[i].offset = cur_off;
+        cur_off += ts[i].nbytes;
+    }
+    for (int i = 0; i < nt; i++) {
+        km_gw_str(&gw, ts[i].name);
+        km_gw_u32(&gw, (uint32_t)ts[i].n_dims);
+        for (int d = 0; d < ts[i].n_dims; d++) km_gw_u64(&gw, ts[i].ne[d]);
+        km_gw_u32(&gw, (uint32_t)ts[i].type);
+        km_gw_u64(&gw, ts[i].offset);
+    }
+    while (gw.pos < data_start) km_gw_u8(&gw, 0u);
+
+    char tmp_out[1200];
+    snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", opts->out_path);
+    FILE *fp = plat_fopen(tmp_out, "wb");
+    if (!fp) {
+        fprintf(stderr, "error: derive(kimi-mmproj): cannot open %s for writing\n", tmp_out);
+        free(gw.buf); free(ts); jv_free(idx_root);
+        return 1;
+    }
+    bool ok = (fwrite(gw.buf, 1, gw.pos, fp) == gw.pos);
+    free(gw.buf);
+
+    int n_threads = opts->n_threads > 0 ? opts->n_threads : 8;
+    tpool *pool = tpool_create(n_threads);
+    km_st_shard cur_sh = {0};
+#if !defined(_WIN32)
+    cur_sh.fd = -1;
+#endif
+    uint8_t zero_pad[32] = {0};
+
+    for (int i = 0; ok && i < nt; i++) {
+        const km_mm_tensor *t = &ts[i];
+        uint64_t want_pos = data_start + t->offset;
+        long cur_p = ftell(fp);
+        if (cur_p >= 0 && (uint64_t)cur_p < want_pos) {
+            size_t pad = (size_t)(want_pos - (uint64_t)cur_p);
+            if (pad > sizeof(zero_pad) || fwrite(zero_pad, 1, pad, fp) != pad) { ok = false; break; }
+        }
+        const km_st_entry *se = km_find_vis_entry(&cur_sh, opts->src_path, wmap,
+                                                  t->st_key, stream_repo, scratch_dir);
+        const uint8_t *raw = km_st_ptr(&cur_sh, se);
+        if (!se || !raw) {
+            fprintf(stderr, "error: derive(kimi-mmproj): missing safetensors key '%s'\n", t->st_key);
+            ok = false;
+            break;
+        }
+        uint8_t *out_buf = (uint8_t *)malloc((size_t)(t->nbytes > 0 ? t->nbytes : 1));
+        if (!out_buf) { ok = false; break; }
+
+        if (t->n_dims == 1) {
+            km_read_elem_as_f32(raw, se->dtype, (size_t)t->ne[0], (float *)out_buf);
+        } else if (t->n_dims == 4) {
+            int pdim = (int)(t->ne[0] * t->ne[1] * t->ne[2]);
+            int n_out = (int)t->ne[3];
+            km_q2d_ctx qc = {
+                .raw = raw, .st_dtype = se->dtype, .qtype = t->type,
+                .n_in = pdim, .n_out = n_out,
+                .dst_row_bytes = (size_t)t->nbytes / (size_t)n_out,
+                .dst = out_buf, .failed = 0
+            };
+            tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
+            if (atomic_load_explicit(&qc.failed, memory_order_relaxed)) ok = false;
+        } else {
+            km_q2d_ctx qc = {
+                .raw = raw, .st_dtype = se->dtype, .qtype = t->type,
+                .n_in = (int)t->ne[0], .n_out = (int)t->ne[1],
+                .dst_row_bytes = ggml_row_size(t->type, (int64_t)t->ne[0]),
+                .dst = out_buf, .failed = 0
+            };
+            tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
+            if (atomic_load_explicit(&qc.failed, memory_order_relaxed)) ok = false;
+        }
+        if (ok && fwrite(out_buf, 1, (size_t)t->nbytes, fp) != (size_t)t->nbytes)
+            ok = false;
+        free(out_buf);
+    }
+
+    km_st_close(&cur_sh);
+    if (pool) tpool_destroy(pool);
+    if (fclose(fp) != 0) ok = false;
+    if (ok) {
+        if (plat_rename(tmp_out, opts->out_path) != 0) ok = false;
+    }
+    if (!ok) {
+        (void)plat_remove(tmp_out);
+        free(ts); jv_free(idx_root);
+        return 1;
+    }
+    fprintf(stderr, "derive(kimi-mmproj): wrote %d MoonViT-V2 + PatchMergerMLPV2 tensors (%s) -> %s\n",
+            nt, ggml_type_name(lin_q), opts->out_path);
+    free(ts);
+    jv_free(idx_root);
+    return 0;
+}
+
 int kimi_derive_ingest(const kimi_derive_opts *opts) {
     if (!opts || !opts->src_path || !opts->out_path) {
         fprintf(stderr, "error: derive(kimi): need -m CHECKPOINT_DIR and -o OUT.gguf\n");
         return 1;
     }
+    if (km_path_is_mmproj_target(opts->out_path)) {
+        return km_derive_mmproj(opts);
+    }
 
-    int dense_q = opts->dense_quant ? opts->dense_quant
-                                    : (opts->protect_spine ? T_Q6_K : T_Q4_K);
+    int dense_q = (opts->dense_quant_given || opts->dense_quant != 0)
+                ? opts->dense_quant
+                : (opts->protect_spine ? T_Q6_K : T_Q4_K);
     int gate_q  = opts->gate_quant  ? opts->gate_quant  : T_Q8_0;
     int warm_q  = opts->warm_quant  ? opts->warm_quant  : T_IQ3_XXS;
     int embd_q  = opts->embd_quant  ? opts->embd_quant
@@ -1898,11 +2288,20 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     // Load optional model.safetensors.index.json
     char idx_path[1024];
     snprintf(idx_path, sizeof(idx_path), "%s/model.safetensors.index.json", opts->src_path);
-    size_t idx_len = 0;
-    char *idx_txt = plat_read_file(idx_path, 64ULL * 1024ULL * 1024ULL, &idx_len);
-    jv *idx_root = idx_txt ? json_parse(idx_txt, idx_len) : NULL;
-    free(idx_txt);
-    jv *weight_map = idx_root ? jv_get(idx_root, "weight_map") : NULL;
+    jv *idx_root = NULL;
+    jv *weight_map = NULL;
+    if (plat_file_readable(idx_path)) {
+        size_t idx_len = 0;
+        char *idx_txt = plat_read_file(idx_path, 256ULL * 1024ULL * 1024ULL, &idx_len);
+        idx_root = idx_txt ? json_parse(idx_txt, idx_len) : NULL;
+        free(idx_txt);
+        weight_map = idx_root ? jv_get(idx_root, "weight_map") : NULL;
+        if (!weight_map || weight_map->type != J_OBJ) {
+            jv_free(idx_root);
+            fprintf(stderr, "error: derive(kimi): failed to read or parse %s\n", idx_path);
+            return 1;
+        }
+    }
 
     // Detect whether checkpoint keys carry "language_model.model." or "model." prefix
     const char *lm_prefix = "language_model.model";

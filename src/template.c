@@ -827,18 +827,18 @@ static bool name_in(const char *name, const char *const *list) {
 static bool renderer_honours(int tmpl, int surface, const char *key) {
     static const char *const thinking[] = {
         "apertus", "apertus15", "chatml-think", "gemma4", "gemma4-mainline", "gemma4-bolt", "granite42", "harmony",
-        "hermes4", "inkling2", "k2-horizon", "mellum", "mimo", "minicpm5", "minicpmv", "muse", "muse15",
+        "hermes4", "inkling2", "k2-horizon", "kimi-k3", "mellum", "mimo", "minicpm5", "minicpmv", "muse", "muse15",
         "nemotron", "nemotron35", "ornith", "qwen35", "qwen35-nothink", "qwen36",
         "qwen38", "qwen4", "spark", "spark25", NULL };
     static const char *const preserve[] = { "lfm2", "lfm2-24b", "qwen36", "qwen38", "qwen4", NULL };
     static const char *const effort[] = {
-        "granite42", "inkling2", "k2-horizon", "mistral-v15", "muse", "muse15", "qwen38", "qwen4", "spark", NULL };
+        "granite42", "inkling2", "k2-horizon", "kimi-k3", "mistral-v15", "muse", "muse15", "qwen38", "qwen4", "spark", NULL };
     const char *name = template_name(tmpl);
     if (!strcmp(key, "enable_thinking")) return (tmpl != TMPL_QWEN4 || surface != KWARG_MESSAGES) && name_in(name, thinking);
-    if (!strcmp(key, "preserve_thinking"))
-        return surface == KWARG_CHAT && name_in(name, preserve);
-    if (!strcmp(key, "reasoning_effort"))
-        return surface != KWARG_MESSAGES && name_in(name, effort);
+    if (!strcmp(key, "preserve_thinking")) return surface == KWARG_CHAT && name_in(name, preserve);
+    if (!strcmp(key, "reasoning_effort"))  return surface != KWARG_MESSAGES && name_in(name, effort);
+    if (!strcmp(key, "thinking_effort"))
+        return surface != KWARG_MESSAGES && tmpl == TMPL_KIMI_K3;
     if (!strcmp(key, "reasoning_strength"))
         return surface != KWARG_MESSAGES && !strcmp(name, "muse");
     // Muse-Glimmer-1.5's date and declaration switches reach its renderer from the chat surface only
@@ -5137,12 +5137,97 @@ static jv *kimi_k3_deep_sort(const jv *v) {
     free(tmp.s); return cp;
 }
 
+static bool kimi_k3_emit_text(char *out, size_t cap, size_t *off_io,
+                              const char *txt, size_t len, bool vis_ok) {
+    if (!txt || len == 0 || len >= ((size_t)1 << 48)) return true;
+    const char *ph = "<|kimi_image_placeholder|>";
+    const size_t ph_len = 26u;
+    if (!vis_ok) {
+        if (txt[len] == '\0') {
+            *off_io = emit(out, cap, *off_io, "%s", txt, NULL);
+            return true;
+        }
+        sbuf sb = {0};
+        sb_put(&sb, txt, len);
+        if (sb.failed) { free(sb.s); return false; }
+        *off_io = emit(out, cap, *off_io, "%s", sb.s ? sb.s : "", NULL);
+        free(sb.s);
+        return true;
+    }
+    size_t pos = 0;
+    while (pos < len) {
+        size_t rem = len - pos;
+        size_t rel = rem;
+        if (rem >= ph_len) {
+            for (size_t j = 0; j <= rem - ph_len; j++) {
+                if (!memcmp(txt + pos + j, ph, ph_len)) { rel = j; break; }
+            }
+        }
+        if (rel > 0) {
+            if (pos + rel == len && txt[len] == '\0') {
+                *off_io = emit(out, cap, *off_io, "%s", txt + pos, NULL);
+            } else {
+                sbuf sb = {0};
+                sb_put(&sb, txt + pos, rel);
+                if (sb.failed) { free(sb.s); return false; }
+                *off_io = emit(out, cap, *off_io, "%s", sb.s ? sb.s : "", NULL);
+                free(sb.s);
+            }
+        }
+        if (rel < rem) {
+            *off_io = emit_raw(out, cap, *off_io, "<|media_pad|>", NULL, NULL);
+            pos += rel + ph_len;
+        } else {
+            break;
+        }
+    }
+    return true;
+}
+
+static bool kimi_k3_emit_msg_body(char *out, size_t cap, size_t *off_io,
+                                  const chat_msg *m, bool vis_ok) {
+    jv *uc = m->source ? jv_get((jv *)m->source, "content") : NULL;
+    if (uc && uc->type == J_ARR) {
+        sbuf run = {0};
+        for (int k = 0; k < uc->n; k++) {
+            jv *part = uc->items[k];
+            const char *tp = jv_str(jv_get(part, "type"), "");
+            if (!strcmp(tp, "text") || !strcmp(tp, "input_text") || !strcmp(tp, "output_text")) {
+                const char *tx = jv_str(jv_get(part, "text"), NULL);
+                if (tx && *tx) sb_put(&run, tx, strlen(tx));
+                if (run.failed) { free(run.s); return false; }
+            } else if (vis_ok && (!strcmp(tp, "image") || !strcmp(tp, "input_image") || !strcmp(tp, "image_url"))) {
+                if (run.n > 0) {
+                    bool ok = kimi_k3_emit_text(out, cap, off_io, run.s, run.n, vis_ok);
+                    free(run.s);
+                    memset(&run, 0, sizeof run);
+                    if (!ok) return false;
+                }
+                *off_io = emit_raw(out, cap, *off_io, "<|media_pad|>", NULL, NULL);
+            }
+        }
+        if (run.n > 0) {
+            bool ok = kimi_k3_emit_text(out, cap, off_io, run.s, run.n, vis_ok);
+            free(run.s);
+            if (!ok) return false;
+        } else {
+            free(run.s);
+        }
+        return true;
+    }
+    const char *c = m->content ? m->content : "";
+    if (uc && uc->type == J_STR) c = uc->str;
+    else if (m->source && (!uc || uc->type == J_NULL)) c = "";
+    return kimi_k3_emit_text(out, cap, off_io, c, strlen(c), vis_ok);
+}
+
 static size_t render_kimi_k3(int tmpl, const chat_msg *msgs, int n_msgs,
                              bool add_assistant, int thinking, const jv *tools,
                              char *out, size_t cap, render_state *st) {
     (void)tmpl;
     size_t off = 0;
     bool think_on = (thinking & THINK_MODE_MASK) != THINK_OFF;
+    bool vis_ok   = (thinking & THINK_VISION_OK) != 0;
 
     if (tools && tools->type == J_ARR && tools->n > 0) {
         jv *sorted = kimi_k3_deep_sort(tools);
@@ -5193,7 +5278,8 @@ static size_t render_kimi_k3(int tmpl, const chat_msg *msgs, int n_msgs,
             off = kimi_k3_emit_attr(out, cap, off, "role", role);
             if (mname && mname[0]) off = kimi_k3_emit_attr(out, cap, off, "name", mname);
             off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
-            off = emit(out, cap, off, "%s", m->content ? m->content : "", NULL);
+            if (!kimi_k3_emit_msg_body(out, cap, &off, m, vis_ok && !strcmp(role, "user")))
+                return SIZE_MAX;
             off = emit_raw(out, cap, off, "<|close|>", NULL, NULL);
             off = emit(out, cap, off, "message", NULL, NULL);
             off = emit_raw(out, cap, off, "<|sep|><|end_of_msg|>", NULL, NULL);
@@ -5223,7 +5309,8 @@ static size_t render_kimi_k3(int tmpl, const chat_msg *msgs, int n_msgs,
             off = kimi_k3_emit_attr(out, cap, off, "tool", tname);
             off = kimi_k3_emit_attr(out, cap, off, "index", idx_s);
             off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
-            off = emit(out, cap, off, "%s", m->content ? m->content : "", NULL);
+            if (!kimi_k3_emit_msg_body(out, cap, &off, m, vis_ok))
+                return SIZE_MAX;
             off = emit_raw(out, cap, off, "<|close|>", NULL, NULL);
             off = emit(out, cap, off, "message", NULL, NULL);
             off = emit_raw(out, cap, off, "<|sep|><|end_of_msg|>", NULL, NULL);
@@ -5247,15 +5334,24 @@ static size_t render_kimi_k3(int tmpl, const chat_msg *msgs, int n_msgs,
                 off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
             }
             const char *vis = m->content ? m->content : "";
-            if (m->source) {
-                jv *cv = jv_get((jv *)m->source, "content");
-                if (cv && cv->type == J_STR) vis = cv->str;
-                else if (!cv || cv->type == J_NULL) vis = "";
-            }
+            jv *cv = m->source ? jv_get((jv *)m->source, "content") : NULL;
+            if (cv && cv->type == J_STR) vis = cv->str;
+            else if (m->source && (!cv || cv->type == J_NULL)) vis = "";
             off = emit_raw(out, cap, off, "<|open|>", NULL, NULL);
             off = emit(out, cap, off, "response", NULL, NULL);
             off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
-            if (vis[0]) off = emit(out, cap, off, "%s", vis, NULL);
+            if (cv && cv->type == J_ARR) {
+                for (int k = 0; k < cv->n; k++) {
+                    jv *part = cv->items[k];
+                    const char *tp = jv_str(jv_get(part, "type"), "");
+                    if (!strcmp(tp, "text")) {
+                        const char *tx = jv_str(jv_get(part, "text"), NULL);
+                        if (tx && tx[0]) off = emit(out, cap, off, "%s", tx, NULL);
+                    }
+                }
+            } else if (vis[0]) {
+                off = emit(out, cap, off, "%s", vis, NULL);
+            }
             off = emit_raw(out, cap, off, "<|close|>", NULL, NULL);
             off = emit(out, cap, off, "response", NULL, NULL);
             off = emit_raw(out, cap, off, "<|sep|>", NULL, NULL);
