@@ -1309,12 +1309,105 @@ bool gpu_mem_info(size_t *free_bytes, size_t *total_bytes) {
 
 // ------------------------------------------------ Wave C switches & VMM pool
 
+float gpu_moe_warm_share_qstar(double pcie_gbs, double host_gbs) {
+    if (!(pcie_gbs > 0.0 && host_gbs > 0.0)) return 0.20f;
+    double q = pcie_gbs / (pcie_gbs + host_gbs);
+    if (q < 0.05) q = 0.05;
+    if (q > 0.85) q = 0.85;
+    return (float)q;
+}
+
+static pthread_mutex_t g_ws_cal_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool            g_ws_cal_done = false;
+static float           g_ws_cal_val  = 0.20f;
+static volatile uint64_t g_ws_cal_sink = 0;
+
+static float cuda_warm_share_auto_frac(void) {
+    pthread_mutex_lock(&g_ws_cal_mu);
+    if (g_ws_cal_done) {
+        float cached = g_ws_cal_val;
+        pthread_mutex_unlock(&g_ws_cal_mu);
+        return cached;
+    }
+
+    float q = 0.20f;
+    if (cu_load() && cu.Init(0) == 0) {
+        int ndev = 0;
+        CUdevice dev = 0;
+        if (cu.DeviceGetCount(&ndev) == 0 && ndev >= 1 && cu.DeviceGet(&dev, 0) == 0) {
+            CUcontext probe_ctx = NULL;
+            bool retained = false;
+            if (cu.PrimaryCtxRetain(&probe_ctx, dev) == 0) {
+                if (cu.CtxSetCurrent(probe_ctx) == 0) {
+                    retained = true;
+                } else {
+                    cu.PrimaryCtxRelease(dev);
+                    probe_ctx = NULL;
+                }
+            }
+            if (probe_ctx && cu.MemAllocHost && cu.MemFreeHost) {
+                const size_t pcie_bytes = 8u * 1024u * 1024u;
+                const size_t host_bytes = 16u * 1024u * 1024u;
+                void *h_pin = NULL;
+                CUdeviceptr d_buf = 0;
+                uint64_t *h_mem = (uint64_t *)malloc(host_bytes);
+                if (h_mem && cu.MemAllocHost(&h_pin, pcie_bytes) == 0 &&
+                    cu.MemAlloc(&d_buf, pcie_bytes) == 0) {
+                    memset(h_pin, 0x5a, pcie_bytes);
+                    const size_t nw = host_bytes / sizeof(uint64_t);
+                    for (size_t i = 0; i < nw; i++) h_mem[i] = (uint64_t)i * 2654435761ULL;
+
+                    if (cu.MemcpyHtoD(d_buf, h_pin, pcie_bytes) == 0) {
+                        double t0 = plat_now();
+                        bool ok = true;
+                        for (int r = 0; r < 4; r++) {
+                            if (cu.MemcpyHtoD(d_buf, h_pin, pcie_bytes) != 0) { ok = false; break; }
+                        }
+                        double dt_pcie = plat_now() - t0;
+
+                        uint64_t acc = 0;
+                        for (size_t i = 0; i < nw; i += 8) acc ^= h_mem[i];
+                        double t1 = plat_now();
+                        for (int r = 0; r < 4; r++) {
+                            uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                            for (size_t i = 0; i < nw; i += 4) {
+                                s0 += h_mem[i];
+                                s1 += h_mem[i + 1];
+                                s2 += h_mem[i + 2];
+                                s3 += h_mem[i + 3];
+                            }
+                            acc ^= (s0 + s1) ^ (s2 + s3);
+                        }
+                        double dt_host = plat_now() - t1;
+                        g_ws_cal_sink = acc;
+
+                        if (ok && dt_pcie > 1e-6 && dt_host > 1e-6) {
+                            double pcie_gbs = (4.0 * (double)pcie_bytes / 1e9) / dt_pcie;
+                            double host_gbs = (4.0 * (double)host_bytes / 1e9) / dt_host;
+                            q = gpu_moe_warm_share_qstar(pcie_gbs, host_gbs);
+                        }
+                    }
+                }
+                if (d_buf) cu.MemFree(d_buf);
+                if (h_pin) cu.MemFreeHost(h_pin);
+                free(h_mem);
+            }
+            if (retained) cu.PrimaryCtxRelease(dev);
+        }
+    }
+
+    g_ws_cal_val  = q;
+    g_ws_cal_done = true;
+    pthread_mutex_unlock(&g_ws_cal_mu);
+    return q;
+}
+
 float gpu_moe_warm_share_frac(void) {
     const char *e = getenv("RUNNER_MOE_WARM_SHARE");
     if (!e || !*e) return 0.0f;
     if (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "false")) return 0.0f;
-    if (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true") || !strcmp(e, "auto"))
-        return 0.20f;
+    if (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true")) return 0.20f;
+    if (!strcmp(e, "auto")) return cuda_warm_share_auto_frac();
     char *end = NULL;
     double v = strtod(e, &end);
     if (!end || end == e || !(v > 0.0)) return 0.0f;

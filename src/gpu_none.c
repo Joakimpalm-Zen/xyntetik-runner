@@ -889,6 +889,13 @@ bool gpu_kv_compact_tree(model_t *m, int pos_base, const int *idx, int n_keep) {
 }
 
 float gpu_moe_warm_share_frac(void) { return 0.0f; }
+float gpu_moe_warm_share_qstar(double pcie_gbs, double host_gbs) {
+    if (!(pcie_gbs > 0.0 && host_gbs > 0.0)) return 0.20f;
+    double q = pcie_gbs / (pcie_gbs + host_gbs);
+    if (q < 0.05) q = 0.05;
+    if (q > 0.85) q = 0.85;
+    return (float)q;
+}
 bool  gpu_moe_warm_share_inject_fail(void) { return false; }
 void  gpu_moe_warm_share_test_reset_seq(void) {}
 unsigned long gpu_seg_graph_launches(const model_t *m) { (void)m; return 0; }

@@ -44,7 +44,10 @@ typedef struct {
     uint64_t lookups, hits, misses, inserts, evictions, bypasses, uncached, checks, clears;
     int entries, peak_entries;
     size_t entry_bytes, peak_entry_bytes;   // the entries' mappings (page-rounded), now and at their largest
-    size_t aux_bytes;                       // bypass and scratch buffers, the key table and the entry records
+    size_t aux_bytes;                       // bypass, scratch, recycled free-list slabs, key table and entry records
+    uint64_t slab_reuses;                   // misses satisfied from the recycled anonymous-mapping slab pool
+    int slab_entries;                       // idle slabs currently parked in the recycled free list
+    size_t slab_bytes;                      // page-rounded bytes currently parked in the recycled free list
 } ink2_ec_stats;
 void ink2_ec_get_stats(const ink2_ecache *c, ink2_ec_stats *st);
 // the cache's own resident bytes: entry_bytes + aux_bytes (every page of an entry or buffer is written when filled)

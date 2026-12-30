@@ -17,6 +17,7 @@
 #define EC_MAX_LAYER  64
 #define EC_MAX_EXPERT 1024
 #define EC_KEYS (EC_MAX_LAYER * 2 * EC_MAX_EXPERT)
+#define EC_POOL_CAP   64
 
 typedef struct { int key; float *data; size_t mapped; uint64_t tick; ink2_tensor t; char name[96]; } ec_ent;
 typedef struct { float *data; size_t mapped; ink2_tensor t; char name[96]; } ec_buf;
@@ -27,6 +28,8 @@ struct ink2_ecache {
     ink2_ec_cfg cfg;
     int *slot;                 // [EC_KEYS] -> index into ent, -1 none
     ec_ent **ent; int n_ent, cap_ent;
+    ec_ent *pool[EC_POOL_CAP]; int n_pool;
+    size_t pool_bytes;
     uint64_t now;
     int last[2];               // the keys returned by the last two lookups (pinned), -1 none
     ec_buf bypass[2]; int bypass_k;
@@ -91,17 +94,49 @@ static int ec_key(const char *stack, int e) {
     return (b * 2 + k) * EC_MAX_EXPERT + e;
 }
 
+static void ec_pool_sync_stats(ink2_ecache *c) {
+    c->st.slab_entries = c->n_pool;
+    c->st.slab_bytes   = c->pool_bytes;
+}
+
+static void ec_pool_release_at(ink2_ecache *c, int idx) {
+    ec_ent *s = c->pool[idx];
+    for (int j = idx; j + 1 < c->n_pool; j++) c->pool[j] = c->pool[j + 1];
+    c->n_pool--;
+    c->pool_bytes -= s->mapped;
+    c->st.aux_bytes -= (s->mapped + sizeof(*s));
+    ec_pool_sync_stats(c);
+    unmap_floats(s->data, s->mapped);
+    free(s);
+}
+
+static void ec_pool_drain(ink2_ecache *c) {
+    while (c->n_pool > 0) ec_pool_release_at(c, c->n_pool - 1);
+}
+
 static void ec_drop(ink2_ecache *c, int i) {
     ec_ent *x = c->ent[i];
     c->slot[x->key] = -1;
-    unmap_floats(x->data, x->mapped);
-    c->st.entry_bytes -= x->mapped; c->st.entries--;
-    free(x); c->st.aux_bytes -= sizeof(ec_ent);
+    c->st.entry_bytes -= x->mapped;
+    c->st.entries--;
     c->ent[i] = c->ent[--c->n_ent];
     if (i < c->n_ent) c->slot[c->ent[i]->key] = i;
+
+    if (c->n_pool < EC_POOL_CAP &&
+        (!c->cfg.budget_bytes || c->st.entry_bytes + c->pool_bytes + x->mapped <= c->cfg.budget_bytes)) {
+        c->pool[c->n_pool++] = x;
+        c->pool_bytes += x->mapped;
+        c->st.aux_bytes += x->mapped; // sizeof(*x) is already counted in aux_bytes
+        ec_pool_sync_stats(c);
+        return;
+    }
+    unmap_floats(x->data, x->mapped);
+    free(x);
+    c->st.aux_bytes -= sizeof(ec_ent);
 }
 void ink2_ec_clear(ink2_ecache *c) {
     while (c->n_ent) ec_drop(c, c->n_ent - 1);
+    ec_pool_drain(c);
     c->last[0] = c->last[1] = -1;
     c->st.clears++;
 }
@@ -159,8 +194,31 @@ static const ink2_tensor *ec_get_expert(void *ctx, const char *stack, int e) {
         c->last[1] = c->last[0]; c->last[0] = -1;
         return &b->t;
     }
-    ec_ent *x = calloc(1, sizeof *x);
-    float *d = map_floats(mapped);
+    ec_ent *x = NULL;
+    float *d = NULL;
+    for (int p = c->n_pool - 1; p >= 0; p--) {
+        if (c->pool[p]->mapped == mapped) {
+            x = c->pool[p];
+            for (int j = p; j + 1 < c->n_pool; j++) c->pool[j] = c->pool[j + 1];
+            c->n_pool--;
+            c->pool_bytes -= mapped;
+            c->st.aux_bytes -= (mapped + sizeof(*x));
+            ec_pool_sync_stats(c);
+            d = x->data;
+            memset(x, 0, sizeof(*x));
+            c->st.slab_reuses++;
+            break;
+        }
+    }
+    if (!x) {
+        if (c->cfg.budget_bytes) {
+            while (c->n_pool > 0 &&
+                   c->st.entry_bytes + c->pool_bytes + mapped > c->cfg.budget_bytes)
+                ec_pool_release_at(c, 0);
+        }
+        x = calloc(1, sizeof *x);
+        d = map_floats(mapped);
+    }
     if (!x || !d || c->fill(c->fctx, stack, e, d, &rows, &cols)) { free(x); if (d) unmap_floats(d, mapped); return NULL; }
     if (c->n_ent == c->cap_ent) {
         int nc = c->cap_ent ? 2 * c->cap_ent : 256;

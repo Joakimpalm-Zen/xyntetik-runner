@@ -1405,6 +1405,7 @@ int           gpu_verify_max_rows(const model_t *m);
 bool          gpu_kv_compact_tree(model_t *m, int pos_base, const int *idx, int n_keep);
 
 float         gpu_moe_warm_share_frac(void);
+float         gpu_moe_warm_share_qstar(double pcie_gbs, double host_gbs);
 bool          gpu_moe_warm_share_inject_fail(void);
 void          gpu_moe_warm_share_test_reset_seq(void);
 unsigned long gpu_seg_graph_launches(const model_t *m);

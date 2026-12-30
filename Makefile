@@ -408,6 +408,7 @@ TEST_INKLING2_REQUANT = $(TEST_BATCH:test-batch%=test-inkling2-requant%)
 TEST_INKLING2_KVQ8 = $(TEST_BATCH:test-batch%=test-inkling2-kvq8%)
 TEST_INK2_POOL_BENCH_BIN = $(TEST_BATCH:test-batch%=test-ink2-pool-bench-bin%)
 TEST_NVFP4_DOT = $(TEST_BATCH:test-batch%=test-nvfp4-dot%)
+TEST_URING_ECACHE = $(TEST_BATCH:test-batch%=test-uring-ecache%)
 TEST_INKLING2_VMATH = $(TEST_BATCH:test-batch%=test-inkling2-vmath%)
 TEST_SEND_ERROR = $(TEST_BATCH:test-batch%=test-send-error%)
 TEST_INKLING2_CUDA = test-inkling2-cuda-bin
@@ -583,7 +584,7 @@ $(PMATH_FUZZ_REPLAY_OBJ): src/pmath.c src/pmath.h Makefile
 # macOS default) resolves to whole seconds. The hazard the quant objects'
 # old FORCE guarded is answered by construction rather than by rebuilding
 # them in every one of `make test`'s 17 sub-makes.
-ENGINE_OBJ_NAMES = gguf compat tokenizer model sample vramreg template \
+ENGINE_OBJ_NAMES = gguf compat uring_io tokenizer model sample vramreg template \
                    jsonmode schema schema_tools jsre engine json envelope ed25519 ecdsa oms http \
                    registry provenance respstore receipts watermark kvsnap session scheduler completion api_responses api_anthropic server hfhub
 # ML-DSA-44 receipt signatures. Define the object list before the
@@ -808,7 +809,7 @@ $(OBJDIR)/vision_metal.o: src/vision_metal.m $(HDR) src/kernels_metal_vision.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
 
-SRC = src/gguf.c src/compat.c $(QUANTS_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) src/tokenizer.c src/model.c src/sample.c src/dpo.c \
+SRC = src/gguf.c src/compat.c src/uring_io.c $(QUANTS_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) src/tokenizer.c src/model.c src/sample.c src/dpo.c \
       src/vramreg.c src/npy.c src/ref_logits.c \
       src/template.c src/jsonmode.c $(SCHEMA_SRC) $(QUANTIZE_OBJ) $(TRAIN_LR_OBJ) src/engine.c src/decide.c src/clef.c src/json.c src/envelope.c src/ed25519.c $(MLDSA_SRC) src/ecdsa.c src/oms.c src/http.c src/registry.c src/provenance.c src/lineage.c src/train_record.c src/respstore.c src/receipts.c src/watermark.c src/kvsnap.c src/session.c src/scheduler.c src/completion.c src/api_responses.c src/api_anthropic.c src/server.c src/hfhub.c src/bundle.c \
       src/nemochonk_derive.c src/derive_task.c src/derive.c src/main.c $(GPU_SRC)
@@ -2625,6 +2626,8 @@ $(TEST_INKLING2_VMATH): $(TEST_INKLING2_VMATH_SRC) $(HDR)
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -I src $(TEST_INKLING2_VMATH_SRC) -o $@ $(LDFLAGS)
 $(TEST_NVFP4_DOT): tests/test_nvfp4_dot.c $(OBJDIR)/compat.o src/compat.h $(QUANTS_OBJ)
 	$(CC) $(CFLAGS) -I src tests/test_nvfp4_dot.c $(OBJDIR)/compat.o $(QUANTS_OBJ) -o $@ $(LDFLAGS)
+$(TEST_URING_ECACHE): tests/test_uring_ecache.c $(OBJDIR)/uring_io.o $(OBJDIR)/inkling2_ecache.o src/gpu_none.c $(HDR)
+	$(CC) $(CFLAGS) -I src tests/test_uring_ecache.c $(OBJDIR)/uring_io.o $(OBJDIR)/inkling2_ecache.o src/gpu_none.c -o $@ $(LDFLAGS)
 
 # R4.48.20: TEST-ONLY microbenchmark comparing ink2_par (src/inkling2.c) against
 # the house tpool (src/quants.c) on empty barriers and a 2304x2304 BF16 product
@@ -5255,7 +5258,7 @@ test-gates-core: $(TEST_QWEN4_TRAIN_GRAD) $(OBJDIR)/test-kv-lazy-h32.gguf test-d
       $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_QUANT_KAT) $(TEST_NVFP4_SEGT) $(TEST_METAL_ADMISSION) $(TEST_UTF8_CONSOLE_DEP) $(RUNNER_NO_MANIFEST) \
       $(TEST_QUANTIZE) $(TEST_QUANTIZE_OOM) $(TEST_LINEAGE_OOM) $(TEST_DERIVE_OOM) test-lora.full.gguf \
       $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) $(TEST_GGUF_SPLIT) $(TEST_PARSE) $(TEST_ENVELOPE) $(TEST_TRAIN_RECORD) $(TEST_SHA256) $(TEST_ED25519) $(TEST_MLDSA) $(TEST_PMATH) $(TEST_PMATH_EXPF) $(TEST_PMATH_EXPF_DEFAULT) $(TEST_PMATH_SOFTMAX) $(TEST_PMATH_GATE) $(TEST_FPCLASS) $(TEST_ACT) $(TEST_ECDSA) $(TEST_WATERMARK) $(TEST_CANON_KERNELS) \
-      $(TEST_THREAD_DEFAULT) $(TEST_TPOOL_SPIN) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) $(TEST_INKLING2_FAST) $(INKLING2_TINY_DENSE) $(TEST_INKLING2_REQUANT) $(INKLING2_TINY_VARIED) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VERIFY) $(INKLING2_VERIFY_FIXTURE) $(TEST_NVFP4_DOT) $(TEST_INKLING2_VMATH) $(TEST_SEND_ERROR) \
+      $(TEST_THREAD_DEFAULT) $(TEST_TPOOL_SPIN) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) $(TEST_INKLING2_FAST) $(INKLING2_TINY_DENSE) $(TEST_INKLING2_REQUANT) $(INKLING2_TINY_VARIED) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VERIFY) $(INKLING2_VERIFY_FIXTURE) $(TEST_NVFP4_DOT) $(TEST_URING_ECACHE) $(TEST_INKLING2_VMATH) $(TEST_SEND_ERROR) \
       $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) \
       $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_RESTART) $(TEST_PFX_PERSIST) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) \
       $(TEST_SCHED_TURN) $(TEST_STREAM_OUT) $(TEST_RESIDENCY) $(TEST_CAPACITY) $(TEST_BUDGET) $(TEST_ATTRIB_DEP) \
@@ -5275,6 +5278,7 @@ test-gates-core-run:
 	./$(TEST_RECURRENT)
 	RECURRENT_FIXTURE=test-lfm2.gguf ./$(TEST_RECURRENT)
 	RECURRENT_FIXTURE=test-lfm2-moe.gguf ./$(TEST_RECURRENT)
+	./$(TEST_URING_ECACHE)
 	./$(TEST_LONGROPE)
 	@set -e; \
 	$(PYTHON) scripts/make-test-model.py --wide test-prefill-wide.gguf > /dev/null; \
@@ -7116,7 +7120,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_PMATH) $(TEST_PMATH_EXPF) $(TEST_PMATH_EXPF_DEFAULT) $(TEST_PMATH_GATE) $(TEST_PMATH_CALLERS_D) \
     $(TEST_PMATH_CALLERS_P) $(TEST_PMATH_SOFTMAX) $(BENCH_PMATH_LOOPS) $(TEST_MLDSA) $(TEST_WATERMARK) \
     $(TEST_ECDSA) $(TEST_THREAD_DEFAULT) $(TEST_TPOOL_SPIN) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) $(TEST_INKLING2_FAST) \
-    $(TEST_INKLING2_REQUANT) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VERIFY) $(TEST_INKLING2_VMATH) $(TEST_NVFP4_DOT) \
+    $(TEST_INKLING2_REQUANT) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VERIFY) $(TEST_INKLING2_VMATH) $(TEST_NVFP4_DOT) $(TEST_URING_ECACHE) \
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
     $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) $(TEST_METAL_SOFTF64) $(TEST_METAL_DN_SUBNORMAL) \

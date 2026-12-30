@@ -430,6 +430,17 @@ int main(int argc, char **argv) {
     ck(gran >= 4096 && (gran & (gran - 1u)) == 0,
        "cuMemGetAllocationGranularity dynamically reports power-of-two granule >= 4 KiB");
 
+    plat_setenv("RUNNER_MOE_WARM_SHARE", "1");
+    float ws_one = gpu_moe_warm_share_frac();
+    plat_setenv("RUNNER_MOE_WARM_SHARE", "auto");
+    float ws_auto1 = gpu_moe_warm_share_frac();
+    float ws_auto2 = gpu_moe_warm_share_frac();
+    plat_setenv("RUNNER_MOE_WARM_SHARE", "");
+    ck(fabsf(ws_one - 0.20f) < 1e-6f &&
+       ws_auto1 >= 0.05f && ws_auto1 <= 0.85f &&
+       ws_auto1 == ws_auto2,
+       "RUNNER_MOE_WARM_SHARE=1 preserves 0.20 while auto calibrates and caches FreeToken q* in [0.05, 0.85]");
+
     test_direct_vmm_pool_and_rollback();
     test_generic_moe_vmm_and_seg_graph(argv[1]);
     if (argc >= 3) {
