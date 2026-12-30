@@ -387,7 +387,31 @@ def test_kimi_pytorch_reference_and_replay_and_lora_determinism(tmp_path):
         check=True,
     )
 
-    # 1. Compare runner --score (--gpu off AND --gpu auto) against independent PyTorch FP64!
+    # 1. Compare runner --score (--gpu off AND --gpu auto) against independent PyTorch FP64
+    #    and verify --info fit --format json KV & device-route consistency!
+    fit_off = json.loads(
+        subprocess.run(
+            [str(RUNNER), "-m", str(gguf_path), "--gpu", "off", "-c", "128", "--info", "fit", "--format", "json"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    fit_auto = json.loads(
+        subprocess.run(
+            [str(RUNNER), "-m", str(gguf_path), "--gpu", "auto", "-c", "128", "--info", "fit", "--format", "json"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    assert fit_off["estimate"]["kv_flat_bytes"]["f16"] > 0
+    assert fit_off["estimate"]["kv_flat_bytes"]["f16"] == fit_auto["estimate"]["kv_flat_bytes"]["f16"]
+    assert fit_off["plans"]["device"] is None
+    if sys.platform == "darwin":
+        assert fit_auto["plans"]["device"] is None
+        assert fit_auto["detail"]["kimi"]["vram_spine_layers"] == 0
+
     prompt = "Kimi-K3.1-Pro exact parity!"
     toks = list(prompt.encode("utf-8"))
     ref_logits = _pytorch_kimi_forward(toks, cfg, W)

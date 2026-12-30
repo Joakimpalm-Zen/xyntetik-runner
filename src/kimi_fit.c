@@ -172,15 +172,16 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
     }
 
     if (s->n_moe_blocks > 0) {
-        if (s->n_expert < 2 || s->n_expert_used < 1 || s->n_expert_used > s->n_expert)
-            return km_fail(why, why_cap, "invalid MoE expert_count=%d used=%d",
+        if (s->n_expert < 2 || s->n_expert_used < 1 || s->n_expert_used > s->n_expert ||
+            s->n_expert_used > 16)
+            return km_fail(why, why_cap, "invalid MoE expert_count=%d used=%d (max used=16)",
                            s->n_expert, s->n_expert_used);
         if (s->n_ff_exp < 32 || (s->n_ff_exp % 32) != 0)
             return km_fail(why, why_cap, "kimi.expert_feed_forward_length %d must be multiple of 32",
                            s->n_ff_exp);
         int exp_in = s->moe_latent > 0 ? s->moe_latent : s->n_embd;
-        if ((exp_in % 32) != 0)
-            return km_fail(why, why_cap, "routed expert input dim %d must be multiple of 32", exp_in);
+        if (exp_in < 32 || exp_in > 8192 || (exp_in % 32) != 0)
+            return km_fail(why, why_cap, "routed expert input dim %d must be multiple of 32 in [32, 8192]", exp_in);
     }
 
     const gguf_kv *kv_hot = gguf_get(g, "kimi.expert_hot_count");
@@ -642,15 +643,18 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
     uint64_t idx_row = s->idx_heads > 0 ? (uint64_t)s->idx_dim * 2ULL : 0ULL;
     p->dsa_kv_row_bytes = mla_row + idx_row;
 
-    uint64_t dsa_kv_total = (uint64_t)s->n_dsa_blocks * p->dsa_kv_row_bytes *
-                            (uint64_t)n_ctx * (uint64_t)slots;
+    uint64_t dsa_kv_device = (uint64_t)s->n_dsa_blocks * p->dsa_kv_row_bytes *
+                             (uint64_t)n_ctx * (uint64_t)slots;
+    uint64_t dsp_kv_host = 0ULL;
     if (p->dspark_on) {
-        int swa_rows = n_ctx < (s->dspark_swa + 16) ? n_ctx : (s->dspark_swa + 16);
-        uint64_t dsp_kv = (uint64_t)s->n_dspark_layers * 2ULL *
-                          (uint64_t)s->dspark_kv_heads * (uint64_t)s->dspark_head_dim *
-                          2ULL * (uint64_t)swa_rows * (uint64_t)slots;
-        dsa_kv_total += dsp_kv;
+        int swa_rows = s->dspark_swa + 32;
+        if (swa_rows > n_ctx + 32) swa_rows = n_ctx + 32;
+        dsp_kv_host = (uint64_t)s->n_dspark_layers * 2ULL *
+                      (uint64_t)s->dspark_kv_heads * (uint64_t)s->dspark_head_dim *
+                      4ULL * (uint64_t)swa_rows * (uint64_t)slots;
     }
+    uint64_t dsa_kv_total = dsa_kv_device + dsp_kv_host;
+    p->kv_flat_bytes = dsa_kv_total;
 
     // KDA recurrent FP32 state [kda_heads, kda_head_dim, kda_head_dim] + conv ring:
     // Active slot in VRAM (or DDR5 spillover when 69 layers x 10 slots exceeds VRAM),
@@ -670,8 +674,8 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
     p->hot_per_layer = hot_pl;
 
     if (use_gpu) {
-        p->vram_dsa_kv      = dsa_kv_total;
-        p->vram_kda_rings   = kda_active_all;
+        p->vram_dsa_kv      = 0ULL; // KDA recurrence & Gated DSA KV execute in host RAM
+        p->vram_kda_rings   = 0ULL;
         p->vram_dspark      = p->dspark_on ? s->dspark_bytes : 0ULL;
         p->vram_exps_hot    = s->routed_hot_bytes;
         p->vram_scratch_dma = 512ULL * 1024ULL * 1024ULL; // 512 MiB compute + FreeToken PCIe H2D double buffer
@@ -683,12 +687,12 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
 
         if (s->spine_bytes <= avail_for_spine) {
             p->vram_spine        = s->spine_bytes;
-            p->ram_spine         = 0ULL;
+            p->ram_spine         = dsa_kv_total + kda_active_all;
             p->vram_spine_layers = s->n_layers;
             p->ddr5_spine_layers = 0;
         } else {
             p->vram_spine = avail_for_spine;
-            p->ram_spine  = s->spine_bytes - avail_for_spine;
+            p->ram_spine  = (s->spine_bytes - avail_for_spine) + dsa_kv_total + kda_active_all;
             p->vram_spine_layers = (int)((uint64_t)s->n_layers * p->vram_spine /
                                          (s->spine_bytes ? s->spine_bytes : 1ULL));
             p->ddr5_spine_layers = s->n_layers - p->vram_spine_layers;
@@ -702,9 +706,11 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
     }
 
     p->ram_worker_scratch = (uint64_t)n_threads * 4ULL * 1024ULL * 1024ULL + kda_rollback_host;
-    // 64-slot 4 KB-aligned O_DIRECT io_uring staging ring
+    // Match runtime 64/128-slot 4 KB-aligned O_DIRECT io_uring staging ring (+ rANS unpack ring)
+    uint64_t ring_slots = s->cold_bundle_stride > (4ULL * 1024ULL * 1024ULL) ? 64ULL : 128ULL;
+    uint64_t ring_mult  = s->cold_rans ? 2ULL : 1ULL;
     p->ram_uring_staging = s->cold_bundle_stride > 0
-                         ? 64ULL * s->cold_bundle_stride
+                         ? ring_mult * ring_slots * s->cold_bundle_stride
                          : (64ULL * 1024ULL * 1024ULL);
 
     uint64_t fixed_ram = p->ram_spine + p->ram_worker_scratch + p->ram_uring_staging;
@@ -713,21 +719,24 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
 
     int rem_exp = s->n_moe_blocks > 0 ? (s->n_expert - hot_pl) : 0;
     if (rem_exp > 0 && s->cold_bundle_stride > 0) {
-        if (s->routed_cold_bytes <= avail_for_lru) {
-            p->ram_exps_lru        = s->routed_cold_bytes;
-            p->ddr5_lru_per_layer  = rem_exp;
-            p->nvme_cold_per_layer = 0;
-            p->nvme_cold_bytes     = 0ULL;
+        // Match runtime RUNNER_KIMI_LRU_EXPERTS override; removed once `--moe-cache` covers ARCH_KIMI.
+        const char *elru = getenv("RUNNER_KIMI_LRU_EXPERTS");
+        int lru_pl = 0;
+        if (elru && *elru) {
+            lru_pl = atoi(elru);
         } else {
             uint64_t per_moe_layer_b = avail_for_lru / (uint64_t)s->n_moe_blocks;
-            int lru_pl = (int)(per_moe_layer_b / s->cold_bundle_stride);
-            if (lru_pl > rem_exp) lru_pl = rem_exp;
-            if (lru_pl < 0) lru_pl = 0;
-            p->ddr5_lru_per_layer  = lru_pl;
-            p->nvme_cold_per_layer = rem_exp - lru_pl;
-            p->ram_exps_lru        = (uint64_t)lru_pl * (uint64_t)s->n_moe_blocks * s->cold_bundle_stride;
-            p->nvme_cold_bytes     = s->routed_cold_bytes - p->ram_exps_lru;
+            lru_pl = (int)(per_moe_layer_b / s->cold_bundle_stride);
+            if (lru_pl > 64) lru_pl = 64; // match runtime auto LRU ceiling
         }
+        if (lru_pl > rem_exp) lru_pl = rem_exp;
+        if (lru_pl < 0) lru_pl = 0;
+        p->ddr5_lru_per_layer  = lru_pl;
+        p->nvme_cold_per_layer = rem_exp - lru_pl;
+        p->ram_exps_lru        = (uint64_t)lru_pl * (uint64_t)s->n_moe_blocks * s->cold_bundle_stride;
+        p->nvme_cold_bytes     = (p->nvme_cold_per_layer == 0)
+                               ? 0ULL
+                               : (s->routed_cold_bytes * (uint64_t)p->nvme_cold_per_layer / (uint64_t)rem_exp);
     }
     p->ram_total = fixed_ram + p->ram_exps_lru;
 }
@@ -754,7 +763,9 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     if (slots <= 0) slots = 1;
 
     char gpu_name[256] = "";
-    bool has_gpu = (!mp || mp->gpu_mode != GPU_OFF) && gpu_available(gpu_name, sizeof(gpu_name));
+    gpu_kimi *kprobe = (!mp || mp->gpu_mode != GPU_OFF) ? gpu_kimi_open() : NULL;
+    bool has_gpu = (kprobe != NULL) && gpu_available(gpu_name, sizeof(gpu_name));
+    if (kprobe) gpu_kimi_close(kprobe);
     size_t vram_free = 0, vram_tot = 0;
     if (has_gpu && !gpu_mem_info(&vram_free, &vram_tot)) {
         vram_free = 15ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -763,6 +774,12 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     uint64_t ram_avail = plat_ram_available_bytes();
     uint64_t ram_total = plat_ram_bytes();
     uint64_t vram_budget = (uint64_t)vram_free;
+    // Match runtime RUNNER_KIMI_VRAM_MIB cap; removed once `--reserve vram` governs ARCH_KIMI directly.
+    const char *evram = getenv("RUNNER_KIMI_VRAM_MIB");
+    if (has_gpu && evram && *evram) {
+        uint64_t cap_b = (uint64_t)strtoull(evram, NULL, 10) * 1024ULL * 1024ULL;
+        if (cap_b < vram_budget) vram_budget = cap_b;
+    }
     uint64_t ram_budget  = ram_avail > 0 ? ram_avail : (ram_total * 85ULL / 100ULL);
 
     kimi_fit_plan plan;
@@ -784,7 +801,10 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         fj_bool(w, "sparse", s.n_moe_blocks > 0);
         fj_i64(w, "nextn_blocks_declared", s.n_dspark_layers);
         fj_bool(w, "nextn_blocks_charged", plan.dspark_on);
-        fj_u64(w, "split_parts", 1);
+        uint64_t split_parts = km_gguf_get_u64(g, "split.count",
+                                               (uint64_t)(gguf_map_count(g) > 0 ? gguf_map_count(g) : 1u));
+        if (split_parts == 0ULL) split_parts = 1ULL;
+        fj_u64(w, "split_parts", split_parts);
         fj_end(w);
 
         fj_obj(w, "context");
@@ -796,12 +816,12 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
 
         fj_obj(w, "estimate");
         fj_u64(w, "weights_bytes", s.total_weight_bytes);
-        fj_u64(w, "hot_set_bytes", s.spine_bytes + plan.vram_dspark);
+        fj_u64(w, "hot_set_bytes", s.spine_bytes + (plan.dspark_on ? s.dspark_bytes : 0ULL));
         fj_u64(w, "cpu_matvec_scratch_bytes", plan.ram_worker_scratch);
         fj_null(w, "row_gathered_bytes");
         fj_u64(w, "slots", (uint64_t)slots);
         fj_obj(w, "kv_flat_bytes");
-        fj_u64(w, "f16", plan.vram_dsa_kv);
+        fj_u64(w, "f16", plan.kv_flat_bytes);
         fj_end(w);
         fj_end(w);
 

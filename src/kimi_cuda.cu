@@ -917,7 +917,8 @@ extern "C" __global__ void km_rans_decode_plane(
     uint32_t raw_len,
     uint32_t n_chunks,
     int scatter_mode, // 0 = dst[idx], 1 = dst[idx*17] (MXFP4 e), 2 = dst[(idx>>4)*17 + 1 + (idx&15)] (MXFP4 qs)
-    unsigned char *dst)
+    unsigned char *dst,
+    int *err_flag)
 {
     __shared__ uint16_t s_freq[256];
     __shared__ uint16_t s_cum[256];
@@ -938,7 +939,10 @@ extern "C" __global__ void km_rans_decode_plane(
         s_freq_sum = sum;
     }
     __syncthreads();
-    if (s_freq_sum != 4096u) return;
+    if (s_freq_sum != 4096u) {
+        if (tid == 0 && err_flag) atomicOr(err_flag, 1);
+        return;
+    }
 
     for (int s = tid; s < 256; s += 128) {
         uint32_t c0 = s_cum[s];
@@ -951,10 +955,20 @@ extern "C" __global__ void km_rans_decode_plane(
     uint32_t chunk_id = (uint32_t)(blockIdx.x * blockDim.x + threadIdx.x);
     if (chunk_id >= n_chunks) return;
 
+    uint32_t hdr_chunks = km_u32_le(pbuf + 512u);
+    uint32_t hdr_rawlen = km_u32_le(pbuf + 516u);
+    if (hdr_chunks != n_chunks || hdr_rawlen != raw_len) {
+        if (err_flag) atomicOr(err_flag, 2);
+        return;
+    }
+
     const unsigned char *coff_ptr = pbuf + 520u;
     uint32_t o0 = km_u32_le(coff_ptr + (size_t)chunk_id * 4u);
     uint32_t o1 = km_u32_le(coff_ptr + (size_t)(chunk_id + 1u) * 4u);
-    if (o1 < o0 || (o1 - o0) < 4u) return;
+    if (o1 < o0 || (o1 - o0) < 4u) {
+        if (err_flag) atomicOr(err_flag, 4);
+        return;
+    }
 
     size_t hdr_b = 520u + 4u * ((size_t)n_chunks + 1u);
     const unsigned char *p    = pbuf + hdr_b + o0;
@@ -978,6 +992,9 @@ extern "C" __global__ void km_rans_decode_plane(
         } else {
             dst[(idx >> 4) * 17u + 1u + (idx & 15u)] = sym;
         }
+    }
+    if (p != pend || x != (1u << 23)) {
+        if (err_flag) atomicOr(err_flag, 8);
     }
 }
 

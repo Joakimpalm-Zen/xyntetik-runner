@@ -101,6 +101,8 @@ kimi_uring *kimi_uring_open(const char *path, uint32_t queue_depth, bool direct_
     int flags = O_RDONLY;
 #if defined(O_DIRECT)
     if (direct_io) flags |= O_DIRECT;
+#else
+    direct_io = false;
 #endif
     int fd = plat_open(path, flags, 0);
 #if defined(O_DIRECT)

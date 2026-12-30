@@ -720,23 +720,36 @@ static int km_resolve_row_qtype(int qtype, int n_in) {
     return qtype;
 }
 
-static void km_encode_f32_row(int qtype, const float *src, uint8_t *dst, int n_in) {
+static bool km_encode_f32_row(int qtype, const float *src, uint8_t *dst, int n_in) {
     if (qtype == T_F32) {
         memcpy(dst, src, (size_t)n_in * 4u);
+        return true;
     } else if (qtype == T_BF16) {
         uint16_t *out = (uint16_t *)dst;
         for (int i = 0; i < n_in; i++) out[i] = km_f32_to_bf16(src[i]);
+        return true;
     } else if (qtype == T_Q8_0) {
+        if ((n_in % 32) != 0) return false;
         km_quantize_row_q8_0(src, dst, n_in);
+        return true;
     } else if (qtype == T_Q3_K) {
+        if ((n_in % 256) != 0) return false;
         km_quantize_row_q3_K(src, dst, n_in);
+        return true;
     } else if (qtype == T_Q4_K) {
+        if ((n_in % 256) != 0) return false;
         km_quantize_row_q4_K(src, dst, n_in);
+        return true;
     } else if (qtype == T_Q6_K) {
+        if ((n_in % 256) != 0) return false;
         km_quantize_row_q6_K(src, dst, n_in);
+        return true;
     } else if (qtype == T_IQ3_XXS) {
+        if ((n_in % 256) != 0) return false;
         km_quantize_row_iq3_xxs(src, dst, n_in);
+        return true;
     } else if (qtype == T_MXFP4) {
+        if ((n_in % 32) != 0) return false;
         // Quantize float32 row into canonical block_mxfp4 (E8M0 + half-split nibbles)
         km_mxfp4_block *b = (km_mxfp4_block *)dst;
         for (int ib = 0; ib < n_in / 32; ib++, b++) {
@@ -771,7 +784,9 @@ static void km_encode_f32_row(int qtype, const float *src, uint8_t *dst, int n_i
             for (int j = 0; j < 16; j++)
                 b->qs[j] = (uint8_t)(nibs[j] | (nibs[j + 16] << 4));
         }
+        return true;
     }
+    return false;
 }
 
 // Losslessly repack 1 row of compressed-tensors MXFP4 (consecutive pairs wp[n_in/2]
@@ -861,43 +876,71 @@ static void km_st_close(km_st_shard *sh) {
 }
 
 static bool km_fetch_streaming_shard(const char *repo, const char *shard_rel,
-                                     const char *scratch_dir, char *out_path, size_t out_cap) {
+                                     const char *scratch_dir, char *out_path, size_t out_cap,
+                                     bool *owned_out) {
+    if (owned_out) *owned_out = false;
     if (!repo || !*repo || !shard_rel || !*shard_rel) return false;
+#if defined(_WIN32)
+    (void)scratch_dir; (void)out_path; (void)out_cap;
+    fprintf(stderr, "error: derive(kimi): RUNNER_KIMI_STREAM_REPO streaming requires POSIX tools\n");
+    return false;
+#else
     const char *sdir = (scratch_dir && *scratch_dir) ? scratch_dir : "/tmp";
     snprintf(out_path, out_cap, "%s/%s", sdir, shard_rel);
+    char dl_lock[1152], owned_mark[1152];
+    snprintf(dl_lock, sizeof(dl_lock), "%s.downloading", out_path);
+    snprintf(owned_mark, sizeof(owned_mark), "%s.prefetched", out_path);
     plat_stat_t st;
-    if (plat_stat(out_path, &st) == 0 && st.st_size > 64) return true;
+    if (plat_stat(out_path, &st) == 0 && st.st_size > 64 && plat_stat(dl_lock, &st) != 0) {
+        if (owned_out) *owned_out = (plat_stat(owned_mark, &st) == 0);
+        if (owned_out && *owned_out) (void)plat_remove(owned_mark);
+        return true;
+    }
 
     // Wait seamlessly if an async prefetcher is already streaming this shard into <out_path>.downloading
-    char dl_lock[1152];
-    snprintf(dl_lock, sizeof(dl_lock), "%s.downloading", out_path);
+    bool saw_prefetch = false;
     int waited_s = 0;
     while (plat_stat(dl_lock, &st) == 0 && waited_s < 3600) {
+        saw_prefetch = true;
         if (waited_s == 0)
             fprintf(stderr, "derive(kimi): waiting for prefetched shard %s ...\n", shard_rel);
-#if !defined(_WIN32)
         sleep(1);
-#endif
         waited_s++;
-        if (plat_stat(out_path, &st) == 0 && st.st_size > 64) return true;
+        if (plat_stat(out_path, &st) == 0 && st.st_size > 64) {
+            (void)plat_remove(owned_mark);
+            if (owned_out) *owned_out = true;
+            return true;
+        }
     }
-    if (plat_stat(out_path, &st) == 0 && st.st_size > 64) return true;
+    if (plat_stat(out_path, &st) == 0 && st.st_size > 64) {
+        if (owned_out) *owned_out = saw_prefetch || (plat_stat(owned_mark, &st) == 0);
+        if (owned_out && *owned_out) (void)plat_remove(owned_mark);
+        return true;
+    }
 
-    char url[1024];
+    char url[1024], cache_sub[1152];
     snprintf(url, sizeof(url), "https://huggingface.co/%s/resolve/main/%s", repo, shard_rel);
-    char cmd[3072];
-    snprintf(cmd, sizeof(cmd),
-             "(hf download \"%s\" \"%s\" --local-dir \"%s\" >/dev/null 2>&1 && rm -rf \"%s/.cache\") || "
-             "(curl -fL --retry 5 -o \"%s.part\" \"%s\" && mv \"%s.part\" \"%s\")",
-             repo, shard_rel, sdir, sdir, out_path, url, out_path, out_path);
+    snprintf(cache_sub, sizeof(cache_sub), "%s/.kimi_hf_cache_%ld", sdir, (long)getpid());
+    char cmd[8192];
+    int cn = snprintf(cmd, sizeof(cmd),
+             "(hf download \"%s\" \"%s\" --local-dir \"%s\" --cache-dir \"%s\" >/dev/null 2>&1 && rm -rf \"%s\") || "
+             "(rm -rf \"%s\" && curl -fL --retry 5 -o \"%s.part\" \"%s\" && mv \"%s.part\" \"%s\")",
+             repo, shard_rel, sdir, cache_sub, cache_sub, cache_sub, out_path, url, out_path, out_path);
+    if (cn <= 0 || (size_t)cn >= sizeof(cmd)) return false;
     fprintf(stderr, "derive(kimi): streaming 1 shard %s from %s -> %s ...\n",
             shard_rel, repo, out_path);
     int rc = system(cmd);
-    return rc == 0 && plat_stat(out_path, &st) == 0 && st.st_size > 64;
+    if (rc == 0 && plat_stat(out_path, &st) == 0 && st.st_size > 64) {
+        if (owned_out) *owned_out = true;
+        return true;
+    }
+    return false;
+#endif
 }
 
 static bool km_st_open(km_st_shard *sh, const char *src_dir, const char *shard_rel,
                        const char *stream_repo, const char *scratch_dir) {
+    if (!sh || !src_dir || !shard_rel) return false;
     memset(sh, 0, sizeof(*sh));
 #if !defined(_WIN32)
     sh->fd = -1;
@@ -905,13 +948,14 @@ static bool km_st_open(km_st_shard *sh, const char *src_dir, const char *shard_r
     snprintf(sh->path, sizeof(sh->path), "%s/%s", src_dir, shard_rel);
     plat_stat_t st;
     if (plat_stat(sh->path, &st) != 0) {
+        bool owned = false;
         if (!km_fetch_streaming_shard(stream_repo, shard_rel, scratch_dir,
-                                      sh->path, sizeof(sh->path))) {
+                                      sh->path, sizeof(sh->path), &owned)) {
             fprintf(stderr, "error: derive(kimi): missing safetensors shard '%s/%s'\n",
                     src_dir, shard_rel);
             return false;
         }
-        sh->temp_downloaded = true;
+        sh->temp_downloaded = owned;
     }
 
 #if defined(_WIN32)
@@ -1485,6 +1529,7 @@ typedef struct {
     int            n_out;
     size_t         dst_row_bytes;
     uint8_t       *dst;
+    atomic_int     failed;
 } km_q2d_ctx;
 
 static void km_q2d_worker(void *arg, int r0, int r1) {
@@ -1492,11 +1537,20 @@ static void km_q2d_worker(void *arg, int r0, int r1) {
     km_q2d_ctx *c = (km_q2d_ctx *)arg;
     if (r0 >= r1) { km_ftz_restore(fps); return; }
     float *row_f32 = (float *)malloc((size_t)c->n_in * sizeof(float));
+    if (!row_f32) {
+        atomic_store_explicit(&c->failed, 1, memory_order_relaxed);
+        km_ftz_restore(fps);
+        return;
+    }
     size_t elem_b = !strcmp(c->st_dtype, "F32") ? 4u : 2u;
     for (int r = r0; r < r1; r++) {
+        if (atomic_load_explicit(&c->failed, memory_order_relaxed)) break;
         const uint8_t *srow = c->raw + (size_t)r * (size_t)c->n_in * elem_b;
         km_read_elem_as_f32(srow, c->st_dtype, (size_t)c->n_in, row_f32);
-        km_encode_f32_row(c->qtype, row_f32, c->dst + (size_t)r * c->dst_row_bytes, c->n_in);
+        if (!km_encode_f32_row(c->qtype, row_f32, c->dst + (size_t)r * c->dst_row_bytes, c->n_in)) {
+            atomic_store_explicit(&c->failed, 1, memory_order_relaxed);
+            break;
+        }
     }
     free(row_f32);
     km_ftz_restore(fps);
@@ -1550,7 +1604,10 @@ static bool km_encode_one_expert_mat(const km_st_shard *sh, const char *prefix,
             km_ct_mxfp4_row_to_f32(wp + (size_t)r * (size_t)(n_in / 2),
                                    ws + (size_t)r * (size_t)(n_in / 32),
                                    rf, n_in);
-            km_encode_f32_row(qtype, rf, dst + (size_t)r * row_b, n_in);
+            if (!km_encode_f32_row(qtype, rf, dst + (size_t)r * row_b, n_in)) {
+                free(rf);
+                return false;
+            }
         }
         free(rf);
         return true;
@@ -1567,7 +1624,10 @@ static bool km_encode_one_expert_mat(const km_st_shard *sh, const char *prefix,
     if (!rf) return false;
     for (int r = 0; r < n_out; r++) {
         km_read_elem_as_f32(raw + (size_t)r * (size_t)n_in * elem_b, ew->dtype, (size_t)n_in, rf);
-        km_encode_f32_row(qtype, rf, dst + (size_t)r * row_b, n_in);
+        if (!km_encode_f32_row(qtype, rf, dst + (size_t)r * row_b, n_in)) {
+            free(rf);
+            return false;
+        }
     }
     free(rf);
     return true;
@@ -1688,6 +1748,12 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     if (dense_q != T_BF16 && dense_q != T_Q8_0 && dense_q != T_Q6_K &&
         dense_q != T_Q4_K && dense_q != T_Q3_K && dense_q != T_F32) {
         fprintf(stderr, "error: derive(kimi): bulk spine supports bf16, q8_0, q6_k, q4_k, or q3_k\n");
+        return 1;
+    }
+    if (embd_q != T_BF16 && embd_q != T_Q8_0 && embd_q != T_Q6_K &&
+        embd_q != T_Q4_K && embd_q != T_Q3_K && embd_q != T_IQ3_XXS &&
+        embd_q != T_MXFP4 && embd_q != T_F32) {
+        fprintf(stderr, "error: derive(kimi): --embd-quant supports bf16, q8_0, q6_k, q4_k, q3_k, iq3_xxs, or mxfp4\n");
         return 1;
     }
     if (gate_q != T_BF16 && gate_q != T_Q8_0 && gate_q != T_F32) {
@@ -2693,11 +2759,12 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         .raw = raw, .st_dtype = se->dtype, .qtype = t->type,
                         .n_in = (int)t->ne[0], .n_out = (int)t->ne[1],
                         .dst_row_bytes = ggml_row_size(t->type, (int64_t)t->ne[0]),
-                        .dst = out_buf
+                        .dst = out_buf, .failed = 0
                     };
                     tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
+                    if (atomic_load_explicit(&qc.failed, memory_order_relaxed)) ok = false;
                 }
-                ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                if (ok) ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
                 free(out_buf);
             } else {
                 char lookup_key[256];
@@ -2772,9 +2839,10 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                             .raw = raw, .st_dtype = se->dtype, .qtype = t->type,
                             .n_in = (int)t->ne[0], .n_out = (int)t->ne[1],
                             .dst_row_bytes = ggml_row_size(t->type, (int64_t)t->ne[0]),
-                            .dst = out_buf
+                            .dst = out_buf, .failed = 0
                         };
                         tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
+                        if (atomic_load_explicit(&qc.failed, memory_order_relaxed)) ok = false;
                     } else if (t->kind == KM_SRC_HOT_GATE_UP || t->kind == KM_SRC_HOT_DOWN) {
                         int nh = (int)t->ne[2];
                         const uint16_t *pl = &perm_all[t->layer_out * n_expert];
@@ -2955,12 +3023,15 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         .raw = raw, .st_dtype = se->dtype, .qtype = t->type,
                         .n_in = (int)t->ne[0], .n_out = (int)t->ne[1],
                         .dst_row_bytes = ggml_row_size(t->type, (int64_t)t->ne[0]),
-                        .dst = out_buf
+                        .dst = out_buf, .failed = 0
                     };
                     tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
+                    if (atomic_load_explicit(&qc.failed, memory_order_relaxed)) ok = false;
                 }
-                ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
-                file_pos += t->nbytes;
+                if (ok) {
+                    ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                    file_pos += t->nbytes;
+                }
                 free(out_buf);
                 continue;
             }
@@ -3084,9 +3155,10 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     .raw = raw, .st_dtype = se->dtype, .qtype = t->type,
                     .n_in = (int)t->ne[0], .n_out = (int)t->ne[1],
                     .dst_row_bytes = ggml_row_size(t->type, (int64_t)t->ne[0]),
-                    .dst = out_buf
+                    .dst = out_buf, .failed = 0
                 };
                 tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
+                if (atomic_load_explicit(&qc.failed, memory_order_relaxed)) ok = false;
             } else if (t->kind == KM_SRC_HOT_GATE_UP || t->kind == KM_SRC_HOT_DOWN) {
                 int nh = (int)t->ne[2];
                 const uint16_t *pl = &perm_all[t->layer_out * n_expert];

@@ -183,7 +183,7 @@ static void derive_usage(FILE *f) {
         "  --quant TYPE           Protected Spine precision (default q4_k; or q6_k|q8_0|bf16)\n"
         "  --embd-quant TYPE      precision for token_embd & output (auto q6_k for q4_k)\n"
         "  --gate-quant q8_0|bf16 precision for KDA gates & Gated DSA indexers (default q8_0)\n"
-        "  --warm-quant TYPE      cold O_DIRECT expert bundle codec (iq3_xxs|dual_e8|mxfp4|q2_k|q4_k|bf16)\n"
+        "  --warm-quant TYPE      cold O_DIRECT expert bundle codec (iq3_xxs[_rans]|q3_k[_rans]|mxfp4[_rans]|q4_k[_rans]|q8_0|bf16)\n"
         "  --hot-experts N        VRAM hot routed experts/layer (default 0: full 31.5 GiB spine priority)\n"
         "  --no-mtp               omit embedded Kimi-K3.1-Pro-DSpark speculative drafter\n"
         "  (streaming & DSpark env: RUNNER_KIMI_DSPARK_DIR, RUNNER_KIMI_STREAM_REPO, RUNNER_KIMI_SCRATCH_DIR)\n\n"

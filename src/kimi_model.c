@@ -177,25 +177,24 @@ typedef struct {
     float     *kda_state_host;             // active slot on host (and rollback slots [1..KIMI_SPEC_RING_SLOTS-1])
     float     *kda_conv_host;
     int        kda_snap_pos;
+    int        kda_mark_pos;
     int        kda_verify_rows;
     bool       kda_snap_valid;
+    bool       kda_mark_valid;
 
     // Gated DSA Absorbed NoPE MLA KV cache + Indexer K cache on host (and mirrored on GPU when on_cuda)
     int        mla_kv_row_elems;           // kv_lora_rank + qk_rope_dim (576)
     f16_t     *mla_kv_host;                // [n_dsa_blocks, n_ctx, mla_kv_row_elems]
     f16_t     *idx_k_host;                 // [n_dsa_blocks, n_ctx, idx_dim]
 
-    // GPU device handle & device arenas
+    // GPU device handle & device arenas (KDA recurrence & DSA KV execute on host RAM)
     gpu_kimi  *gpu;
     uint64_t   dev_spine_arena;
     size_t     dev_spine_bytes;
-    uint64_t   dev_kda_state;              // [n_kda_blocks, H * D * D] float32
-    uint64_t   dev_kda_conv;               // [n_kda_blocks, 3 * (K-1) * H * D] float32
-    uint64_t   dev_mla_kv;                 // [n_dsa_blocks, n_ctx, mla_kv_row_elems] uint16
-    uint64_t   dev_idx_k;                  // [n_dsa_blocks, n_ctx, idx_dim] uint16
     uint64_t   dev_x, dev_y, dev_tmp1, dev_tmp2, dev_tmp3, dev_blocks, dev_prefix, dev_logits;
     uint64_t   dev_exp_stage[2];           // PCIe Gen 5 x8 double-buffered staging slots for FreeToken q*
-    uint64_t   dev_rans_stage;             // compressed rANS capsule H2D staging buffer on sm_120
+    uint64_t   dev_rans_stage;             // compressed rANS capsule H2D staging buffer
+    uint64_t   dev_rans_err;               // 4-byte device error flag for km_rans_decode_plane
 
     // DDR5 dynamic LRU cache + O_DIRECT io_uring NVMe streamer (1 handle per GGUF shard w/ cold bundles)
     kimi_uring *uring;                     // first active cold-part uring handle (for telemetry)
@@ -686,8 +685,8 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
             rt->lru_meta  = (km_lru_meta *)calloc((size_t)rt->s.n_moe_blocks * (size_t)lru_pl,
                                                   sizeof(km_lru_meta));
             if (!rt->lru_arena || !rt->lru_meta) {
-                free(rt->lru_arena); rt->lru_arena = NULL;
-                free(rt->lru_meta);  rt->lru_meta  = NULL;
+                kimi_free_aligned4k(rt->lru_arena); rt->lru_arena = NULL;
+                free(rt->lru_meta);                 rt->lru_meta  = NULL;
                 rt->lru_slots_per_layer = 0;
             } else {
                 for (int i = 0; i < rt->s.n_moe_blocks * lru_pl; i++)
@@ -712,14 +711,6 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
                 if (cap_b < free_b) free_b = (size_t)cap_b;
             }
 
-            size_t kda_s_b = (size_t)rt->s.n_kda_blocks * rt->kda_state_floats_per_layer * sizeof(float);
-            size_t kda_c_b = (size_t)rt->s.n_kda_blocks * rt->kda_conv_floats_per_layer  * sizeof(float);
-            size_t mla_b   = (size_t)rt->s.n_dsa_blocks * (size_t)rt->n_ctx *
-                             (size_t)rt->mla_kv_row_elems * sizeof(uint16_t);
-            size_t idx_b   = (rt->s.n_dsa_blocks > 0 && rt->s.idx_heads > 0)
-                           ? ((size_t)rt->s.n_dsa_blocks * (size_t)rt->n_ctx *
-                              (size_t)rt->s.idx_dim * sizeof(uint16_t))
-                           : 0u;
             size_t scr_vec = 16u * (size_t)max_dim * sizeof(float);
             size_t stage_b = rt->s.cold_bundle_stride > 0 ? (size_t)rt->s.cold_bundle_stride : 4096u;
             if (rt->s.n_moe_blocks > 0) {
@@ -732,7 +723,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
                     if (hb > stage_b) stage_b = hb;
                 }
             }
-            size_t reserve_b = kda_s_b + kda_c_b + mla_b + idx_b + 8u * scr_vec +
+            size_t reserve_b = 8u * scr_vec +
                                16u * (size_t)rt->s.n_vocab * sizeof(float) +
                                (rt->s.cold_rans ? 3u : 2u) * stage_b + 384ULL * 1024ULL * 1024ULL;
 
@@ -784,20 +775,6 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
                 }
             }
 
-            if (dev_ok && kda_s_b > 0) {
-                dev_ok = gpu_kimi_alloc(rt->gpu, &rt->dev_kda_state, kda_s_b) &&
-                         gpu_kimi_alloc(rt->gpu, &rt->dev_kda_conv,  kda_c_b) &&
-                         gpu_kimi_memset_zero(rt->gpu, rt->dev_kda_state, kda_s_b) &&
-                         gpu_kimi_memset_zero(rt->gpu, rt->dev_kda_conv,  kda_c_b);
-            }
-            if (dev_ok && mla_b > 0) {
-                dev_ok = gpu_kimi_alloc(rt->gpu, &rt->dev_mla_kv, mla_b) &&
-                         gpu_kimi_memset_zero(rt->gpu, rt->dev_mla_kv, mla_b);
-                if (dev_ok && idx_b > 0) {
-                    dev_ok = gpu_kimi_alloc(rt->gpu, &rt->dev_idx_k, idx_b) &&
-                             gpu_kimi_memset_zero(rt->gpu, rt->dev_idx_k, idx_b);
-                }
-            }
             if (dev_ok) {
                 size_t blk_b = 16u * (size_t)(rt->s.n_attn_res_blocks + 2) *
                                (size_t)rt->s.n_embd * sizeof(float);
@@ -812,7 +789,9 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
                                         16u * (size_t)rt->s.n_vocab * sizeof(float)) &&
                          gpu_kimi_alloc(rt->gpu, &rt->dev_exp_stage[0], stage_b) &&
                          gpu_kimi_alloc(rt->gpu, &rt->dev_exp_stage[1], stage_b) &&
-                         (!rt->s.cold_rans || gpu_kimi_alloc(rt->gpu, &rt->dev_rans_stage, stage_b));
+                         (!rt->s.cold_rans ||
+                          (gpu_kimi_alloc(rt->gpu, &rt->dev_rans_stage, stage_b) &&
+                           gpu_kimi_alloc(rt->gpu, &rt->dev_rans_err, sizeof(int))));
             }
 
             if (dev_ok) {
@@ -831,6 +810,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
             } else {
                 vram_layers = 0;
                 for (int l = 0; l < rt->s.n_layers; l++) rt->layers[l].spine_on_gpu = false;
+                gpu_kimi_free_ptr(rt->gpu, rt->dev_rans_err);
                 gpu_kimi_free_ptr(rt->gpu, rt->dev_rans_stage);
                 gpu_kimi_free_ptr(rt->gpu, rt->dev_exp_stage[0]);
                 gpu_kimi_free_ptr(rt->gpu, rt->dev_exp_stage[1]);
@@ -842,10 +822,6 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
                 gpu_kimi_free_ptr(rt->gpu, rt->dev_tmp1);
                 gpu_kimi_free_ptr(rt->gpu, rt->dev_y);
                 gpu_kimi_free_ptr(rt->gpu, rt->dev_x);
-                gpu_kimi_free_ptr(rt->gpu, rt->dev_idx_k);
-                gpu_kimi_free_ptr(rt->gpu, rt->dev_mla_kv);
-                gpu_kimi_free_ptr(rt->gpu, rt->dev_kda_conv);
-                gpu_kimi_free_ptr(rt->gpu, rt->dev_kda_state);
                 gpu_kimi_free_ptr(rt->gpu, rt->dev_spine_arena);
                 gpu_kimi_close(rt->gpu);
                 rt->gpu = NULL;
@@ -855,7 +831,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
 
     snprintf(rt->route_detail, sizeof(rt->route_detail),
              "kimi_3tier=%s,spine_vram=%d/%d,ddr5_lru=%d/%d,io=%s(%s),freetoken_q=%.2f,ced=%.3f%s%s",
-             rt->on_cuda ? "sm_120+ddr5+nvme" : "cpu+nvme",
+             rt->on_cuda ? "cuda+ddr5+nvme" : "cpu+nvme",
              vram_layers, rt->s.n_layers,
              rt->lru_slots_per_layer, rt->s.n_expert,
              rt->uring ? kimi_uring_backend(rt->uring) : "mmap",
@@ -877,6 +853,7 @@ void model_kimi_free(model_t *m) {
     if (rt->gpu) {
         if (rt->uring_stage_pinned) gpu_kimi_host_unregister(rt->gpu, rt->uring_stage_buf);
         if (rt->lru_arena_pinned)   gpu_kimi_host_unregister(rt->gpu, rt->lru_arena);
+        gpu_kimi_free_ptr(rt->gpu, rt->dev_rans_err);
         gpu_kimi_free_ptr(rt->gpu, rt->dev_rans_stage);
         gpu_kimi_free_ptr(rt->gpu, rt->dev_exp_stage[0]);
         gpu_kimi_free_ptr(rt->gpu, rt->dev_exp_stage[1]);
@@ -888,10 +865,6 @@ void model_kimi_free(model_t *m) {
         gpu_kimi_free_ptr(rt->gpu, rt->dev_tmp1);
         gpu_kimi_free_ptr(rt->gpu, rt->dev_y);
         gpu_kimi_free_ptr(rt->gpu, rt->dev_x);
-        gpu_kimi_free_ptr(rt->gpu, rt->dev_idx_k);
-        gpu_kimi_free_ptr(rt->gpu, rt->dev_mla_kv);
-        gpu_kimi_free_ptr(rt->gpu, rt->dev_kda_conv);
-        gpu_kimi_free_ptr(rt->gpu, rt->dev_kda_state);
         gpu_kimi_free_ptr(rt->gpu, rt->dev_spine_arena);
         gpu_kimi_close(rt->gpu);
     }
@@ -1191,7 +1164,7 @@ static inline void km_cold_capsule_loc(const kimi_shape *s, int l, int cold_idx,
 
 static bool km_gpu_decode_rans_capsule(km_rt *rt, const uint8_t *pkt, size_t pkt_cap,
                                        size_t expect_raw_bytes, uint64_t dst_dev) {
-    if (!rt->gpu || !rt->dev_rans_stage || pkt_cap < 32u) return false;
+    if (!rt->gpu || !rt->dev_rans_stage || !rt->dev_rans_err || pkt_cap < 32u) return false;
     km_rans_hdr hdr;
     memcpy(&hdr, pkt, 32u);
     if (hdr.raw_bytes != (uint32_t)expect_raw_bytes) return false;
@@ -1211,15 +1184,20 @@ static bool km_gpu_decode_rans_capsule(km_rt *rt, const uint8_t *pkt, size_t pkt
                                         (size_t)(hdr.comp_bytes - hdr.plane0_off),
                                         hdr.plane0_len, &n_chunks))
             return false;
-        if (!gpu_kimi_htod_async(rt->gpu, rt->dev_rans_stage, pkt, (size_t)hdr.comp_bytes, 0))
+        if (!gpu_kimi_memset_zero(rt->gpu, rt->dev_rans_err, sizeof(int)) ||
+            !gpu_kimi_htod_async(rt->gpu, rt->dev_rans_stage, pkt, (size_t)hdr.comp_bytes, 0))
             return false;
         uint64_t p_dev = rt->dev_rans_stage + (uint64_t)hdr.plane0_off;
+        uint64_t e_dev = rt->dev_rans_err;
         uint32_t rlen = hdr.plane0_len;
         int smode = 0;
-        void *args[] = { &p_dev, &rlen, &n_chunks, &smode, &dst_dev };
+        void *args[] = { &p_dev, &rlen, &n_chunks, &smode, &dst_dev, &e_dev };
+        int err_host = -1;
         return gpu_kimi_launch(rt->gpu, GPU_KIMI_K_RANS_DECODE_PLANE,
                                (unsigned)((n_chunks + 127u) / 128u), 1u, 1u,
-                               128u, 1u, 1u, 0u, 0, args);
+                               128u, 1u, 1u, 0u, 0, args) &&
+               gpu_kimi_dtoh(rt->gpu, &err_host, rt->dev_rans_err, sizeof(err_host)) &&
+               err_host == 0;
     }
     if (hdr.plane_mode == 1u && hdr.n_planes == 2u) {
         if ((expect_raw_bytes % 17u) != 0) return false;
@@ -1237,20 +1215,25 @@ static bool km_gpu_decode_rans_capsule(km_rt *rt, const uint8_t *pkt, size_t pkt
                                         (size_t)(hdr.comp_bytes - hdr.plane1_off),
                                         hdr.plane1_len, &nc1))
             return false;
-        if (!gpu_kimi_htod_async(rt->gpu, rt->dev_rans_stage, pkt, (size_t)hdr.comp_bytes, 0))
+        if (!gpu_kimi_memset_zero(rt->gpu, rt->dev_rans_err, sizeof(int)) ||
+            !gpu_kimi_htod_async(rt->gpu, rt->dev_rans_stage, pkt, (size_t)hdr.comp_bytes, 0))
             return false;
         uint64_t p0_dev = rt->dev_rans_stage + (uint64_t)hdr.plane0_off;
         uint64_t p1_dev = rt->dev_rans_stage + (uint64_t)hdr.plane1_off;
+        uint64_t e_dev  = rt->dev_rans_err;
         uint32_t rl0 = hdr.plane0_len, rl1 = hdr.plane1_len;
         int sm1 = 1, sm2 = 2;
-        void *a0[] = { &p0_dev, &rl0, &nc0, &sm1, &dst_dev };
-        void *a1[] = { &p1_dev, &rl1, &nc1, &sm2, &dst_dev };
+        void *a0[] = { &p0_dev, &rl0, &nc0, &sm1, &dst_dev, &e_dev };
+        void *a1[] = { &p1_dev, &rl1, &nc1, &sm2, &dst_dev, &e_dev };
+        int err_host = -1;
         return gpu_kimi_launch(rt->gpu, GPU_KIMI_K_RANS_DECODE_PLANE,
                                (unsigned)((nc0 + 127u) / 128u), 1u, 1u,
                                128u, 1u, 1u, 0u, 0, a0) &&
                gpu_kimi_launch(rt->gpu, GPU_KIMI_K_RANS_DECODE_PLANE,
                                (unsigned)((nc1 + 127u) / 128u), 1u, 1u,
-                               128u, 1u, 1u, 0u, 0, a1);
+                               128u, 1u, 1u, 0u, 0, a1) &&
+               gpu_kimi_dtoh(rt->gpu, &err_host, rt->dev_rans_err, sizeof(err_host)) &&
+               err_host == 0;
     }
     return false;
 }
@@ -1267,6 +1250,7 @@ typedef struct {
     int                T;
     int                nth;
     float             *partials;  // [n_threads, T, exp_in]
+    atomic_int         failed;
 } km_cpu_moe_ctx;
 
 static void km_eval_one_expert_cpu(const uint8_t *w1, const uint8_t *w3, const uint8_t *w2,
@@ -1343,6 +1327,9 @@ static void km_cpu_moe_worker(void *arg, int t0, int t1) {
     int nth = c->nth > 0 ? c->nth : 1;
     int n_work = c->n_cpu;
     float *mid = n_work > 0 ? (float *)malloc((size_t)VEC_DOT_MULTI_MAX * (size_t)c->n_ff_exp * sizeof(float)) : NULL;
+    if (n_work > 0 && !mid) {
+        atomic_store_explicit(&c->failed, 1, memory_order_relaxed);
+    }
     for (int tid = t0; tid < t1; tid++) {
         float *my_acc = c->partials + (size_t)tid * (size_t)c->T * (size_t)c->exp_in;
         memset(my_acc, 0, (size_t)c->T * (size_t)c->exp_in * sizeof(float));
@@ -1351,7 +1338,10 @@ static void km_cpu_moe_worker(void *arg, int t0, int t1) {
         int i1 = (int)((int64_t)n_work * (tid + 1) / nth);
         for (int ci = i0; ci < i1; ci++) {
             const km_uniq_exp *ue = &c->exps[c->cpu_ids[ci]];
-            if (!ue->w1_ptr) continue;
+            if (!ue->w1_ptr || !ue->w3_ptr || !ue->w2_ptr) {
+                atomic_store_explicit(&c->failed, 1, memory_order_relaxed);
+                break;
+            }
             km_eval_expert_multi_cpu(ue, c->z_in, c->exp_in, c->n_ff_exp,
                                      c->situ_beta, c->situ_lin_beta, my_acc, mid);
         }
@@ -1584,67 +1574,67 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
     memset(io_ready, 0, sizeof(io_ready));
 
     if (n_io > 0 && layer_ur) {
+        int32_t res_by_tag[256];
+        for (int k = 0; k < n_io; k++) res_by_tag[k] = -1;
         int sub = kimi_uring_submit_reads(layer_ur, io_reqs, n_io);
         if (sub > 0) {
             kimi_io_cqe cqes[256];
             int min_want = rt->async_io ? 0 : sub;
             int got = kimi_uring_harvest(layer_ur, cqes, sub, min_want);
-            if (rt->async_io && got < sub) {
-                for (int c = 0; c < got; c++) {
-                    uint32_t tag = cqes[c].user_tag;
-                    if (tag < (uint32_t)n_io && cqes[c].res == (int32_t)io_reqs[tag].len)
+            if (got < 0) got = 0;
+            for (int c = 0; c < got; c++) {
+                uint32_t tag = cqes[c].user_tag;
+                if (tag < (uint32_t)n_io) {
+                    res_by_tag[tag] = cqes[c].res;
+                    if (cqes[c].res == (int32_t)io_reqs[tag].len)
                         io_ready[tag] = true;
                 }
-                int rem = sub - got;
-                if (rem > 0) (void)kimi_uring_harvest(layer_ur, cqes + got, rem, rem);
-                for (int k = 0; k < n_io; k++) {
-                    if (!io_ready[k]) continue;
-                    int ui = io_uniq_map[k];
-                    const uint8_t *src = (const uint8_t *)io_reqs[k].dst;
-                    if (s->cold_rans) {
-                        uniq[ui].is_rans_pkt  = true;
-                        uniq[ui].rans_pkt_ptr = src;
-                        uniq[ui].rans_pkt_cap = io_reqs[k].len;
-                        if (rt->rans_unpack_buf && n_unpack_used < rt->uring_ring_cap)
-                            uniq[ui].unpack_slot = n_unpack_used++;
-                    } else {
-                        uniq[ui].w1_ptr = src;
-                        uniq[ui].w3_ptr = src + s->cold_w1_bytes;
-                        uniq[ui].w2_ptr = src + s->cold_w1_bytes + s->cold_w3_bytes;
+            }
+            // Drain any remaining inflight CQEs before staging buffers can be reused on later layers!
+            while (kimi_uring_inflight(layer_ur) > 0) {
+                kimi_io_cqe drain[64];
+                int inf = kimi_uring_inflight(layer_ur);
+                int want = inf < 64 ? inf : 64;
+                int dgot = kimi_uring_harvest(layer_ur, drain, want, want);
+                if (dgot <= 0) break;
+                if (!rt->async_io) {
+                    for (int c = 0; c < dgot; c++) {
+                        uint32_t tag = drain[c].user_tag;
+                        if (tag < (uint32_t)n_io) {
+                            res_by_tag[tag] = drain[c].res;
+                            if (drain[c].res == (int32_t)io_reqs[tag].len)
+                                io_ready[tag] = true;
+                        }
                     }
-                    rt->stats.nvme_cold_reads++;
-                    rt->stats.nvme_cold_bytes += (uint64_t)io_reqs[k].len;
                 }
+            }
+        }
+        for (int k = 0; k < n_io; k++) {
+            if (rt->async_io && sub > 0 && !io_ready[k]) continue;
+            int ui = io_uniq_map[k];
+            uint64_t rel_off = 0ULL;
+            uint32_t req_len = 0u;
+            km_cold_capsule_loc(s, l, uniq[ui].cold_idx, &rel_off, &req_len);
+            bool used_stage = (res_by_tag[k] == (int32_t)io_reqs[k].len);
+            const uint8_t *src = used_stage
+                               ? (const uint8_t *)io_reqs[k].dst
+                               : (ly->exps_cold_bundle.host + rel_off);
+            if (!src) return false;
+            io_ready[k] = used_stage;
+            if (s->cold_rans) {
+                uniq[ui].is_rans_pkt  = true;
+                uniq[ui].rans_pkt_ptr = src;
+                uniq[ui].rans_pkt_cap = req_len;
+                if (rt->rans_unpack_buf && n_unpack_used < rt->uring_ring_cap)
+                    uniq[ui].unpack_slot = n_unpack_used++;
             } else {
-                int32_t res_by_tag[256];
-                for (int k = 0; k < n_io; k++) res_by_tag[k] = -1;
-                for (int c = 0; c < got; c++) {
-                    if (cqes[c].user_tag < (uint32_t)n_io)
-                        res_by_tag[cqes[c].user_tag] = cqes[c].res;
-                }
-                for (int k = 0; k < n_io; k++) {
-                    int ui = io_uniq_map[k];
-                    uint64_t rel_off = 0ULL;
-                    uint32_t req_len = 0u;
-                    km_cold_capsule_loc(s, l, uniq[ui].cold_idx, &rel_off, &req_len);
-                    const uint8_t *src = (res_by_tag[k] == (int32_t)io_reqs[k].len)
-                                       ? (const uint8_t *)io_reqs[k].dst
-                                       : (ly->exps_cold_bundle.host + rel_off);
-                    io_ready[k] = true;
-                    if (s->cold_rans) {
-                        uniq[ui].is_rans_pkt  = true;
-                        uniq[ui].rans_pkt_ptr = src;
-                        uniq[ui].rans_pkt_cap = req_len;
-                        if (rt->rans_unpack_buf && n_unpack_used < rt->uring_ring_cap)
-                            uniq[ui].unpack_slot = n_unpack_used++;
-                    } else {
-                        uniq[ui].w1_ptr = src;
-                        uniq[ui].w3_ptr = src + s->cold_w1_bytes;
-                        uniq[ui].w2_ptr = src + s->cold_w1_bytes + s->cold_w3_bytes;
-                    }
-                    rt->stats.nvme_cold_reads++;
-                    rt->stats.nvme_cold_bytes += (uint64_t)req_len;
-                }
+                uniq[ui].w1_ptr = src;
+                uniq[ui].w3_ptr = src + s->cold_w1_bytes;
+                uniq[ui].w2_ptr = src + s->cold_w1_bytes + s->cold_w3_bytes;
+            }
+            if (used_stage) {
+                rt->stats.nvme_cold_reads++;
+                rt->stats.nvme_cold_bytes += (uint64_t)req_len;
             }
         }
     }
@@ -1712,7 +1702,7 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
                                     : (uint8_t *)malloc((size_t)s->cold_bundle_stride);
                     if (up_dst) {
                         if (ue->unpack_slot < 0) extra_unpack_ptrs[n_extra_unpack++] = up_dst;
-                        if (gpu_kimi_dtoh_async(rt->gpu, up_dst, st_base, tot_exp_b, 0)) {
+                        if (gpu_kimi_dtoh(rt->gpu, up_dst, st_base, tot_exp_b)) {
                             ue->w1_ptr = up_dst;
                             ue->w3_ptr = up_dst + w1_b;
                             ue->w2_ptr = up_dst + w1_b + w3_b;
@@ -1805,6 +1795,13 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
             }
         }
         if (!gpu_moe_ran) {
+            (void)gpu_kimi_sync(rt->gpu);
+            const char *fb = getenv("RUNNER_GPU_FALLBACK");
+            if (fb && !strcmp(fb, "fail")) {
+                fprintf(stderr, "error: kimi CUDA expert evaluation failed (RUNNER_GPU_FALLBACK=fail)\n");
+                exit(3);
+            }
+            fprintf(stderr, "warning: kimi CUDA expert evaluation failed on layer %d; falling back to CPU\n", l);
             n_gpu_exp = 0;
             n_cpu_exp = 0;
             for (int ui = 0; ui < n_uniq; ui++) cpu_ids[n_cpu_exp++] = ui;
@@ -1814,36 +1811,54 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
     // Parallel CPU rANS decompression for any CPU-assigned compressed cold misses
     for (int ci = 0; ci < n_cpu_exp; ci++) {
         km_uniq_exp *ue = &uniq[cpu_ids[ci]];
-        if (!ue->is_rans_pkt || !ue->rans_pkt_ptr) continue;
+        if (!ue->is_rans_pkt) continue;
+        if (!ue->rans_pkt_ptr) {
+            for (int e = 0; e < n_extra_unpack; e++) free(extra_unpack_ptrs[e]);
+            return false;
+        }
         uint8_t *up_dst = (ue->unpack_slot >= 0 && rt->rans_unpack_buf)
                         ? (rt->rans_unpack_buf + (size_t)ue->unpack_slot * (size_t)s->cold_bundle_stride)
                         : (uint8_t *)malloc((size_t)s->cold_bundle_stride);
-        if (!up_dst) continue;
-        if (ue->unpack_slot < 0) extra_unpack_ptrs[n_extra_unpack++] = up_dst;
-        if (km_rans_decode_capsule_cpu(ue->rans_pkt_ptr, (size_t)ue->rans_pkt_cap,
-                                       raw_cold_tot, up_dst, m->tp)) {
-            ue->w1_ptr = up_dst;
-            ue->w3_ptr = up_dst + s->cold_w1_bytes;
-            ue->w2_ptr = up_dst + s->cold_w1_bytes + s->cold_w3_bytes;
-            ue->is_rans_pkt = false;
+        if (!up_dst) {
+            for (int e = 0; e < n_extra_unpack; e++) free(extra_unpack_ptrs[e]);
+            return false;
         }
+        if (ue->unpack_slot < 0) extra_unpack_ptrs[n_extra_unpack++] = up_dst;
+        if (!km_rans_decode_capsule_cpu(ue->rans_pkt_ptr, (size_t)ue->rans_pkt_cap,
+                                        raw_cold_tot, up_dst, m->tp)) {
+            for (int e = 0; e < n_extra_unpack; e++) free(extra_unpack_ptrs[e]);
+            return false;
+        }
+        ue->w1_ptr = up_dst;
+        ue->w3_ptr = up_dst + s->cold_w1_bytes;
+        ue->w2_ptr = up_dst + s->cold_w1_bytes + s->cold_w3_bytes;
+        ue->is_rans_pkt = false;
     }
 
     // Run CPU AVX-512/AVX2 workers concurrently while GPU stream 0 executes!
     int nth = m->tp ? tpool_size(m->tp) : 1;
     if (nth < 1) nth = 1;
     float *partials = (float *)calloc((size_t)nth * (size_t)T * (size_t)exp_in, sizeof(float));
-    if (!partials) return false;
+    if (!partials) {
+        for (int e = 0; e < n_extra_unpack; e++) free(extra_unpack_ptrs[e]);
+        return false;
+    }
     km_cpu_moe_ctx cctx = {
         .exps = uniq, .cpu_ids = cpu_ids, .n_cpu = n_cpu_exp,
         .z_in = z_lat, .exp_in = exp_in, .n_ff_exp = s->n_ff_exp,
         .situ_beta = s->situ_beta, .situ_lin_beta = s->situ_linear_beta,
-        .T = T, .nth = nth, .partials = partials
+        .T = T, .nth = nth, .partials = partials, .failed = 0
     };
     if (m->tp && n_cpu_exp > 1)
         tpool_run(m->tp, km_cpu_moe_worker, &cctx, nth);
     else
         km_cpu_moe_worker(&cctx, 0, nth);
+    if (atomic_load_explicit(&cctx.failed, memory_order_relaxed)) {
+        if (gpu_moe_ran) (void)gpu_kimi_sync(rt->gpu);
+        for (int e = 0; e < n_extra_unpack; e++) free(extra_unpack_ptrs[e]);
+        free(partials);
+        return false;
+    }
 
     if (gpu_moe_ran) {
         if (!gpu_kimi_dtoh(rt->gpu, lat_sum, rt->dev_tmp3,
@@ -2397,8 +2412,9 @@ float *model_kimi_row(model_t *m, int b) {
 int model_kimi_rollback_max_rows(const model_t *m) {
     const km_rt *rt = km_cof(m);
     if (!rt) return 1;
-    // Slot 0 = active state, Slot 1 = snapshot/mark, Slots 2..9 = verify rows 0..7 -> max W = 8 (1 + 7 DSpark drafts)
-    return KIMI_SPEC_RING_SLOTS - 2;
+    // Slot 0 = active state, Slot 1 = verify snap, Slots 2..9 = verify rows 0..7,
+    // Slot 10 = dedicated durable prompt-cache mark -> max W = 8 (1 + 7 DSpark drafts)
+    return KIMI_SPEC_RING_SLOTS - 3;
 }
 
 void model_kimi_recurrent_reset(model_t *m) {
@@ -2413,6 +2429,7 @@ void model_kimi_recurrent_reset(model_t *m) {
                rt->kda_conv_floats_per_layer * sizeof(float));
     }
     rt->kda_snap_valid = false;
+    rt->kda_mark_valid = false;
     rt->kda_verify_rows = 0;
     if (rt->dspark_bound) model_kimi_mtp_reset(m, 0);
 }
@@ -2445,7 +2462,7 @@ bool model_kimi_recurrent_restore(model_t *m, int pos) {
 
 bool model_kimi_recurrent_restore_row(model_t *m, int r) {
     km_rt *rt = km_of(m);
-    if (!rt || r < 0 || r >= rt->kda_verify_rows || (2 + r) >= KIMI_SPEC_RING_SLOTS)
+    if (!rt || r < 0 || r >= rt->kda_verify_rows || (2 + r) >= (KIMI_SPEC_RING_SLOTS - 1))
         return false;
     // r is 0-based index of last kept verify row (engine passes acc - 1);
     // state after row r was checkpointed into ring slot (2 + r).
@@ -2455,9 +2472,19 @@ bool model_kimi_recurrent_restore_row(model_t *m, int r) {
 }
 
 bool model_kimi_recurrent_mark(model_t *m, int pos, bool restore) {
-    if (restore) return model_kimi_recurrent_restore(m, pos);
+    km_rt *rt = km_of(m);
+    if (!rt) return false;
+    const int mark_slot = KIMI_SPEC_RING_SLOTS - 1;
+    if (restore) {
+        if (!rt->kda_mark_valid || rt->kda_mark_pos != pos) return false;
+        km_copy_kda_slot(rt, 0, mark_slot);
+        return true;
+    }
     m->ssm_mark_pos = pos;
-    return model_kimi_recurrent_snapshot(m, pos);
+    km_copy_kda_slot(rt, mark_slot, 0);
+    rt->kda_mark_pos = pos;
+    rt->kda_mark_valid = true;
+    return true;
 }
 
 bool model_kimi_verify(model_t *m, const int32_t *tokens, int n, int pos) {
@@ -2753,7 +2780,8 @@ bool model_kimi_mtp_feed(model_t *m, int32_t tok) {
     // commits context KV for position (dsp_feed_pos - 1) and records anchor tok!
     if (rt->dsp_has_pending && rt->dsp_feed_pos >= 0) {
         int cpos = rt->dsp_ctx_pos;
-        (void)km_dspark_insert_context_pos(m, rt, rt->dsp_pending_aux, cpos);
+        if (!km_dspark_insert_context_pos(m, rt, rt->dsp_pending_aux, cpos))
+            return false;
         rt->dsp_ctx_pos = cpos + 1;
         rt->dsp_has_pending = false;
     }

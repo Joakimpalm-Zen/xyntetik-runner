@@ -18,7 +18,7 @@ struct fj;
 #define KIMI_MAX_EXPERTS        1024
 #define KIMI_MAX_DSPARK_LAYERS     8
 #define KIMI_MAX_DSPARK_AUX        8
-#define KIMI_SPEC_RING_SLOTS      10   // O(1) KDA + AttnRes rollback up to W = 9 (1 + 7 DSpark drafts)
+#define KIMI_SPEC_RING_SLOTS      11   // 0=active, 1=verify snap, 2..9=verify rows 0..7, 10=durable prompt mark
 
 // Custom Dual-E8 (S2 + S1 + rANS) wire codec code for cold expert bundles
 // alongside standard GGUF types (T_MXFP4, T_IQ3_XXS, T_Q2_K, T_Q4_K, T_Q8_0, T_BF16).
@@ -154,6 +154,7 @@ typedef struct {
     int      nvme_cold_per_layer;  // cold routed experts/layer streamed via O_DIRECT io_uring
 
     uint64_t dsa_kv_row_bytes;     // bytes/token/DSA-layer ([kv_c(512) | k_pe(64)] + idx_k(128))
+    uint64_t kv_flat_bytes;        // total Gated DSA + DSpark KV cache bytes (host or device)
     uint64_t vram_spine;
     uint64_t vram_dspark;
     uint64_t vram_kda_rings;       // KDA multi-slot recurrent + conv state rings
