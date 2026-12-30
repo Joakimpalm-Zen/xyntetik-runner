@@ -211,6 +211,7 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
     s->cold_w2_bytes      = km_gguf_get_u64(g, "kimi.cold_w2_bytes", 0ULL);
     s->cold_bundle_stride = km_gguf_get_u64(g, "kimi.cold_bundle_stride", 0ULL);
     s->cold_region_offset = km_gguf_get_u64(g, "kimi.cold_region_offset", 0ULL);
+    s->cold_rans          = gguf_get_bool(g, "kimi.cold_rans", false);
 
     bool any_cold = false;
     for (int l = 0; l < s->n_layers; l++) {
@@ -230,6 +231,14 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
             return km_fail(why, why_cap,
                            "kimi.cold_region_offset %" PRIu64 " is not 4096-byte aligned for O_DIRECT",
                            s->cold_region_offset);
+        if (s->cold_rans) {
+            const gguf_kv *kv_co = gguf_get(g, "kimi.cold_offs_4k");
+            uint64_t want_n = (uint64_t)s->n_layers * (uint64_t)(s->n_expert + 1);
+            if (!kv_co || kv_co->type != GGUF_T_ARR || kv_co->arr_type != GGUF_T_U32 ||
+                kv_co->arr_n != want_n)
+                return km_fail(why, why_cap, "missing or invalid kimi.cold_offs_4k u32[%" PRIu64 "]", want_n);
+            s->cold_offs_4k = (const uint32_t *)kv_co->arr_raw;
+        }
     }
 
     const gguf_kv *kv_perm = gguf_get(g, "kimi.expert_permutation");
@@ -452,8 +461,24 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
             int n_cold = s->n_expert - (int)s->file_hot[l];
             if (n_cold > 0) {
                 snprintf(tname, sizeof(tname), "blk.%d.ffn_exps_cold.bundle", l);
-                const gguf_tensor *cb = km_require_tensor(g, tname, 2, s->cold_bundle_stride / 4ULL,
-                                                          (uint64_t)n_cold, 0, why, why_cap);
+                uint64_t want_ne0 = s->cold_bundle_stride / 4ULL;
+                uint64_t want_ne1 = (uint64_t)n_cold;
+                if (s->cold_rans && s->cold_offs_4k) {
+                    const uint32_t *loffs = &s->cold_offs_4k[(size_t)l * (size_t)(s->n_expert + 1)];
+                    if (loffs[0] != 0u)
+                        return km_fail(why, why_cap, "kimi.cold_offs_4k[%d][0]=%u != 0", l, loffs[0]);
+                    for (int ci = 0; ci < n_cold; ci++) {
+                        if (loffs[ci + 1] <= loffs[ci] ||
+                            (uint64_t)(loffs[ci + 1] - loffs[ci]) * 4096ULL > s->cold_bundle_stride)
+                            return km_fail(why, why_cap,
+                                           "invalid kimi.cold_offs_4k[%d][%d..%d]=[%u,%u]",
+                                           l, ci, ci + 1, loffs[ci], loffs[ci + 1]);
+                    }
+                    want_ne0 = 1024ULL;
+                    want_ne1 = (uint64_t)loffs[n_cold];
+                }
+                const gguf_tensor *cb = km_require_tensor(g, tname, 2, want_ne0,
+                                                          want_ne1, 0, why, why_cap);
                 if (!cb) return -1;
                 if (cb->type != T_F32)
                     return km_fail(why, why_cap, "tensor '%s' must be T_F32 4-byte-word bundle", tname);

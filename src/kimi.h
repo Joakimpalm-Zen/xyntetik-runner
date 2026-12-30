@@ -36,11 +36,12 @@ typedef struct {
     int         dense_quant;       // T_Q4_K (Protected Spine default), T_Q6_K, T_Q8_0, or T_BF16
     int         embd_quant;        // 0 = auto (T_Q6_K for Q4_K, else dense_quant), or explicit type
     int         gate_quant;        // T_Q8_0 or T_BF16 (>=8-bit KDA f_a/f_b/b + DSA q_a/kv_a/indexer)
-    int         warm_quant;        // T_IQ3_XXS (default), T_MXFP4, T_Q2_K, T_Q4_K, T_BF16, or KIMI_EXP_DUAL_E8
+    int         warm_quant;        // T_IQ3_XXS (default), T_Q3_K, T_MXFP4, T_Q4_K, T_Q8_0, T_BF16, or KIMI_EXP_DUAL_E8
     int         hot_experts;       // VRAM hot experts/layer (-1 = auto 0 when spine fills 16 GB VRAM)
     int         max_layers;        // 0 = all layers in config; >0 = deterministic prefix/slice limit
     int         n_threads;         // worker pool threads (<= 0 = auto)
     bool        no_dspark;         // omit DSpark drafter even if dspark_path is set
+    bool        cold_rans;         // lossless 12-bit chunked rANS wire compression on cold O_DIRECT capsules
 } kimi_derive_opts;
 
 typedef struct {
@@ -123,8 +124,10 @@ typedef struct {
     uint64_t cold_w1_bytes;        // gate [moe_latent, n_ff_exp]
     uint64_t cold_w3_bytes;        // up   [moe_latent, n_ff_exp]
     uint64_t cold_w2_bytes;        // down [n_ff_exp, moe_latent]
-    uint64_t cold_bundle_stride;   // 4096-aligned (cold_w1 + cold_w3 + cold_w2)
+    uint64_t cold_bundle_stride;   // max 4096-aligned capsule bytes (uncompressed or max rANS packet)
     uint64_t cold_region_offset;   // 4096-aligned absolute file offset of cold bundles
+    bool     cold_rans;            // true when cold capsules carry 32B KMR1/KMR0 headers & variable 4K offsets
+    const uint32_t *cold_offs_4k;  // GGUF mmap ptr: [n_layers * (n_expert + 1)] 4K page offsets per layer
 
     uint16_t perm[KIMI_MAX_LAYERS * KIMI_MAX_EXPERTS];
     bool     has_perm;

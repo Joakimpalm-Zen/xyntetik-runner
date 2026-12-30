@@ -10,6 +10,7 @@
 //
 // Compiled with QUANTIZE_CFLAGS (-fno-fast-math -ffp-contract=off).
 #include "kimi.h"
+#include "kimi_rans.h"
 
 #include "compat.h"
 #include "envelope.h"
@@ -61,12 +62,14 @@ static const char KM_CHAT_TEMPLATE_XTML[] =
 
 typedef struct { f16_t d; int8_t qs[32]; } km_q8_0_block;
 typedef struct { uint8_t e; uint8_t qs[16]; } km_mxfp4_block;
+typedef struct { uint8_t hmask[32], qs[64], scales[12]; f16_t d; } km_q3_K_block;
 typedef struct { f16_t d, dmin; uint8_t scales[12], qs[128]; } km_q4_K_block;
 typedef struct { uint8_t ql[128], qh[64]; int8_t scales[16]; f16_t d; } km_q6_K_block;
 typedef struct { f16_t d; uint8_t qs[96]; } km_iq3_xxs_block;
 
 _Static_assert(sizeof(km_q8_0_block)    == 34,  "km_q8_0_block size");
 _Static_assert(sizeof(km_mxfp4_block)   == 17,  "km_mxfp4_block size");
+_Static_assert(sizeof(km_q3_K_block)    == 110, "km_q3_K_block size");
 _Static_assert(sizeof(km_q4_K_block)    == 144, "km_q4_K_block size");
 _Static_assert(sizeof(km_q6_K_block)    == 210, "km_q6_K_block size");
 _Static_assert(sizeof(km_iq3_xxs_block) == 98,  "km_iq3_xxs_block size");
@@ -604,10 +607,113 @@ static void km_quantize_row_iq3_xxs(const float *x, uint8_t *dst, int n) {
     }
 }
 
+static float km_make_q3_quants(const float *x, int8_t *L) {
+    float maxv = 0.0f, amax = 0.0f;
+    for (int i = 0; i < 16; i++) {
+        float ax = fabsf(x[i]);
+        if (ax > amax) { amax = ax; maxv = x[i]; }
+    }
+    if (amax < 1e-15f) {
+        memset(L, 0, 16u);
+        return 0.0f;
+    }
+    float iscale = -4.0f / maxv;
+    float sumlx = 0.0f, suml2 = 0.0f;
+    for (int i = 0; i < 16; i++) {
+        int l = km_nearest_int(iscale * x[i]);
+        if (l < -4) l = -4;
+        if (l > 3)  l = 3;
+        L[i] = (int8_t)l;
+        float w = x[i] * x[i];
+        sumlx += w * x[i] * (float)l;
+        suml2 += w * (float)(l * l);
+    }
+    for (int it = 0; it < 5; it++) {
+        int n_changed = 0;
+        for (int i = 0; i < 16; i++) {
+            float w = x[i] * x[i];
+            float slx = sumlx - w * x[i] * (float)L[i];
+            if (slx > 0.0f) {
+                float sl2 = suml2 - w * (float)(L[i] * L[i]);
+                int nl = km_nearest_int(x[i] * sl2 / slx);
+                if (nl < -4) nl = -4;
+                if (nl > 3)  nl = 3;
+                if (nl != (int)L[i]) {
+                    slx += w * x[i] * (float)nl;
+                    sl2 += w * (float)(nl * nl);
+                    if (sl2 > 0.0f && slx * slx * suml2 > sumlx * sumlx * sl2) {
+                        L[i] = (int8_t)nl;
+                        sumlx = slx;
+                        suml2 = sl2;
+                        n_changed++;
+                    }
+                }
+            }
+        }
+        if (!n_changed) break;
+    }
+    for (int i = 0; i < 16; i++) L[i] = (int8_t)(L[i] + 4);
+    return suml2 > 0.0f ? sumlx / suml2 : 0.0f;
+}
+
+static void km_quantize_row_q3_K(const float *x, uint8_t *dst, int n) {
+    km_q3_K_block *out = (km_q3_K_block *)dst;
+    for (int ib = 0; ib < n / 256; ib++, out++, x += 256) {
+        int8_t q[256];
+        float scales[16];
+        float max_scale = 0.0f, amax = 0.0f;
+        for (int j = 0; j < 16; j++) {
+            scales[j] = km_make_q3_quants(x + 16 * j, q + 16 * j);
+            float a = fabsf(scales[j]);
+            if (a > amax) { amax = a; max_scale = scales[j]; }
+        }
+        memset(out, 0, sizeof(*out));
+        if (max_scale != 0.0f) {
+            float iscale = -32.0f / max_scale;
+            for (int j = 0; j < 16; j++) {
+                int l = km_nearest_int(iscale * scales[j]);
+                if (l < -32) l = -32;
+                if (l > 31)  l = 31;
+                l += 32;
+                if (j < 8) out->scales[j] = (uint8_t)(l & 15);
+                else out->scales[j - 8] |= (uint8_t)((l & 15) << 4);
+                out->scales[(j & 3) + 8] |= (uint8_t)((l >> 4) << (2 * (j >> 2)));
+            }
+            out->d = f32_to_f16_soft(1.0f / iscale);
+        }
+        for (int j = 0; j < 16; j++) {
+            int sc = j < 8 ? (out->scales[j] & 15) : (out->scales[j - 8] >> 4);
+            sc = (sc | (((out->scales[8 + (j & 3)] >> (2 * (j >> 2))) & 3) << 4)) - 32;
+            float d = f16_to_f32(out->d) * (float)sc;
+            if (d == 0.0f) continue;
+            for (int k = 0; k < 16; k++) {
+                int l = km_nearest_int(x[16 * j + k] / d);
+                if (l < -4) l = -4;
+                if (l > 3)  l = 3;
+                q[16 * j + k] = (int8_t)(l + 4);
+            }
+        }
+        int m = 0;
+        uint8_t hm = 1u;
+        for (int j = 0; j < 256; j++) {
+            if (q[j] > 3) { out->hmask[m] |= hm; q[j] = (int8_t)(q[j] - 4); }
+            if (++m == 32) { m = 0; hm = (uint8_t)(hm << 1); }
+        }
+        for (int j = 0; j < 256; j += 128) {
+            for (int k = 0; k < 32; k++) {
+                out->qs[j / 4 + k] = (uint8_t)(q[j + k] |
+                                               (q[j + k + 32] << 2) |
+                                               (q[j + k + 64] << 4) |
+                                               (q[j + k + 96] << 6));
+            }
+        }
+    }
+}
+
 // Quantize a float32 row into `qtype` (automatically promotes 256-block K/IQ types
 // to T_Q8_0 when n_in % 256 != 0 on small unit-test fixtures).
 static int km_resolve_row_qtype(int qtype, int n_in) {
-    if ((qtype == T_Q4_K || qtype == T_Q6_K || qtype == T_IQ3_XXS) && (n_in % 256) != 0)
+    if ((qtype == T_Q3_K || qtype == T_Q4_K || qtype == T_Q6_K || qtype == T_IQ3_XXS) && (n_in % 256) != 0)
         return (n_in % 32) == 0 ? T_Q8_0 : T_BF16;
     if ((qtype == T_Q8_0 || qtype == T_MXFP4) && (n_in % 32) != 0)
         return T_BF16;
@@ -622,6 +728,8 @@ static void km_encode_f32_row(int qtype, const float *src, uint8_t *dst, int n_i
         for (int i = 0; i < n_in; i++) out[i] = km_f32_to_bf16(src[i]);
     } else if (qtype == T_Q8_0) {
         km_quantize_row_q8_0(src, dst, n_in);
+    } else if (qtype == T_Q3_K) {
+        km_quantize_row_q3_K(src, dst, n_in);
     } else if (qtype == T_Q4_K) {
         km_quantize_row_q4_K(src, dst, n_in);
     } else if (qtype == T_Q6_K) {
@@ -678,6 +786,8 @@ static void km_ct_mxfp4_row_to_runner(const uint8_t *wp, const uint8_t *ws,
         for (int j = 0; j < 16; j++) {
             uint8_t n_lo = (j & 1) ? (p[j >> 1] >> 4)       : (p[j >> 1] & 0xFu);
             uint8_t n_hi = (j & 1) ? (p[8 + (j >> 1)] >> 4) : (p[8 + (j >> 1)] & 0xFu);
+            if (n_lo == 8u) n_lo = 0u; // canonicalize E2M1 -0.0 -> +0.0 (0-ULP identical)
+            if (n_hi == 8u) n_hi = 0u;
             b->qs[j] = (uint8_t)(n_lo | (n_hi << 4));
         }
     }
@@ -1297,6 +1407,8 @@ typedef struct {
     uint64_t    ne[3];
     uint64_t    nbytes;
     uint64_t    offset;
+    size_t      dir_ne0_pos;
+    size_t      dir_off_pos;
     bool        align_4k;
 } km_out_tensor;
 
@@ -1358,21 +1470,23 @@ static void km_q2d_worker(void *arg, int r0, int r1) {
     km_ftz_restore(fps);
 }
 
-// Multi-threaded cold expert bundle quantization worker
+// Multi-threaded cold expert bundle quantization (+ optional lossless rANS) worker
 typedef struct {
     const km_st_shard *sh;
     const char        *layer_prefix;
     const uint16_t    *perm_layer;
     int                hot_count;
-    int                n_cold;
+    int                batch_start;
     int                exp_in;
     int                n_ff_exp;
     int                cold_qtype;
+    bool               use_rans;
     uint64_t           w1_bytes;
     uint64_t           w3_bytes;
     uint64_t           w2_bytes;
     uint64_t           stride;
     uint8_t           *dst_bundle;
+    size_t            *comp_sizes_4k; // [batch_count] exact 4096-aligned bytes when use_rans
     atomic_int         failed;
 } km_cold_exp_ctx;
 
@@ -1430,22 +1544,41 @@ static bool km_encode_one_expert_mat(const km_st_shard *sh, const char *prefix,
 static void km_cold_exp_worker(void *arg, int e0, int e1) {
     km_fp_state fps = km_ftz_clear();
     km_cold_exp_ctx *c = (km_cold_exp_ctx *)arg;
-    for (int ci = e0; ci < e1; ci++) {
+    size_t raw_tot = (size_t)(c->w1_bytes + c->w3_bytes + c->w2_bytes);
+    uint8_t *raw_tmp = (c->use_rans && e0 < e1) ? (uint8_t *)malloc(raw_tot) : NULL;
+    if (c->use_rans && e0 < e1 && !raw_tmp) {
+        atomic_store_explicit(&c->failed, 1, memory_order_relaxed);
+        km_ftz_restore(fps);
+        return;
+    }
+    for (int bi = e0; bi < e1; bi++) {
         if (atomic_load_explicit(&c->failed, memory_order_relaxed)) break;
+        int ci = c->batch_start + bi;
         int orig_e = (int)c->perm_layer[c->hot_count + ci];
-        uint8_t *rec = c->dst_bundle + (uint64_t)ci * c->stride;
-        memset(rec, 0, (size_t)c->stride);
+        uint8_t *slot_dst = c->dst_bundle + (uint64_t)bi * c->stride;
+        uint8_t *enc_dst  = c->use_rans ? raw_tmp : slot_dst;
+        if (!c->use_rans) memset(slot_dst, 0, (size_t)c->stride);
         if (!km_encode_one_expert_mat(c->sh, c->layer_prefix, orig_e, "w1",
-                                      c->n_ff_exp, c->exp_in, c->cold_qtype, rec) ||
+                                      c->n_ff_exp, c->exp_in, c->cold_qtype, enc_dst) ||
             !km_encode_one_expert_mat(c->sh, c->layer_prefix, orig_e, "w3",
-                                      c->n_ff_exp, c->exp_in, c->cold_qtype, rec + c->w1_bytes) ||
+                                      c->n_ff_exp, c->exp_in, c->cold_qtype, enc_dst + c->w1_bytes) ||
             !km_encode_one_expert_mat(c->sh, c->layer_prefix, orig_e, "w2",
                                       c->exp_in, c->n_ff_exp, c->cold_qtype,
-                                      rec + c->w1_bytes + c->w3_bytes)) {
+                                      enc_dst + c->w1_bytes + c->w3_bytes)) {
             atomic_store_explicit(&c->failed, 1, memory_order_relaxed);
             break;
         }
+        if (c->use_rans) {
+            size_t c4k = km_rans_encode_capsule(raw_tmp, raw_tot, c->cold_qtype,
+                                                slot_dst, (size_t)c->stride);
+            if (c4k == 0 || (c4k % 4096u) != 0 || c4k > (size_t)c->stride) {
+                atomic_store_explicit(&c->failed, 1, memory_order_relaxed);
+                break;
+            }
+            c->comp_sizes_4k[bi] = c4k;
+        }
     }
+    free(raw_tmp);
     km_ftz_restore(fps);
 }
 
@@ -1520,19 +1653,21 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     int embd_q  = opts->embd_quant  ? opts->embd_quant
                                     : (dense_q == T_Q4_K ? T_Q6_K : dense_q);
 
-    if (dense_q != T_BF16 && dense_q != T_Q8_0 && dense_q != T_Q6_K && dense_q != T_Q4_K && dense_q != T_F32) {
-        fprintf(stderr, "error: derive(kimi): bulk spine supports bf16, q8_0, q6_k, or q4_k\n");
+    if (dense_q != T_BF16 && dense_q != T_Q8_0 && dense_q != T_Q6_K &&
+        dense_q != T_Q4_K && dense_q != T_Q3_K && dense_q != T_F32) {
+        fprintf(stderr, "error: derive(kimi): bulk spine supports bf16, q8_0, q6_k, q4_k, or q3_k\n");
         return 1;
     }
     if (gate_q != T_BF16 && gate_q != T_Q8_0 && gate_q != T_F32) {
         fprintf(stderr, "error: derive(kimi): KDA/DSA protected gates must stay >= 8-bit (bf16 or q8_0)\n");
         return 1;
     }
-    if (warm_q != T_MXFP4 && warm_q != T_IQ3_XXS && warm_q != T_Q4_K &&
-        warm_q != T_Q8_0 && warm_q != T_BF16 && warm_q != T_F32) {
-        fprintf(stderr, "error: derive(kimi): --warm-quant supports mxfp4, iq3_xxs, q4_k, q8_0, or bf16\n");
+    if (warm_q != T_MXFP4 && warm_q != T_IQ3_XXS && warm_q != T_Q3_K &&
+        warm_q != T_Q4_K && warm_q != T_Q8_0 && warm_q != T_BF16 && warm_q != T_F32) {
+        fprintf(stderr, "error: derive(kimi): --warm-quant supports mxfp4[_rans], q3_k[_rans], iq3_xxs[_rans], q4_k[_rans], q8_0, or bf16\n");
         return 1;
     }
+    bool use_cold_rans = opts->cold_rans;
 
     const char *stream_repo = (opts->stream_repo && *opts->stream_repo)
                             ? opts->stream_repo : getenv("RUNNER_KIMI_STREAM_REPO");
@@ -1739,7 +1874,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     uint64_t cold_w1_b = n_moe_blocks > 0 ? (uint64_t)ggml_row_size(eff_warm_q, exp_in)   * (uint64_t)n_ff_exp : 0ULL;
     uint64_t cold_w3_b = n_moe_blocks > 0 ? (uint64_t)ggml_row_size(eff_warm_q, exp_in)   * (uint64_t)n_ff_exp : 0ULL;
     uint64_t cold_w2_b = n_moe_blocks > 0 ? (uint64_t)ggml_row_size(eff_warm_q, n_ff_exp) * (uint64_t)exp_in   : 0ULL;
-    uint64_t cold_stride = ((cold_w1_b + cold_w3_b + cold_w2_b + 4095ULL) & ~4095ULL);
+    uint64_t cold_hdr_pad = (use_cold_rans && n_moe_blocks > 0) ? 32ULL : 0ULL;
+    uint64_t cold_stride = ((cold_hdr_pad + cold_w1_b + cold_w3_b + cold_w2_b + 4095ULL) & ~4095ULL);
 
     // Plan all output tensors:
     // Region 0 (32-byte aligned): non-routed spine + hot experts + optional DSpark
@@ -2075,8 +2211,13 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         int ol = layer_map[l];
         snprintf(nm, sizeof(nm), "blk.%d.ffn_exps_cold.bundle", l);
         snprintf(sk, sizeof(sk), "%s.layers.%d.block_sparse_moe", lm_prefix, ol);
-        km_plan_add(&plan, nm, sk, l, ol, KM_SRC_COLD_BUNDLE, T_F32, 2,
-                    cold_stride / 4ULL, (uint64_t)n_cold, 0, true);
+        if (use_cold_rans) {
+            km_plan_add(&plan, nm, sk, l, ol, KM_SRC_COLD_BUNDLE, T_F32, 2,
+                        1024ULL, (cold_stride / 4096ULL) * (uint64_t)n_cold, 0, true);
+        } else {
+            km_plan_add(&plan, nm, sk, l, ol, KM_SRC_COLD_BUNDLE, T_F32, 2,
+                        cold_stride / 4ULL, (uint64_t)n_cold, 0, true);
+        }
     }
 
     // Build router expert permutations (identity by default, or sorted by hot_profile / router bias)
@@ -2170,6 +2311,14 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     km_gw_kv_arr_u32(&gw, "kimi.block_mixer", block_mixer, (uint64_t)n_layers);
     km_gw_kv_arr_u32(&gw, "kimi.block_ffn",   block_ffn,   (uint64_t)n_layers);
 
+    uint32_t *cold_offs_4k = NULL;
+    uint64_t cold_offs_cnt = (use_cold_rans && n_expert > 0)
+                           ? ((uint64_t)n_layers * (uint64_t)(n_expert + 1)) : 0ULL;
+    size_t cold_offs_kv_pos = 0;
+    if (cold_offs_cnt > 0) {
+        cold_offs_4k = (uint32_t *)calloc((size_t)cold_offs_cnt, sizeof(uint32_t));
+    }
+
     if (n_expert > 0) {
         km_gw_kv_u32 (&gw, "kimi.expert_count", (uint32_t)n_expert);
         km_gw_kv_u32 (&gw, "kimi.expert_used_count", (uint32_t)n_expert_used);
@@ -2187,6 +2336,11 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         km_gw_kv_u64 (&gw, "kimi.cold_w3_bytes", cold_w3_b);
         km_gw_kv_u64 (&gw, "kimi.cold_w2_bytes", cold_w2_b);
         km_gw_kv_u64 (&gw, "kimi.cold_bundle_stride", cold_stride);
+        if (use_cold_rans && cold_offs_4k) {
+            km_gw_kv_bool(&gw, "kimi.cold_rans", true);
+            km_gw_kv_arr_u32(&gw, "kimi.cold_offs_4k", cold_offs_4k, cold_offs_cnt);
+            cold_offs_kv_pos = gw.pos - (size_t)cold_offs_cnt * 4u;
+        }
     }
 
     size_t cold_off_pos = 0;
@@ -2262,11 +2416,13 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     memcpy(gw.buf + cold_off_pos, &cold_region_abs, 8);
 
     for (int i = 0; i < plan.n; i++) {
-        const km_out_tensor *t = &plan.list[i];
+        km_out_tensor *t = &plan.list[i];
         km_gw_str(&gw, t->name);
         km_gw_u32(&gw, (uint32_t)t->n_dims);
+        t->dir_ne0_pos = gw.pos;
         for (int d = 0; d < t->n_dims; d++) km_gw_u64(&gw, t->ne[d]);
         km_gw_u32(&gw, (uint32_t)t->type);
+        t->dir_off_pos = gw.pos;
         km_gw_u64(&gw, t->offset);
     }
     while (gw.pos < data_start) km_gw_u8(&gw, 0u);
@@ -2278,6 +2434,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     if (!fp) {
         fprintf(stderr, "error: derive(kimi): cannot open %s for writing\n", tmp_out);
         free(gw.buf);
+        free(cold_offs_4k);
         km_vocab_free(&vocab);
         free(perm_all);
         free(plan.list);
@@ -2306,8 +2463,10 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     memset(zero_pad, 0, sizeof(zero_pad));
 
     for (int ti = 0; ok && ti < plan.n; ti++) {
-        const km_out_tensor *t = &plan.list[ti];
-        uint64_t target_abs = data_start + t->offset;
+        km_out_tensor *t = &plan.list[ti];
+        uint64_t target_abs = t->align_4k
+                            ? ((file_pos + 4095ULL) & ~4095ULL)
+                            : (data_start + t->offset);
         while (file_pos < target_abs) {
             uint64_t gap = target_abs - file_pos;
             size_t chunk = gap > sizeof(zero_pad) ? sizeof(zero_pad) : (size_t)gap;
@@ -2315,6 +2474,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             file_pos += (uint64_t)chunk;
         }
         if (!ok) break;
+        if (t->align_4k) t->offset = target_abs - data_start;
 
         if (t->kind == KM_SRC_DSPARK_NORM || t->kind == KM_SRC_DSPARK_2D) {
             const km_st_entry *se = km_st_find(&dsp_sh, t->st_key);
@@ -2354,6 +2514,75 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         const char *shard_rel = km_index_shard_for(weight_map, lookup_key);
         if (!km_ensure_shard(&cur_sh, opts->src_path, shard_rel, stream_repo, scratch_dir)) {
             ok = false; break;
+        }
+
+        if (t->kind == KM_SRC_COLD_BUNDLE) {
+            int n_cold_tot = use_cold_rans ? (n_expert - (int)hot_arr[t->layer_out]) : (int)t->ne[1];
+            int batch_cap = 64;
+            if (batch_cap > n_cold_tot) batch_cap = n_cold_tot;
+            uint8_t *batch_buf = (uint8_t *)malloc((size_t)(batch_cap > 0 ? batch_cap : 1) * (size_t)cold_stride);
+            size_t  *csizes = (size_t *)calloc((size_t)(batch_cap > 0 ? batch_cap : 1), sizeof(size_t));
+            if (!batch_buf || !csizes) { free(batch_buf); free(csizes); ok = false; break; }
+
+            uint64_t layer_written = 0ULL;
+            uint32_t *loffs = (use_cold_rans && cold_offs_4k)
+                            ? &cold_offs_4k[(size_t)t->layer_out * (size_t)(n_expert + 1)]
+                            : NULL;
+            if (loffs) loffs[0] = 0u;
+
+            for (int b0 = 0; ok && b0 < n_cold_tot; b0 += batch_cap) {
+                int bc = n_cold_tot - b0;
+                if (bc > batch_cap) bc = batch_cap;
+                km_cold_exp_ctx cc = {
+                    .sh = &cur_sh,
+                    .layer_prefix = t->st_key,
+                    .perm_layer = &perm_all[t->layer_out * n_expert],
+                    .hot_count = (int)hot_arr[t->layer_out],
+                    .batch_start = b0,
+                    .exp_in = exp_in,
+                    .n_ff_exp = n_ff_exp,
+                    .cold_qtype = eff_warm_q,
+                    .use_rans = use_cold_rans,
+                    .w1_bytes = cold_w1_b,
+                    .w3_bytes = cold_w3_b,
+                    .w2_bytes = cold_w2_b,
+                    .stride = cold_stride,
+                    .dst_bundle = batch_buf,
+                    .comp_sizes_4k = csizes,
+                    .failed = 0
+                };
+                tpool_run(pool, km_cold_exp_worker, &cc, bc);
+                if (atomic_load_explicit(&cc.failed, memory_order_relaxed)) { ok = false; break; }
+
+                if (use_cold_rans) {
+                    for (int bi = 0; bi < bc; bi++) {
+                        size_t cb = csizes[bi];
+                        if (fwrite(batch_buf + (uint64_t)bi * cold_stride, 1, cb, fp) != cb) {
+                            ok = false; break;
+                        }
+                        file_pos += (uint64_t)cb;
+                        layer_written += (uint64_t)cb;
+                        if (loffs) loffs[b0 + bi + 1] = (uint32_t)(layer_written >> 12);
+                    }
+                } else {
+                    size_t wb = (size_t)bc * (size_t)cold_stride;
+                    if (fwrite(batch_buf, 1, wb, fp) != wb) { ok = false; break; }
+                    file_pos += (uint64_t)wb;
+                    layer_written += (uint64_t)wb;
+                }
+            }
+            if (ok && use_cold_rans) {
+                t->ne[0]  = 1024ULL;
+                t->ne[1]  = layer_written / 4096ULL;
+                t->nbytes = layer_written;
+            }
+            free(batch_buf);
+            free(csizes);
+            if ((ti + 1) % 32 == 0 || ti + 1 == plan.n) {
+                fprintf(stderr, "derive(kimi): wrote %d/%d tensors (%.2f GiB)\n",
+                        ti + 1, plan.n, (double)file_pos / 1073741824.0);
+            }
+            continue;
         }
 
         uint8_t *out_buf = (uint8_t *)malloc((size_t)(t->nbytes > 0 ? t->nbytes : 1));
@@ -2420,25 +2649,6 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     }
                 }
             }
-        } else if (t->kind == KM_SRC_COLD_BUNDLE) {
-            km_cold_exp_ctx cc = {
-                .sh = &cur_sh,
-                .layer_prefix = t->st_key,
-                .perm_layer = &perm_all[t->layer_out * n_expert],
-                .hot_count = (int)hot_arr[t->layer_out],
-                .n_cold = (int)t->ne[1],
-                .exp_in = exp_in,
-                .n_ff_exp = n_ff_exp,
-                .cold_qtype = eff_warm_q,
-                .w1_bytes = cold_w1_b,
-                .w3_bytes = cold_w3_b,
-                .w2_bytes = cold_w2_b,
-                .stride = cold_stride,
-                .dst_bundle = out_buf,
-                .failed = 0
-            };
-            tpool_run(pool, km_cold_exp_worker, &cc, cc.n_cold);
-            if (atomic_load_explicit(&cc.failed, memory_order_relaxed)) ok = false;
         }
 
         if (ok) {
@@ -2451,6 +2661,38 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     ti + 1, plan.n, (double)file_pos / 1073741824.0);
         }
     }
+
+    // Patch exact cold_offs_4k and variable-length 4K-aligned tensor descriptors into GGUF header
+    if (ok && use_cold_rans) {
+        uint64_t patched_cold_abs = 0ULL;
+        for (int i = 0; i < plan.n; i++) {
+            if (plan.list[i].align_4k) {
+                patched_cold_abs = data_start + plan.list[i].offset;
+                break;
+            }
+        }
+        if (fseeko(fp, (off_t)cold_off_pos, SEEK_SET) != 0 ||
+            fwrite(&patched_cold_abs, 8, 1, fp) != 1)
+            ok = false;
+        if (ok && cold_offs_4k && cold_offs_kv_pos > 0) {
+            if (fseeko(fp, (off_t)cold_offs_kv_pos, SEEK_SET) != 0 ||
+                fwrite(cold_offs_4k, sizeof(uint32_t), (size_t)cold_offs_cnt, fp) != (size_t)cold_offs_cnt)
+                ok = false;
+        }
+        for (int i = 0; ok && i < plan.n; i++) {
+            const km_out_tensor *t = &plan.list[i];
+            if (t->kind != KM_SRC_COLD_BUNDLE) continue;
+            if (fseeko(fp, (off_t)t->dir_ne0_pos, SEEK_SET) != 0 ||
+                fwrite(&t->ne[0], 8, 1, fp) != 1 ||
+                fwrite(&t->ne[1], 8, 1, fp) != 1 ||
+                fseeko(fp, (off_t)t->dir_off_pos, SEEK_SET) != 0 ||
+                fwrite(&t->offset, 8, 1, fp) != 1) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    free(cold_offs_4k);
 
     km_st_close(&cur_sh);
     km_st_close(&dsp_sh);
@@ -2480,6 +2722,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         kimi_validate_gguf_header(&vg, &vs, -1, dsp_layers > 0, vwhy, sizeof(vwhy)) != 0) {
         fprintf(stderr, "error: derive(kimi): post-write GGUF validation failed: %s\n", vwhy);
         gguf_close(&vg);
+        remove(opts->out_path);
         km_vocab_free(&vocab);
         free(perm_all);
         free(plan.list);
@@ -2508,6 +2751,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 "\"dense_quant\":\"%s\","
                 "\"gate_quant\":\"%s\","
                 "\"warm_quant\":\"%s\","
+                "\"cold_rans\":%s,"
                 "\"cold_bundle_stride\":%" PRIu64 ","
                 "\"cold_region_offset\":%" PRIu64 ","
                 "\"total_weight_bytes\":%" PRIu64 ","
@@ -2516,6 +2760,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 RUNNER_VERSION, repo, vs.n_layers, vs.n_kda_blocks, vs.n_dsa_blocks,
                 vs.n_moe_blocks, vs.n_dspark_layers,
                 ggml_type_name(dense_q), ggml_type_name(gate_q), ggml_type_name(eff_warm_q),
+                vs.cold_rans ? "true" : "false",
                 vs.cold_bundle_stride, vs.cold_region_offset, vs.total_weight_bytes,
                 vocab.n_vocab, vocab.n_merges);
         fclose(jf);

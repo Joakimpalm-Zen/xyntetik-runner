@@ -2903,10 +2903,20 @@ int derive_main(int argc, char **argv) {
             }
         }
         int wq = T_IQ3_XXS;
+        bool cold_rans = false;
+        const char *env_rans = getenv("RUNNER_KIMI_COLD_RANS");
+        if (env_rans && *env_rans && strcmp(env_rans, "0") != 0) cold_rans = true;
         if (d.o.warm_quant) {
-            wq = (!strcmp(d.o.warm_quant, "dual_e8") || !strcmp(d.o.warm_quant, "e8"))
+            char wbuf[64];
+            snprintf(wbuf, sizeof(wbuf), "%s", d.o.warm_quant);
+            size_t wlen = strlen(wbuf);
+            if (wlen > 5 && (!strcmp(wbuf + wlen - 5, "_rans") || !strcmp(wbuf + wlen - 5, "+rans"))) {
+                wbuf[wlen - 5] = '\0';
+                cold_rans = true;
+            }
+            wq = (!strcmp(wbuf, "dual_e8") || !strcmp(wbuf, "e8"))
                ? KIMI_EXP_DUAL_E8
-               : quantize_type_from_name(d.o.warm_quant);
+               : quantize_type_from_name(wbuf);
             if (wq < 0) {
                 fprintf(stderr, "error: unknown --warm-quant type '%s'\n", d.o.warm_quant);
                 return 1;
@@ -2925,6 +2935,7 @@ int derive_main(int argc, char **argv) {
             .hot_experts = d.o.hot_experts_given ? d.o.hot_experts : -1,
             .n_threads = d.o.threads ? atoi(d.o.threads) : 0,
             .no_dspark = d.o.no_mtp,
+            .cold_rans = cold_rans,
         };
         return kimi_derive_ingest(&kmo);
     }

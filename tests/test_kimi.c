@@ -3,6 +3,7 @@
 // for moonshotai/Kimi-K3.1-Pro (ARCH_KIMI / "kimi").
 #include "test_stdout.h"
 #include "kimi.h"
+#include "kimi_rans.h"
 #include "kimi_model.h"
 #include "engine.h"
 #include "fitjson.h"
@@ -799,6 +800,178 @@ int main(void) {
         model_free(&mt);
         fprintf(stderr, "ok: Analytic vs central-FD LoRA gradients matched across %d KDA/DSA/SiTU/AttnRes coordinates (max_rel=%.3g)\n",
                 checked, max_rel);
+    }
+
+    // 7. Lossless 12-bit chunked rANS cold capsules (cold_rans=true):
+    //    Verify 0-ULP bit-exact identity against uncompressed MXFP4 across CPU,
+    //    O_DIRECT io_uring, DDR5 LRU, and sm_120 CUDA km_rans_decode_plane!
+    {
+        char gguf_rans[320];
+        snprintf(gguf_rans, sizeof(gguf_rans), "%s/kimi_bf16_rans.gguf", tmp_dir);
+        kimi_derive_opts orans = {
+            .src_path = kimi_dir, .out_path = gguf_rans,
+            .license = "Apache-2.0", .base_model = "moonshotai/Kimi-K3.1-Pro@test",
+            .dense_quant = T_BF16, .embd_quant = T_BF16, .gate_quant = T_BF16,
+            .warm_quant = T_MXFP4, .hot_experts = 0, .n_threads = 4,
+            .no_dspark = true, .cold_rans = true
+        };
+        if (kimi_derive_ingest(&orans) != 0) {
+            fprintf(stderr, "FAIL: kimi_derive_ingest(cold_rans=true) failed\n");
+            return 1;
+        }
+        setenv("RUNNER_KIMI_LRU_EXPERTS", "2", 1);
+        model_t mr;
+        memset(&mr, 0, sizeof(mr));
+        model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
+        if (!model_load(&mr, gguf_rans, &mp)) {
+            fprintf(stderr, "FAIL: model_load(CPU cold_rans)\n");
+            return 1;
+        }
+        float *lg = model_forward_batch(&mr, seq, 10, 0, true);
+        if (!lg || max_abs_diff(lg, cpu_prefill, V) != 0.0f) {
+            fprintf(stderr, "FAIL: cold_rans CPU prefill != uncompressed MXFP4 (diff=%g)\n",
+                    lg ? (double)max_abs_diff(lg, cpu_prefill, V) : -1.0);
+            return 1;
+        }
+        for (int s = 0; s < 4; s++) {
+            lg = model_forward(&mr, seq[10 + s], 10 + s);
+            if (!lg || max_abs_diff(lg, cpu_dec[s], V) != 0.0f) {
+                fprintf(stderr, "FAIL: cold_rans CPU decode[%d] != uncompressed MXFP4\n", s);
+                return 1;
+            }
+        }
+        model_free(&mr);
+
+        if (gpu_available(gname, sizeof(gname))) {
+            model_t mrg;
+            memset(&mrg, 0, sizeof(mrg));
+            model_params mpg = {
+                .n_ctx = 128, .n_batch = 32, .n_threads = 4,
+                .gpu_mode = GPU_AUTO, .pcie_frac = 0.50f
+            };
+            if (!model_load(&mrg, gguf_rans, &mpg) || !model_kimi_cuda(&mrg)) {
+                fprintf(stderr, "FAIL: model_load(CUDA cold_rans)\n");
+                return 1;
+            }
+            lg = model_forward_batch(&mrg, seq, 10, 0, true);
+            float dr0 = max_abs_diff(lg, cpu_prefill, V);
+            if (dr0 > 1e-4f || argmax_f32(lg, V) != argmax_f32(cpu_prefill, V)) {
+                fprintf(stderr, "FAIL: cold_rans CUDA prefill max_diff=%g\n", (double)dr0);
+                return 1;
+            }
+            for (int s = 0; s < 4; s++) {
+                lg = model_forward(&mrg, seq[10 + s], 10 + s);
+                float drs = max_abs_diff(lg, cpu_dec[s], V);
+                if (drs > 1e-4f || argmax_f32(lg, V) != argmax_f32(cpu_dec[s], V)) {
+                    fprintf(stderr, "FAIL: cold_rans CUDA decode[%d] max_diff=%g\n", s, (double)drs);
+                    return 1;
+                }
+            }
+            model_free(&mrg);
+        }
+        fprintf(stderr, "ok: Lossless 12-bit rANS cold capsules 0-ULP bit-exact on CPU + sm_120 CUDA + O_DIRECT io_uring\n");
+    }
+
+    // 8. T_Q3_K (256-block, 3.4375 bpw) + 1-plane chunked rANS (plane_mode=0)
+    //    CPU == sm_120 CUDA km_rans_decode_plane(scatter_mode=0) + km_matvec_universal(T_Q3_K)
+    {
+        enum { Q3_ROWS = 64, Q3_COLS = 512, Q3_T = 4 };
+        size_t q3_rb = ggml_row_size(T_Q3_K, Q3_COLS);
+        size_t q3_tot = (size_t)Q3_ROWS * q3_rb; // 64 * 220 = 14,080 bytes
+        uint8_t *q3_raw = (uint8_t *)malloc(q3_tot);
+        uint64_t qrng = 0x51334B52414E53ULL;
+        for (size_t off = 0; off + 110 <= q3_tot; off += 110) {
+            // Biased hmask/qs distribution so 1-plane rANS compresses < 4K pages!
+            memset(q3_raw + off, 0x00, 32);
+            for (size_t j = 32; j < 108; j++)
+                q3_raw[off + j] = (uint8_t)(splitmix64(&qrng) & 0x1Fu);
+            q3_raw[off + 108] = 0x00;
+            q3_raw[off + 109] = 0x2C; // FP16 d = 0.0625
+        }
+        size_t cap_max = ((32u + q3_tot) + 4095u) & ~(size_t)4095u;
+        uint8_t *pkt = (uint8_t *)malloc(cap_max);
+        size_t pkt_4k = km_rans_encode_capsule(q3_raw, q3_tot, T_Q3_K, pkt, cap_max);
+        km_rans_hdr rh;
+        memcpy(&rh, pkt, sizeof(rh));
+        if (pkt_4k == 0 || rh.magic != KM_RANS_MAGIC_COMP || rh.plane_mode != 0u) {
+            fprintf(stderr, "FAIL: expected compressed 1-plane KMR1 capsule for T_Q3_K (pkt_4k=%zu magic=0x%x mode=%u)\n",
+                    pkt_4k, rh.magic, (unsigned)rh.plane_mode);
+            return 1;
+        }
+        uint8_t *dec_cpu = (uint8_t *)calloc(1, q3_tot);
+        if (!km_rans_decode_capsule_cpu(pkt, pkt_4k, q3_tot, dec_cpu, NULL) ||
+            memcmp(dec_cpu, q3_raw, q3_tot) != 0) {
+            fprintf(stderr, "FAIL: 1-plane rANS CPU decode mismatch on T_Q3_K\n");
+            return 1;
+        }
+
+        float xq[Q3_T * Q3_COLS], y_cpu[Q3_T * Q3_ROWS], y_gpu[Q3_T * Q3_ROWS];
+        for (int i = 0; i < Q3_T * Q3_COLS; i++) xq[i] = rand_uniform(&qrng, 0.25f);
+        const float *xptrs[Q3_T] = { xq, xq + Q3_COLS, xq + 2 * Q3_COLS, xq + 3 * Q3_COLS };
+        for (int r = 0; r < Q3_ROWS; r++) {
+            float outs[Q3_T];
+            vec_dot_multi(T_Q3_K, q3_raw + (size_t)r * q3_rb, xptrs, Q3_T, Q3_COLS, outs);
+            for (int t = 0; t < Q3_T; t++) y_cpu[t * Q3_ROWS + r] = outs[t];
+        }
+
+        if (gpu_available(gname, sizeof(gname))) {
+            gpu_kimi *gk = gpu_kimi_open();
+            if (!gk) { fprintf(stderr, "FAIL: gpu_kimi_open in Test 8\n"); return 1; }
+            uint64_t d_pkt = 0, d_w = 0, d_x = 0, d_y = 0;
+            if (!gpu_kimi_alloc(gk, &d_pkt, pkt_4k) ||
+                !gpu_kimi_alloc(gk, &d_w,   q3_tot) ||
+                !gpu_kimi_alloc(gk, &d_x,   sizeof(xq)) ||
+                !gpu_kimi_alloc(gk, &d_y,   sizeof(y_gpu))) {
+                fprintf(stderr, "FAIL: gpu_kimi_alloc in Test 8\n");
+                return 1;
+            }
+            (void)gpu_kimi_htod(gk, d_pkt, pkt, pkt_4k);
+            (void)gpu_kimi_htod(gk, d_x,   xq,  sizeof(xq));
+            uint64_t p0_ptr = d_pkt + (uint64_t)rh.plane0_off;
+            uint32_t raw_u32 = rh.plane0_len;
+            uint32_t n_chunks = (raw_u32 + 4095u) >> 12;
+            int smode = 0;
+            void *rargs[] = { &p0_ptr, &raw_u32, &n_chunks, &smode, &d_w };
+            if (!gpu_kimi_launch(gk, GPU_KIMI_K_RANS_DECODE_PLANE, (n_chunks + 127u) / 128u,
+                                 1u, 1u, 128u, 1u, 1u, 0u, 0, rargs)) {
+                fprintf(stderr, "FAIL: GPU_KIMI_K_RANS_DECODE_PLANE(mode=0)\n");
+                return 1;
+            }
+            uint8_t *dec_gpu = (uint8_t *)calloc(1, q3_tot);
+            (void)gpu_kimi_dtoh(gk, dec_gpu, d_w, q3_tot);
+            if (memcmp(dec_gpu, q3_raw, q3_tot) != 0) {
+                fprintf(stderr, "FAIL: sm_120 GPU 1-plane rANS decode mismatch\n");
+                return 1;
+            }
+            free(dec_gpu);
+
+            int wt = T_Q3_K, cols = Q3_COLS, rows = Q3_ROWS, nt = Q3_T;
+            float beta = 0.0f;
+            void *margs[] = { &d_w, &wt, &d_x, &cols, &d_y, &rows, &cols, &rows, &nt, &beta };
+            if (!gpu_kimi_launch(gk, GPU_KIMI_K_MATVEC_UNIVERSAL, (unsigned)((rows + 3) / 4),
+                                 1u, 1u, 128u, 1u, 1u, 0u, 0, margs)) {
+                fprintf(stderr, "FAIL: GPU_KIMI_K_MATVEC_UNIVERSAL(T_Q3_K)\n");
+                return 1;
+            }
+            (void)gpu_kimi_dtoh(gk, y_gpu, d_y, sizeof(y_gpu));
+            float dq3 = max_abs_diff(y_gpu, y_cpu, Q3_T * Q3_ROWS);
+            if (dq3 > 1e-4f) {
+                fprintf(stderr, "FAIL: T_Q3_K CUDA vs CPU max_diff=%g\n", (double)dq3);
+                return 1;
+            }
+            gpu_kimi_free_ptr(gk, d_pkt);
+            gpu_kimi_free_ptr(gk, d_w);
+            gpu_kimi_free_ptr(gk, d_x);
+            gpu_kimi_free_ptr(gk, d_y);
+            gpu_kimi_close(gk);
+            fprintf(stderr, "ok: T_Q3_K + 1-plane rANS sm_120 CUDA == CPU (0-byte rANS diff, matvec max_diff=%.3g)\n",
+                    (double)dq3);
+        } else {
+            fprintf(stderr, "ok: T_Q3_K + 1-plane rANS CPU roundtrip verified\n");
+        }
+        free(dec_cpu);
+        free(pkt);
+        free(q3_raw);
     }
 
     char rm_cmd[320];

@@ -25983,6 +25983,7 @@ gpu_kimi *gpu_kimi_open(void) {
         [GPU_KIMI_K_DSA_MLA_ABSORBED_CTX] = "km_dsa_mla_absorbed_ctx",
         [GPU_KIMI_K_MLA_APPLY_GATE]       = "km_mla_apply_gate",
         [GPU_KIMI_K_MATVEC_UNIVERSAL]     = "km_matvec_universal",
+        [GPU_KIMI_K_RANS_DECODE_PLANE]    = "km_rans_decode_plane",
         [GPU_KIMI_K_DSPARK_QKNORM_ROPE]   = "km_dspark_qknorm_rope",
         [GPU_KIMI_K_DSPARK_SWA_GQA]       = "km_dspark_swa_gqa",
         [GPU_KIMI_K_DSPARK_STORE_KV]      = "km_dspark_store_kv",
