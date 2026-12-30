@@ -1,6 +1,7 @@
 // Multimodal vision encoder interface (--mmproj) for Inkling 2 (inkling2v),
-// Qwen4 (qwen3vl_merger), NemoChonk / Mistral3 (pixtral), and Muse-Glimmer-1.5
-// (muse-glimmer-1.5), shared across C CPU, Linux/Windows CUDA, and macOS Metal.
+// Qwen4 (qwen3vl_merger), NemoChonk / Mistral3 (pixtral), Muse-Glimmer-1.5
+// (muse-glimmer-1.5), and Kimi-K3 / Kimi-K3.1-Pro (kimi-k3), shared across
+// C CPU, Linux/Windows CUDA, and macOS Metal.
 #ifndef RUNNER_VISION_H
 #define RUNNER_VISION_H
 
@@ -21,6 +22,7 @@ typedef enum {
     RUNNER_VIS_QWEN3VL   = 2, // clip.projector_type        = "qwen3vl_merger"
     RUNNER_VIS_PIXTRAL   = 3, // clip.vision.projector_type = "pixtral"
     RUNNER_VIS_MUSE15    = 4, // clip.vision.projector_type = "muse-glimmer-1.5"
+    RUNNER_VIS_KIMI_K3   = 5, // clip.vision.projector_type = "kimi-k3"
 } runner_vision_kind;
 
 typedef struct {
@@ -46,6 +48,7 @@ typedef struct runner_vision_model {
 
     int                 n_layers;
     int                 n_embd;
+    int                 qkv_dim;      // attention Q/K/V width (= n_heads * head_dim; 1536 vs n_embd=1024 on MoonViT-V2)
     int                 n_heads;
     int                 head_dim;
     int                 n_ff;
@@ -54,6 +57,7 @@ typedef struct runner_vision_model {
     int                 image_size;
     int                 spatial_merge;
     float               ln_eps;
+    float               proj_ln_eps;  // PatchMergerMLPV2 post_norm RMSNorm epsilon (default 1e-5)
     float               rope_theta;
     float               image_mean[3];
     float               image_std[3];
@@ -73,6 +77,7 @@ typedef struct runner_vision_model {
     gguf_tensor        *mm0_w, *mm0_b;
     gguf_tensor        *mm1_w, *mm1_b;
     gguf_tensor        *mm2_w, *mm2_b;
+    gguf_tensor        *mm_post_norm_w;  // Kimi-K3 PatchMergerMLPV2 post_norm RMSNorm [proj_dim]
 
     runner_vision_block blocks[RUNNER_VISION_MAX_BLOCKS];
     int                 n_threads;
@@ -106,6 +111,8 @@ typedef struct {
     int    patch_w;     // pre-merge ViT patch cols (img_w / patch_size)
     int    merged_h;    // patch_h / spatial_merge
     int    merged_w;    // patch_w / spatial_merge
+    int    orig_w;      // pre-resize source image width (used by Kimi-K3 "image WxH" header)
+    int    orig_h;      // pre-resize source image height (used by Kimi-K3 "image WxH" header)
 } runner_vision_embed;
 
 // Load and validate an mmproj GGUF file. When `use_gpu` is true, binds the

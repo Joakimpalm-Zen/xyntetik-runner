@@ -25245,6 +25245,7 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
               vis_cuda_reg_1d(vc, vm->post_ln_w, &small_b) &&
               vis_cuda_reg_1d(vc, vm->post_ln_b, &small_b) &&
               vis_cuda_reg_1d(vc, vm->mm_input_norm_w, &small_b) &&
+              vis_cuda_reg_1d(vc, vm->mm_post_norm_w, &small_b) &&
               vis_cuda_reg_1d(vc, vm->mm0_b, &small_b) &&
               vis_cuda_reg_1d(vc, vm->mm1_b, &small_b) &&
               vis_cuda_reg_1d(vc, vm->mm2_b, &small_b) &&
@@ -25566,6 +25567,8 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
     const int n_patches = hp * wp, n_merged = hm * wm;
     const int n_seq = n_patches + (vm->has_cls ? 1 : 0);
     const int D = vm->n_embd, FF = vm->n_ff, nh = vm->n_heads, hd = vm->head_dim;
+    const int QD = vm->qkv_dim > 0 ? vm->qkv_dim : (nh * hd);
+    const float proj_eps = vm->proj_ln_eps > 0.0f ? vm->proj_ln_eps : 1e-5f;
     if (hd > 128) return false;
 
     // 1. Host patch embed + bilinear pos_emb + optional Muse window permute (< 1 ms)
@@ -25770,6 +25773,16 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
                 ct[sdim + 2 * m] = ct[sdim + 2 * m + 1] = cosf(wpos * inv_w);
                 st[sdim + 2 * m] = st[sdim + 2 * m + 1] = sinf(wpos * inv_w);
             }
+        } else if (vm->kind == RUNNER_VIS_KIMI_K3) {
+            int nfreq = hd / 4;
+            float wpos = (float)pcols[t], hpos = (float)prows[t];
+            for (int m = 0; m < nfreq; m++) {
+                float inv = 1.0f / powf(theta, (float)(4 * m) / (float)hd);
+                ct[4 * m + 0] = ct[4 * m + 1] = cosf(wpos * inv);
+                st[4 * m + 0] = st[4 * m + 1] = sinf(wpos * inv);
+                ct[4 * m + 2] = ct[4 * m + 3] = cosf(hpos * inv);
+                st[4 * m + 2] = st[4 * m + 3] = sinf(hpos * inv);
+            }
         } else {
             int sdim = hd / 2, nfreq = sdim / 2;
             float wpos = (float)(pcols[t] + 1), hpos = (float)(prows[t] + 1);
@@ -25791,12 +25804,13 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
     if (vm->mm1_w && (int)vm->mm1_w->ne[1] > max_mm) max_mm = (int)vm->mm1_w->ne[1];
 
     size_t sz_hid  = ((size_t)n_seq * (size_t)D * sizeof(float) + 255u) & ~255u;
-    size_t sz_qkv  = ((size_t)n_seq * 3u * (size_t)D * sizeof(float) + 255u) & ~255u;
+    size_t sz_att  = ((size_t)n_seq * (size_t)QD * sizeof(float) + 255u) & ~255u;
+    size_t sz_qkv  = ((size_t)n_seq * 3u * (size_t)QD * sizeof(float) + 255u) & ~255u;
     size_t sz_ff   = ((size_t)n_seq * (size_t)FF * sizeof(float) + 255u) & ~255u;
     size_t sz_rope = ((size_t)n_seq * (size_t)hd * sizeof(float) + 255u) & ~255u;
     size_t sz_cu   = ((size_t)(n_win_segs + 4) * sizeof(int) + 255u) & ~255u;
     size_t sz_mm   = ((size_t)n_merged * (size_t)max_mm * sizeof(float) + 255u) & ~255u;
-    size_t scr_tot = 4u * sz_hid + sz_qkv + 2u * sz_ff + 2u * sz_rope + 2u * sz_cu + 3u * sz_mm;
+    size_t scr_tot = 3u * sz_hid + sz_att + sz_qkv + 2u * sz_ff + 2u * sz_rope + 2u * sz_cu + 3u * sz_mm;
 
     CUdeviceptr d_scr = 0;
     pthread_mutex_lock(&vc->mu);
@@ -25810,7 +25824,7 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
     #define TAKE_SCR(nb) (d_scr + (cur += (nb)) - (nb))
     CUdeviceptr d_hid    = TAKE_SCR(sz_hid);
     CUdeviceptr d_norm   = TAKE_SCR(sz_hid);
-    CUdeviceptr d_att    = TAKE_SCR(sz_hid);
+    CUdeviceptr d_att    = TAKE_SCR(sz_att);
     CUdeviceptr d_proj   = TAKE_SCR(sz_hid);
     CUdeviceptr d_qkv    = TAKE_SCR(sz_qkv);
     CUdeviceptr d_ff_up  = TAKE_SCR(sz_ff);
@@ -25861,17 +25875,17 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
         CUdeviceptr dQ, dK, dV;
         int qkv_stride, k_off, v_off;
         if (blk->attn_qkv_w) {
-            ok = vis_cuda_linear(vc, blk->attn_qkv_w, blk->attn_qkv_b, d_norm, n_seq, D, 3 * D, d_qkv);
+            ok = vis_cuda_linear(vc, blk->attn_qkv_w, blk->attn_qkv_b, d_norm, n_seq, D, 3 * QD, d_qkv);
             dQ = d_qkv; dK = d_qkv; dV = d_qkv;
-            qkv_stride = 3 * D; k_off = D; v_off = 2 * D;
+            qkv_stride = 3 * QD; k_off = QD; v_off = 2 * QD;
         } else {
             dQ = d_qkv;
-            dK = d_qkv + (size_t)n_seq * (size_t)D * sizeof(float);
-            dV = d_qkv + 2u * (size_t)n_seq * (size_t)D * sizeof(float);
-            ok = vis_cuda_linear(vc, blk->attn_q_w, blk->attn_q_b, d_norm, n_seq, D, D, dQ) &&
-                 vis_cuda_linear(vc, blk->attn_k_w, blk->attn_k_b, d_norm, n_seq, D, D, dK) &&
-                 vis_cuda_linear(vc, blk->attn_v_w, blk->attn_v_b, d_norm, n_seq, D, D, dV);
-            qkv_stride = D; k_off = 0; v_off = 0;
+            dK = d_qkv + (size_t)n_seq * (size_t)QD * sizeof(float);
+            dV = d_qkv + 2u * (size_t)n_seq * (size_t)QD * sizeof(float);
+            ok = vis_cuda_linear(vc, blk->attn_q_w, blk->attn_q_b, d_norm, n_seq, D, QD, dQ) &&
+                 vis_cuda_linear(vc, blk->attn_k_w, blk->attn_k_b, d_norm, n_seq, D, QD, dK) &&
+                 vis_cuda_linear(vc, blk->attn_v_w, blk->attn_v_b, d_norm, n_seq, D, QD, dV);
+            qkv_stride = QD; k_off = 0; v_off = 0;
         }
         if (!ok) break;
 
@@ -25886,11 +25900,11 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
             bool is_full = (((b + 1) % 4) == 0) || (b == vm->n_layers - 1);
             if (!is_full) { d_cus = d_cu_w; nw = n_win_segs; mlen = max_win_len; }
         }
-        int nh_arg = nh, D_arg = D;
+        int nh_arg = nh, QD_arg = QD;
         float sc_arg = scale;
-        void *margs[] = { &dQ, &dK, &dV, &d_att, &d_cus, &qkv_stride, &k_off, &v_off, &nh_arg, &hd_arg, &D_arg, &sc_arg };
+        void *margs[] = { &dQ, &dK, &dV, &d_att, &d_cus, &qkv_stride, &k_off, &v_off, &nh_arg, &hd_arg, &QD_arg, &sc_arg };
         ok = cu.LaunchKernel(vc->f_mha, (unsigned)mlen, (unsigned)nh, (unsigned)nw, 32, 1, 1, 0, NULL, margs, NULL) == 0 &&
-             vis_cuda_linear(vc, blk->attn_out_w, blk->attn_out_b, d_att, n_seq, D, D, d_proj) &&
+             vis_cuda_linear(vc, blk->attn_out_w, blk->attn_out_b, d_att, n_seq, QD, D, d_proj) &&
              vis_cuda_res_ls(vc, d_hid, d_proj, blk->ls1_w, n_seq * D, D) &&
              vis_cuda_norm(vc, d_hid, blk->ln2_w, blk->ln2_b, n_seq, D, vm->ln_eps, norm_mode, d_norm);
         if (!ok) break;
@@ -25900,7 +25914,7 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
                  vis_cuda_linear(vc, blk->ffn_up_w,   blk->ffn_up_b,   d_norm, n_seq, D, FF, d_ff_up) &&
                  vis_cuda_act(vc, d_ff_up, d_ff_gt, n_seq * FF, 2);
         } else {
-            int act_m = (vm->kind == RUNNER_VIS_QWEN3VL) ? 1 : 0;
+            int act_m = (vm->kind == RUNNER_VIS_QWEN3VL || vm->kind == RUNNER_VIS_KIMI_K3) ? 1 : 0;
             ok = vis_cuda_linear(vc, blk->ffn_up_w, blk->ffn_up_b, d_norm, n_seq, D, FF, d_ff_up) &&
                  vis_cuda_act(vc, d_ff_up, 0, n_seq * FF, act_m);
         }
@@ -25933,6 +25947,25 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
     if (ok) {
         if (vm->kind == RUNNER_VIS_INKLING2V || vm->kind == RUNNER_VIS_QWEN3VL) {
             ok = cu.MemcpyDtoD(d_mm_a, d_patches, (size_t)n_merged * (size_t)mdim * sizeof(float)) == 0;
+        } else if (vm->kind == RUNNER_VIS_KIMI_K3) {
+            float *merged = malloc((size_t)n_merged * (size_t)mdim * sizeof(float));
+            if (!merged) ok = false;
+            else {
+                ok = cu.MemcpyDtoH(hidden, d_patches, (size_t)n_patches * (size_t)D * sizeof(float)) == 0;
+                if (ok) {
+                    for (int by = 0; by < hm; by++)
+                        for (int bx = 0; bx < wm; bx++) {
+                            float *dst = merged + ((size_t)by * (size_t)wm + (size_t)bx) * (size_t)mdim;
+                            for (int dy = 0; dy < M; dy++)
+                                for (int dx = 0; dx < M; dx++) {
+                                    const float *src = hidden + ((size_t)(by * M + dy) * (size_t)wp + (size_t)(bx * M + dx)) * (size_t)D;
+                                    memcpy(dst + (size_t)(dy * M + dx) * (size_t)D, src, (size_t)D * sizeof(float));
+                                }
+                        }
+                    ok = cu.MemcpyHtoD(d_mm_a, merged, (size_t)n_merged * (size_t)mdim * sizeof(float)) == 0;
+                }
+                free(merged);
+            }
         } else {
             float *merged = malloc((size_t)n_merged * (size_t)mdim * sizeof(float));
             if (!merged) ok = false;
@@ -25983,6 +26016,12 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
                  vis_cuda_act(vc, d_mm_a, 0, n_merged * h1, 0) &&
                  vis_cuda_linear(vc, vm->mm2_w, vm->mm2_b, d_mm_a, n_merged, h1, vm->proj_dim, d_mm_out) &&
                  vis_cuda_norm(vc, d_mm_out, NULL, NULL, n_merged, vm->proj_dim, 1e-5f, 2, d_mm_out);
+        } else if (vm->kind == RUNNER_VIS_KIMI_K3) {
+            int h0 = (int)vm->mm0_w->ne[1];
+            ok = vis_cuda_linear(vc, vm->mm0_w, vm->mm0_b, d_mm_a, n_merged, mdim, h0, d_mm_b) &&
+                 vis_cuda_act(vc, d_mm_b, 0, n_merged * h0, 0) &&
+                 vis_cuda_linear(vc, vm->mm2_w, vm->mm2_b, d_mm_b, n_merged, h0, vm->proj_dim, d_mm_out) &&
+                 vis_cuda_norm(vc, d_mm_out, vm->mm_post_norm_w, NULL, n_merged, vm->proj_dim, proj_eps, 1, d_mm_out);
         }
     }
 

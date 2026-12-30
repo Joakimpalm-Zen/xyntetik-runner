@@ -45,7 +45,7 @@ enum { TOK_PRE_GPT2, TOK_PRE_LLAMA3, TOK_PRE_QWEN2, TOK_PRE_SMOLLM, TOK_PRE_AFMO
 typedef struct { const char *key; uint32_t klen; int32_t val; } hmap_ent;
 typedef struct { hmap_ent *e; size_t cap; } hmap;
 
-typedef struct {
+typedef struct tokenizer {
     int      model;         // TOK_SPM | TOK_BPE
     int      pre;           // TOK_PRE_* split rules (BPE only)
     int      n_vocab;
@@ -103,6 +103,11 @@ typedef struct {
     int      repaired_ctrl_ids[32]; // sorted ascending by token id
     int      n_repaired_ctrl;       // stored in repaired_ctrl_ids (<= 32)
     int      n_repaired_ctrl_total; // total repaired count
+    // Bound by tokenizer_init so src/vision.c can encode Kimi-K3 "image WxH"
+    // headers without introducing a hard linker dependency on tokenizer.c in
+    // model-only subset binaries (fuzz-model_load, test-inkling2-threads-tsan).
+    int    (*encode_fn)(struct tokenizer *t, const char *text, int32_t *out, int cap,
+                        bool add_bos, bool parse_special);
     // Read-only after tokenizer_init: parallel slots share one tokenizer and
     // encode concurrently. Per-call state lives on the calling thread.
 } tokenizer;

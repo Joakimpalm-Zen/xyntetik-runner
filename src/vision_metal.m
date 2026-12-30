@@ -5,6 +5,7 @@
 //   2. RUNNER_VIS_QWEN3VL   (qwen3vl_merger)
 //   3. RUNNER_VIS_PIXTRAL   (pixtral)
 //   4. RUNNER_VIS_MUSE15    (muse-glimmer-1.5)
+//   5. RUNNER_VIS_KIMI_K3   (kimi-k3)
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -192,6 +193,7 @@ struct gpu_vision_ctx {
     id<MTLBuffer>               b_pre_ln_w,  b_pre_ln_b;
     id<MTLBuffer>               b_post_ln_w, b_post_ln_b;
     id<MTLBuffer>               b_mm_in_norm_w;
+    id<MTLBuffer>               b_mm_post_norm_w;
     vis_mtl_mat                 w_mm_merger;
     vis_mtl_mat                 w_mm0, w_mm1, w_mm2;
     id<MTLBuffer>               b_mm0, b_mm1, b_mm2;
@@ -767,6 +769,28 @@ static bool vis_prepare_tables(gpu_vision_ctx *vc, const runner_vision_model *vm
                 st[half + 2 * k] = st[half + 2 * k + 1] = sinf(ay);
             }
         }
+    } else if (vm->kind == RUNNER_VIS_KIMI_K3) {
+        // MoonViT-V2 Rope2DPosEmbRepeated: 0-indexed raster (px=col, py=row),
+        // interleaved complex pairs cat([x_cis, y_cis], dim=-1) at freq theta^(-4k/hd).
+        for (int k = 0; k < half; k++) {
+            rmap[2 * k]     = -(2 * k + 2);
+            rmap[2 * k + 1] = +(2 * k + 1);
+        }
+        for (int idx = 0; idx < np; idx++) {
+            int py = idx / gw;
+            int px = idx % gw;
+            float *ct = cos_t + (size_t)idx * (size_t)hd;
+            float *st = sin_t + (size_t)idx * (size_t)hd;
+            for (int k = 0; k < qtr; k++) {
+                float freq = powf(theta, -(float)(4 * k) / (float)hd);
+                float ax = (float)px * freq;
+                float ay = (float)py * freq;
+                ct[4 * k + 0] = ct[4 * k + 1] = cosf(ax);
+                st[4 * k + 0] = st[4 * k + 1] = sinf(ax);
+                ct[4 * k + 2] = ct[4 * k + 3] = cosf(ay);
+                st[4 * k + 2] = st[4 * k + 3] = sinf(ay);
+            }
+        }
     }
 
     vc->cached_gh = gh;
@@ -780,12 +804,15 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
         if (vm->kind != RUNNER_VIS_INKLING2V &&
             vm->kind != RUNNER_VIS_QWEN3VL   &&
             vm->kind != RUNNER_VIS_PIXTRAL   &&
-            vm->kind != RUNNER_VIS_MUSE15) {
+            vm->kind != RUNNER_VIS_MUSE15    &&
+            vm->kind != RUNNER_VIS_KIMI_K3) {
             return NULL;
         }
+        const int qkv_d = vm->qkv_dim > 0 ? vm->qkv_dim : (vm->n_heads * vm->head_dim);
         if (vm->n_layers <= 0 || vm->n_layers > RUNNER_VISION_MAX_BLOCKS ||
-            vm->n_embd <= 0 || vm->n_heads <= 0 || vm->head_dim <= 0 ||
-            vm->head_dim > 128 || vm->n_embd != vm->n_heads * vm->head_dim ||
+            vm->n_embd <= 0 || qkv_d <= 0 || vm->n_heads <= 0 ||
+            vm->head_dim <= 0 || vm->head_dim > 128 ||
+            qkv_d != vm->n_heads * vm->head_dim ||
             vm->n_ff <= 0 || vm->proj_dim <= 0 || vm->patch_size <= 0 ||
             vm->spatial_merge <= 0 || !vm->patch_embd_w) {
             return NULL;
@@ -883,11 +910,17 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
             }
         }
 
-        vc->b_pre_ln_w     = vis_upload_vec_f32(vc, vm->pre_ln_w);
-        vc->b_pre_ln_b     = vis_upload_vec_f32(vc, vm->pre_ln_b);
-        vc->b_post_ln_w    = vis_upload_vec_f32(vc, vm->post_ln_w);
-        vc->b_post_ln_b    = vis_upload_vec_f32(vc, vm->post_ln_b);
-        vc->b_mm_in_norm_w = vis_upload_vec_f32(vc, vm->mm_input_norm_w);
+        #define VIS_UPLOAD_VEC(src_t, dst_b) do { \
+            (dst_b) = vis_upload_vec_f32(vc, (src_t)); \
+            if ((src_t) != NULL && !(dst_b)) { gpu_vision_free(vc); return NULL; } \
+        } while (0)
+
+        VIS_UPLOAD_VEC(vm->pre_ln_w,        vc->b_pre_ln_w);
+        VIS_UPLOAD_VEC(vm->pre_ln_b,        vc->b_pre_ln_b);
+        VIS_UPLOAD_VEC(vm->post_ln_w,       vc->b_post_ln_w);
+        VIS_UPLOAD_VEC(vm->post_ln_b,       vc->b_post_ln_b);
+        VIS_UPLOAD_VEC(vm->mm_input_norm_w, vc->b_mm_in_norm_w);
+        VIS_UPLOAD_VEC(vm->mm_post_norm_w,  vc->b_mm_post_norm_w);
 
         if (!vis_upload_mat(dev, vm->mm_patch_merger_w, &vc->w_mm_merger) ||
             !vis_upload_mat(dev, vm->mm0_w, &vc->w_mm0) ||
@@ -896,19 +929,19 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
             gpu_vision_free(vc);
             return NULL;
         }
-        vc->b_mm0 = vis_upload_vec_f32(vc, vm->mm0_b);
-        vc->b_mm1 = vis_upload_vec_f32(vc, vm->mm1_b);
-        vc->b_mm2 = vis_upload_vec_f32(vc, vm->mm2_b);
+        VIS_UPLOAD_VEC(vm->mm0_b, vc->b_mm0);
+        VIS_UPLOAD_VEC(vm->mm1_b, vc->b_mm1);
+        VIS_UPLOAD_VEC(vm->mm2_b, vc->b_mm2);
 
         for (int l = 0; l < vm->n_layers; l++) {
             const runner_vision_block *sb = &vm->blocks[l];
             vis_mtl_block *db = &vc->blocks[l];
-            db->ln1_w = vis_upload_vec_f32(vc, sb->ln1_w);
-            db->ln1_b = vis_upload_vec_f32(vc, sb->ln1_b);
-            db->ln2_w = vis_upload_vec_f32(vc, sb->ln2_w);
-            db->ln2_b = vis_upload_vec_f32(vc, sb->ln2_b);
-            db->ls1_w = vis_upload_vec_f32(vc, sb->ls1_w);
-            db->ls2_w = vis_upload_vec_f32(vc, sb->ls2_w);
+            VIS_UPLOAD_VEC(sb->ln1_w, db->ln1_w);
+            VIS_UPLOAD_VEC(sb->ln1_b, db->ln1_b);
+            VIS_UPLOAD_VEC(sb->ln2_w, db->ln2_w);
+            VIS_UPLOAD_VEC(sb->ln2_b, db->ln2_b);
+            VIS_UPLOAD_VEC(sb->ls1_w, db->ls1_w);
+            VIS_UPLOAD_VEC(sb->ls2_w, db->ls2_w);
 
             if (!vis_upload_mat(dev, sb->attn_qkv_w, &db->attn_qkv_w) ||
                 !vis_upload_mat(dev, sb->attn_q_w,   &db->attn_q_w)   ||
@@ -921,15 +954,16 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
                 gpu_vision_free(vc);
                 return NULL;
             }
-            db->attn_qkv_b = vis_upload_vec_f32(vc, sb->attn_qkv_b);
-            db->attn_q_b   = vis_upload_vec_f32(vc, sb->attn_q_b);
-            db->attn_k_b   = vis_upload_vec_f32(vc, sb->attn_k_b);
-            db->attn_v_b   = vis_upload_vec_f32(vc, sb->attn_v_b);
-            db->attn_out_b = vis_upload_vec_f32(vc, sb->attn_out_b);
-            db->ffn_gate_b = vis_upload_vec_f32(vc, sb->ffn_gate_b);
-            db->ffn_up_b   = vis_upload_vec_f32(vc, sb->ffn_up_b);
-            db->ffn_down_b = vis_upload_vec_f32(vc, sb->ffn_down_b);
+            VIS_UPLOAD_VEC(sb->attn_qkv_b, db->attn_qkv_b);
+            VIS_UPLOAD_VEC(sb->attn_q_b,   db->attn_q_b);
+            VIS_UPLOAD_VEC(sb->attn_k_b,   db->attn_k_b);
+            VIS_UPLOAD_VEC(sb->attn_v_b,   db->attn_v_b);
+            VIS_UPLOAD_VEC(sb->attn_out_b, db->attn_out_b);
+            VIS_UPLOAD_VEC(sb->ffn_gate_b, db->ffn_gate_b);
+            VIS_UPLOAD_VEC(sb->ffn_up_b,   db->ffn_up_b);
+            VIS_UPLOAD_VEC(sb->ffn_down_b, db->ffn_down_b);
         }
+        #undef VIS_UPLOAD_VEC
 
         return vc;
     }
@@ -974,6 +1008,7 @@ void gpu_vision_free(gpu_vision_ctx *vc) {
         vis_release_buf(&vc->b_post_ln_w);
         vis_release_buf(&vc->b_post_ln_b);
         vis_release_buf(&vc->b_mm_in_norm_w);
+        vis_release_buf(&vc->b_mm_post_norm_w);
         vis_release_buf(&vc->w_mm_merger.buf);
         vis_release_buf(&vc->w_mm0.buf);
         vis_release_buf(&vc->b_mm0);
@@ -1046,6 +1081,7 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
         const int n_merged = mh * mw;
 
         const uint32_t D         = (uint32_t)vm->n_embd;
+        const uint32_t QD        = (uint32_t)(vm->qkv_dim > 0 ? vm->qkv_dim : (vm->n_heads * vm->head_dim));
         const uint32_t heads     = (uint32_t)vm->n_heads;
         const uint32_t hd        = (uint32_t)vm->head_dim;
         const uint32_t FF        = (uint32_t)vm->n_ff;
@@ -1072,7 +1108,7 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
             !vis_ensure_buf(vc->dev, &vc->s_patches,  (size_t)np * patch_dim * sizeof(float)) ||
             !vis_ensure_buf(vc->dev, &vc->s_h,        (size_t)nt * D * sizeof(float)) ||
             !vis_ensure_buf(vc->dev, &vc->s_u,        (size_t)nt * D * sizeof(float)) ||
-            !vis_ensure_buf(vc->dev, &vc->s_attn_out, (size_t)nt * D * sizeof(float)) ||
+            !vis_ensure_buf(vc->dev, &vc->s_attn_out, (size_t)nt * QD * sizeof(float)) ||
             !vis_ensure_buf(vc->dev, &vc->s_ff,       (size_t)nt * FF * sizeof(float)) ||
             !vis_ensure_buf(vc->dev, &vc->s_merged,   (size_t)n_merged * merge_dim * sizeof(float)) ||
             !vis_ensure_buf(vc->dev, &vc->s_mm0,      (size_t)n_merged * mm0_dim * sizeof(float)) ||
@@ -1083,11 +1119,11 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
 
         const bool has_fused_qkv = (vc->blocks[0].attn_qkv_w.buf != nil);
         if (has_fused_qkv) {
-            if (!vis_ensure_buf(vc->dev, &vc->s_qkv, (size_t)nt * 3u * D * sizeof(float))) return false;
+            if (!vis_ensure_buf(vc->dev, &vc->s_qkv, (size_t)nt * 3u * QD * sizeof(float))) return false;
         } else {
-            if (!vis_ensure_buf(vc->dev, &vc->s_q, (size_t)nt * D * sizeof(float)) ||
-                !vis_ensure_buf(vc->dev, &vc->s_k, (size_t)nt * D * sizeof(float)) ||
-                !vis_ensure_buf(vc->dev, &vc->s_v, (size_t)nt * D * sizeof(float))) {
+            if (!vis_ensure_buf(vc->dev, &vc->s_q, (size_t)nt * QD * sizeof(float)) ||
+                !vis_ensure_buf(vc->dev, &vc->s_k, (size_t)nt * QD * sizeof(float)) ||
+                !vis_ensure_buf(vc->dev, &vc->s_v, (size_t)nt * QD * sizeof(float))) {
                 return false;
             }
         }
@@ -1157,7 +1193,8 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
 
         // 4. ViT transformer blocks
         const float attn_scale = 1.0f / sqrtf((float)hd);
-        const uint32_t vit_act = (vm->kind == RUNNER_VIS_QWEN3VL) ? 1u : 0u;
+        const uint32_t vit_act = (vm->kind == RUNNER_VIS_QWEN3VL ||
+                                  vm->kind == RUNNER_VIS_KIMI_K3) ? 1u : 0u;
 
         for (int l = 0; l < vc->n_layers; l++) {
             const vis_mtl_block *blk = &vc->blocks[l];
@@ -1172,10 +1209,10 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
 
             if (blk->attn_qkv_w.buf) {
                 vis_enc_linear(vc, enc, &blk->attn_qkv_w, vc->s_u, 0u, D,
-                               blk->attn_qkv_b, nil, vc->s_qkv, 0u, 3u * D, (uint32_t)nt, 0u);
+                               blk->attn_qkv_b, nil, vc->s_qkv, 0u, 3u * QD, (uint32_t)nt, 0u);
 
-                vis_mtl_rope_args rq = { (uint32_t)nt, heads, hd, 3u * D, hd, 0u };
-                vis_mtl_rope_args rk = { (uint32_t)nt, heads, hd, 3u * D, hd, D  };
+                vis_mtl_rope_args rq = { (uint32_t)nt, heads, hd, 3u * QD, hd, 0u };
+                vis_mtl_rope_args rk = { (uint32_t)nt, heads, hd, 3u * QD, hd, QD };
                 [enc setComputePipelineState:vc->p_rope_2d];
                 [enc setBuffer:vc->s_qkv offset:0 atIndex:0];
                 [enc setBuffer:vc->b_rope_cos offset:0 atIndex:1];
@@ -1190,8 +1227,8 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
 
                 vis_mtl_fa_args fa = {
                     (uint32_t)nt, heads, heads, hd,
-                    3u * D, 3u * D, D, hd, hd,
-                    0u, D, 2u * D,
+                    3u * QD, 3u * QD, QD, hd, hd,
+                    0u, QD, 2u * QD,
                     0u, 0u, 0u, 0u, attn_scale
                 };
                 [enc setComputePipelineState:vc->p_flash_attn];
@@ -1207,13 +1244,13 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 vis_enc_linear(vc, enc, &blk->attn_q_w, vc->s_u, 0u, D,
-                               blk->attn_q_b, nil, vc->s_q, 0u, D, (uint32_t)nt, 0u);
+                               blk->attn_q_b, nil, vc->s_q, 0u, QD, (uint32_t)nt, 0u);
                 vis_enc_linear(vc, enc, &blk->attn_k_w, vc->s_u, 0u, D,
-                               blk->attn_k_b, nil, vc->s_k, 0u, D, (uint32_t)nt, 0u);
+                               blk->attn_k_b, nil, vc->s_k, 0u, QD, (uint32_t)nt, 0u);
                 vis_enc_linear(vc, enc, &blk->attn_v_w, vc->s_u, 0u, D,
-                               blk->attn_v_b, nil, vc->s_v, 0u, D, (uint32_t)nt, 0u);
+                               blk->attn_v_b, nil, vc->s_v, 0u, QD, (uint32_t)nt, 0u);
 
-                vis_mtl_rope_args ra = { (uint32_t)nt, heads, hd, D, hd, 0u };
+                vis_mtl_rope_args ra = { (uint32_t)nt, heads, hd, QD, hd, 0u };
                 [enc setComputePipelineState:vc->p_rope_2d];
                 [enc setBuffer:vc->s_q offset:0 atIndex:0];
                 [enc setBuffer:vc->b_rope_cos offset:0 atIndex:1];
@@ -1228,7 +1265,7 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
 
                 vis_mtl_fa_args fa = {
                     (uint32_t)nt, heads, heads, hd,
-                    D, D, D, hd, hd,
+                    QD, QD, QD, hd, hd,
                     0u, 0u, 0u,
                     use_seg, 0u, 0u, 0u, attn_scale
                 };
@@ -1245,7 +1282,7 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
 
-            vis_enc_linear(vc, enc, &blk->attn_out_w, vc->s_attn_out, 0u, D,
+            vis_enc_linear(vc, enc, &blk->attn_out_w, vc->s_attn_out, 0u, QD,
                            blk->attn_out_b, blk->ls1_w, vc->s_h, 0u, D, (uint32_t)nt, 1u);
 
             vis_enc_norm(vc, enc, vc->s_h, 0u, blk->ln2_w, blk->ln2_b,
@@ -1336,6 +1373,25 @@ bool gpu_vision_encode(gpu_vision_ctx *vc, const runner_vision_model *vm,
                            vc->b_mm2, nil, vc->s_out, 0u, proj_dim, (uint32_t)n_merged, 0u);
             vis_enc_norm(vc, enc, vc->s_out, 0u, nil, nil,
                          vc->s_out, 0u, (uint32_t)n_merged, proj_dim, 1u, 1e-5f);
+        } else if (vm->kind == RUNNER_VIS_KIMI_K3) {
+            vis_enc_norm(vc, enc, vc->s_h, 0u, vc->b_post_ln_w, vc->b_post_ln_b,
+                         vc->s_u, 0u, (uint32_t)np, D, is_rms, eps);
+            vis_mtl_merge_args ma = { 1u, (uint32_t)gh, (uint32_t)gw, D, (uint32_t)sm, 0u };
+            [enc setComputePipelineState:vc->p_spatial_merge];
+            [enc setBuffer:vc->s_u offset:0 atIndex:0];
+            [enc setBuffer:vc->s_merged offset:0 atIndex:1];
+            [enc setBytes:&ma length:sizeof(ma) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((merge_dim + 31u) / 32u, ((uint32_t)n_merged + 7u) / 8u, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+
+            vis_enc_linear(vc, enc, &vc->w_mm0, vc->s_merged, 0u, merge_dim,
+                           vc->b_mm0, nil, vc->s_mm0, 0u, mm0_dim, (uint32_t)n_merged, 0u);
+            vis_enc_act_unary(vc, enc, vc->s_mm0, (uint32_t)n_merged * mm0_dim, 0u);
+            vis_enc_linear(vc, enc, &vc->w_mm2, vc->s_mm0, 0u, mm0_dim,
+                           vc->b_mm2, nil, vc->s_out, 0u, proj_dim, (uint32_t)n_merged, 0u);
+            float proj_eps = vm->proj_ln_eps > 0.0f ? vm->proj_ln_eps : 1e-5f;
+            vis_enc_norm(vc, enc, vc->s_out, 0u, vc->b_mm_post_norm_w, nil,
+                         vc->s_out, 0u, (uint32_t)n_merged, proj_dim, 1u, proj_eps);
         }
 
         [enc endEncoding];

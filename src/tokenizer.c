@@ -643,7 +643,7 @@ void tok_route_append(char *route_json, size_t cap, const tokenizer *t) {
 }
 
 bool tokenizer_init(tokenizer *t, gguf_file *g) {
-    memset(t, 0, sizeof(*t));
+    memset(t, 0, sizeof(*t)); t->encode_fn = tok_encode;
 
     const char *model = gguf_get_str(g, "tokenizer.ggml.model", "llama");
     if (strcmp(model, "llama") == 0) t->model = TOK_SPM;

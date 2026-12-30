@@ -18,6 +18,7 @@
 #include "pmath.h"
 #include "quants.h"
 #include "tpool.h"
+#include "vision.h"
 
 #include <float.h>
 #include <inttypes.h>
@@ -1948,13 +1949,18 @@ static bool km_forward_chunk(model_t *m, km_rt *rt, const int32_t *tokens, int T
         return false;
     }
 
-    // 1. Token embedding lookup
+    // 1. Token embedding lookup (with multimodal --mmproj embedding span injection)
     size_t emb_rb = ggml_row_size(rt->tok_embd.type, (int64_t)D);
     for (int t = 0; t < T; t++) {
-        int32_t tok = tokens[t];
-        if (tok < 0 || tok >= s->n_vocab) tok = 0;
-        dequant_row(rt->tok_embd.type, rt->tok_embd.host + (size_t)tok * emb_rb,
-                    prefix + (size_t)t * (size_t)D, D);
+        const float *mm_e = runner_mm_emb_at(m->mm_turn, pos + t);
+        if (mm_e) {
+            memcpy(prefix + (size_t)t * (size_t)D, mm_e, (size_t)D * sizeof(float));
+        } else {
+            int32_t tok = tokens[t];
+            if (tok < 0 || tok >= s->n_vocab) tok = 0;
+            dequant_row(rt->tok_embd.type, rt->tok_embd.host + (size_t)tok * emb_rb,
+                        prefix + (size_t)t * (size_t)D, D);
+        }
     }
 
     int num_res_blocks = 0;
@@ -3077,7 +3083,7 @@ static bool km_lora_fwd_bwd(model_t *m, const int32_t *toks, int T,
                             float *logits_out, bool do_bwd) {
     km_rt *rt = km_of(m);
     if (!rt || !toks || T < (do_bwd ? 2 : 1) || T > rt->n_ctx) return false;
-    if (do_bwd && !m->lora) return false;
+    if (do_bwd && !m->lora && !runner_mm_wants_dx(m->mm_turn)) return false;
     bool saved_cuda = rt->on_cuda;
     rt->on_cuda = false;
     model_kimi_recurrent_reset(m);
@@ -3098,10 +3104,15 @@ static bool km_lora_fwd_bwd(model_t *m, const int32_t *toks, int T,
 
     size_t emb_rb = ggml_row_size(rt->tok_embd.type, (int64_t)D);
     for (int t = 0; t < T; t++) {
-        int32_t tok = toks[t];
-        if (tok < 0 || tok >= s->n_vocab) tok = 0;
-        dequant_row(rt->tok_embd.type, rt->tok_embd.host + (size_t)tok * emb_rb,
-                    prefix + (size_t)t * (size_t)D, D);
+        const float *mm_e = runner_mm_emb_at(m->mm_turn, t);
+        if (mm_e) {
+            memcpy(prefix + (size_t)t * (size_t)D, mm_e, (size_t)D * sizeof(float));
+        } else {
+            int32_t tok = toks[t];
+            if (tok < 0 || tok >= s->n_vocab) tok = 0;
+            dequant_row(rt->tok_embd.type, rt->tok_embd.host + (size_t)tok * emb_rb,
+                        prefix + (size_t)t * (size_t)D, D);
+        }
     }
 
     int num_res_blocks = 0;
@@ -4070,6 +4081,9 @@ static bool km_lora_fwd_bwd(model_t *m, const int32_t *toks, int T,
         }
         free(dx_attn); free(dh_attn);
     }
+
+    if (runner_mm_wants_dx(m->mm_turn))
+        runner_mm_accum_dx(m->mm_turn, d_pref, T, D, 1);
 
 cleanup:
     for (int l = 0; l < L; l++) {

@@ -611,6 +611,16 @@ static void cpu_ref_encode_with_lora(const runner_vision_model *vm, const float 
             float *st = sin_t + (size_t)(idx + cls_n) * hd;
             for (int k = 0; k < qtr; k++) {
                 float a0 = 0.0f, a1 = 0.0f;
+                if (vm->kind == RUNNER_VIS_KIMI_K3) {
+                    float freq = powf(theta, -(float)(4 * k) / (float)hd);
+                    float ax = (float)px_arr[idx] * freq;
+                    float ay = (float)py_arr[idx] * freq;
+                    ct[4 * k + 0] = ct[4 * k + 1] = cosf(ax);
+                    st[4 * k + 0] = st[4 * k + 1] = sinf(ax);
+                    ct[4 * k + 2] = ct[4 * k + 3] = cosf(ay);
+                    st[4 * k + 2] = st[4 * k + 3] = sinf(ay);
+                    continue;
+                }
                 if (vm->kind == RUNNER_VIS_PIXTRAL) {
                     float fh = powf(theta, -(float)(4 * k) / (float)hd);
                     float fw = powf(theta, -(float)(4 * k + 2) / (float)hd);
@@ -629,12 +639,13 @@ static void cpu_ref_encode_with_lora(const runner_vision_model *vm, const float 
         }
     }
 
+    const int QD  = vm->qkv_dim > 0 ? vm->qkv_dim : (heads * hd);
     float *u   = (float *)malloc((size_t)nt * D * sizeof(float));
-    float *qkv = (float *)malloc((size_t)nt * 3 * D * sizeof(float));
-    float *q   = (float *)malloc((size_t)nt * D * sizeof(float));
-    float *k   = (float *)malloc((size_t)nt * D * sizeof(float));
-    float *v   = (float *)malloc((size_t)nt * D * sizeof(float));
-    float *ao  = (float *)malloc((size_t)nt * D * sizeof(float));
+    float *qkv = (float *)malloc((size_t)nt * 3 * QD * sizeof(float));
+    float *q   = (float *)malloc((size_t)nt * QD * sizeof(float));
+    float *k   = (float *)malloc((size_t)nt * QD * sizeof(float));
+    float *v   = (float *)malloc((size_t)nt * QD * sizeof(float));
+    float *ao  = (float *)malloc((size_t)nt * QD * sizeof(float));
     float *ff1 = (float *)malloc((size_t)nt * FF * sizeof(float));
     float *ff2 = (float *)malloc((size_t)nt * FF * sizeof(float));
     float *sc  = (float *)malloc((size_t)nt * sizeof(float));
@@ -650,17 +661,17 @@ static void cpu_ref_encode_with_lora(const runner_vision_model *vm, const float 
         cpu_ref_norm(h, blk->ln1_w, blk->ln1_b, u, nt, D, vm->use_rms_norm, vm->ln_eps);
 
         float *Qp = q, *Kp = k, *Vp = v;
-        int q_stride = D, kv_stride = D, k_off = 0, v_off = 0;
+        int q_stride = QD, kv_stride = QD, k_off = 0, v_off = 0;
         if (blk->attn_qkv_w) {
-            cpu_ref_linear_lora(vm, blk->attn_qkv_w, blk->attn_qkv_b, NULL, u, D, qkv, 3 * D, nt, false);
+            cpu_ref_linear_lora(vm, blk->attn_qkv_w, blk->attn_qkv_b, NULL, u, D, qkv, 3 * QD, nt, false);
             Qp = Kp = Vp = qkv;
-            q_stride = kv_stride = 3 * D;
-            k_off = D;
-            v_off = 2 * D;
+            q_stride = kv_stride = 3 * QD;
+            k_off = QD;
+            v_off = 2 * QD;
         } else {
-            cpu_ref_linear_lora(vm, blk->attn_q_w, blk->attn_q_b, NULL, u, D, q, D, nt, false);
-            cpu_ref_linear_lora(vm, blk->attn_k_w, blk->attn_k_b, NULL, u, D, k, D, nt, false);
-            cpu_ref_linear_lora(vm, blk->attn_v_w, blk->attn_v_b, NULL, u, D, v, D, nt, false);
+            cpu_ref_linear_lora(vm, blk->attn_q_w, blk->attn_q_b, NULL, u, D, q, QD, nt, false);
+            cpu_ref_linear_lora(vm, blk->attn_k_w, blk->attn_k_b, NULL, u, D, k, QD, nt, false);
+            cpu_ref_linear_lora(vm, blk->attn_v_w, blk->attn_v_b, NULL, u, D, v, QD, nt, false);
         }
 
         // Apply 2D RoPE to Q and K
@@ -705,7 +716,7 @@ static void cpu_ref_encode_with_lora(const runner_vision_model *vm, const float 
                     ssum += (double)sc[ki];
                 }
                 float inv_s = (ssum > 0.0) ? (float)(1.0 / ssum) : 0.0f;
-                float *oh = ao + (size_t)qi * D + hh * hd;
+                float *oh = ao + (size_t)qi * QD + hh * hd;
                 memset(oh, 0, (size_t)hd * sizeof(float));
                 for (int ki = 0; ki < nt; ki++) {
                     float p = sc[ki] * inv_s;
@@ -716,7 +727,7 @@ static void cpu_ref_encode_with_lora(const runner_vision_model *vm, const float 
             }
         }
 
-        cpu_ref_linear_lora(vm, blk->attn_out_w, blk->attn_out_b, blk->ls1_w, ao, D, h, D, nt, true);
+        cpu_ref_linear_lora(vm, blk->attn_out_w, blk->attn_out_b, blk->ls1_w, ao, QD, h, D, nt, true);
         cpu_ref_norm(h, blk->ln2_w, blk->ln2_b, u, nt, D, vm->use_rms_norm, vm->ln_eps);
 
         if (blk->ffn_gate_w) {
@@ -725,7 +736,7 @@ static void cpu_ref_encode_with_lora(const runner_vision_model *vm, const float 
             for (size_t i = 0; i < (size_t)nt * FF; i++) ff1[i] = ref_silu_f32(ff1[i]) * ff2[i];
         } else {
             cpu_ref_linear_lora(vm, blk->ffn_up_w, blk->ffn_up_b, NULL, u, D, ff1, FF, nt, false);
-            if (vm->kind == RUNNER_VIS_QWEN3VL) {
+            if (vm->kind == RUNNER_VIS_QWEN3VL || vm->kind == RUNNER_VIS_KIMI_K3) {
                 for (size_t i = 0; i < (size_t)nt * FF; i++) ff1[i] = ref_gelu_tanh_f32(ff1[i]);
             } else {
                 for (size_t i = 0; i < (size_t)nt * FF; i++) ff1[i] = ref_gelu_erf_f32(ff1[i]);
@@ -798,6 +809,28 @@ static void cpu_ref_encode_with_lora(const runner_vision_model *vm, const float 
         cpu_ref_linear_lora(vm, vm->mm2_w, vm->mm2_b, NULL, mm1, mm1_dim, out_emb, vm->proj_dim, n_merged, false);
         cpu_ref_norm(out_emb, NULL, NULL, out_emb, n_merged, vm->proj_dim, true, 1e-5f);
         free(mm1);
+        free(mm0);
+        free(merged);
+    } else if (vm->kind == RUNNER_VIS_KIMI_K3) {
+        cpu_ref_norm(h, vm->post_ln_w, vm->post_ln_b, u, np, D, vm->use_rms_norm, vm->ln_eps);
+        float *merged = (float *)malloc((size_t)n_merged * merge_dim * sizeof(float));
+        for (int ot = 0; ot < n_merged; ot++) {
+            int my = ot / mw, mx_i = ot % mw;
+            for (int dy = 0; dy < sm; dy++)
+                for (int dx = 0; dx < sm; dx++) {
+                    int sub = dy * sm + dx;
+                    memcpy(merged + (size_t)ot * merge_dim + (size_t)sub * D,
+                           u + ((size_t)(my * sm + dy) * gw + (mx_i * sm + dx)) * D,
+                           (size_t)D * sizeof(float));
+                }
+        }
+        int mm0_dim = (int)vm->mm0_w->ne[1];
+        float *mm0 = (float *)malloc((size_t)n_merged * mm0_dim * sizeof(float));
+        cpu_ref_linear_lora(vm, vm->mm0_w, vm->mm0_b, NULL, merged, merge_dim, mm0, mm0_dim, n_merged, false);
+        for (size_t i = 0; i < (size_t)n_merged * mm0_dim; i++) mm0[i] = ref_gelu_erf_f32(mm0[i]);
+        cpu_ref_linear_lora(vm, vm->mm2_w, vm->mm2_b, NULL, mm0, mm0_dim, out_emb, vm->proj_dim, n_merged, false);
+        float peps = vm->proj_ln_eps > 0.0f ? vm->proj_ln_eps : 1e-5f;
+        cpu_ref_norm(out_emb, vm->mm_post_norm_w, NULL, out_emb, n_merged, vm->proj_dim, true, peps);
         free(mm0);
         free(merged);
     }
@@ -981,17 +1014,19 @@ static void test_train_gpu_gemms(const char *mode_tag) {
 // 2. Synthetic All-4-Family Vision LoRA Serving + Hot-Swap + Memory Cycles
 // ============================================================================
 static void test_synthetic_lora_families(const char *mode_tag) {
-    const runner_vision_kind kinds[4] = {
-        RUNNER_VIS_INKLING2V, RUNNER_VIS_QWEN3VL, RUNNER_VIS_PIXTRAL, RUNNER_VIS_MUSE15
+    const runner_vision_kind kinds[5] = {
+        RUNNER_VIS_INKLING2V, RUNNER_VIS_QWEN3VL, RUNNER_VIS_PIXTRAL,
+        RUNNER_VIS_MUSE15, RUNNER_VIS_KIMI_K3
     };
-    const char *knames[4] = { "INKLING2V", "QWEN3VL", "PIXTRAL", "MUSE15" };
+    const char *knames[5] = { "INKLING2V", "QWEN3VL", "PIXTRAL", "MUSE15", "KIMI_K3" };
     uint32_t rng = 0x12345678u;
 
-    for (int ki = 0; ki < 4; ki++) {
+    for (int ki = 0; ki < 5; ki++) {
         runner_vision_kind kind = kinds[ki];
         int wtype = (ki >= 2) ? T_BF16 : T_F16;
         int L = (kind == RUNNER_VIS_MUSE15) ? 4 : 2;
         int D = (kind == RUNNER_VIS_QWEN3VL) ? 144 : 128;
+        int QD = (kind == RUNNER_VIS_KIMI_K3) ? 192 : D;
         int heads = 4;
         int FF = (kind == RUNNER_VIS_QWEN3VL) ? 288 : 256;
         int proj = 96, ps = 4, sm = 2;
@@ -1001,29 +1036,33 @@ static void test_synthetic_lora_families(const char *mode_tag) {
         memset(&vm, 0, sizeof(vm));
         vm.kind = kind;
         snprintf(vm.proj_type, sizeof(vm.proj_type), "%s",
-                 kind == RUNNER_VIS_MUSE15 ? "muse-glimmer-1.5" : "test");
+                 kind == RUNNER_VIS_MUSE15 ? "muse-glimmer-1.5"
+                 : kind == RUNNER_VIS_KIMI_K3 ? "kimi-k3" : "test");
         vm.n_layers = L;
         vm.n_embd = D;
+        vm.qkv_dim = QD;
         vm.n_heads = heads;
-        vm.head_dim = D / heads;
+        vm.head_dim = QD / heads;
         vm.n_ff = FF;
         vm.proj_dim = proj;
         vm.patch_size = ps;
         vm.spatial_merge = sm;
         vm.ln_eps = 1e-5f;
+        vm.proj_ln_eps = 1e-5f;
         vm.rope_theta = 10000.0f;
-        vm.use_rms_norm = (kind == RUNNER_VIS_PIXTRAL);
+        vm.use_rms_norm = (kind == RUNNER_VIS_PIXTRAL || kind == RUNNER_VIS_KIMI_K3);
         vm.has_cls = (kind == RUNNER_VIS_INKLING2V);
 
-        synth_tensor cls_e, cls_p, wp0, wp1, bp, pos_e, post_w, post_b, mmin_w;
+        synth_tensor cls_e, cls_p, wp0, wp1, bp, pos_e, post_w, post_b, mmin_w, mmpost_w;
         synth_tensor mmerg_w, mm0_w, mm0_b, mm1_w, mm1_b, mm2_w, mm2_b;
         memset(&cls_e, 0, sizeof(cls_e)); memset(&cls_p, 0, sizeof(cls_p));
         memset(&wp1, 0, sizeof(wp1));     memset(&bp, 0, sizeof(bp));
         memset(&pos_e, 0, sizeof(pos_e)); memset(&post_w, 0, sizeof(post_w));
         memset(&post_b, 0, sizeof(post_b)); memset(&mmin_w, 0, sizeof(mmin_w));
+        memset(&mmpost_w, 0, sizeof(mmpost_w));
         memset(&mmerg_w, 0, sizeof(mmerg_w));
         memset(&mm0_w, 0, sizeof(mm0_w)); memset(&mm0_b, 0, sizeof(mm0_b));
-        memset(&mm1_w, 0, sizeof(mm1_w)); memset(&mm1_b, 0, sizeof(mm1_b));
+        memset(&mm1_w, 0, sizeof(mm1_b)); memset(&mm1_b, 0, sizeof(mm1_b));
         memset(&mm2_w, 0, sizeof(mm2_w)); memset(&mm2_b, 0, sizeof(mm2_b));
 
         if (vm.has_cls) {
@@ -1046,6 +1085,14 @@ static void test_synthetic_lora_families(const char *mode_tag) {
             synth_vec(&post_b, (uint32_t)D, &rng, 0.05f, 0.0f);
             vm.post_ln_w = &post_w.t;
             vm.post_ln_b = &post_b.t;
+        } else if (kind == RUNNER_VIS_KIMI_K3) {
+            synth_vec(&pos_e, (uint32_t)(4 * 4 * D), &rng, 0.1f, 0.0f);
+            pos_e.t.n_dims = 2;
+            pos_e.t.ne[0] = (uint32_t)D;
+            pos_e.t.ne[1] = 16u;
+            vm.pos_embd_w = &pos_e.t;
+            synth_vec(&post_w, (uint32_t)D, &rng, 0.1f, 1.0f);
+            vm.post_ln_w = &post_w.t;
         }
         if (kind == RUNNER_VIS_QWEN3VL) {
             synth_vec(&bp, (uint32_t)D, &rng, 0.05f, 0.0f);
@@ -1077,6 +1124,13 @@ static void test_synthetic_lora_families(const char *mode_tag) {
             vm.mm_patch_merger_w = &mmerg_w.t;
             vm.mm1_w = &mm1_w.t; vm.mm1_b = &mm1_b.t;
             vm.mm2_w = &mm2_w.t; vm.mm2_b = &mm2_b.t;
+        } else if (kind == RUNNER_VIS_KIMI_K3) {
+            synth_mat(&mm0_w, wtype, (uint32_t)(4 * D), (uint32_t)(4 * D), &rng, 0.15f);
+            synth_mat(&mm2_w, wtype, (uint32_t)(4 * D), (uint32_t)proj, &rng, 0.15f);
+            synth_vec(&mmpost_w, (uint32_t)proj, &rng, 0.1f, 1.0f);
+            vm.mm0_w = &mm0_w.t;
+            vm.mm2_w = &mm2_w.t;
+            vm.mm_post_norm_w = &mmpost_w.t;
         } else {
             synth_mat(&mm0_w, wtype, (uint32_t)(4 * D), (uint32_t)(2 * D), &rng, 0.15f);
             synth_vec(&mm0_b, (uint32_t)(2 * D), &rng, 0.05f, 0.0f);
@@ -1108,28 +1162,30 @@ static void test_synthetic_lora_families(const char *mode_tag) {
                 vm.blocks[l].ls1_w = &blks[l][4].t;
                 vm.blocks[l].ls2_w = &blks[l][5].t;
             }
-            if (kind == RUNNER_VIS_QWEN3VL) {
-                synth_mat(&blks[l][6], wtype, (uint32_t)D, (uint32_t)(3 * D), &rng, 0.15f);
-                synth_vec(&blks[l][7], (uint32_t)(3 * D), &rng, 0.05f, 0.0f);
+            if (kind == RUNNER_VIS_QWEN3VL || kind == RUNNER_VIS_KIMI_K3) {
+                synth_mat(&blks[l][6], wtype, (uint32_t)D, (uint32_t)(3 * QD), &rng, 0.15f);
                 vm.blocks[l].attn_qkv_w = &blks[l][6].t;
-                vm.blocks[l].attn_qkv_b = &blks[l][7].t;
+                if (kind == RUNNER_VIS_QWEN3VL) {
+                    synth_vec(&blks[l][7], (uint32_t)(3 * QD), &rng, 0.05f, 0.0f);
+                    vm.blocks[l].attn_qkv_b = &blks[l][7].t;
+                }
             } else {
-                synth_mat(&blks[l][6],  wtype, (uint32_t)D, (uint32_t)D, &rng, 0.15f);
-                synth_mat(&blks[l][7],  wtype, (uint32_t)D, (uint32_t)D, &rng, 0.15f);
-                synth_mat(&blks[l][8],  wtype, (uint32_t)D, (uint32_t)D, &rng, 0.15f);
+                synth_mat(&blks[l][6],  wtype, (uint32_t)D, (uint32_t)QD, &rng, 0.15f);
+                synth_mat(&blks[l][7],  wtype, (uint32_t)D, (uint32_t)QD, &rng, 0.15f);
+                synth_mat(&blks[l][8],  wtype, (uint32_t)D, (uint32_t)QD, &rng, 0.15f);
                 vm.blocks[l].attn_q_w = &blks[l][6].t;
                 vm.blocks[l].attn_k_w = &blks[l][7].t;
                 vm.blocks[l].attn_v_w = &blks[l][8].t;
                 if (!vm.use_rms_norm) {
-                    synth_vec(&blks[l][9],  (uint32_t)D, &rng, 0.05f, 0.0f);
-                    synth_vec(&blks[l][10], (uint32_t)D, &rng, 0.05f, 0.0f);
-                    synth_vec(&blks[l][11], (uint32_t)D, &rng, 0.05f, 0.0f);
+                    synth_vec(&blks[l][9],  (uint32_t)QD, &rng, 0.05f, 0.0f);
+                    synth_vec(&blks[l][10], (uint32_t)QD, &rng, 0.05f, 0.0f);
+                    synth_vec(&blks[l][11], (uint32_t)QD, &rng, 0.05f, 0.0f);
                     vm.blocks[l].attn_q_b = &blks[l][9].t;
                     vm.blocks[l].attn_k_b = &blks[l][10].t;
                     vm.blocks[l].attn_v_b = &blks[l][11].t;
                 }
             }
-            synth_mat(&blks[l][12], wtype, (uint32_t)D, (uint32_t)D, &rng, 0.15f);
+            synth_mat(&blks[l][12], wtype, (uint32_t)QD, (uint32_t)D, &rng, 0.15f);
             vm.blocks[l].attn_out_w = &blks[l][12].t;
             if (!vm.use_rms_norm) {
                 synth_vec(&blks[l][13], (uint32_t)D, &rng, 0.05f, 0.0f);
@@ -1233,7 +1289,7 @@ static void test_synthetic_lora_families(const char *mode_tag) {
         synth_free(&cls_e); synth_free(&cls_p);
         synth_free(&wp0);   synth_free(&wp1);   synth_free(&bp);
         synth_free(&pos_e); synth_free(&post_w); synth_free(&post_b);
-        synth_free(&mmin_w); synth_free(&mmerg_w);
+        synth_free(&mmin_w); synth_free(&mmpost_w); synth_free(&mmerg_w);
         synth_free(&mm0_w); synth_free(&mm0_b);
         synth_free(&mm1_w); synth_free(&mm1_b);
         synth_free(&mm2_w); synth_free(&mm2_b);
