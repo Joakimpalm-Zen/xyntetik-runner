@@ -675,11 +675,41 @@ static void wake_next_parked_slot_locked(void) {
             if (!sl->parked || sl->has_handoff) continue;
             if (pass == 0 && sl->e.pos != 0) continue;
             sl->parked = false;
+            sl->woken_q = true;
             SV.q.wake_rr = (i + 1) % SV.n_slots;
             pthread_cond_signal(&sl->wake_cv);
             return;
         }
     }
+}
+
+// True when a returning warm slot (e.pos > 0, not explicitly woken for SV.q)
+// should yield the queued connection(s) to empty (e.pos == 0) peer slots that
+// are already waking or parked. Prevents a fast-returning warm slot from
+// racing ahead of a just-signaled empty slot and wiping its own warm KV cache.
+static bool warm_slot_yields_to_empty_locked(const slot_t *s) {
+    if (!s || s->e.pos <= 0 || s->woken_q || !SV.slots || SV.n_slots <= 1)
+        return false;
+    int empty_woken = 0;
+    for (int i = 0; i < SV.n_slots; i++) {
+        const slot_t *p = &SV.slots[i];
+        if (p != s && p->woken_q && !p->has_handoff && p->e.pos == 0)
+            empty_woken++;
+    }
+    while (SV.q.count > empty_woken) {
+        bool has_empty_parked = false;
+        for (int i = 0; i < SV.n_slots; i++) {
+            const slot_t *p = &SV.slots[i];
+            if (p != s && p->parked && !p->has_handoff && p->e.pos == 0) {
+                has_empty_parked = true;
+                break;
+            }
+        }
+        if (!has_empty_parked) break;
+        wake_next_parked_slot_locked();
+        empty_woken++;
+    }
+    return SV.q.count <= empty_woken;
 }
 
 void q_push(sock_t fd) {
@@ -741,23 +771,26 @@ sock_t q_pop_slot(slot_t *s, double *waited, slot_handoff *hout, bool *got_hando
             s->handoff.fd = SOCK_INVALID;
             s->has_handoff = false;
             s->parked = false;
+            s->woken_q = false;
             if (SV.q.count > 0) wake_next_parked_slot_locked();
             pthread_mutex_unlock(&SV.q.mu);
             if (got_handoff) *got_handoff = true;
             return hout ? hout->fd : SOCK_INVALID;
         }
-        if (SV.q.count > 0) {
+        if (SV.q.count > 0 && !warm_slot_yields_to_empty_locked(s)) {
             sock_t fd = SV.q.fds[SV.q.head];
             if (waited) *waited = now_s() - SV.q.at[SV.q.head];
             SV.q.head = (SV.q.head + 1) % (int)(sizeof(SV.q.fds) / sizeof(sock_t));
             SV.q.count--;
             s->parked = false;
+            s->woken_q = false;
             if (SV.q.count > 0) wake_next_parked_slot_locked();
             pthread_mutex_unlock(&SV.q.mu);
             return fd;
         }
         if (SV.q.shutdown) {
             s->parked = false;
+            s->woken_q = false;
             pthread_mutex_unlock(&SV.q.mu);
             return SOCK_INVALID;
         }
@@ -788,6 +821,7 @@ void queue_shutdown(void) {
                 SV.slots[i].has_handoff = false;
             }
             SV.slots[i].parked = false;
+            SV.slots[i].woken_q = false;
             SV.slots[i].draining = false;
             SV.slots[i].finishing = false;
             if (SV.slots[i].wake_ready)

@@ -99,19 +99,21 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
     ck(zero_ulp && any_nonzero,
        "canonicalized MXFP4 rANS capsule is non-zero and 0-ULP bit-identical in vec_dot across all 128 rows");
 
-    // 3. Corrupt final state / offset must fail closed on CPU.
+    // 3. Corrupt final state / offset must fail closed on CPU (isolated scratch destination
+    //    so dec_can stays untainted for the CUDA parity checks below).
     uint8_t *corrupt_hdr = (uint8_t *)malloc(sz_can);
     uint8_t *corrupt_pay = (uint8_t *)malloc(sz_can);
-    ck(corrupt_hdr && corrupt_pay, "allocate tampered capsule buffers");
-    if (corrupt_hdr && corrupt_pay) {
+    uint8_t *bad_dec     = (uint8_t *)malloc(raw_b);
+    ck(corrupt_hdr && corrupt_pay && bad_dec, "allocate tampered capsule buffers");
+    if (corrupt_hdr && corrupt_pay && bad_dec) {
         memcpy(corrupt_hdr, pkt_can, sz_can);
         corrupt_hdr[hdr_can.plane1_off + 516u] ^= 0x01u; // tamper expected plane1 raw_len
-        ck(!rans_decode_capsule_cpu(corrupt_hdr, sz_can, raw_b, dec_can, NULL),
+        ck(!rans_decode_capsule_cpu(corrupt_hdr, sz_can, raw_b, bad_dec, NULL),
            "tampered rANS plane length fails closed on CPU");
 
         memcpy(corrupt_pay, pkt_can, sz_can);
         corrupt_pay[hdr_can.comp_bytes - 1u] ^= 0xFFu; // tamper terminal stream byte
-        ck(!rans_decode_capsule_cpu(corrupt_pay, sz_can, raw_b, dec_can, NULL),
+        ck(!rans_decode_capsule_cpu(corrupt_pay, sz_can, raw_b, bad_dec, NULL),
            "tampered rANS terminal stream byte fails closed on CPU");
     }
 
@@ -135,17 +137,7 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
             ck(gok && memcmp(gpu_dec, dec_can, raw_b) == 0,
                "CUDA nc_rans_decode_plane matches CPU 2-plane MXFP4 decode byte for byte");
 
-            // Negative controls on CUDA: inner raw_len tamper and terminal byte tamper must fail closed!
-            if (corrupt_hdr && corrupt_pay) {
-                ck(gpu_nc_htod(g, d_pkt, corrupt_hdr, sz_can) &&
-                   !gpu_nc_rans_decode_capsule(g, corrupt_hdr, d_pkt, sz_can, raw_b, d_raw, 0),
-                   "tampered rANS inner plane length fails closed on CUDA");
-                ck(gpu_nc_htod(g, d_pkt, corrupt_pay, sz_can) &&
-                   !gpu_nc_rans_decode_capsule(g, corrupt_pay, d_pkt, sz_can, raw_b, d_raw, 0),
-                   "tampered rANS terminal stream byte fails closed on CUDA");
-            }
-
-            // Test sX[16][33] tiled multi-row matvec across T = 1, 5, 16 on MXFP4!
+            // Test sX[16][33] tiled multi-row matvec across T = 1, 5, 16 on untainted d_raw / dec_can!
             enum { T_MAX = 16 };
             float *X = (float *)malloc(T_MAX * n_in * sizeof(float));
             float *Y_gpu = (float *)malloc(T_MAX * n_rows * sizeof(float));
@@ -164,11 +156,12 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
 
                 for (size_t i = 0; i < T_MAX * n_in; i++)
                     X[i] = ((int)(xorshift32(&rng) & 511u) - 256) * (1.0f / 128.0f);
-                gpu_nc_htod(g, d_X, X, T_MAX * n_in * sizeof(float));
+                bool htod_ok = gpu_nc_htod(g, d_X, X, T_MAX * n_in * sizeof(float));
+                ck(htod_ok, "upload multi-row activations X to CUDA device");
 
                 const int Ts[3] = { 1, 5, 16 };
-                bool mv_ok = true;
-                for (int ti = 0; ti < 3; ti++) {
+                bool mv_ok = htod_ok;
+                for (int ti = 0; mv_ok && ti < 3; ti++) {
                     int T = Ts[ti];
                     if (!gpu_nc_matvec_sX_tiled(g, d_raw, T_MXFP4, d_X, (int)n_in,
                                                 d_Y, (int)n_rows, (int)n_in, (int)n_rows, T, 0.0f, 0) ||
@@ -179,7 +172,8 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
                     for (int t = 0; t < T; t++) {
                         for (size_t r = 0; r < n_rows; r++) {
                             float ref = vec_dot(T_MXFP4, dec_can + r * row_b, X + (size_t)t * n_in, (int)n_in);
-                            if (fabsf(Y_gpu[(size_t)t * n_rows + r] - ref) > 1e-3f) mv_ok = false;
+                            float got = Y_gpu[(size_t)t * n_rows + r];
+                            if (!(fabsf(got - ref) <= 1e-3f)) mv_ok = false;
                         }
                     }
                 }
@@ -227,14 +221,16 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
                         blk[108] = 0x00u;
                         blk[109] = 0x34u;
                     }
-                    bool q3_ok = gpu_nc_htod(g, d_q3, q3_w, q3_rows * q3_row_b) &&
+                    bool q3_ok = htod_ok &&
+                                 gpu_nc_htod(g, d_q3, q3_w, q3_rows * q3_row_b) &&
                                  gpu_nc_matvec_sX_tiled(g, d_q3, T_Q3_K, d_X, (int)q3_in,
                                                         d_Y, (int)q3_rows, (int)q3_in, (int)q3_rows, 5, 0.0f, 0) &&
                                  gpu_nc_dtoh(g, Y_gpu, d_Y, 5u * q3_rows * sizeof(float));
                     for (int t = 0; q3_ok && t < 5; t++) {
                         for (size_t r = 0; r < q3_rows; r++) {
                             float ref = vec_dot(T_Q3_K, q3_w + r * q3_row_b, X + (size_t)t * q3_in, (int)q3_in);
-                            if (fabsf(Y_gpu[(size_t)t * q3_rows + r] - ref) > 1e-2f) q3_ok = false;
+                            float got = Y_gpu[(size_t)t * q3_rows + r];
+                            if (!(fabsf(got - ref) <= 1e-2f)) q3_ok = false;
                         }
                     }
                     ck(q3_ok, "CUDA nc_matvec_sX_tiled (sX[16][33]) matches CPU T_Q3_K vec_dot across T = 5");
@@ -246,6 +242,16 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
             if (d_Y) gpu_nc_free_ptr(g, d_Y);
             free(X);
             free(Y_gpu);
+
+            // Negative controls on CUDA (run after positive d_raw matvec checks so d_raw is never tainted):
+            if (corrupt_hdr && corrupt_pay) {
+                ck(gpu_nc_htod(g, d_pkt, corrupt_hdr, sz_can) &&
+                   !gpu_nc_rans_decode_capsule(g, corrupt_hdr, d_pkt, sz_can, raw_b, d_raw, 0),
+                   "tampered rANS inner plane length fails closed on CUDA");
+                ck(gpu_nc_htod(g, d_pkt, corrupt_pay, sz_can) &&
+                   !gpu_nc_rans_decode_capsule(g, corrupt_pay, d_pkt, sz_can, raw_b, d_raw, 0),
+                   "tampered rANS terminal stream byte fails closed on CUDA");
+            }
         }
         if (d_pkt) gpu_nc_free_ptr(g, d_pkt);
         if (d_raw) gpu_nc_free_ptr(g, d_raw);
@@ -259,6 +265,7 @@ static void test_mxfp4_two_plane_and_zero_canon(void) {
 #endif
     free(corrupt_hdr);
     free(corrupt_pay);
+    free(bad_dec);
 
     tpool_destroy(tp);
     free(raw);

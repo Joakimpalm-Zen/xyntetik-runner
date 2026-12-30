@@ -2723,12 +2723,15 @@ static bool derive_measure_file(derive_run *d) {
         if (!gold_emit_ref_manifest(&d->o, d->gold_script, force_bos, d->emit_manifest))
             return false;
         char why[512] = "";
-        if (!ref_logits_load_manifest(d->emit_manifest, true, &d->ref_man, why, sizeof why) ||
-            !ref_logits_covers_window(&d->ref_man, d->o.start, d->o.stride, d->o.count, why, sizeof why)) {
+        if (!ref_logits_load_manifest(d->emit_manifest, true, &d->ref_man, why, sizeof why)) {
             fprintf(stderr, "error: emitted reference manifest: %s\n", why);
             return false;
         }
         d->have_ref_man = true;
+        if (!ref_logits_covers_window(&d->ref_man, d->o.start, d->o.stride, d->o.count, why, sizeof why)) {
+            fprintf(stderr, "error: emitted reference manifest: %s\n", why);
+            return false;
+        }
         score_ref_path = d->emit_manifest;
     }
     if (d->o.ram_cap > 0) {
