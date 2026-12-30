@@ -3088,7 +3088,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     dsp_sh.fd = -1;
 #endif
     bool ok = !gw.failed && gw.buf != NULL;
-    if (dsp_layers > 0 && dspark_dir) {
+    if (ok && dsp_layers > 0 && dspark_dir) {
         ok = km_st_open(&dsp_sh, dspark_dir, "model.safetensors", NULL, NULL);
     }
 
@@ -3449,7 +3449,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             km_gw_kv_u16(&pgw, "split.no", (uint16_t)pi);
             km_gw_kv_u16(&pgw, "split.count", (uint16_t)n_parts);
             km_gw_kv_i32(&pgw, "split.tensors.count", (int32_t)plan.n);
-            memcpy(pgw.buf + p_nkv_pos, &pgw.n_kv, 8);
+            if (!pgw.failed && pgw.buf) memcpy(pgw.buf + p_nkv_pos, &pgw.n_kv, 8);
         }
 
         uint64_t dir_bytes = 0;
