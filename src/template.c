@@ -5122,7 +5122,8 @@ static jv *kimi_k3_deep_sort(const jv *v) {
             }
             o->n = v->n;
             for (int i = 0; i < v->n; i++) {
-                o->keys[i]  = strdup(v->keys[ord[i]]);
+                size_t kl = strlen(v->keys[ord[i]]) + 1;
+                o->keys[i] = malloc(kl); if (o->keys[i]) memcpy(o->keys[i], v->keys[ord[i]], kl);
                 o->items[i] = kimi_k3_deep_sort(v->items[ord[i]]);
                 if (!o->keys[i] || !o->items[i]) { free(ord); jv_free(o); return NULL; }
             }
@@ -5133,8 +5134,7 @@ static jv *kimi_k3_deep_sort(const jv *v) {
     sbuf tmp = {0};
     jv_dump(v, &tmp);
     jv *cp = tmp.failed || !tmp.s ? NULL : json_parse(tmp.s, tmp.n);
-    free(tmp.s);
-    return cp;
+    free(tmp.s); return cp;
 }
 
 static size_t render_kimi_k3(int tmpl, const chat_msg *msgs, int n_msgs,
@@ -5146,9 +5146,9 @@ static size_t render_kimi_k3(int tmpl, const chat_msg *msgs, int n_msgs,
 
     if (tools && tools->type == J_ARR && tools->n > 0) {
         jv *sorted = kimi_k3_deep_sort(tools);
+        if (!sorted) return SIZE_MAX;
         sbuf decl = {0};
-        if (sorted) { jv_dump(sorted, &decl); jv_free(sorted); }
-        else jv_dump(tools, &decl);
+        jv_dump(sorted, &decl); jv_free(sorted);
         if (decl.failed) { free(decl.s); return SIZE_MAX; }
         off = emit_raw(out, cap, off, "<|open|>", NULL, NULL);
         off = emit(out, cap, off, "message role=\"system\" type=\"tool-declare\"", NULL, NULL);
