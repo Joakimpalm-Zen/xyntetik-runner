@@ -1054,7 +1054,43 @@ int main(void) {
             return 1;
         }
         model_free(&ms);
-        fprintf(stderr, "ok: Multipart %d-shard split-GGUF + kimi-k3.1-pro license + per-shard O_DIRECT io_uring == 0-ULP\n",
+
+        // Also test fixed-offset single-pass shard-grouped multi-FD writer (!cold_rans)!
+        char split_fix[512];
+        snprintf(split_fix, sizeof(split_fix), "%s/kimi_split_fix.gguf", tmp_dir);
+        kimi_derive_opts osfix = osplit;
+        osfix.out_path  = split_fix;
+        osfix.cold_rans = false;
+        if (kimi_derive_ingest(&osfix) != 0) {
+            fprintf(stderr, "FAIL: kimi_derive_ingest(split fixed-offset) failed\n");
+            return 1;
+        }
+        char pf1[512] = "";
+        for (int np = 2; np <= 64; np++) {
+            char cand[512];
+            snprintf(cand, sizeof(cand), "%s/kimi_split_fix-00001-of-%05d.gguf", tmp_dir, np);
+            if (access(cand, R_OK) == 0) { snprintf(pf1, sizeof(pf1), "%s", cand); break; }
+        }
+        if (!pf1[0]) {
+            fprintf(stderr, "FAIL: expected multipart shards for kimi_split_fix\n");
+            return 1;
+        }
+        memset(&ms, 0, sizeof(ms));
+        if (!model_load(&ms, pf1, &mp)) return 1;
+        lg = model_forward_batch(&ms, seq, 10, 0, true);
+        if (!lg || max_abs_diff(lg, cpu_prefill, V) != 0.0f) {
+            fprintf(stderr, "FAIL: fixed-offset multipart split GGUF prefill != 0-ULP\n");
+            return 1;
+        }
+        for (int s = 0; s < 4; s++) {
+            lg = model_forward(&ms, seq[10 + s], 10 + s);
+            if (!lg || max_abs_diff(lg, cpu_dec[s], V) != 0.0f) {
+                fprintf(stderr, "FAIL: fixed-offset multipart split GGUF decode[%d] != 0-ULP\n", s);
+                return 1;
+            }
+        }
+        model_free(&ms);
+        fprintf(stderr, "ok: Multipart %d-shard split-GGUF (rANS + single-pass fixed-offset) + kimi-k3.1-pro license + per-shard O_DIRECT io_uring == 0-ULP\n",
                 found_n);
     }
 

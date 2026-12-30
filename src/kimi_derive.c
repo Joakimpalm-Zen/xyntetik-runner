@@ -860,12 +860,28 @@ static bool km_fetch_streaming_shard(const char *repo, const char *shard_rel,
     plat_stat_t st;
     if (plat_stat(out_path, &st) == 0 && st.st_size > 64) return true;
 
+    // Wait seamlessly if an async prefetcher is already streaming this shard into <out_path>.downloading
+    char dl_lock[1152];
+    snprintf(dl_lock, sizeof(dl_lock), "%s.downloading", out_path);
+    int waited_s = 0;
+    while (plat_stat(dl_lock, &st) == 0 && waited_s < 3600) {
+        if (waited_s == 0)
+            fprintf(stderr, "derive(kimi): waiting for prefetched shard %s ...\n", shard_rel);
+#if !defined(_WIN32)
+        sleep(1);
+#endif
+        waited_s++;
+        if (plat_stat(out_path, &st) == 0 && st.st_size > 64) return true;
+    }
+    if (plat_stat(out_path, &st) == 0 && st.st_size > 64) return true;
+
     char url[1024];
     snprintf(url, sizeof(url), "https://huggingface.co/%s/resolve/main/%s", repo, shard_rel);
-    char cmd[2560];
+    char cmd[3072];
     snprintf(cmd, sizeof(cmd),
-             "curl -fL --retry 3 -o \"%s.part\" \"%s\" && mv \"%s.part\" \"%s\"",
-             out_path, url, out_path, out_path);
+             "(hf download \"%s\" \"%s\" --local-dir \"%s\" >/dev/null 2>&1 && rm -rf \"%s/.cache\") || "
+             "(curl -fL --retry 5 -o \"%s.part\" \"%s\" && mv \"%s.part\" \"%s\")",
+             repo, shard_rel, sdir, sdir, out_path, url, out_path, out_path);
     fprintf(stderr, "derive(kimi): streaming 1 shard %s from %s -> %s ...\n",
             shard_rel, repo, out_path);
     int rc = system(cmd);
@@ -2495,7 +2511,333 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     uint64_t first_cold_abs = 0ULL;
     bool saw_any_cold = false;
 
-    for (int pi = 0; ok && pi < n_parts; pi++) {
+    if (!use_cold_rans) {
+        // Fixed-offset single-pass shard-grouped multi-FD writer:
+        // Opens every upstream safetensors shard AT MOST ONCE (writing both Zone-1 spine
+        // and Zone-2 4K-aligned cold bundle tensors from that shard in one pass) and
+        // atomically finalizes each completed output GGUF shard immediately!
+        uint64_t *part_dstart = (uint64_t *)calloc((size_t)n_parts, sizeof(uint64_t));
+        uint64_t *part_fsize  = (uint64_t *)calloc((size_t)n_parts, sizeof(uint64_t));
+        int      *part_rem    = (int *)calloc((size_t)n_parts, sizeof(int));
+        bool     *part_done   = (bool *)calloc((size_t)n_parts, sizeof(bool));
+        FILE    **part_fps    = (FILE **)calloc((size_t)n_parts, sizeof(FILE *));
+        int      *t_part      = (int *)calloc((size_t)plan.n, sizeof(int));
+        int      *order       = (int *)calloc((size_t)plan.n, sizeof(int));
+        bool     *scheduled   = (bool *)calloc((size_t)plan.n, sizeof(bool));
+
+        if (!part_dstart || !part_fsize || !part_rem || !part_done || !part_fps ||
+            !t_part || !order || !scheduled) {
+            ok = false;
+        }
+
+        for (int pi = 0; ok && pi < n_parts; pi++) {
+            int t0 = part_t0[pi], t1 = part_t1[pi];
+            part_rem[pi] = t1 - t0;
+            for (int i = t0; i < t1; i++) t_part[i] = pi;
+
+            km_gw pgw = {0};
+            if (pi == 0) {
+                pgw = gw;
+                memset(&gw, 0, sizeof(gw));
+            } else {
+                km_gw_u32(&pgw, 0x46554747u);
+                km_gw_u32(&pgw, 3u);
+                km_gw_u64(&pgw, (uint64_t)(t1 - t0));
+                size_t p_nkv_pos = pgw.pos;
+                km_gw_u64(&pgw, 0ULL);
+                km_gw_kv_str(&pgw, "general.architecture", "kimi");
+                km_gw_kv_u32(&pgw, "general.alignment", 32u);
+                km_gw_kv_u16(&pgw, "split.no", (uint16_t)pi);
+                km_gw_kv_u16(&pgw, "split.count", (uint16_t)n_parts);
+                km_gw_kv_i32(&pgw, "split.tensors.count", (int32_t)plan.n);
+                memcpy(pgw.buf + p_nkv_pos, &pgw.n_kv, 8);
+            }
+
+            uint64_t dir_bytes = 0;
+            for (int i = t0; i < t1; i++) {
+                const km_out_tensor *t = &plan.list[i];
+                dir_bytes += 8ULL + strlen(t->name) + 4ULL + (uint64_t)t->n_dims * 8ULL + 4ULL + 8ULL;
+            }
+            uint64_t data_start = (pgw.pos + dir_bytes + 31ULL) & ~31ULL;
+            uint64_t cur_off = 0ULL;
+            for (int i = t0; i < t1; i++) {
+                km_out_tensor *t = &plan.list[i];
+                if (t->align_4k) {
+                    uint64_t abs_p = (data_start + cur_off + 4095ULL) & ~4095ULL;
+                    cur_off = abs_p - data_start;
+                    if (!saw_any_cold) { first_cold_abs = abs_p; saw_any_cold = true; }
+                } else {
+                    cur_off = (cur_off + 31ULL) & ~31ULL;
+                }
+                t->offset = cur_off;
+                cur_off += t->nbytes;
+            }
+            part_dstart[pi] = data_start;
+            part_fsize[pi]  = data_start + cur_off;
+            total_written_bytes += part_fsize[pi];
+
+            for (int i = t0; i < t1; i++) {
+                km_out_tensor *t = &plan.list[i];
+                km_gw_str(&pgw, t->name);
+                km_gw_u32(&pgw, (uint32_t)t->n_dims);
+                t->dir_ne0_pos = pgw.pos;
+                for (int d = 0; d < t->n_dims; d++) km_gw_u64(&pgw, t->ne[d]);
+                km_gw_u32(&pgw, (uint32_t)t->type);
+                t->dir_off_pos = pgw.pos;
+                km_gw_u64(&pgw, t->offset);
+            }
+            while (pgw.pos < data_start) km_gw_u8(&pgw, 0u);
+
+            char part_out[1152], tmp_out[1200];
+            if (n_parts == 1)
+                snprintf(part_out, sizeof(part_out), "%s", opts->out_path);
+            else
+                snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
+            snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
+
+            part_fps[pi] = fopen(tmp_out, "wb");
+            if (!part_fps[pi]) {
+                fprintf(stderr, "error: derive(kimi): cannot open %s for writing\n", tmp_out);
+                free(pgw.buf);
+                ok = false;
+                break;
+            }
+            ok = fwrite(pgw.buf, 1, pgw.pos, part_fps[pi]) == pgw.pos;
+            free(pgw.buf);
+#if !defined(_WIN32)
+            if (ok && ftruncate(fileno(part_fps[pi]), (off_t)part_fsize[pi]) != 0) ok = false;
+#endif
+        }
+        if (ok && part_fps && part_fps[0] && saw_any_cold) {
+            if (fseeko(part_fps[0], (off_t)cold_off_pos, SEEK_SET) != 0 ||
+                fwrite(&first_cold_abs, 8, 1, part_fps[0]) != 1)
+                ok = false;
+        }
+
+        // Build single-pass execution schedule grouped by upstream safetensors shard
+        int n_ord = 0;
+        if (ok) {
+            for (int ti = 0; ti < plan.n; ti++) {
+                if (plan.list[ti].kind == KM_SRC_DSPARK_NORM || plan.list[ti].kind == KM_SRC_DSPARK_2D) {
+                    order[n_ord++] = ti;
+                    scheduled[ti] = true;
+                }
+            }
+            for (int ti = 0; ti < plan.n; ti++) {
+                if (scheduled[ti]) continue;
+                char lk_a[256];
+                const km_out_tensor *ta = &plan.list[ti];
+                if (ta->kind == KM_SRC_HOT_GATE_UP || ta->kind == KM_SRC_HOT_DOWN || ta->kind == KM_SRC_COLD_BUNDLE) {
+                    snprintf(lk_a, sizeof(lk_a), "%s.experts.0.w1.weight_packed", ta->st_key);
+                    if (weight_map && !jv_get(weight_map, lk_a))
+                        snprintf(lk_a, sizeof(lk_a), "%s.experts.0.w1.weight", ta->st_key);
+                } else {
+                    snprintf(lk_a, sizeof(lk_a), "%s", ta->st_key);
+                }
+                const char *sh_a = km_index_shard_for(weight_map, lk_a);
+                order[n_ord++] = ti;
+                scheduled[ti] = true;
+                for (int tj = ti + 1; tj < plan.n; tj++) {
+                    if (scheduled[tj]) continue;
+                    char lk_b[256];
+                    const km_out_tensor *tb = &plan.list[tj];
+                    if (tb->kind == KM_SRC_HOT_GATE_UP || tb->kind == KM_SRC_HOT_DOWN || tb->kind == KM_SRC_COLD_BUNDLE) {
+                        snprintf(lk_b, sizeof(lk_b), "%s.experts.0.w1.weight_packed", tb->st_key);
+                        if (weight_map && !jv_get(weight_map, lk_b))
+                            snprintf(lk_b, sizeof(lk_b), "%s.experts.0.w1.weight", tb->st_key);
+                    } else {
+                        snprintf(lk_b, sizeof(lk_b), "%s", tb->st_key);
+                    }
+                    const char *sh_b = km_index_shard_for(weight_map, lk_b);
+                    if (sh_a && sh_b && !strcmp(sh_a, sh_b)) {
+                        order[n_ord++] = tj;
+                        scheduled[tj] = true;
+                    }
+                }
+            }
+        }
+
+        for (int oi = 0; ok && oi < n_ord; oi++) {
+            int ti = order[oi];
+            km_out_tensor *t = &plan.list[ti];
+            int pi = t_part[ti];
+            FILE *fp = part_fps[pi];
+            uint64_t target_abs = part_dstart[pi] + t->offset;
+            if (fseeko(fp, (off_t)target_abs, SEEK_SET) != 0) { ok = false; break; }
+
+            if (t->kind == KM_SRC_DSPARK_NORM || t->kind == KM_SRC_DSPARK_2D) {
+                const km_st_entry *se = km_st_find(&dsp_sh, t->st_key);
+                const uint8_t *raw = km_st_ptr(&dsp_sh, se);
+                if (!se || !raw) {
+                    fprintf(stderr, "error: derive(kimi): missing DSpark tensor '%s'\n", t->st_key);
+                    ok = false; break;
+                }
+                uint8_t *out_buf = (uint8_t *)malloc((size_t)t->nbytes);
+                if (!out_buf) { ok = false; break; }
+                if (t->kind == KM_SRC_DSPARK_NORM) {
+                    km_read_elem_as_f32(raw, se->dtype, (size_t)t->ne[0], (float *)out_buf);
+                } else {
+                    km_q2d_ctx qc = {
+                        .raw = raw, .st_dtype = se->dtype, .qtype = t->type,
+                        .n_in = (int)t->ne[0], .n_out = (int)t->ne[1],
+                        .dst_row_bytes = ggml_row_size(t->type, (int64_t)t->ne[0]),
+                        .dst = out_buf
+                    };
+                    tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
+                }
+                ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                free(out_buf);
+            } else {
+                char lookup_key[256];
+                if (t->kind == KM_SRC_HOT_GATE_UP || t->kind == KM_SRC_HOT_DOWN || t->kind == KM_SRC_COLD_BUNDLE) {
+                    snprintf(lookup_key, sizeof(lookup_key), "%s.experts.0.w1.weight_packed", t->st_key);
+                    if (weight_map && !jv_get(weight_map, lookup_key))
+                        snprintf(lookup_key, sizeof(lookup_key), "%s.experts.0.w1.weight", t->st_key);
+                } else {
+                    snprintf(lookup_key, sizeof(lookup_key), "%s", t->st_key);
+                }
+                const char *shard_rel = km_index_shard_for(weight_map, lookup_key);
+                if (!km_ensure_shard(&cur_sh, opts->src_path, shard_rel, stream_repo, scratch_dir)) {
+                    ok = false; break;
+                }
+
+                if (t->kind == KM_SRC_COLD_BUNDLE) {
+                    int n_cold_tot = (int)t->ne[1];
+                    int batch_cap = 64;
+                    if (batch_cap > n_cold_tot) batch_cap = n_cold_tot;
+                    uint8_t *batch_buf = (uint8_t *)malloc((size_t)(batch_cap > 0 ? batch_cap : 1) * (size_t)cold_stride);
+                    if (!batch_buf) { ok = false; break; }
+                    for (int b0 = 0; ok && b0 < n_cold_tot; b0 += batch_cap) {
+                        int bc = n_cold_tot - b0;
+                        if (bc > batch_cap) bc = batch_cap;
+                        km_cold_exp_ctx cc = {
+                            .sh = &cur_sh,
+                            .layer_prefix = t->st_key,
+                            .perm_layer = &perm_all[t->layer_out * n_expert],
+                            .hot_count = (int)hot_arr[t->layer_out],
+                            .batch_start = b0,
+                            .exp_in = exp_in,
+                            .n_ff_exp = n_ff_exp,
+                            .cold_qtype = eff_warm_q,
+                            .use_rans = false,
+                            .w1_bytes = cold_w1_b,
+                            .w3_bytes = cold_w3_b,
+                            .w2_bytes = cold_w2_b,
+                            .stride = cold_stride,
+                            .dst_bundle = batch_buf,
+                            .comp_sizes_4k = NULL,
+                            .failed = 0
+                        };
+                        tpool_run(pool, km_cold_exp_worker, &cc, bc);
+                        if (atomic_load_explicit(&cc.failed, memory_order_relaxed)) { ok = false; break; }
+                        size_t wb = (size_t)bc * (size_t)cold_stride;
+                        if (fwrite(batch_buf, 1, wb, fp) != wb) { ok = false; break; }
+                    }
+                    free(batch_buf);
+                } else {
+                    uint8_t *out_buf = (uint8_t *)malloc((size_t)(t->nbytes > 0 ? t->nbytes : 1));
+                    if (!out_buf) { ok = false; break; }
+                    if (t->kind == KM_SRC_NORM_F32 || t->kind == KM_SRC_ALOG_SLICE) {
+                        const km_st_entry *se = km_st_find(&cur_sh, t->st_key);
+                        const uint8_t *raw = km_st_ptr(&cur_sh, se);
+                        if (!se || !raw) { free(out_buf); ok = false; break; }
+                        km_read_elem_as_f32(raw, se->dtype, (size_t)t->ne[0], (float *)out_buf);
+                    } else if (t->kind == KM_SRC_CONV1D) {
+                        const km_st_entry *se = km_st_find(&cur_sh, t->st_key);
+                        const uint8_t *raw = km_st_ptr(&cur_sh, se);
+                        if (!se || !raw) { free(out_buf); ok = false; break; }
+                        km_read_elem_as_f32(raw, se->dtype, (size_t)(t->ne[0] * t->ne[1]), (float *)out_buf);
+                    } else if (t->kind == KM_SRC_PROJ_2D) {
+                        const km_st_entry *se = km_st_find(&cur_sh, t->st_key);
+                        if (!se && !strcmp(t->name, "output.weight")) {
+                            char emb_k[192];
+                            snprintf(emb_k, sizeof(emb_k), "%s.embed_tokens.weight", lm_prefix);
+                            se = km_st_find(&cur_sh, emb_k);
+                        }
+                        const uint8_t *raw = km_st_ptr(&cur_sh, se);
+                        if (!se || !raw) { free(out_buf); ok = false; break; }
+                        km_q2d_ctx qc = {
+                            .raw = raw, .st_dtype = se->dtype, .qtype = t->type,
+                            .n_in = (int)t->ne[0], .n_out = (int)t->ne[1],
+                            .dst_row_bytes = ggml_row_size(t->type, (int64_t)t->ne[0]),
+                            .dst = out_buf
+                        };
+                        tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
+                    } else if (t->kind == KM_SRC_HOT_GATE_UP || t->kind == KM_SRC_HOT_DOWN) {
+                        int nh = (int)t->ne[2];
+                        const uint16_t *pl = &perm_all[t->layer_out * n_expert];
+                        for (int hi = 0; hi < nh; hi++) {
+                            int orig_e = (int)pl[hi];
+                            if (t->kind == KM_SRC_HOT_GATE_UP) {
+                                size_t slice_half = (size_t)cold_w1_b;
+                                uint8_t *base = out_buf + (size_t)hi * 2u * slice_half;
+                                if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w1",
+                                                              n_ff_exp, exp_in, t->type, base) ||
+                                    !km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w3",
+                                                              n_ff_exp, exp_in, t->type, base + slice_half)) {
+                                    ok = false; break;
+                                }
+                            } else {
+                                uint8_t *base = out_buf + (size_t)hi * (size_t)cold_w2_b;
+                                if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w2",
+                                                              exp_in, n_ff_exp, t->type, base)) {
+                                    ok = false; break;
+                                }
+                            }
+                        }
+                    }
+                    if (ok) ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                    free(out_buf);
+                }
+            }
+
+            if (ok && --part_rem[pi] == 0) {
+                if (fflush(fp) != 0 || fclose(fp) != 0) {
+                    part_fps[pi] = NULL;
+                    ok = false;
+                    break;
+                }
+                part_fps[pi] = NULL;
+                // Finalize completed cold shards immediately when n_parts > 1 so uploaders can stream!
+                if (n_parts > 1 && pi > 0) {
+                    char part_out[1152], tmp_out[1200];
+                    snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
+                    snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
+                    if (rename(tmp_out, part_out) != 0) { ok = false; break; }
+                    part_done[pi] = true;
+                    fprintf(stderr, "derive(kimi): finalized shard %d/%d -> %s (%.2f GiB)\n",
+                            pi + 1, n_parts, part_out, (double)part_fsize[pi] / 1073741824.0);
+                }
+            }
+            if ((oi + 1) % 32 == 0 || oi + 1 == n_ord) {
+                fprintf(stderr, "derive(kimi): wrote %d/%d tensors [latest part %d/%d]\n",
+                        oi + 1, n_ord, pi + 1, n_parts);
+            }
+        }
+
+        if (part_fps) {
+            for (int pi = 0; pi < n_parts; pi++) {
+                if (part_fps[pi]) {
+                    if (fclose(part_fps[pi]) != 0) ok = false;
+                }
+            }
+        }
+        if (ok) {
+            for (int pi = 0; pi < n_parts; pi++) {
+                if (part_done && part_done[pi]) continue;
+                char part_out[1152], tmp_out[1200];
+                if (n_parts == 1)
+                    snprintf(part_out, sizeof(part_out), "%s", opts->out_path);
+                else
+                    snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
+                snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
+                if (rename(tmp_out, part_out) != 0) { ok = false; break; }
+                part_done[pi] = true;
+            }
+        }
+        free(part_dstart); free(part_fsize); free(part_rem);
+        free(part_done); free(part_fps); free(t_part); free(order); free(scheduled);
+    } else for (int pi = 0; ok && pi < n_parts; pi++) {
         int t0 = part_t0[pi];
         int t1 = part_t1[pi];
         km_gw pgw = {0};
@@ -2800,8 +3142,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     }
     free(gw.buf);
 
-    // Patch global cold_offs_4k & first_cold_abs into Part 0 after all parts finish
-    if (ok && (use_cold_rans || n_parts > 1)) {
+    // Patch global cold_offs_4k & first_cold_abs into Part 0 after all parts finish (rANS path)
+    if (ok && use_cold_rans) {
         char p0_tmp[1200];
         if (n_parts == 1)
             snprintf(p0_tmp, sizeof(p0_tmp), "%s.tmp", opts->out_path);
@@ -2836,7 +3178,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     else
         snprintf(first_final, sizeof(first_final), "%s-00001-of-%05d.gguf", out_stem, n_parts);
 
-    if (ok) {
+    if (ok && use_cold_rans) {
         for (int pi = 0; pi < n_parts; pi++) {
             char part_out[1152], tmp_out[1200];
             if (n_parts == 1)
