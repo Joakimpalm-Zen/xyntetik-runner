@@ -698,7 +698,62 @@ int main(void) {
             fprintf(stderr, "FAIL: DSpark W=8 speculative verify + KDA 10-slot rollback != plain decode!\n");
             return 1;
         }
-        fprintf(stderr, "ok: Embedded DSpark 7-token parallel drafter + 10-slot KDA rollback == plain decode bit-for-bit\n");
+        fprintf(stderr, "ok: Embedded DSpark 7-token parallel drafter + 11-slot KDA rollback == plain decode bit-for-bit\n");
+    }
+
+    // 4B. Accepted-prefix (acc = 3 of W = 8) KDA rollback + durable prompt-mark survival across verify rounds
+    {
+        model_t mv;
+        memset(&mv, 0, sizeof(mv));
+        model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
+        if (!model_load(&mv, gguf_bf16, &mp)) return 1;
+        if (!model_forward_batch(&mv, seq, 8, 0, true)) return 1;
+        if (!model_kimi_recurrent_mark(&mv, 8, false)) {
+            fprintf(stderr, "FAIL: model_kimi_recurrent_mark(save) failed\n");
+            return 1;
+        }
+        // Golden solo continuation: accept [19, 77, 144] at pos 8..10, then bonus 23 at pos 11
+        int32_t cont_gold[4] = { 19, 77, 144, 23 };
+        float gold_p11[264];
+        for (int i = 0; i < 4; i++) {
+            float *lg = model_forward(&mv, cont_gold[i], 8 + i);
+            if (!lg) return 1;
+            if (i == 3) memcpy(gold_p11, lg, sizeof(gold_p11));
+        }
+
+        // Restore durable mark at pos 8, run W=8 verify with 3 matching prefix tokens + 5 diverged tail tokens
+        if (!model_kimi_recurrent_mark(&mv, 8, true)) {
+            fprintf(stderr, "FAIL: model_kimi_recurrent_mark(restore #1) failed\n");
+            return 1;
+        }
+        int32_t vbatch[8] = { 19, 77, 144, 99, 88, 12, 65, 201 };
+        if (!model_kimi_verify(&mv, vbatch, 8, 8) ||
+            !model_kimi_recurrent_restore_row(&mv, 2)) {
+            fprintf(stderr, "FAIL: model_kimi_verify / restore_row(2) failed\n");
+            return 1;
+        }
+        float *lg_after_rb = model_forward(&mv, 23, 11);
+        if (!lg_after_rb || max_abs_diff(lg_after_rb, gold_p11, V) != 0.0f) {
+            fprintf(stderr, "FAIL: accepted-prefix (acc=3) KDA rollback != plain decode 0-ULP\n");
+            return 1;
+        }
+
+        // Verify durable prompt mark (slot 10) survived the W=8 verify round intact!
+        if (!model_kimi_recurrent_mark(&mv, 8, true)) {
+            fprintf(stderr, "FAIL: durable prompt mark lost after W=8 verify round\n");
+            return 1;
+        }
+        float *lg_mark = NULL;
+        for (int i = 0; i < 4; i++) {
+            lg_mark = model_forward(&mv, cont_gold[i], 8 + i);
+            if (!lg_mark) return 1;
+        }
+        if (max_abs_diff(lg_mark, gold_p11, V) != 0.0f) {
+            fprintf(stderr, "FAIL: durable prompt mark restore != plain decode 0-ULP\n");
+            return 1;
+        }
+        model_free(&mv);
+        fprintf(stderr, "ok: Accepted-prefix (acc=3/8) KDA rollback + durable slot-10 prompt mark == 0-ULP\n");
     }
 
     // 5. CED-MoE unnormalized prefix-mass cold-tail deferral check
