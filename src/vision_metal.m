@@ -910,12 +910,17 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
             }
         }
 
-        vc->b_pre_ln_w     = vis_upload_vec_f32(vc, vm->pre_ln_w);
-        vc->b_pre_ln_b     = vis_upload_vec_f32(vc, vm->pre_ln_b);
-        vc->b_post_ln_w      = vis_upload_vec_f32(vc, vm->post_ln_w);
-        vc->b_post_ln_b      = vis_upload_vec_f32(vc, vm->post_ln_b);
-        vc->b_mm_in_norm_w   = vis_upload_vec_f32(vc, vm->mm_input_norm_w);
-        vc->b_mm_post_norm_w = vis_upload_vec_f32(vc, vm->mm_post_norm_w);
+        #define VIS_UPLOAD_VEC(src_t, dst_b) do { \
+            (dst_b) = vis_upload_vec_f32(vc, (src_t)); \
+            if ((src_t) != NULL && !(dst_b)) { gpu_vision_free(vc); return NULL; } \
+        } while (0)
+
+        VIS_UPLOAD_VEC(vm->pre_ln_w,        vc->b_pre_ln_w);
+        VIS_UPLOAD_VEC(vm->pre_ln_b,        vc->b_pre_ln_b);
+        VIS_UPLOAD_VEC(vm->post_ln_w,       vc->b_post_ln_w);
+        VIS_UPLOAD_VEC(vm->post_ln_b,       vc->b_post_ln_b);
+        VIS_UPLOAD_VEC(vm->mm_input_norm_w, vc->b_mm_in_norm_w);
+        VIS_UPLOAD_VEC(vm->mm_post_norm_w,  vc->b_mm_post_norm_w);
 
         if (!vis_upload_mat(dev, vm->mm_patch_merger_w, &vc->w_mm_merger) ||
             !vis_upload_mat(dev, vm->mm0_w, &vc->w_mm0) ||
@@ -924,19 +929,19 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
             gpu_vision_free(vc);
             return NULL;
         }
-        vc->b_mm0 = vis_upload_vec_f32(vc, vm->mm0_b);
-        vc->b_mm1 = vis_upload_vec_f32(vc, vm->mm1_b);
-        vc->b_mm2 = vis_upload_vec_f32(vc, vm->mm2_b);
+        VIS_UPLOAD_VEC(vm->mm0_b, vc->b_mm0);
+        VIS_UPLOAD_VEC(vm->mm1_b, vc->b_mm1);
+        VIS_UPLOAD_VEC(vm->mm2_b, vc->b_mm2);
 
         for (int l = 0; l < vm->n_layers; l++) {
             const runner_vision_block *sb = &vm->blocks[l];
             vis_mtl_block *db = &vc->blocks[l];
-            db->ln1_w = vis_upload_vec_f32(vc, sb->ln1_w);
-            db->ln1_b = vis_upload_vec_f32(vc, sb->ln1_b);
-            db->ln2_w = vis_upload_vec_f32(vc, sb->ln2_w);
-            db->ln2_b = vis_upload_vec_f32(vc, sb->ln2_b);
-            db->ls1_w = vis_upload_vec_f32(vc, sb->ls1_w);
-            db->ls2_w = vis_upload_vec_f32(vc, sb->ls2_w);
+            VIS_UPLOAD_VEC(sb->ln1_w, db->ln1_w);
+            VIS_UPLOAD_VEC(sb->ln1_b, db->ln1_b);
+            VIS_UPLOAD_VEC(sb->ln2_w, db->ln2_w);
+            VIS_UPLOAD_VEC(sb->ln2_b, db->ln2_b);
+            VIS_UPLOAD_VEC(sb->ls1_w, db->ls1_w);
+            VIS_UPLOAD_VEC(sb->ls2_w, db->ls2_w);
 
             if (!vis_upload_mat(dev, sb->attn_qkv_w, &db->attn_qkv_w) ||
                 !vis_upload_mat(dev, sb->attn_q_w,   &db->attn_q_w)   ||
@@ -949,15 +954,16 @@ gpu_vision_ctx *gpu_vision_init(const runner_vision_model *vm) {
                 gpu_vision_free(vc);
                 return NULL;
             }
-            db->attn_qkv_b = vis_upload_vec_f32(vc, sb->attn_qkv_b);
-            db->attn_q_b   = vis_upload_vec_f32(vc, sb->attn_q_b);
-            db->attn_k_b   = vis_upload_vec_f32(vc, sb->attn_k_b);
-            db->attn_v_b   = vis_upload_vec_f32(vc, sb->attn_v_b);
-            db->attn_out_b = vis_upload_vec_f32(vc, sb->attn_out_b);
-            db->ffn_gate_b = vis_upload_vec_f32(vc, sb->ffn_gate_b);
-            db->ffn_up_b   = vis_upload_vec_f32(vc, sb->ffn_up_b);
-            db->ffn_down_b = vis_upload_vec_f32(vc, sb->ffn_down_b);
+            VIS_UPLOAD_VEC(sb->attn_qkv_b, db->attn_qkv_b);
+            VIS_UPLOAD_VEC(sb->attn_q_b,   db->attn_q_b);
+            VIS_UPLOAD_VEC(sb->attn_k_b,   db->attn_k_b);
+            VIS_UPLOAD_VEC(sb->attn_v_b,   db->attn_v_b);
+            VIS_UPLOAD_VEC(sb->attn_out_b, db->attn_out_b);
+            VIS_UPLOAD_VEC(sb->ffn_gate_b, db->ffn_gate_b);
+            VIS_UPLOAD_VEC(sb->ffn_up_b,   db->ffn_up_b);
+            VIS_UPLOAD_VEC(sb->ffn_down_b, db->ffn_down_b);
         }
+        #undef VIS_UPLOAD_VEC
 
         return vc;
     }

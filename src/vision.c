@@ -1246,15 +1246,16 @@ runner_vision_model *runner_vision_load(const char *mmproj_path, int n_threads,
                         gguf_get_bool(&vm->gf, "clip.vision.use_rms_norm", false);
     vm->n_threads     = n_threads > 0 ? n_threads : 4;
 
+    vm->head_dim = (vm->n_heads > 0) ? (vm->qkv_dim / vm->n_heads) : 0;
     if (vm->n_layers <= 0 || vm->n_layers > RUNNER_VISION_MAX_BLOCKS ||
         vm->n_embd <= 0 || vm->qkv_dim <= 0 || vm->n_heads <= 0 ||
         (vm->qkv_dim % vm->n_heads) != 0 ||
+        (vm->kind == RUNNER_VIS_KIMI_K3 && (vm->head_dim % 4) != 0) ||
         vm->n_ff <= 0 || vm->proj_dim <= 0 || vm->patch_size <= 0 || vm->spatial_merge <= 0) {
         vis_set_err(err, err_cap, "invalid vision dimensions in '%s'", mmproj_path);
         runner_vision_free(vm);
         return NULL;
     }
-    vm->head_dim = vm->qkv_dim / vm->n_heads;
     vis_read_arr_f32_3(&vm->gf, "clip.vision.image_mean", vm->image_mean, 0.5f);
     vis_read_arr_f32_3(&vm->gf, "clip.vision.image_std",  vm->image_std,  0.5f);
 
@@ -1280,10 +1281,36 @@ runner_vision_model *runner_vision_load(const char *mmproj_path, int n_threads,
     vm->mm_post_norm_w     = gguf_find_tensor(&vm->gf, "mm.post_norm.weight");
 
     if (!vm->patch_embd_w || !vm->mm2_w ||
-        (vm->kind == RUNNER_VIS_KIMI_K3 && (!vm->mm0_w || !vm->mm_post_norm_w))) {
+        (vm->kind == RUNNER_VIS_KIMI_K3 &&
+         (!vm->pos_embd_w || !vm->post_ln_w || !vm->mm0_w || !vm->mm_post_norm_w))) {
         vis_set_err(err, err_cap, "missing required patch/projector tensor in '%s'", mmproj_path);
         runner_vision_free(vm);
         return NULL;
+    }
+    if (vm->kind == RUNNER_VIS_KIMI_K3) {
+        uint64_t mdim = (uint64_t)vm->n_embd * (uint64_t)vm->spatial_merge * (uint64_t)vm->spatial_merge;
+        uint64_t n_pos = vm->pos_embd_w->n_dims >= 2 ? vm->pos_embd_w->ne[1] : 0;
+        uint64_t pside = (uint64_t)llround(sqrt((double)n_pos));
+        uint64_t h0 = vm->mm0_w->n_dims == 2 ? vm->mm0_w->ne[1] : 0;
+        bool p_ok = (vm->patch_embd_w->n_dims == 4 &&
+                     vm->patch_embd_w->ne[0] == (uint64_t)vm->patch_size &&
+                     vm->patch_embd_w->ne[1] == (uint64_t)vm->patch_size &&
+                     vm->patch_embd_w->ne[2] == 3ULL &&
+                     vm->patch_embd_w->ne[3] == (uint64_t)vm->n_embd) ||
+                    (vm->patch_embd_w->n_dims == 2 &&
+                     vm->patch_embd_w->ne[0] == 3ULL * (uint64_t)vm->patch_size * (uint64_t)vm->patch_size &&
+                     vm->patch_embd_w->ne[1] == (uint64_t)vm->n_embd);
+        if (!p_ok ||
+            vm->pos_embd_w->n_dims != 2 || vm->pos_embd_w->ne[0] != (uint64_t)vm->n_embd ||
+            pside == 0 || pside * pside != n_pos ||
+            vm->post_ln_w->n_dims != 1 || vm->post_ln_w->ne[0] != (uint64_t)vm->n_embd ||
+            vm->mm0_w->n_dims != 2 || vm->mm0_w->ne[0] != mdim || h0 == 0 ||
+            vm->mm2_w->n_dims != 2 || vm->mm2_w->ne[0] != h0 || vm->mm2_w->ne[1] != (uint64_t)vm->proj_dim ||
+            vm->mm_post_norm_w->n_dims != 1 || vm->mm_post_norm_w->ne[0] != (uint64_t)vm->proj_dim) {
+            vis_set_err(err, err_cap, "invalid Kimi-K3 patch/projector tensor shape in '%s'", mmproj_path);
+            runner_vision_free(vm);
+            return NULL;
+        }
     }
 
     for (int b = 0; b < vm->n_layers; b++) {
@@ -1312,6 +1339,24 @@ runner_vision_model *runner_vision_load(const char *mmproj_path, int n_threads,
             vis_set_err(err, err_cap, "incomplete vision block %d in '%s'", b, mmproj_path);
             runner_vision_free(vm);
             return NULL;
+        }
+        if (vm->kind == RUNNER_VIS_KIMI_K3) {
+            uint64_t D = (uint64_t)vm->n_embd, QD = (uint64_t)vm->qkv_dim, FF = (uint64_t)vm->n_ff;
+            bool qkv_shape_ok = blk->attn_qkv_w
+                ? (blk->attn_qkv_w->n_dims == 2 && blk->attn_qkv_w->ne[0] == D && blk->attn_qkv_w->ne[1] == 3ULL * QD)
+                : (blk->attn_q_w->n_dims == 2 && blk->attn_q_w->ne[0] == D && blk->attn_q_w->ne[1] == QD &&
+                   blk->attn_k_w->n_dims == 2 && blk->attn_k_w->ne[0] == D && blk->attn_k_w->ne[1] == QD &&
+                   blk->attn_v_w->n_dims == 2 && blk->attn_v_w->ne[0] == D && blk->attn_v_w->ne[1] == QD);
+            if (!qkv_shape_ok ||
+                blk->ln1_w->n_dims != 1 || blk->ln1_w->ne[0] != D ||
+                blk->ln2_w->n_dims != 1 || blk->ln2_w->ne[0] != D ||
+                blk->attn_out_w->n_dims != 2 || blk->attn_out_w->ne[0] != QD || blk->attn_out_w->ne[1] != D ||
+                blk->ffn_up_w->n_dims != 2 || blk->ffn_up_w->ne[0] != D || blk->ffn_up_w->ne[1] != FF ||
+                blk->ffn_down_w->n_dims != 2 || blk->ffn_down_w->ne[0] != FF || blk->ffn_down_w->ne[1] != D) {
+                vis_set_err(err, err_cap, "invalid Kimi-K3 tensor shape in vision block %d of '%s'", b, mmproj_path);
+                runner_vision_free(vm);
+                return NULL;
+            }
         }
     }
 
@@ -2131,10 +2176,11 @@ typedef struct {
     const int *cu_seqlens;
     int n_win, nh, hd, D;
     float scale;
+    atomic_int failed;
 } vis_attn_job;
 
 static void vis_attn_worker(void *ctx, int i0, int i1) {
-    const vis_attn_job *J = (const vis_attn_job *)ctx;
+    vis_attn_job *J = (vis_attn_job *)ctx;
     const int nh = J->nh, hd = J->hd, D = J->D;
     float *scores = malloc(16384u * sizeof(float));
     int scores_cap = scores ? 16384 : 0;
@@ -2147,7 +2193,10 @@ static void vis_attn_worker(void *ctx, int i0, int i1) {
         if (len <= 0) continue;
         if (len > scores_cap) {
             float *ns = realloc(scores, (size_t)len * sizeof(float));
-            if (!ns) continue;
+            if (!ns) {
+                atomic_store_explicit(&J->failed, 1, memory_order_relaxed);
+                continue;
+            }
             scores = ns;
             scores_cap = len;
         }
@@ -2496,9 +2545,18 @@ static bool vis_encode_chw_core(runner_vision_model *vm, const float *chw,
             bool is_full = (((b + 1) % 4) == 0) || (b == vm->n_layers - 1);
             if (!is_full) { cus = cu_win; nw = n_win_segs; }
         }
-        vis_attn_job aj = { Q, K, V, att_out, qkv_stride, k_off, v_off, cus, nw, nh, hd, QD, attn_scale };
+        vis_attn_job aj = { Q, K, V, att_out, qkv_stride, k_off, v_off, cus, nw, nh, hd, QD, attn_scale, 0 };
         if (tp) tpool_run(tp, vis_attn_worker, &aj, nw * nh);
         else    vis_attn_worker(&aj, 0, nw * nh);
+        if (atomic_load_explicit(&aj.failed, memory_order_relaxed)) {
+            free(cos_tab); free(sin_tab); free(normed); free(qkv_buf);
+            free(att_out); free(proj_o); free(ff_up); free(ff_gate);
+            free(cu_win); free(prows); free(pcols); free(win_idx); free(hidden);
+            if (tp) tpool_destroy(tp);
+            g_tls_vis_vm = prev_tls_vm;
+            vis_set_err(err, err_cap, "out of memory allocating ViT attention score scratch");
+            return false;
+        }
 
         vis_linear_cpu(tp, blk->attn_out_w, blk->attn_out_b, att_out, n_seq, QD, D, proj_o);
         if (blk->ls1_w) {
@@ -2615,56 +2673,77 @@ static bool vis_encode_chw_core(runner_vision_model *vm, const float *chw,
     }
     free(hidden);
 
+    bool proj_ok = true;
     if (vm->kind == RUNNER_VIS_INKLING2V) {
         int h1 = (int)vm->mm1_w->ne[1];
         float *mid = malloc((size_t)n_merged * (size_t)h1 * sizeof(float));
-        vis_linear_cpu(tp, vm->mm1_w, vm->mm1_b, merged, n_merged, mdim, h1, mid);
-        for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) mid[i] = vis_gelu_exact(mid[i]);
-        vis_linear_cpu(tp, vm->mm2_w, vm->mm2_b, mid, n_merged, h1, vm->proj_dim, result);
-        free(mid);
+        if (!mid) { proj_ok = false; }
+        else {
+            vis_linear_cpu(tp, vm->mm1_w, vm->mm1_b, merged, n_merged, mdim, h1, mid);
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) mid[i] = vis_gelu_exact(mid[i]);
+            vis_linear_cpu(tp, vm->mm2_w, vm->mm2_b, mid, n_merged, h1, vm->proj_dim, result);
+            free(mid);
+        }
     } else if (vm->kind == RUNNER_VIS_QWEN3VL) {
         int h0 = (int)vm->mm0_w->ne[1];
         float *mid = malloc((size_t)n_merged * (size_t)h0 * sizeof(float));
-        vis_linear_cpu(tp, vm->mm0_w, vm->mm0_b, merged, n_merged, mdim, h0, mid);
-        for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) mid[i] = vis_gelu_exact(mid[i]);
-        vis_linear_cpu(tp, vm->mm2_w, vm->mm2_b, mid, n_merged, h0, vm->proj_dim, result);
-        free(mid);
+        if (!mid) { proj_ok = false; }
+        else {
+            vis_linear_cpu(tp, vm->mm0_w, vm->mm0_b, merged, n_merged, mdim, h0, mid);
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) mid[i] = vis_gelu_exact(mid[i]);
+            vis_linear_cpu(tp, vm->mm2_w, vm->mm2_b, mid, n_merged, h0, vm->proj_dim, result);
+            free(mid);
+        }
     } else if (vm->kind == RUNNER_VIS_PIXTRAL) {
         int hm0 = (int)vm->mm_patch_merger_w->ne[1];
         int h1  = (int)vm->mm1_w->ne[1];
         float *m0 = malloc((size_t)n_merged * (size_t)hm0 * sizeof(float));
         float *m1 = malloc((size_t)n_merged * (size_t)h1 * sizeof(float));
-        vis_linear_cpu(tp, vm->mm_patch_merger_w, NULL, merged, n_merged, mdim, hm0, m0);
-        vis_linear_cpu(tp, vm->mm1_w, vm->mm1_b, m0, n_merged, hm0, h1, m1);
-        for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) m1[i] = vis_gelu_tanh(m1[i]);
-        vis_linear_cpu(tp, vm->mm2_w, vm->mm2_b, m1, n_merged, h1, vm->proj_dim, result);
-        free(m0); free(m1);
+        if (!m0 || !m1) { free(m0); free(m1); proj_ok = false; }
+        else {
+            vis_linear_cpu(tp, vm->mm_patch_merger_w, NULL, merged, n_merged, mdim, hm0, m0);
+            vis_linear_cpu(tp, vm->mm1_w, vm->mm1_b, m0, n_merged, hm0, h1, m1);
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) m1[i] = vis_gelu_tanh(m1[i]);
+            vis_linear_cpu(tp, vm->mm2_w, vm->mm2_b, m1, n_merged, h1, vm->proj_dim, result);
+            free(m0); free(m1);
+        }
     } else if (vm->kind == RUNNER_VIS_MUSE15) {
         int h0 = (int)vm->mm0_w->ne[1];
         int h1 = (int)vm->mm1_w->ne[1];
         float *m0 = malloc((size_t)n_merged * (size_t)h0 * sizeof(float));
         float *m1 = malloc((size_t)n_merged * (size_t)h1 * sizeof(float));
-        vis_linear_cpu(tp, vm->mm0_w, vm->mm0_b, merged, n_merged, mdim, h0, m0);
-        for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) m0[i] = vis_gelu_exact(m0[i]);
-        vis_linear_cpu(tp, vm->mm1_w, vm->mm1_b, m0, n_merged, h0, h1, m1);
-        for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) m1[i] = vis_gelu_exact(m1[i]);
-        vis_linear_cpu(tp, vm->mm2_w, vm->mm2_b, m1, n_merged, h1, vm->proj_dim, result);
-        // Unweighted perception_emb_norm RMSNorm(1e-5)
-        vis_layernorm_rows(result, NULL, NULL, n_merged, vm->proj_dim, 1e-5f, true, result);
-        free(m0); free(m1);
+        if (!m0 || !m1) { free(m0); free(m1); proj_ok = false; }
+        else {
+            vis_linear_cpu(tp, vm->mm0_w, vm->mm0_b, merged, n_merged, mdim, h0, m0);
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) m0[i] = vis_gelu_exact(m0[i]);
+            vis_linear_cpu(tp, vm->mm1_w, vm->mm1_b, m0, n_merged, h0, h1, m1);
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h1; i++) m1[i] = vis_gelu_exact(m1[i]);
+            vis_linear_cpu(tp, vm->mm2_w, vm->mm2_b, m1, n_merged, h1, vm->proj_dim, result);
+            // Unweighted perception_emb_norm RMSNorm(1e-5)
+            vis_layernorm_rows(result, NULL, NULL, n_merged, vm->proj_dim, 1e-5f, true, result);
+            free(m0); free(m1);
+        }
     } else if (vm->kind == RUNNER_VIS_KIMI_K3) {
         int h0 = (int)vm->mm0_w->ne[1];
         float *mid = malloc((size_t)n_merged * (size_t)h0 * sizeof(float));
-        vis_linear_cpu(tp, vm->mm0_w, vm->mm0_b, merged, n_merged, mdim, h0, mid);
-        for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) mid[i] = vis_gelu_exact(mid[i]);
-        vis_linear_cpu(tp, vm->mm2_w, vm->mm2_b, mid, n_merged, h0, vm->proj_dim, result);
-        vis_layernorm_rows(result, vm->mm_post_norm_w, NULL, n_merged, vm->proj_dim, proj_eps, true, result);
-        free(mid);
+        if (!mid) { proj_ok = false; }
+        else {
+            vis_linear_cpu(tp, vm->mm0_w, vm->mm0_b, merged, n_merged, mdim, h0, mid);
+            for (size_t i = 0; i < (size_t)n_merged * (size_t)h0; i++) mid[i] = vis_gelu_exact(mid[i]);
+            vis_linear_cpu(tp, vm->mm2_w, vm->mm2_b, mid, n_merged, h0, vm->proj_dim, result);
+            vis_layernorm_rows(result, vm->mm_post_norm_w, NULL, n_merged, vm->proj_dim, proj_eps, true, result);
+            free(mid);
+        }
     }
 
     free(merged);
     if (tp) tpool_destroy(tp);
     g_tls_vis_vm = prev_tls_vm;
+    if (!proj_ok) {
+        free(result);
+        vis_set_err(err, err_cap, "out of memory in multimodal projector");
+        return false;
+    }
 
     out->data     = result;
     out->n_tokens = n_merged;
@@ -4182,10 +4261,11 @@ typedef struct {
     const int *cu_seqlens;
     int n_win, nh, hd, D;
     float scale;
+    atomic_int failed;
 } vis_attn_bwd_job;
 
 static void vis_attn_bwd_worker(void *ctx, int i0, int i1) {
-    const vis_attn_bwd_job *J = (const vis_attn_bwd_job *)ctx;
+    vis_attn_bwd_job *J = (vis_attn_bwd_job *)ctx;
     const int nh = J->nh, hd = J->hd, D = J->D;
     float *probs = malloc(16384u * sizeof(float));
     float *dp    = malloc(16384u * sizeof(float));
@@ -4198,7 +4278,12 @@ static void vis_attn_bwd_worker(void *ctx, int i0, int i1) {
         if (len > cap) {
             float *np = realloc(probs, (size_t)len * sizeof(float));
             float *nd = realloc(dp,    (size_t)len * sizeof(float));
-            if (!np || !nd) { if (np) probs = np; if (nd) dp = nd; continue; }
+            if (!np || !nd) {
+                if (np) probs = np;
+                if (nd) dp = nd;
+                atomic_store_explicit(&J->failed, 1, memory_order_relaxed);
+                continue;
+            }
             probs = np; dp = nd; cap = len;
         }
         for (int t = s0; t < s1; t++) {
@@ -4547,9 +4632,10 @@ bool runner_vision_lora_forward_taped(runner_vision_model *vm, const float *chw,
                 bool is_full = (((b + 1) % 4) == 0) || (b == vm->n_layers - 1);
                 if (!is_full) { cus = tape->cu_win; nw = tape->n_win_segs; }
             }
-            vis_attn_job aj = { Q, K, V, att_out, qkv_stride, k_off, v_off, cus, nw, nh, hd, QD, attn_scale };
+            vis_attn_job aj = { Q, K, V, att_out, qkv_stride, k_off, v_off, cus, nw, nh, hd, QD, attn_scale, 0 };
             if (tp) tpool_run(tp, vis_attn_worker, &aj, nw * nh);
             else    vis_attn_worker(&aj, 0, nw * nh);
+            if (atomic_load_explicit(&aj.failed, memory_order_relaxed)) { ok = false; break; }
 
             ok = vis_train_linear_fwd(vm, tp, blk->attn_out_w, blk->attn_out_b, att_out, n_seq, QD, D, proj_o);
             if (!ok) break;
@@ -4994,9 +5080,10 @@ bool runner_vision_lora_backward(runner_vision_model *vm, runner_vision_tape *ta
             bool is_full = (((b + 1) % 4) == 0) || (b == vm->n_layers - 1);
             if (!is_full) { cus = tape->cu_win; nw = tape->n_win_segs; }
         }
-        vis_attn_job aj = { Q, K, V, att_out, qkv_stride, k_off, v_off, cus, nw, nh, hd, QD, attn_scale };
+        vis_attn_job aj = { Q, K, V, att_out, qkv_stride, k_off, v_off, cus, nw, nh, hd, QD, attn_scale, 0 };
         if (tp) tpool_run(tp, vis_attn_worker, &aj, nw * nh);
         else    vis_attn_worker(&aj, 0, nw * nh);
+        if (atomic_load_explicit(&aj.failed, memory_order_relaxed)) { ok = false; break; }
 
         ok = vis_train_linear_fwd(vm, tp, blk->attn_out_w, blk->attn_out_b, att_out, n_seq, QD, D, proj_o);
         if (!ok) break;
@@ -5078,9 +5165,10 @@ bool runner_vision_lora_backward(runner_vision_model *vm, runner_vision_tape *ta
         ok = vis_train_linear_bwd(vm, tp, blk->attn_out_w, att_out, d_proj, n_seq, QD, D, d_att, false);
         if (!ok) break;
 
-        vis_attn_bwd_job abj = { Q, K, V, d_att, dQ, dK, dV, qkv_stride, k_off, v_off, cus, nw, nh, hd, QD, attn_scale };
+        vis_attn_bwd_job abj = { Q, K, V, d_att, dQ, dK, dV, qkv_stride, k_off, v_off, cus, nw, nh, hd, QD, attn_scale, 0 };
         if (tp) tpool_run(tp, vis_attn_bwd_worker, &abj, nw * nh);
         else    vis_attn_bwd_worker(&abj, 0, nw * nh);
+        if (atomic_load_explicit(&abj.failed, memory_order_relaxed)) { ok = false; break; }
 
         vis_apply_rope_2d(dQ, dK, tape->cos_tab, tape->sin_tab, n_seq, nh, hd, qkv_stride, k_off, pairwise_rope, true);
 

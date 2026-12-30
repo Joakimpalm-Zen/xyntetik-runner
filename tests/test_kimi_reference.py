@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -872,12 +873,58 @@ def test_kimi_moonvit_v2_pytorch_reference_multimodal_and_vision_lora(tmp_path):
         ],
         check=True,
     )
-    # Automatic MoonViT-V2 mmproj conversion when -o contains 'mmproj'
+    # Automatic MoonViT-V2 mmproj conversion when -o contains 'mmproj' (default BF16 AND explicit --quant f32)
     subprocess.run(
         [str(RUNNER), "derive", "-m", str(ckpt), "-o", str(mmproj_gguf)],
         check=True,
     )
     assert mmproj_gguf.is_file() and mmproj_gguf.stat().st_size > 1024
+    mmproj_f32 = tmp_path / "kimi_vlm-mmproj-F32.gguf"
+    subprocess.run(
+        [str(RUNNER), "derive", "-m", str(ckpt), "-o", str(mmproj_f32), "--quant", "f32"],
+        check=True,
+    )
+    assert mmproj_f32.is_file() and mmproj_f32.stat().st_size > mmproj_gguf.stat().st_size
+
+    # Negative controls on mmproj conversion: mismatched config shape, non-multiple-of-4 head_dim, & unsupported dtype!
+    bad_shape_dir = tmp_path / "bad_shape_ckpt"
+    bad_shape_dir.mkdir()
+    bad_cfg = json.loads(json.dumps(cfg))
+    bad_cfg["vision_config"]["qkv_hidden_size"] = 32  # mismatches [72, 16] wqkv in safetensors!
+    (bad_shape_dir / "config.json").write_text(json.dumps(bad_cfg))
+    shutil.copyfile(ckpt / "model.safetensors", bad_shape_dir / "model.safetensors")
+    r_bad_shape = subprocess.run(
+        [str(RUNNER), "derive", "-m", str(bad_shape_dir), "-o", str(tmp_path / "bad_shape_mmproj.gguf")],
+        capture_output=True,
+        text=True,
+    )
+    assert r_bad_shape.returncode != 0 and "shape mismatch" in r_bad_shape.stderr
+
+    bad_hd_dir = tmp_path / "bad_hd_ckpt"
+    bad_hd_dir.mkdir()
+    bad_hd_cfg = json.loads(json.dumps(cfg))
+    bad_hd_cfg["vision_config"]["qkv_hidden_size"] = 20  # head_dim = 10 (% 4 != 0)
+    (bad_hd_dir / "config.json").write_text(json.dumps(bad_hd_cfg))
+    shutil.copyfile(ckpt / "model.safetensors", bad_hd_dir / "model.safetensors")
+    r_bad_hd = subprocess.run(
+        [str(RUNNER), "derive", "-m", str(bad_hd_dir), "-o", str(tmp_path / "bad_hd_mmproj.gguf")],
+        capture_output=True,
+        text=True,
+    )
+    assert r_bad_hd.returncode != 0 and "invalid vision_config geometry" in r_bad_hd.stderr
+
+    bad_dt_dir = tmp_path / "bad_dt_ckpt"
+    bad_dt_dir.mkdir()
+    (bad_dt_dir / "config.json").write_text(json.dumps(cfg))
+    st_bad_dt = dict(st)
+    st_bad_dt["mm_projector.post_norm.weight"] = ("I8", (D,), bytes([1] * D))
+    _write_safetensors(st_bad_dt, bad_dt_dir / "model.safetensors")
+    r_bad_dt = subprocess.run(
+        [str(RUNNER), "derive", "-m", str(bad_dt_dir), "-o", str(tmp_path / "bad_dt_mmproj.gguf")],
+        capture_output=True,
+        text=True,
+    )
+    assert r_bad_dt.returncode != 0 and "unsupported safetensors dtype" in r_bad_dt.stderr
 
     # Non-multiple-of-8 RGBA PNG (19x13 -> padded to 24x16 -> 6x4 patches -> 3x2 = 6 visual tokens)
     img_path = tmp_path / "alpha_19x13.png"

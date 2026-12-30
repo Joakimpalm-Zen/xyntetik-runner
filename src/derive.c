@@ -3120,10 +3120,26 @@ int derive_main(int argc, char **argv) {
         }
         int dq = 0;
         if (d.o.recipe[0]) {
-            dq = quantize_type_from_name(d.o.recipe[0]);
-            if (dq < 0) {
-                fprintf(stderr, "error: unknown --quant type '%s'\n", d.o.recipe[0]);
-                return 1;
+            bool is_mmproj_out = false;
+            if (d.o.out) {
+                const char *ob = plat_path_base(d.o.out);
+                for (const char *p = ob; p && *p; p++) {
+                    if ((p[0] == 'm' || p[0] == 'M') && (p[1] == 'm' || p[1] == 'M') &&
+                        (p[2] == 'p' || p[2] == 'P') && (p[3] == 'r' || p[3] == 'R') &&
+                        (p[4] == 'o' || p[4] == 'O') && (p[5] == 'j' || p[5] == 'J')) {
+                        is_mmproj_out = true;
+                        break;
+                    }
+                }
+            }
+            if (is_mmproj_out && (!strcmp(d.o.recipe[0], "f32") || !strcmp(d.o.recipe[0], "F32"))) {
+                dq = T_F32;
+            } else {
+                dq = quantize_type_from_name(d.o.recipe[0]);
+                if (dq < 0) {
+                    fprintf(stderr, "error: unknown --quant type '%s'\n", d.o.recipe[0]);
+                    return 1;
+                }
             }
         }
         int gq = T_Q8_0;

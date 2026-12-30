@@ -1389,18 +1389,29 @@ typedef struct {
     size_t   pos;
     size_t   cap;
     uint64_t n_kv;
+    bool     failed;
 } km_gw;
 
 static void km_gw_reserve(km_gw *w, size_t add) {
-    if (w->pos + add <= w->cap) return;
-    size_t ncap = w->cap ? w->cap * 2u : 1048576u;
-    while (ncap < w->pos + add) ncap *= 2u;
-    w->buf = (uint8_t *)realloc(w->buf, ncap);
+    if (w->failed) return;
+    if (add > SIZE_MAX - w->pos) { w->failed = true; return; }
+    size_t need = w->pos + add;
+    if (need <= w->cap) return;
+    size_t ncap = w->cap ? w->cap : 1048576u;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2u) { ncap = need; break; }
+        ncap *= 2u;
+    }
+    uint8_t *nb = (uint8_t *)realloc(w->buf, ncap);
+    if (!nb) { w->failed = true; return; }
+    w->buf = nb;
     w->cap = ncap;
 }
 static void km_gw_bytes(km_gw *w, const void *p, size_t n) {
+    if (w->failed) return;
     km_gw_reserve(w, n);
-    memcpy(w->buf + w->pos, p, n);
+    if (w->failed) return;
+    if (n > 0) memcpy(w->buf + w->pos, p, n);
     w->pos += n;
 }
 static void km_gw_u8 (km_gw *w, uint8_t  v) { km_gw_bytes(w, &v, 1); }
@@ -1761,9 +1772,63 @@ typedef struct {
     int      type;
     int      n_dims;
     uint64_t ne[4];
+    int      st_ndims;
+    uint64_t st_shape[4];
+    bool     allow_flat_pos;
     uint64_t nbytes;
     uint64_t offset;
 } km_mm_tensor;
+
+static bool km_validate_mm_st_entry(const km_mm_tensor *t, const km_st_shard *sh,
+                                    const km_st_entry *se) {
+    if (!t || !sh || !se) return false;
+    uint64_t elem_b = 0;
+    if (!strcmp(se->dtype, "BF16") || !strcmp(se->dtype, "F16")) elem_b = 2;
+    else if (!strcmp(se->dtype, "F32")) elem_b = 4;
+    else {
+        fprintf(stderr, "error: derive(kimi-mmproj): unsupported safetensors dtype '%s' on '%s' (expected BF16, F16, or F32)\n",
+                se->dtype, se->name ? se->name : t->st_key);
+        return false;
+    }
+    bool shape_ok = false;
+    if (se->n_dims == t->st_ndims) {
+        shape_ok = true;
+        for (int d = 0; d < t->st_ndims; d++) {
+            if (se->shape[d] <= 0 || (uint64_t)se->shape[d] != t->st_shape[d]) {
+                shape_ok = false;
+                break;
+            }
+        }
+    } else if (t->allow_flat_pos && se->n_dims == 2 &&
+               (uint64_t)se->shape[0] == t->ne[1] &&
+               (uint64_t)se->shape[1] == t->ne[0]) {
+        shape_ok = true;
+    }
+    if (!shape_ok) {
+        fprintf(stderr, "error: derive(kimi-mmproj): shape mismatch on '%s' (got %dD [%lld,%lld,%lld,%lld], expected %dD [%llu,%llu,%llu,%llu])\n",
+                se->name ? se->name : t->st_key, se->n_dims,
+                (long long)se->shape[0], (long long)se->shape[1],
+                (long long)se->shape[2], (long long)se->shape[3],
+                t->st_ndims,
+                (unsigned long long)t->st_shape[0], (unsigned long long)t->st_shape[1],
+                (unsigned long long)t->st_shape[2], (unsigned long long)t->st_shape[3]);
+        return false;
+    }
+    uint64_t n_el = 1;
+    for (int d = 0; d < se->n_dims; d++) {
+        if (!checked_u64_mul(n_el, (uint64_t)se->shape[d], &n_el)) return false;
+    }
+    uint64_t exp_bytes = 0, end_off = 0, abs_end = 0;
+    if (!checked_u64_mul(n_el, elem_b, &exp_bytes) || exp_bytes != se->data_len ||
+        !checked_u64_add(se->data_off, se->data_len, &end_off) ||
+        !checked_u64_add(sh->body_off, end_off, &abs_end) ||
+        abs_end > (uint64_t)sh->map_len) {
+        fprintf(stderr, "error: derive(kimi-mmproj): byte-length mismatch or truncated payload on '%s'\n",
+                se->name ? se->name : t->st_key);
+        return false;
+    }
+    return true;
+}
 
 static const km_st_entry *km_find_vis_entry(km_st_shard *cur, const char *src_dir,
                                             jv *weight_map, const char *key,
@@ -1841,16 +1906,32 @@ static int km_derive_mmproj(const kimi_derive_opts *opts) {
     int pos_w     = (int)jv_num(jv_get(vc, "init_pos_emb_width"), pos_h);
     float proj_eps = (float)jv_num(jv_get(vc, "projector_ln_eps"), 1e-5);
     int merge_sz  = 2;
+    bool merge_bad = false;
     jv *mks = jv_get(vc, "merge_kernel_size");
-    if (mks && mks->type == J_ARR && mks->n >= 1)
-        merge_sz = (int)jv_num(mks->items[0], 2);
-    else if (mks && mks->type == J_NUM)
-        merge_sz = (int)jv_num(mks, 2);
+    if (mks && mks->type == J_ARR) {
+        if (mks->n == 1) {
+            merge_sz = (int)jv_num(mks->items[0], -1);
+        } else if (mks->n == 2) {
+            int m0 = (int)jv_num(mks->items[0], -1);
+            int m1 = (int)jv_num(mks->items[1], -1);
+            if (m0 <= 0 || m0 != m1) merge_bad = true;
+            merge_sz = m0;
+        } else {
+            merge_bad = true;
+        }
+    } else if (mks && mks->type == J_NUM) {
+        merge_sz = (int)jv_num(mks, -1);
+    } else if (mks && mks->type != J_NULL) {
+        merge_bad = true;
+    }
     jv_free(cfg_root);
 
-    if (vt_layers <= 0 || vt_layers > 64 || vt_embd <= 0 || vt_qkv <= 0 ||
-        vt_heads <= 0 || (vt_qkv % vt_heads) != 0 || vt_ff <= 0 || proj_dim <= 0 ||
-        patch_sz <= 0 || pos_h <= 0 || pos_h != pos_w || merge_sz <= 0) {
+    int vt_hd = (vt_heads > 0) ? (vt_qkv / vt_heads) : 0;
+    if (merge_bad || vt_layers <= 0 || vt_layers > 64 || vt_embd <= 0 || vt_qkv <= 0 ||
+        vt_heads <= 0 || (vt_qkv % vt_heads) != 0 || (vt_hd % 4) != 0 ||
+        vt_ff <= 0 || proj_dim <= 0 ||
+        patch_sz <= 0 || patch_sz > 64 || pos_h <= 0 || pos_h > 1024 || pos_h != pos_w ||
+        merge_sz <= 0 || merge_sz > 16 || vt_embd > (INT_MAX / (merge_sz * merge_sz))) {
         fprintf(stderr, "error: derive(kimi-mmproj): invalid vision_config geometry\n");
         return 1;
     }
@@ -1899,13 +1980,17 @@ static int km_derive_mmproj(const kimi_derive_opts *opts) {
     if (!ts) { jv_free(idx_root); return 1; }
     int nt = 0;
 
-    #define ADD_MM_T(gname, skey, qt, nd, d0, d1, d2, d3) do { \
+    #define ADD_MM_T(gname, skey, qt, nd, d0, d1, d2, d3, snd, s0, s1, s2, s3, flatp) do { \
         km_mm_tensor *_t = &ts[nt++]; \
         snprintf(_t->name, sizeof(_t->name), "%s", (gname)); \
         snprintf(_t->st_key, sizeof(_t->st_key), "%s", (skey)); \
         _t->type = (qt); _t->n_dims = (nd); \
         _t->ne[0] = (uint64_t)(d0); _t->ne[1] = (uint64_t)(d1); \
         _t->ne[2] = (uint64_t)(d2); _t->ne[3] = (uint64_t)(d3); \
+        _t->st_ndims = (snd); \
+        _t->st_shape[0] = (uint64_t)(s0); _t->st_shape[1] = (uint64_t)(s1); \
+        _t->st_shape[2] = (uint64_t)(s2); _t->st_shape[3] = (uint64_t)(s3); \
+        _t->allow_flat_pos = (flatp); \
         uint64_t _rows = ((nd) >= 2 ? _t->ne[1] : 1ULL) * \
                          ((nd) >= 3 ? _t->ne[2] : 1ULL) * \
                          ((nd) >= 4 ? _t->ne[3] : 1ULL); \
@@ -1919,45 +2004,47 @@ static int km_derive_mmproj(const kimi_derive_opts *opts) {
     int q_mm0 = km_resolve_row_qtype(lin_q, mdim);
 
     ADD_MM_T("v.patch_embd.weight", "vision_tower.patch_embed.proj.weight",
-             emb_q, 4, patch_sz, patch_sz, 3, vt_embd);
+             emb_q, 4, patch_sz, patch_sz, 3, vt_embd,
+             4, vt_embd, 3, patch_sz, patch_sz, false);
     ADD_MM_T("v.position_embd.weight", "vision_tower.patch_embed.pos_emb.weight",
-             emb_q, 2, vt_embd, pos_h * pos_w, 1, 1);
+             emb_q, 2, vt_embd, pos_h * pos_w, 1, 1,
+             3, pos_h, pos_w, vt_embd, 1, true);
 
     for (int b = 0; b < vt_layers; b++) {
         char gn[128], sk[192];
         snprintf(gn, sizeof(gn), "v.blk.%d.ln1.weight", b);
         snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.norm0.weight", b);
-        ADD_MM_T(gn, sk, T_F32, 1, vt_embd, 1, 1, 1);
+        ADD_MM_T(gn, sk, T_F32, 1, vt_embd, 1, 1, 1, 1, vt_embd, 1, 1, 1, false);
 
         snprintf(gn, sizeof(gn), "v.blk.%d.attn_qkv.weight", b);
         snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.wqkv.weight", b);
-        ADD_MM_T(gn, sk, q_d, 2, vt_embd, 3 * vt_qkv, 1, 1);
+        ADD_MM_T(gn, sk, q_d, 2, vt_embd, 3 * vt_qkv, 1, 1, 2, 3 * vt_qkv, vt_embd, 1, 1, false);
 
         snprintf(gn, sizeof(gn), "v.blk.%d.attn_out.weight", b);
         snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.wo.weight", b);
-        ADD_MM_T(gn, sk, q_qkv, 2, vt_qkv, vt_embd, 1, 1);
+        ADD_MM_T(gn, sk, q_qkv, 2, vt_qkv, vt_embd, 1, 1, 2, vt_embd, vt_qkv, 1, 1, false);
 
         snprintf(gn, sizeof(gn), "v.blk.%d.ln2.weight", b);
         snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.norm1.weight", b);
-        ADD_MM_T(gn, sk, T_F32, 1, vt_embd, 1, 1, 1);
+        ADD_MM_T(gn, sk, T_F32, 1, vt_embd, 1, 1, 1, 1, vt_embd, 1, 1, 1, false);
 
         snprintf(gn, sizeof(gn), "v.blk.%d.ffn_up.weight", b);
         snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.mlp.fc0.weight", b);
-        ADD_MM_T(gn, sk, q_d, 2, vt_embd, vt_ff, 1, 1);
+        ADD_MM_T(gn, sk, q_d, 2, vt_embd, vt_ff, 1, 1, 2, vt_ff, vt_embd, 1, 1, false);
 
         snprintf(gn, sizeof(gn), "v.blk.%d.ffn_down.weight", b);
         snprintf(sk, sizeof(sk), "vision_tower.encoder.blocks.%d.mlp.fc1.weight", b);
-        ADD_MM_T(gn, sk, q_ff, 2, vt_ff, vt_embd, 1, 1);
+        ADD_MM_T(gn, sk, q_ff, 2, vt_ff, vt_embd, 1, 1, 2, vt_embd, vt_ff, 1, 1, false);
     }
 
     ADD_MM_T("v.post_ln.weight", "vision_tower.encoder.final_layernorm.weight",
-             T_F32, 1, vt_embd, 1, 1, 1);
+             T_F32, 1, vt_embd, 1, 1, 1, 1, vt_embd, 1, 1, 1, false);
     ADD_MM_T("mm.0.weight", "mm_projector.proj.0.weight",
-             q_mm0, 2, mdim, mdim, 1, 1);
+             q_mm0, 2, mdim, mdim, 1, 1, 2, mdim, mdim, 1, 1, false);
     ADD_MM_T("mm.2.weight", "mm_projector.proj.2.weight",
-             q_mm0, 2, mdim, proj_dim, 1, 1);
+             q_mm0, 2, mdim, proj_dim, 1, 1, 2, proj_dim, mdim, 1, 1, false);
     ADD_MM_T("mm.post_norm.weight", "mm_projector.post_norm.weight",
-             T_F32, 1, proj_dim, 1, 1, 1);
+             T_F32, 1, proj_dim, 1, 1, 1, 1, proj_dim, 1, 1, 1, false);
     #undef ADD_MM_T
 
     km_gw gw = {0};
@@ -2009,7 +2096,7 @@ static int km_derive_mmproj(const kimi_derive_opts *opts) {
     km_gw_kv_f32 (&gw, "clip.vision.rope_freq_base", 10000.0f);
     km_gw_kv_arr_f32(&gw, "clip.vision.image_mean", img_mean, 3ULL);
     km_gw_kv_arr_f32(&gw, "clip.vision.image_std",  img_std,  3ULL);
-    memcpy(gw.buf + n_kv_pos, &gw.n_kv, 8);
+    if (!gw.failed && gw.buf) memcpy(gw.buf + n_kv_pos, &gw.n_kv, 8);
 
     uint64_t dir_bytes = 0;
     for (int i = 0; i < nt; i++) {
@@ -2029,14 +2116,25 @@ static int km_derive_mmproj(const kimi_derive_opts *opts) {
         km_gw_u32(&gw, (uint32_t)ts[i].type);
         km_gw_u64(&gw, ts[i].offset);
     }
-    while (gw.pos < data_start) km_gw_u8(&gw, 0u);
+    while (!gw.failed && gw.pos < data_start) km_gw_u8(&gw, 0u);
+    if (gw.failed || !gw.buf) {
+        fprintf(stderr, "error: derive(kimi-mmproj): out of memory building GGUF header\n");
+        free(gw.buf); free(ts); jv_free(idx_root);
+        return 1;
+    }
 
-    char tmp_out[1200];
-    snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", opts->out_path);
+    size_t out_plen = strlen(opts->out_path);
+    char *tmp_out = (char *)malloc(out_plen + 5u);
+    if (!tmp_out) {
+        free(gw.buf); free(ts); jv_free(idx_root);
+        return 1;
+    }
+    memcpy(tmp_out, opts->out_path, out_plen);
+    memcpy(tmp_out + out_plen, ".tmp", 5u);
     FILE *fp = plat_fopen(tmp_out, "wb");
     if (!fp) {
         fprintf(stderr, "error: derive(kimi-mmproj): cannot open %s for writing\n", tmp_out);
-        free(gw.buf); free(ts); jv_free(idx_root);
+        free(tmp_out); free(gw.buf); free(ts); jv_free(idx_root);
         return 1;
     }
     bool ok = (fwrite(gw.buf, 1, gw.pos, fp) == gw.pos);
@@ -2063,6 +2161,10 @@ static int km_derive_mmproj(const kimi_derive_opts *opts) {
         const uint8_t *raw = km_st_ptr(&cur_sh, se);
         if (!se || !raw) {
             fprintf(stderr, "error: derive(kimi-mmproj): missing safetensors key '%s'\n", t->st_key);
+            ok = false;
+            break;
+        }
+        if (!km_validate_mm_st_entry(t, &cur_sh, se)) {
             ok = false;
             break;
         }
@@ -2105,9 +2207,11 @@ static int km_derive_mmproj(const kimi_derive_opts *opts) {
     }
     if (!ok) {
         (void)plat_remove(tmp_out);
+        free(tmp_out);
         free(ts); jv_free(idx_root);
         return 1;
     }
+    free(tmp_out);
     fprintf(stderr, "derive(kimi-mmproj): wrote %d MoonViT-V2 + PatchMergerMLPV2 tensors (%s) -> %s\n",
             nt, ggml_type_name(lin_q), opts->out_path);
     free(ts);
@@ -2971,7 +3075,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     km_gw_kv_arr_i32(&gw, "tokenizer.ggml.eog_token_ids", eog_ids, 3ULL);
     km_gw_kv_str (&gw, "tokenizer.chat_template", KM_CHAT_TEMPLATE_XTML);
 
-    memcpy(gw.buf + n_kv_pos, &gw.n_kv, 8);
+    if (!gw.failed && gw.buf) memcpy(gw.buf + n_kv_pos, &gw.n_kv, 8);
 
     int n_threads = opts->n_threads > 0 ? opts->n_threads : 16;
     if (eff_warm_q == T_IQ3_XXS) km_iq3xxs_tables_init();
@@ -2983,7 +3087,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     cur_sh.fd = -1;
     dsp_sh.fd = -1;
 #endif
-    bool ok = true;
+    bool ok = !gw.failed && gw.buf != NULL;
     if (dsp_layers > 0 && dspark_dir) {
         ok = km_st_open(&dsp_sh, dspark_dir, "model.safetensors", NULL, NULL);
     }
@@ -3033,7 +3137,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 km_gw_kv_u16(&pgw, "split.no", (uint16_t)pi);
                 km_gw_kv_u16(&pgw, "split.count", (uint16_t)n_parts);
                 km_gw_kv_i32(&pgw, "split.tensors.count", (int32_t)plan.n);
-                memcpy(pgw.buf + p_nkv_pos, &pgw.n_kv, 8);
+                if (!pgw.failed && pgw.buf) memcpy(pgw.buf + p_nkv_pos, &pgw.n_kv, 8);
             }
 
             uint64_t dir_bytes = 0;
@@ -3069,7 +3173,12 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 t->dir_off_pos = pgw.pos;
                 km_gw_u64(&pgw, t->offset);
             }
-            while (pgw.pos < data_start) km_gw_u8(&pgw, 0u);
+            while (!pgw.failed && pgw.pos < data_start) km_gw_u8(&pgw, 0u);
+            if (pgw.failed || !pgw.buf) {
+                free(pgw.buf);
+                ok = false;
+                break;
+            }
 
             char part_out[1152], tmp_out[1200];
             if (n_parts == 1)
@@ -3366,7 +3475,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             t->offset = cur_off;
             cur_off += t->nbytes;
         }
-        if (pi == 0) memcpy(pgw.buf + cold_off_pos, &part_cold_abs, 8);
+        if (pi == 0 && !pgw.failed && pgw.buf) memcpy(pgw.buf + cold_off_pos, &part_cold_abs, 8);
 
         for (int i = t0; i < t1; i++) {
             km_out_tensor *t = &plan.list[i];
@@ -3378,7 +3487,12 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             t->dir_off_pos = pgw.pos;
             km_gw_u64(&pgw, t->offset);
         }
-        while (pgw.pos < data_start) km_gw_u8(&pgw, 0u);
+        while (!pgw.failed && pgw.pos < data_start) km_gw_u8(&pgw, 0u);
+        if (pgw.failed || !pgw.buf) {
+            free(pgw.buf);
+            ok = false;
+            break;
+        }
 
         char part_out[1152], tmp_out[1200];
         if (n_parts == 1)
