@@ -11,6 +11,35 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## Unreleased
 
+## v1.31.0 - 2026-12-31
+
+Runner 1.31.0 adds 3-tier `Kimi-K3.1-Pro` (`kimi`) inference, conversion, `MoonViT-V2` vision, embedded `DSpark` drafting and LoRA training across VRAM, host DDR5 caches and `O_DIRECT` `io_uring` NVMe streaming, loads NemoChonk Nano Compact H104 directly on Apple Silicon, and expands `runner derive` and confidence-gated speculative decoding.
+
+### What changed
+
+- **Kimi-K3.1-Pro (`kimi`) 3-tier inference, foundry and training.** Added native support for `moonshotai/Kimi-K3.1-Pro` (`kimi-k2` BPE pre-tokenization, `kimi-k3` XTML chat and tool templates, `KDA` linear attention, `Gated DSA` `top-2048` absorbed NoPE MLA, `AttnRes` depth mixers, `SiTU` shared experts and `Stable LatentMoE`), single-pass single/multipart `runner derive` safetensors conversion with `kimi-k3.1-pro` license propagation and typed `2.8T` cold-bundle GGUF headers, sub-`IQ3_XXS` block-32 Walsh-Hadamard + 2-stage Gosset `Dual-E8` + 2-plane `rANS` cold capsules (`KIMI_EXP_DUAL_E8`), embedded 5-layer `Kimi-K3.1-Pro-DSpark` `W <= 16` 2-block chained speculative drafting with `[D + MR, 1]` `ConfidenceHead` Bellman gating and compact 3-slot + input-replay `KDA` rollback, and CPU LoRA cross-entropy training (`tests/test_kimi.c`, `tests/test_kimi_reference.py`).
+- **Kimi-K3.1-Pro acceleration, multi-path NVMe streaming and spine sidecars.** Added horizontal tensor-granular VRAM packing with `plat_release_pages` host `mmap` deduplication, `N > 16` layer-major prompt prefill with single-HtoD spine staging, parallel 96-head `KDA` recurrence and once-per-layer `Gated DSA` `f16` KV unpacking, dynamic NVIDIA Blackwell `sm_120a` `mxf8f6f4.block_scale` Tensor Core GEMMs plus device `KDA` and `Gated DSA` prefill kernels (retaining portable `sm_86` PTX elsewhere), 128-slot LBA-sorted `O_DIRECT` `io_uring` + Direct-to-LRU DMA + dual-stream CUDA / work-stealing CPU overlap, unequal per-layer `W-TinyLFU` caching with `RUNNER_KIMI_WORKSET` persistent `KMWS0001` startup pre-warming, RAID-free multi-directory shard and `.kmstripe` striping (`RUNNER_KIMI_STRIPE_DIRS`) bound to `split.shard_id`, deterministic Prefetch-Steered Routing (`RUNNER_KIMI_PSR_TAU`), `APRO-MoE` progressive Plane-0 reads (`RUNNER_KIMI_APRO_TAU`), `SeqMoE` cross-shard lookahead prefetching (`RUNNER_KIMI_SEQMOE`), `LR-AttnRes` (`RUNNER_KIMI_LR_ATTNRES`), and `RUNNER_KIMI_SPINE_OVERRIDE` companion Zone-1 spine sidecar overlays (`ASVD`, `SVDP`, asymmetric GPTQ types).
+- **Kimi-K3.1-Pro `MoonViT-V2` vision (`kimi-k3`).** Added native `--mmproj` and `--vision-lora` support across CPU, CUDA and Metal for `MoonViT-V2` + `PatchMergerMLPV2`, including non-square `qkv_dim != n_embd` ViT attention, interleaved `(x_cis, y_cis)` 2D RoPE, post-resize 8x8 chessboard alpha compositing, NaViT right/bottom zero-padding, `<|media_begin|>image WxH<|media_content|><|media_pad|><|media_end|>` XTML prompt expansion, and `runner derive -m <Kimi-K3.1-Pro-dir> -o <*mmproj*.gguf>` conversion (`tests/test_vision_lora_grad.c`, `tests/test_kimi_reference.py`).
+- **NemoChonk Nano Compact H104 on Apple Silicon.** Runner now loads NemoChonk Nano Compact H104 directly on Apple Silicon with one Metal slot, keeping 104 `MXFP4` experts per layer on the GPU while reading each CPU expert projection in its own `IQ2` or `IQ3` format ([MANUAL.md](MANUAL.md#nano-compact-on-apple-silicon)).
+- **Model preparation, evaluation and cross-architecture primitives.** Added `runner derive --protect-spine` to hold non-routed attention, recurrent, indexer, router and shared/latent trunk tensors at `q6_k` or higher during mixed-precision MoE builds; `--kld-mode top20-floor2|full-vocab-f64` (plus `scripts/gold-logits.py --emit-ref-manifest`) for streaming float64 full-vocabulary KL divergence with explicit estimator, direction and reference reporting; and `runner derive --task FILE` (with `--task-parent RECORD`) for paired one-token accuracy gain/loss checks. Added fused `Q3_K` AVX2 and ARM64 NEON `vec_dot_multi` kernels, padded CUDA shared-memory tiles, portable `compute_86` embedded NemoChonk PTX across `sm_86`/`sm_89`/`sm_120`, per-device `RUNNER_MOE_WARM_SHARE=auto` PCIe/host calibration, recycled expert-cache anonymous slabs, and foundation 4 KiB `io_uring` (`src/uring_io.c`) and 12-bit chunked `rANS` (`src/rans.c`) primitives.
+- **Confidence-gated drafting and LFM2 speculative rollback.** Added `--draft-conf-min P` early draft-chain truncation across MTP, standalone `--draft` and `DFlash2` drafters, and `O(1)` per-row `ShortConv` ring restoration for `LFM2` and `LFM2-MoE` hybrid verification.
+
+### Behaviour changes
+
+- `runner derive` with `--protect-spine` refuses recipes or `--embd-quant` overrides that place non-routed spine or embedding/head tensors below `q6_k`. Generic `quantize` and `merge` transformations strip `split.shard_id` alongside `split.no`, `split.count` and `split.tensors.count` when rewriting payloads.
+- KL divergence reports now record the estimator, direction and reference explicitly; `--compare` refuses mismatched evidence, and pooled top-K lower bounds no longer receive full-vocabulary eligibility verdicts.
+- Setting `RUNNER_KIMI_ASYNC_IO=1` enables non-deterministic asynchronous cold-expert completion order; Runner refuses `--record` and `--receipts` under that setting and classifies `--verify` as `UNVERIFIABLE` (exit status 3). Default `kimi` execution remains deterministic (`VERIFIED`).
+
+### Gates
+
+- Release verification in progress across Linux CUDA (GeForce RTX 5060 Ti) and macOS Metal (Apple M5) on pin `28d36ea5`.
+
+### Known limits
+
+- No physical Windows CUDA host was available for this release. Hosted Windows checks cover the build, unit and Python suites, release stamp and CPU smoke test, and `windows-x86_64-cuda` retains its 2026-12-21 1.27.0 device record.
+- `kimi` (`Kimi-K3.1-Pro`) runs on CUDA (`sm_86+`, with `sm_120a` Tensor Core acceleration on `sm_120` GPUs) and CPU; Metal builds execute `kimi` text layers on CPU with buffered `pread` while supporting `MoonViT-V2` vision on Metal. Single-NVMe unpruned `Kimi-K3.1-Pro` cold-expert streaming is bounded by storage read bandwidth, and `kimi` LoRA training runs on the CPU with frozen routers and experts.
+- NemoChonk Nano Compact H104 uses one Metal slot (`--hot-experts 104 --no-mtp`). DFlash2 requires Metal and a compatible checkpoint, NemoChonk MTP verifies at most three proposals per round on Metal, Inkling 2 does not support standalone lookup drafting, named contexts cannot include images, and DeepStack vision projectors remain unsupported.
+
 ## v1.30.0 - 2026-12-28
 
 Runner 1.30.0 reduces repeated work when you serve conversations with images, run several requests at once, or use a draft model to generate text.
