@@ -70,9 +70,9 @@ It takes about a minute to try: [quick start](#quick-start).
   <a href="docs/community-results.md">Community results</a>
 </p>
 
-> **Published release: 1.30.0.** Runner can reuse images and prompt prefixes across requests, train and serve Vision LoRA adapters, and verify several draft tokens at once on CUDA and Metal. Apple Silicon users can supply a compatible DFlash2 checkpoint with `--draft`. Inkling 2 now selects CUDA automatically when available. Use `--no-mmproj` to disable automatic vision projector discovery. See the [CHANGELOG](CHANGELOG.md) for model limits and test results.
+> **Published release: 1.31.0.** Runner adds 3-tier `Kimi-K3.1-Pro` (`kimi`) inference, `runner derive` conversion, embedded `DSpark` confidence-gated drafting, `MoonViT-V2` vision (`--mmproj` and `--vision-lora`) and CPU LoRA training across VRAM, DDR5 `W-TinyLFU` caches and `O_DIRECT` `io_uring` NVMe streaming (with dynamic NVIDIA Blackwell `sm_120a` Tensor Core kernels on `sm_120` GPUs, falling back to `sm_86` CUDA or CPU elsewhere; single-NVMe cold-expert streaming remains storage-bandwidth bound). This release also loads NemoChonk Nano Compact H104 directly on Apple Silicon with one Metal slot, adds `runner derive --protect-spine`, `--kld-mode full-vocab-f64` and `--task` paired evaluation, and supports `--draft-conf-min` draft truncation plus `O(1)` `LFM2` `ShortConv` speculative rollback. See the [CHANGELOG](CHANGELOG.md) for model limits and test results.
 >
-> **Version `1.30.0`.** The command line, the HTTP API, the record formats and
+> **Version `1.31.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
 > ([versioning policy](docs/versioning.md)). This page is the overview;
 > every flag, endpoint, limit and measurement is in the [manual](MANUAL.md).
@@ -149,7 +149,7 @@ tested against it every release.
 <a id="speed"></a>
 ## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> Measured speed
 
-The [Runner 1.30.0 binaries](https://github.com/Joakimpalm-Zen/xyntetik-runner/releases/tag/v1.30.0)
+[Runner's 1.30.0 release](docs/benchmarks.md)
 processed a 512-token prompt and generated 64 tokens without a draft model.
 Each pair shows **prompt processing / generation** in tokens per second,
 using the median of three runs. Compare devices on the same row to keep
@@ -158,7 +158,7 @@ the model file fixed.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="site/assets/readme-speed-dark.svg">
-    <img src="site/assets/readme-speed-light.svg" alt="Runner 1.30.0 median prefill and decode in tokens per second, in order for Apple M5 at 8K, RTX 5060 Ti at 8K and RTX 5060 Ti at 1M capacity. Inkling 2 Mini 1,015/65.5, 1,084/72.4, 1,082/72.4. Qwen4 35B-A3B 2,018/107.8, 880/85.8, 653/68.2. Muse Glimmer 1.5 30B 755/24.6, 492/12.7, 404/12.4. NemoChonk Nano 95B Q8_0 · MXFP4 276/52.9, 278/43.3, unmeasured. NemoChonk Nano 95B Q4_K · MXFP4 · IQ3_XXS unmeasured, 185/46.4, 183/46.2." width="760">
+    <img src="site/assets/readme-speed-light.svg" alt="Runner's 1.30.0 release median prefill and decode in tokens per second, in order for Apple M5 at 8K, RTX 5060 Ti at 8K and RTX 5060 Ti at 1M capacity. Inkling 2 Mini 1,015/65.5, 1,084/72.4, 1,082/72.4. Qwen4 35B-A3B 2,018/107.8, 880/85.8, 653/68.2. Muse Glimmer 1.5 30B 755/24.6, 492/12.7, 404/12.4. NemoChonk Nano 95B Q8_0 · MXFP4 276/52.9, 278/43.3, unmeasured. NemoChonk Nano 95B Q4_K · MXFP4 · IQ3_XXS unmeasured, 185/46.4, 183/46.2." width="760">
   </picture>
 </p>
 
@@ -216,8 +216,8 @@ and measured float32 fidelity — including the experiments that missed the bar.
   (`55.11 GB`, [record](docs/compat-reports/nemochonk-2026-12-18/README.md))
   reaches `0.0034` mean KLD against the float32 reference and pairs with the
   same Pixtral `mmproj`.
-  [Nano Compact](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Compact-GGUF) offers N4B for stock Runner 1.30.0 and H104 for
-  lower host memory use on Apple Silicon. Source builds now load H104
+  [Nano Compact](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Compact-GGUF) offers N4B (keeping its MTP block, compatible back to Runner's 1.30.0 release) and H104 for
+  lower host memory use on Apple Silicon; Runner 1.31.0 loads H104
   directly with one Metal slot and `--hot-experts 104 --no-mtp`.
   [Setup and trade-offs](MANUAL.md#nano-compact-on-apple-silicon).
 - **Muse Glimmer 1.5 30B, block-ranked by `runner derive`.**
@@ -535,7 +535,7 @@ signs, replays and rejects three forgeries in under a minute):
 git clone https://github.com/Joakimpalm-Zen/xyntetik-runner
 cd xyntetik-runner
 make
-./runner --version   # -> runner 1.30.0
+./runner --version   # -> runner 1.31.0
 ```
 
 Builds cleanly on Linux, macOS and Windows. NVIDIA GPUs use the embedded PTX via
