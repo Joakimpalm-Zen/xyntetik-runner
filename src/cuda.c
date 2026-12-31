@@ -26217,6 +26217,8 @@ bool gpu_cuda_vmm_fit_estimate(const model_t *pm, int n_ctx, int gpu_layers,
 // -----------------------------------------------------------------------------
 #include "kimi_ptx.h"
 
+#define GPU_KIMI_MAX_EVENTS 8
+
 struct gpu_kimi {
     CUdevice   dev;
     CUcontext  ctx;
@@ -26224,6 +26226,8 @@ struct gpu_kimi {
     CUfunction fn[GPU_KIMI_K_COUNT];
     CUstream   streams[2];
     bool       has_stream[2];
+    CUevent    events[GPU_KIMI_MAX_EVENTS];
+    bool       has_event[GPU_KIMI_MAX_EVENTS];
 };
 
 gpu_kimi *gpu_kimi_open(void) {
@@ -26276,12 +26280,22 @@ gpu_kimi *gpu_kimi_open(void) {
                 g->has_stream[s] = true;
         }
     }
+    if (cu.EventCreate && cu.EventRecord && cu.StreamWaitEvent && cu.EventDestroy) {
+        for (int e = 0; e < GPU_KIMI_MAX_EVENTS; e++) {
+            if (cu.EventCreate(&g->events[e], 0x02u) == 0)
+                g->has_event[e] = true;
+        }
+    }
     return g;
 }
 
 void gpu_kimi_close(gpu_kimi *g) {
     if (!g) return;
     if (cu.CtxSetCurrent(g->ctx) == 0) {
+        for (int e = 0; e < GPU_KIMI_MAX_EVENTS; e++) {
+            if (g->has_event[e] && cu.EventDestroy)
+                cu.EventDestroy(g->events[e]);
+        }
         for (int s = 0; s < 2; s++) {
             if (g->has_stream[s] && cu.StreamDestroy)
                 cu.StreamDestroy(g->streams[s]);
@@ -26388,6 +26402,41 @@ bool gpu_kimi_memset_zero(gpu_kimi *g, uint64_t dst, size_t nbytes) {
     return g && dst && cu.CtxSetCurrent(g->ctx) == 0 &&
            cu.MemsetD8((CUdeviceptr)dst, 0, nbytes) == 0 &&
            cu.CtxSynchronize() == 0;
+}
+
+bool gpu_kimi_memset_zero_async(gpu_kimi *g, uint64_t dst, size_t nbytes, int stream_id) {
+    if (!nbytes) return true;
+    if (!g || !dst || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (cu.MemsetD8Async && g->has_stream[sid])
+        return cu.MemsetD8Async((CUdeviceptr)dst, 0, nbytes, g->streams[sid]) == 0;
+    return cu.MemsetD8((CUdeviceptr)dst, 0, nbytes) == 0;
+}
+
+bool gpu_kimi_record_event(gpu_kimi *g, int ev_id, int stream_id) {
+    if (!g || ev_id < 0 || ev_id >= GPU_KIMI_MAX_EVENTS || cu.CtxSetCurrent(g->ctx) != 0)
+        return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (g->has_event[ev_id] && g->has_stream[sid] && cu.EventRecord)
+        return cu.EventRecord(g->events[ev_id], g->streams[sid]) == 0;
+    return gpu_kimi_sync_stream(g, sid);
+}
+
+bool gpu_kimi_wait_event(gpu_kimi *g, int stream_id, int ev_id) {
+    if (!g || ev_id < 0 || ev_id >= GPU_KIMI_MAX_EVENTS || cu.CtxSetCurrent(g->ctx) != 0)
+        return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (g->has_event[ev_id] && g->has_stream[sid] && cu.StreamWaitEvent)
+        return cu.StreamWaitEvent(g->streams[sid], g->events[ev_id], 0u) == 0;
+    return gpu_kimi_sync(g);
+}
+
+bool gpu_kimi_sync_event(gpu_kimi *g, int ev_id) {
+    if (!g || ev_id < 0 || ev_id >= GPU_KIMI_MAX_EVENTS || cu.CtxSetCurrent(g->ctx) != 0)
+        return false;
+    if (g->has_event[ev_id] && cu.EventSynchronize)
+        return cu.EventSynchronize(g->events[ev_id]) == 0;
+    return gpu_kimi_sync(g);
 }
 
 bool gpu_kimi_launch(gpu_kimi *g, int kid, unsigned gx, unsigned gy, unsigned gz,

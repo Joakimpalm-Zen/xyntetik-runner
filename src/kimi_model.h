@@ -2,7 +2,7 @@
 // drafting + CPU LoRA training engine and model_t seam:
 // - Block Attention Residuals (AttnRes, block_size = 12)
 // - Kimi Delta Attention (KDA, 96 heads x 128 dim, lower_bound = -5.0,
-//   10-slot O(1) speculative verify rollback ring)
+//   3-slot + compact 8-row input-replay speculative verify rollback)
 // - Gated DeepSeek Sparse Attention (DSA, Absorbed NoPE MLA + FP32 LayerNorm
 //   top-2048 indexer + g_proj sigmoid output gate)
 // - SiTU(4.0, 25.0) gated activation
@@ -53,7 +53,7 @@ void        model_kimi_each_host_range(const model_t *m,
                                        void *ctx);
 void        model_kimi_get_stats(const model_t *m, kimi_runtime_stats *st);
 
-// Speculative verify + 10-slot O(1) KDA recurrent rollback ring (W <= 9: 1 + 7 DSpark drafts)
+// Speculative verify + 3-slot + compact 8-row input-replay KDA rollback (W <= 8: 1 + 7 DSpark drafts)
 bool        model_kimi_verify(model_t *m, const int32_t *tokens, int n, int pos);
 int         model_kimi_rollback_max_rows(const model_t *m);
 void        model_kimi_recurrent_reset(model_t *m);

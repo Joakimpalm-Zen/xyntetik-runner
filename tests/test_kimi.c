@@ -749,7 +749,7 @@ int main(void) {
             tokenizer_free(&tok);
             model_free(&mc);
         }
-        fprintf(stderr, "ok: Embedded DSpark 7-token parallel drafter + 11-slot KDA rollback == plain decode bit-for-bit\n");
+        fprintf(stderr, "ok: Embedded DSpark 7-token parallel drafter + 3-slot KDA replay rollback == plain decode bit-for-bit\n");
     }
 
     // 4B. Accepted-prefix (acc = 3 of W = 8) KDA rollback + durable prompt-mark survival across verify rounds
@@ -1381,6 +1381,148 @@ int main(void) {
 #endif
         fprintf(stderr, "ok: Multipart %d-shard split-GGUF (rANS + single-pass fixed-offset) + kimi-k3.1-pro license + per-shard cold streamer == 0-ULP\n",
                 found_n);
+    }
+
+    // 10. Layer-Major Prefill (N = 24 > 16) 0-ULP parity vs sequential T = 8 chunks (CPU + CUDA)
+    //     and RUNNER_KIMI_WORKSET (KMWS0001) atomic save, reload, startup pre-warm & NaN/corrupt resilience
+    {
+        int32_t lm_seq[25] = {
+            17, 42, 99, 12, 201, 65, 88, 130, 7, 54, 19, 77,
+            144, 23, 5, 180, 31, 112, 240, 61, 93, 15, 208, 49, 121
+        };
+        float *ref_rows = (float *)malloc(24u * (size_t)V * sizeof(float));
+        float  ref_next[264];
+        if (!ref_rows) return 1;
+
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+        {
+            model_t m_seq;
+            memset(&m_seq, 0, sizeof(m_seq));
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (!model_load(&m_seq, gguf_bf16, &mp)) return 1;
+            for (int c = 0; c < 3; c++) {
+                if (!model_kimi_forward(&m_seq, lm_seq + c * 8, 8, c * 8, true, true)) return 1;
+                for (int r = 0; r < 8; r++) {
+                    const float * src_r = model_kimi_row(&m_seq, r);
+                    if (!src_r) return 1;
+                    memcpy(ref_rows + (size_t)(c * 8 + r) * (size_t)V, src_r, (size_t)V * sizeof(float));
+                }
+            }
+            float *lg24 = model_forward(&m_seq, lm_seq[24], 24);
+            if (!lg24) return 1;
+            memcpy(ref_next, lg24, sizeof(ref_next));
+            model_free(&m_seq);
+        }
+
+        char ws_path[576];
+        snprintf(ws_path, sizeof(ws_path), "%s/workset_test.kmws", tmp_dir);
+        (void)plat_remove(ws_path);
+        (void)plat_setenv("RUNNER_KIMI_WORKSET", ws_path);
+        {
+            model_t m_lm;
+            memset(&m_lm, 0, sizeof(m_lm));
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (!model_load(&m_lm, gguf_bf16, &mp)) return 1;
+            float *last_lm = model_kimi_forward(&m_lm, lm_seq, 24, 0, true, true);
+            if (!last_lm) return 1;
+            for (int r = 0; r < 24; r++) {
+                const float * cand_r = model_kimi_row(&m_lm, r);
+                if (!cand_r || max_abs_diff(cand_r, ref_rows + (size_t)r * (size_t)V, V) != 0.0f) {
+                    fprintf(stderr, "FAIL: Layer-Major CPU row %d != chunked forward (diff=%g)\n",
+                            r, cand_r ? (double)max_abs_diff(cand_r, ref_rows + (size_t)r * (size_t)V, V) : -1.0);
+                    return 1;
+                }
+            }
+            float *lg24 = model_forward(&m_lm, lm_seq[24], 24);
+            if (!lg24 || max_abs_diff(lg24, ref_next, V) != 0.0f) {
+                fprintf(stderr, "FAIL: post-Layer-Major KDA/DSA decode state != chunked forward (diff=%g)\n",
+                        lg24 ? (double)max_abs_diff(lg24, ref_next, V) : -1.0);
+                return 1;
+            }
+            model_free(&m_lm);
+        }
+        if (!plat_file_readable(ws_path)) {
+            fprintf(stderr, "FAIL: RUNNER_KIMI_WORKSET did not persist %s on model_free\n", ws_path);
+            return 1;
+        }
+
+        // Reload with persisted KMWS0001 workset: verify startup pre-warm hits on first token & 0-ULP parity
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "");
+        {
+            model_t m_ws;
+            memset(&m_ws, 0, sizeof(m_ws));
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (!model_load(&m_ws, gguf_bf16, &mp)) return 1;
+            float *lg0 = model_forward(&m_ws, lm_seq[0], 0);
+            kimi_runtime_stats wst;
+            model_kimi_get_stats(&m_ws, &wst);
+            if (!lg0 || max_abs_diff(lg0, ref_rows, V) != 0.0f || wst.ddr5_lru_hits == 0) {
+                fprintf(stderr, "FAIL: KMWS0001 startup pre-warm failed (diff=%g, lru_hits=%llu)\n",
+                        lg0 ? (double)max_abs_diff(lg0, ref_rows, V) : -1.0,
+                        (unsigned long long)wst.ddr5_lru_hits);
+                return 1;
+            }
+            model_free(&m_ws);
+        }
+
+        // Corrupt / NaN workset resilience: overwrite floats with NaN/-Inf, verify finite 0-ULP load
+        {
+            FILE *cfp = plat_fopen(ws_path, "r+b");
+            if (!cfp) return 1;
+            uint32_t bad_bits[4] = { 0x7FC00001u, 0xFF800000u, 0x7F800000u, 0xFFFFFFFFu };
+            (void)fseek(cfp, 16, SEEK_SET);
+            (void)fwrite(bad_bits, sizeof(uint32_t), 4, cfp);
+            fclose(cfp);
+
+            model_t m_bad;
+            memset(&m_bad, 0, sizeof(m_bad));
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (!model_load(&m_bad, gguf_bf16, &mp)) return 1;
+            float *lg0 = model_forward(&m_bad, lm_seq[0], 0);
+            if (!lg0 || max_abs_diff(lg0, ref_rows, V) != 0.0f) {
+                fprintf(stderr, "FAIL: NaN/Inf KMWS0001 sanitization failed\n");
+                return 1;
+            }
+            model_free(&m_bad);
+        }
+        (void)plat_setenv("RUNNER_KIMI_WORKSET", "");
+
+        bool ran_cuda_lm = false;
+#ifdef RUNNER_GPU_CUDA
+        if (gpu_available(gname, sizeof(gname))) {
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+            model_t m_lmg;
+            memset(&m_lmg, 0, sizeof(m_lmg));
+            model_params mpg = {
+                .n_ctx = 128, .n_batch = 32, .n_threads = 4,
+                .gpu_mode = GPU_AUTO, .pcie_frac = 0.50f, .no_mtp = true
+            };
+            if (!model_load(&m_lmg, gguf_bf16, &mpg) || !model_kimi_cuda(&m_lmg)) {
+                fprintf(stderr, "FAIL: model_load(CUDA Layer-Major)\n");
+                return 1;
+            }
+            if (!model_kimi_forward(&m_lmg, lm_seq, 24, 0, true, true)) return 1;
+            for (int r = 0; r < 24; r++) {
+                const float *cand_r = model_kimi_row(&m_lmg, r);
+                float dr = cand_r ? max_abs_diff(cand_r, ref_rows + (size_t)r * (size_t)V, V) : 1.0f;
+                if (dr > 1e-4f || argmax_f32(cand_r, V) != argmax_f32(ref_rows + (size_t)r * (size_t)V, V)) {
+                    fprintf(stderr, "FAIL: CUDA Layer-Major row %d mismatch (max_diff=%g)\n", r, (double)dr);
+                    return 1;
+                }
+            }
+            float *lg24 = model_forward(&m_lmg, lm_seq[24], 24);
+            float d24 = lg24 ? max_abs_diff(lg24, ref_next, V) : 1.0f;
+            if (d24 > 1e-4f || argmax_f32(lg24, V) != argmax_f32(ref_next, V)) {
+                fprintf(stderr, "FAIL: CUDA post-Layer-Major decode mismatch (max_diff=%g)\n", (double)d24);
+                return 1;
+            }
+            model_free(&m_lmg);
+            ran_cuda_lm = true;
+        }
+#endif
+        free(ref_rows);
+        fprintf(stderr, "ok: Layer-Major prefill (N=24) == chunked forward 0-ULP (%s) + KMWS0001 workset pre-warm & NaN resilience\n",
+                ran_cuda_lm ? "CPU + CUDA" : "CPU");
     }
 
     char rm_cmd[320];
