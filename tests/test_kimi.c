@@ -1699,15 +1699,33 @@ int main(void) {
                 gguf_close(&gf_fit);
                 return 1;
             }
-            kimi_fit_plan p_low, p_b16, p_b2048, p_gpu_tiny, p_gpu_mid;
+            kimi_fit_plan p_low, p_b16, p_b2048, p_gpu_zero, p_gpu_tiny, p_gpu_mid;
             const uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
             kimi_compute_fit_plan(&s_fit, 256, 32, 4, 1, true, false, 0, 6ULL * GiB, &p_low);
             kimi_compute_fit_plan(&s_fit, 2048, 16, 4, 1, true, false, 0, 16ULL * GiB, &p_b16);
             kimi_compute_fit_plan(&s_fit, 2048, 2048, 4, 1, true, false, 0, 16ULL * GiB, &p_b2048);
+            kimi_compute_fit_plan(&s_fit, 256, 32, 4, 1, true, true, 0ULL, 16ULL * GiB, &p_gpu_zero);
             kimi_compute_fit_plan(&s_fit, 256, 32, 4, 1, true, true, 64ULL * 1024ULL * 1024ULL, 16ULL * GiB, &p_gpu_tiny);
             kimi_compute_fit_plan(&s_fit, 256, 32, 4, 1, true, true, 2ULL * GiB, 16ULL * GiB, &p_gpu_mid);
+
+            // Also verify model_kimi_fit_print JSON reports host plan / null device when RUNNER_KIMI_VRAM_MIB=128
+            (void)plat_setenv("RUNNER_KIMI_VRAM_MIB", "128");
+            model_params mp_fit = { .n_ctx = 256, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_AUTO };
+            fj fjw;
+            fj_begin(&fjw, gguf_dsp);
+            (void)model_kimi_fit_print(&gf_fit, gguf_dsp, 256, &mp_fit, 1, &fjw);
+            fj_finish(&fjw);
+            bool json_host_ok = fjw.b.s && !fjw.b.failed &&
+                                strstr(fjw.b.s, "\"plan\":\"host\"") != NULL &&
+                                strstr(fjw.b.s, "\"device\":null") != NULL;
+            free(fjw.b.s);
+            km_test_unsetenv("RUNNER_KIMI_VRAM_MIB");
             gguf_close(&gf_fit);
 
+            if (!json_host_ok) {
+                fprintf(stderr, "FAIL: expected RUNNER_KIMI_VRAM_MIB=128 fit JSON to report host plan & device:null\n");
+                return 1;
+            }
             if (p_low.ddr5_lru_per_layer != 0 || p_low.ram_exps_lru != 0ULL) {
                 fprintf(stderr, "FAIL: expected 0 auto-LRU slots under 6 GiB RAM budget\n");
                 return 1;
@@ -1719,8 +1737,9 @@ int main(void) {
                         (unsigned long long)p_b16.ram_worker_scratch);
                 return 1;
             }
-            if (p_gpu_tiny.use_gpu || p_gpu_tiny.vram_total != 0ULL || p_gpu_tiny.vram_spine_layers != 0) {
-                fprintf(stderr, "FAIL: expected 64 MiB VRAM budget below reserve to fall back cleanly to host\n");
+            if (p_gpu_zero.use_gpu || p_gpu_zero.vram_total != 0ULL ||
+                p_gpu_tiny.use_gpu || p_gpu_tiny.vram_total != 0ULL || p_gpu_tiny.vram_spine_layers != 0) {
+                fprintf(stderr, "FAIL: expected 0/64 MiB VRAM budget below reserve to fall back cleanly to host\n");
                 return 1;
             }
             if (!p_gpu_mid.use_gpu || p_gpu_mid.vram_total > 2ULL * GiB ||
@@ -1996,8 +2015,8 @@ int main(void) {
             free(ref16);
             free(ref24);
         }
-        fprintf(stderr, "ok: Multi-wave (>128 unique cold misses, raw + rANS) wave recycling & early/late fallback (%s)\n",
-                ran_cuda_mw ? "CPU + CUDA fail_at={-1,0,1,136}" : "CPU");
+        fprintf(stderr, "ok: Multi-wave (>128 unique cold misses, raw + rANS) wave recycling & ASYNC_IO LRU parity (%s)\n",
+                ran_cuda_mw ? "CPU + CUDA early/late fallback fail_at={-1,0,1,136}" : "CPU");
     }
 
     char rm_cmd[320];

@@ -879,7 +879,7 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
     p->hot_per_layer = hot_pl;
 
     bool gpu_placed = false;
-    uint64_t eff_vram_cap = vram_budget > 0 ? vram_budget : (16ULL * 1024ULL * 1024ULL * 1024ULL);
+    uint64_t eff_vram_cap = vram_budget;
     if (use_gpu) {
         uint64_t base_res = 0ULL, stage_2d = 0ULL, arena_b = 0ULL;
         uint64_t v_sp = 0ULL, v_dsp = 0ULL, v_hot = 0ULL;
@@ -1084,7 +1084,10 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
 
     // 3-tier fit: fits in 3-tier mode whenever active VRAM + DDR5 working set fits
     // (cold routed experts stream explicitly via 4K-aligned O_DIRECT io_uring).
-    bool vram_ok = !has_gpu || vram_budget == 0 || plan.vram_total <= vram_budget;
+    // Use plan.use_gpu (actual horizontal placement outcome, not raw has_gpu probe)
+    // so an insufficient VRAM budget (e.g. RUNNER_KIMI_VRAM_MIB=0 or 128) reports host fallback!
+    bool use_dev = plan.use_gpu;
+    bool vram_ok = !use_dev || plan.vram_total <= vram_budget;
     bool ram_ok  = ram_budget == 0 || plan.ram_total <= ram_budget;
     bool fits_3tier = vram_ok && ram_ok;
 
@@ -1154,7 +1157,7 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         fj_u64_or_null(w, "available_host_bytes", ram_budget > 0, ram_budget);
         fj_i64_or_null(w, "spare_host_bytes", ram_budget > 0, fj_spare(ram_budget, plan.ram_total));
         fj_end(w);
-        if (!has_gpu) {
+        if (!use_dev) {
             fj_null(w, "device");
         } else {
             fj_obj(w, "device");
@@ -1182,14 +1185,14 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
 
         fj_obj(w, "verdict");
         fj_str(w, "code", fits_3tier ? "fits" : "pages");
-        fj_str(w, "plan", has_gpu ? "device" : "host");
+        fj_str(w, "plan", use_dev ? "device" : "host");
         fj_str(w, "kv_format", "f16");
         int64_t spare = fj_spare(ram_budget, plan.ram_total);
-        if (has_gpu && vram_budget > 0) {
+        if (use_dev) {
             int64_t dspare = fj_spare(vram_budget, plan.vram_total);
             if (dspare < spare) spare = dspare;
         }
-        fj_i64_or_null(w, "spare_bytes", has_gpu || ram_budget > 0, spare);
+        fj_i64_or_null(w, "spare_bytes", use_dev || ram_budget > 0, spare);
         fj_end(w);
 
         fj_arr(w, "gates");
@@ -1216,7 +1219,7 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
            (double)s.dspark_bytes / 1073741824.0,
            (double)(s.routed_hot_bytes + s.routed_cold_bytes) / 1073741824.0,
            cold_lbl);
-    if (has_gpu) {
+    if (use_dev) {
         printf("  vram tier     %s (%.2f / %.2f GiB: %d spine layers, KDA state %.2f GiB, DSA KV %.2f GiB%s)\n",
                gpu_name,
                (double)plan.vram_total / 1073741824.0,
