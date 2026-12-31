@@ -901,7 +901,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
                             }
                             for (int e = 0; e < (int)we; e++) {
                                 float v = fm[e];
-                                if (!isfinite(v) || v < 0.0f) v = 0.0f;
+                                if (!fp_isfinite(v) || v < 0.0f) v = 0.0f;
                                 else if (v > 1e6f) v = 1e6f;
                                 fm[e] = 0.5f * v;
                             }

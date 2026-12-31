@@ -8,6 +8,7 @@
 #include "engine.h"
 #include "fitjson.h"
 #include "fp16.h"
+#include "fpclass.h"
 #include "gguf.h"
 #include "gpu.h"
 #include "lora_internal.h"
@@ -606,7 +607,7 @@ static bool build_synthetic_multiwave_kimi(const char *tok_src_dir, const char *
 static float max_abs_diff(const float *a, const float *b, int n) {
     float mx = 0.0f;
     for (int i = 0; i < n; i++) {
-        if (!isfinite(a[i]) || !isfinite(b[i])) return INFINITY;
+        if (!fp_isfinite(a[i]) || !fp_isfinite(b[i])) return INFINITY;
         float d = fabsf(a[i] - b[i]);
         if (d > mx) mx = d;
     }
