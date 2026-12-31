@@ -2229,7 +2229,7 @@ static int km_derive_mmproj(const kimi_derive_opts *opts) {
     if (pool) tpool_destroy(pool);
     if (fclose(fp) != 0) ok = false;
     if (ok) {
-        if (plat_rename(tmp_out, opts->out_path) != 0) ok = false;
+        if (!plat_replace_file(tmp_out, opts->out_path)) ok = false;
     }
     if (!ok) {
         (void)plat_remove(tmp_out);
@@ -3484,7 +3484,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     char part_out[1152], tmp_out[1200];
                     snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
                     snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
-                    if (plat_rename(tmp_out, part_out) != 0) { ok = false; break; }
+                    if (!plat_replace_file(tmp_out, part_out)) { ok = false; break; }
                     part_done[pi] = true;
                     fprintf(stderr, "derive(kimi): finalized shard %d/%d -> %s (%.2f GiB)\n",
                             pi + 1, n_parts, part_out, (double)part_fsize[pi] / 1073741824.0);
@@ -3512,7 +3512,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 else
                     snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
                 snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
-                if (plat_rename(tmp_out, part_out) != 0) { ok = false; break; }
+                if (!plat_replace_file(tmp_out, part_out)) { ok = false; break; }
                 part_done[pi] = true;
             }
         }
@@ -3892,7 +3892,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             else
                 snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
             snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
-            if (plat_rename(tmp_out, part_out) != 0) {
+            if (!plat_replace_file(tmp_out, part_out)) {
                 fprintf(stderr, "error: derive(kimi): rename %s -> %s failed\n", tmp_out, part_out);
                 ok = false;
                 break;

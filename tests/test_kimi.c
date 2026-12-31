@@ -3275,14 +3275,16 @@ int main(void) {
             (void)plat_mkdir_exist_ok(stripe_dir_a);
             (void)plat_mkdir_exist_ok(stripe_dir_b);
 
-            const char *bf16_base = strrchr(gguf_bf16, '/');
-            bf16_base = bf16_base ? (bf16_base + 1) : gguf_bf16;
+            const char *bf16_s1 = strrchr(gguf_bf16, '/');
+            const char *bf16_s2 = strrchr(gguf_bf16, '\\');
+            const char *bf16_sep = (!bf16_s1 || (bf16_s2 && bf16_s2 > bf16_s1)) ? bf16_s2 : bf16_s1;
+            const char *bf16_base = bf16_sep ? (bf16_sep + 1) : gguf_bf16;
             snprintf(stripe_comp, sizeof(stripe_comp), "%s/%s.kmstripe", stripe_dir_b, bf16_base);
             if (!kimi_uring_write_substripe(gguf_bf16, stripe_comp, 1u, 2u, 8192ULL)) {
                 fprintf(stderr, "FAIL: kimi_uring_write_substripe failed\n");
                 return 1;
             }
-            snprintf(stripe_env, sizeof(stripe_env), "%s:%s", stripe_dir_a, stripe_dir_b);
+            snprintf(stripe_env, sizeof(stripe_env), "%s;%s", stripe_dir_a, stripe_dir_b);
             (void)plat_setenv("RUNNER_KIMI_STRIPE_DIRS", stripe_env);
             (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
 
@@ -3493,6 +3495,10 @@ int main(void) {
                     if (fseek(fs2, tail_off, SEEK_SET) != 0 || fwrite(&b0, 1, 1, fs2) != 1) { fclose(fs2); return 1; }
                     fclose(fs2);
                 }
+                if (plat_remove(lg_prim) != 0) {
+                    kimi_uring_set_full_hash_limit_for_test(0ULL);
+                    return 1;
+                }
                 olg.src_path = alt_ckpt;
                 if (kimi_derive_ingest(&olg) != 0) { kimi_uring_set_full_hash_limit_for_test(0ULL); return 1; }
                 bool stale_str = false, stale_mir = false;
@@ -3600,8 +3606,10 @@ int main(void) {
             // Also test opening stripe_dir_a/part2 directly when part1 lives ONLY in stripe_dir_b
             // and RUNNER_KIMI_STRIPE_DIRS names ONLY stripe_dir_b (no rebasing onto stripe_dir_b for siblings in stripe_dir_a!):
             char sp1_b[1024];
-            const char *sp1_base = strrchr(sp1, '/');
-            sp1_base = sp1_base ? (sp1_base + 1) : sp1;
+            const char *sp1_s1 = strrchr(sp1, '/');
+            const char *sp1_s2 = strrchr(sp1, '\\');
+            const char *sp1_sep = (!sp1_s1 || (sp1_s2 && sp1_s2 > sp1_s1)) ? sp1_s2 : sp1_s1;
+            const char *sp1_base = sp1_sep ? (sp1_sep + 1) : sp1;
             snprintf(sp1_b, sizeof(sp1_b), "%s/%s", stripe_dir_b, sp1_base);
             if (!plat_replace_file(sp2_b, sp2_a) || !plat_replace_file(sp1, sp1_b)) {
                 fprintf(stderr, "FAIL: could not arrange part1 in stripe_dir_b and part2..N in stripe_dir_a\n");
