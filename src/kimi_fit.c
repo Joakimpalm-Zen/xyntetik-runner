@@ -89,6 +89,8 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
     if (strcmp(arch, "kimi") != 0)
         return km_fail(why, why_cap, "expected general.architecture 'kimi', got '%s'", arch);
 
+    s->n_parts     = (int)gguf_map_count(g);
+    if (s->n_parts < 1) s->n_parts = 1;
     s->n_layers    = (int)gguf_get_u32(g, "kimi.block_count", 0);
     s->n_embd      = (int)gguf_get_u32(g, "kimi.embedding_length", 0);
     s->n_ff_dense  = (int)gguf_get_u32(g, "kimi.feed_forward_length", 0);
@@ -1260,37 +1262,48 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
         lm_peak += (sub_dsa > sub_moe ? sub_dsa : sub_moe);
     }
 
-    p->ram_worker_scratch = persist_scr + (lm_peak > micro_peak ? lm_peak : micro_peak);
-    // Match runtime 128-slot 4 KB-aligned O_DIRECT io_uring staging ring (+ rANS unpack ring + 8-slot SeqMoE lookahead)
+    const char *eapro = getenv("RUNNER_KIMI_APRO_TAU");
+    double apro_v = (eapro && *eapro) ? strtod(eapro, NULL) : 0.0;
+    uint64_t apro_worker_ovf = (s->cold_rans && apro_v > 0.0 && s->cold_bundle_stride > 0)
+                             ? ((uint64_t)n_threads * s->cold_bundle_stride) : 0ULL;
+    p->ram_worker_scratch = persist_scr + (lm_peak > micro_peak ? lm_peak : micro_peak) + apro_worker_ovf;
+
+    // Match runtime 128-slot 4 KB-aligned O_DIRECT io_uring staging ring (+ rANS unpack ring + optional 8-slot SeqMoE lookahead)
     const char *eseq = getenv("RUNNER_KIMI_SEQMOE");
     const char *easy = getenv("RUNNER_KIMI_ASYNC_IO");
     bool seqmoe_on = (!eseq || !*eseq) ? true : (strcmp(eseq, "0") != 0);
     bool async_io  = (easy && *easy && strcmp(easy, "0") != 0);
     uint64_t ring_slots = 128ULL;
     uint64_t ring_mult  = s->cold_rans ? 2ULL : 1ULL;
-    uint64_t seq_slots  = (seqmoe_on && !s->cold_rans && !async_io) ? 8ULL : 0ULL;
-    p->ram_uring_staging = s->cold_bundle_stride > 0
-                         ? (ring_mult * ring_slots + seq_slots) * s->cold_bundle_stride
-                         : (64ULL * 1024ULL * 1024ULL);
-
-    uint64_t fixed_ram = p->ram_spine + p->ram_worker_scratch + p->ram_uring_staging;
-    uint64_t eff_ram_cap = ram_budget > 0 ? ram_budget : (54ULL * 1024ULL * 1024ULL * 1024ULL);
-
+    uint64_t base_uring = s->cold_bundle_stride > 0
+                        ? (ring_mult * ring_slots * s->cold_bundle_stride)
+                        : (64ULL * 1024ULL * 1024ULL);
     int rem_exp = s->n_moe_blocks > 0 ? (s->n_expert - hot_pl) : 0;
+    bool can_seqmoe = (seqmoe_on && s->n_parts > 1 && !s->cold_rans && !async_io &&
+                       s->cold_bundle_stride > 0 && rem_exp > 0);
+    uint64_t eff_ram_cap = ram_budget > 0 ? ram_budget : (54ULL * 1024ULL * 1024ULL * 1024ULL);
+    const char *elru = getenv("RUNNER_KIMI_LRU_EXPERTS");
+    int tot_slots = 0;
+    int lru_pl = 0;
+    uint64_t seq_bytes = can_seqmoe ? (8ULL * s->cold_bundle_stride) : 0ULL;
+
     if (rem_exp > 0 && s->cold_bundle_stride > 0) {
-        // Match runtime RUNNER_KIMI_LRU_EXPERTS override and shared fixed_ram-aware auto-cache formula;
-        // removed once `--moe-cache` covers ARCH_KIMI.
-        const char *elru = getenv("RUNNER_KIMI_LRU_EXPERTS");
-        int tot_slots = 0;
-        int lru_pl = 0;
         if (elru && *elru) {
             lru_pl = atoi(elru);
             if (lru_pl > rem_exp) lru_pl = rem_exp;
             if (lru_pl < 0) lru_pl = 0;
             tot_slots = lru_pl * s->n_moe_blocks;
+            if (tot_slots <= 0) seq_bytes = 0ULL;
         } else {
-            tot_slots = kimi_auto_lru_total_slots(eff_ram_cap, fixed_ram, s->n_moe_blocks,
+            uint64_t fixed_with_seq = p->ram_spine + p->ram_worker_scratch + base_uring + seq_bytes;
+            tot_slots = kimi_auto_lru_total_slots(eff_ram_cap, fixed_with_seq, s->n_moe_blocks,
                                                   s->cold_bundle_stride, rem_exp);
+            if (tot_slots <= 0 && seq_bytes > 0ULL) {
+                seq_bytes = 0ULL;
+                uint64_t fixed_no_seq = p->ram_spine + p->ram_worker_scratch + base_uring;
+                tot_slots = kimi_auto_lru_total_slots(eff_ram_cap, fixed_no_seq, s->n_moe_blocks,
+                                                      s->cold_bundle_stride, rem_exp);
+            }
             lru_pl = tot_slots / s->n_moe_blocks;
         }
         p->ddr5_lru_per_layer  = lru_pl;
@@ -1300,7 +1313,12 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
         p->nvme_cold_bytes     = ((uint64_t)tot_slots >= max_tot_rem)
                                ? 0ULL
                                : (s->routed_cold_bytes * (max_tot_rem - (uint64_t)tot_slots) / max_tot_rem);
+    } else {
+        seq_bytes = 0ULL;
     }
+
+    p->ram_uring_staging = base_uring + seq_bytes;
+    uint64_t fixed_ram = p->ram_spine + p->ram_worker_scratch + p->ram_uring_staging;
     p->ram_total = fixed_ram + p->ram_exps_lru;
 }
 

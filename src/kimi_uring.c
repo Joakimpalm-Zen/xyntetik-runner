@@ -236,39 +236,119 @@ static uint64_t km_expected_substripe_bytes(uint64_t logical_size, uint64_t unit
     return KIMI_STRIPE_DATA_OFF + pay;
 }
 
+static bool km_skip_gguf_val(const uint8_t *buf, size_t cap, size_t *pos, uint32_t vtype) {
+    static const uint8_t esz[13] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8 };
+    if (vtype < 13u && esz[vtype] > 0u) {
+        if (*pos + esz[vtype] > cap) return false;
+        *pos += esz[vtype];
+        return true;
+    }
+    if (vtype == 8u) {
+        if (*pos + 8u > cap) return false;
+        uint64_t slen = 0ULL;
+        memcpy(&slen, buf + *pos, 8u);
+        *pos += 8u;
+        if (slen > cap - *pos) return false;
+        *pos += (size_t)slen;
+        return true;
+    }
+    if (vtype == 9u) {
+        if (*pos + 12u > cap) return false;
+        uint32_t atype = 0u;
+        uint64_t alen  = 0ULL;
+        memcpy(&atype, buf + *pos, 4u);
+        memcpy(&alen,  buf + *pos + 4u, 8u);
+        *pos += 12u;
+        if (atype < 13u && esz[atype] > 0u) {
+            if (alen > (cap - *pos) / esz[atype]) return false;
+            *pos += (size_t)alen * esz[atype];
+            return true;
+        }
+        for (uint64_t i = 0; i < alen; i++)
+            if (!km_skip_gguf_val(buf, cap, pos, atype)) return false;
+        return true;
+    }
+    return false;
+}
+
+static bool km_probe_gguf_shard_id(FILE *fp, uint64_t logical_size, uint64_t *sid_out, uint64_t *hdr_hash_out) {
+    *sid_out = 0ULL;
+    *hdr_hash_out = 0ULL;
+    size_t rcap = logical_size < (16ULL << 20) ? (size_t)logical_size : (size_t)(16ULL << 20);
+    if (rcap < 24u) return false;
+    uint8_t *buf = (uint8_t *)malloc(rcap);
+    if (!buf) return false;
+#if defined(_WIN32)
+    if (_fseeki64(fp, 0, SEEK_SET) != 0 || fread(buf, 1, rcap, fp) != rcap) { free(buf); return false; }
+#else
+    if (fseeko(fp, 0, SEEK_SET) != 0 || fread(buf, 1, rcap, fp) != rcap) { free(buf); return false; }
+#endif
+    uint32_t magic = 0u, ver = 0u;
+    uint64_t n_kv = 0ULL;
+    memcpy(&magic, buf, 4u);
+    memcpy(&ver,   buf + 4u, 4u);
+    memcpy(&n_kv,  buf + 16u, 8u);
+    if (magic != 0x46554747u || ver != 3u) { free(buf); return false; }
+    size_t pos = 24u;
+    uint64_t sid = 0ULL;
+    for (uint64_t k = 0; k < n_kv; k++) {
+        if (pos + 8u > rcap) { free(buf); return false; }
+        uint64_t klen = 0ULL;
+        memcpy(&klen, buf + pos, 8u);
+        pos += 8u;
+        if (klen > rcap - pos || pos + (size_t)klen + 4u > rcap) { free(buf); return false; }
+        const char *kptr = (const char *)(buf + pos);
+        pos += (size_t)klen;
+        uint32_t vt = 0u;
+        memcpy(&vt, buf + pos, 4u);
+        pos += 4u;
+        if (klen == 14ULL && memcmp(kptr, "split.shard_id", 14u) == 0 && vt == 10u) {
+            if (pos + 8u > rcap) { free(buf); return false; }
+            memcpy(&sid, buf + pos, 8u);
+            pos += 8u;
+            continue;
+        }
+        if (!km_skip_gguf_val(buf, rcap, &pos, vt)) { free(buf); return false; }
+    }
+    uint64_t hh = 0xcbf29ce484222325ULL ^ logical_size;
+    size_t hspan = pos < rcap ? pos : rcap;
+    for (size_t i = 0; i < hspan; i++) {
+        hh ^= (uint64_t)buf[i];
+        hh *= 0x100000001b3ULL;
+    }
+    free(buf);
+    *sid_out = sid;
+    *hdr_hash_out = hh ? hh : 1ULL;
+    return sid != 0ULL;
+}
+
 static bool km_file_fingerprint64(const char *path, uint64_t logical_size, uint64_t *fp_out) {
     if (!path || logical_size == 0ULL || !fp_out) return false;
     FILE *fp = plat_fopen(path, "rb");
     if (!fp) return false;
+    // Files <= 64 MiB: hash 100% of every byte (catches any in-place interior weight edit without sampling blind spots).
+    // Files > 64 MiB: require immutable full-payload `split.shard_id` embedded by runner derive; disable unbound lanes.
+    if (logical_size > (64ULL << 20)) {
+        uint64_t sid = 0ULL, hh = 0ULL;
+        bool ok = km_probe_gguf_shard_id(fp, logical_size, &sid, &hh);
+        fclose(fp);
+        if (!ok || sid == 0ULL) return false;
+        uint64_t mix = (hh ^ sid) * 0x100000001b3ULL;
+        *fp_out = mix ? mix : 1ULL;
+        return true;
+    }
     uint64_t h = 0xcbf29ce484222325ULL ^ logical_size;
-    uint8_t buf[4096];
-    const uint64_t offs[3] = {
-        0ULL,
-        logical_size > 4096ULL ? (logical_size / 2ULL) : 0ULL,
-        logical_size > 4096ULL ? (logical_size - 4096ULL) : 0ULL
-    };
-    const size_t lens[3] = {
-        (logical_size < 65536ULL) ? (size_t)logical_size : 65536u,
-        (logical_size < 4096ULL)  ? (size_t)logical_size : 4096u,
-        (logical_size < 4096ULL)  ? (size_t)logical_size : 4096u
-    };
+    uint8_t buf[65536];
+    uint64_t rem = logical_size;
     bool ok = true;
-    for (int s = 0; s < 3 && ok; s++) {
-#if defined(_WIN32)
-        if (_fseeki64(fp, (__int64)offs[s], SEEK_SET) != 0) { ok = false; break; }
-#else
-        if (fseeko(fp, (off_t)offs[s], SEEK_SET) != 0) { ok = false; break; }
-#endif
-        size_t rem = lens[s];
-        while (rem > 0u) {
-            size_t step = (rem > sizeof(buf)) ? sizeof(buf) : rem;
-            if (fread(buf, 1, step, fp) != step) { ok = false; break; }
-            for (size_t i = 0; i < step; i++) {
-                h ^= (uint64_t)buf[i];
-                h *= 0x100000001b3ULL;
-            }
-            rem -= step;
+    while (rem > 0ULL) {
+        size_t step = (rem > (uint64_t)sizeof(buf)) ? sizeof(buf) : (size_t)rem;
+        if (fread(buf, 1, step, fp) != step) { ok = false; break; }
+        for (size_t i = 0; i < step; i++) {
+            h ^= (uint64_t)buf[i];
+            h *= 0x100000001b3ULL;
         }
+        rem -= (uint64_t)step;
     }
     fclose(fp);
     if (!ok) return false;

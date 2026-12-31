@@ -923,16 +923,8 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
             if (rt->layers[l].ffn != 'M' || (int)rt->s.file_hot[l] >= rt->s.n_expert) continue;
             uint32_t pi = rt->layers[l].cold_part_idx;
             if (pi >= nmap || rt->urings[pi]) continue;
-            char part_p[4096];
-            const char *open_p = m->path;
-            if (nmap > 1) {
-                if (!gguf_split_part_path(m->path, pi, part_p, sizeof(part_p), NULL)) {
-                    fprintf(stderr, "error: kimi: cannot resolve split GGUF part %u from %s\n",
-                            pi + 1u, m->path);
-                    return false;
-                }
-                open_p = part_p;
-            }
+            const char *mapped_p = gguf_map_path(&m->gf, pi);
+            const char *open_p   = (mapped_p && *mapped_p) ? mapped_p : m->path;
             rt->urings[pi] = kimi_uring_open(open_p, 256u, true, force_pread);
             if (!rt->urings[pi]) {
                 fprintf(stderr, "error: kimi: failed to open O_DIRECT/io_uring stream on %s\n", open_p);
@@ -1305,8 +1297,10 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
         }
 
         // Initialize PSR (arXiv:2610.34721) Deterministic Logical Cache R_l + SeqMoE lookahead ring!
+        // Fixed architectural logical window independent of physical LRU / available RAM so
+        // PSR & APRO decisions stay 0-ULP invariant across LRU sizes and --record/--verify runs.
         if (rt->s.n_moe_blocks > 0) {
-            int pcap = rt->lru_slots_per_layer > 0 ? rt->lru_slots_per_layer : 16;
+            int pcap = rt->s.n_expert_used > 0 ? rt->s.n_expert_used : 16;
             if (pcap > KM_PSR_MAX_SLOTS) pcap = KM_PSR_MAX_SLOTS;
             if (pcap < 4) pcap = 4;
             rt->psr_cap = pcap;
@@ -2739,12 +2733,18 @@ static bool km_consume_one_cpu_exp(km_overlap_moe_ctx *c, int ui, float *mid) {
         ue->is_rans_pkt = false;
     } else if (ue->lru_mask_p0) {
         if (!ue->w1_ptr) return false;
-        tmp_up = (uint8_t *)malloc(c->raw_cold_tot);
-        if (!tmp_up) return false;
-        km_dual_e8_copy_plane0_raw(tmp_up, ue->w1_ptr, c->raw_cold_tot);
-        ue->w1_ptr = tmp_up;
-        ue->w3_ptr = tmp_up + s->cold_w1_bytes;
-        ue->w2_ptr = tmp_up + s->cold_w1_bytes + s->cold_w3_bytes;
+        uint8_t *up_dst = NULL;
+        if (ue->unpack_slot >= 0 && rt->rans_unpack_buf) {
+            up_dst = rt->rans_unpack_buf + (size_t)ue->unpack_slot * (size_t)s->cold_bundle_stride;
+        } else {
+            tmp_up = (uint8_t *)malloc(c->raw_cold_tot);
+            if (!tmp_up) return false;
+            up_dst = tmp_up;
+        }
+        km_dual_e8_copy_plane0_raw(up_dst, ue->w1_ptr, c->raw_cold_tot);
+        ue->w1_ptr = up_dst;
+        ue->w3_ptr = up_dst + s->cold_w1_bytes;
+        ue->w2_ptr = up_dst + s->cold_w1_bytes + s->cold_w3_bytes;
     }
     if (!ue->w1_ptr || !ue->w3_ptr || !ue->w2_ptr) {
         free(tmp_up);
@@ -2917,7 +2917,7 @@ static void km_overlap_moe_worker(void *arg, int t0, int t1) {
                                     ue->is_rans_pkt  = true;
                                     ue->rans_pkt_ptr = src;
                                     ue->rans_pkt_cap = eff_len;
-                                    if (!ue->apro_p0_only && rt->rans_unpack_buf && *c->n_unpack_used_ptr < ring_cap)
+                                    if (rt->rans_unpack_buf && *c->n_unpack_used_ptr < ring_cap)
                                         ue->unpack_slot = (*c->n_unpack_used_ptr)++;
                                 } else {
                                     ue->w1_ptr = src;
@@ -2981,7 +2981,7 @@ static void km_overlap_moe_worker(void *arg, int t0, int t1) {
                         ue->is_rans_pkt  = true;
                         ue->rans_pkt_ptr = src;
                         ue->rans_pkt_cap = eff_len;
-                        if (!ue->apro_p0_only && rt->rans_unpack_buf && *c->n_unpack_used_ptr < ring_cap)
+                        if (rt->rans_unpack_buf && *c->n_unpack_used_ptr < ring_cap)
                             ue->unpack_slot = (*c->n_unpack_used_ptr)++;
                     } else {
                         ue->w1_ptr = src;
@@ -3465,6 +3465,9 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
                 ue->w3_ptr = rec + s->cold_w1_bytes;
                 ue->w2_ptr = rec + s->cold_w1_bytes + s->cold_w3_bytes;
                 ue->lru_mask_p0 = ue->apro_p0_only;
+                if (ue->lru_mask_p0 && !ue->run_on_gpu && rt->rans_unpack_buf &&
+                    n_unpack_used < rt->uring_ring_cap)
+                    ue->unpack_slot = n_unpack_used++;
                 if (!ue->run_on_gpu) init_cpu_q[n_init_cpu++] = ui;
             } else if (layer_ur && rt->uring_stage_buf) {
                 uint64_t rel_off = 0ULL;
@@ -3493,7 +3496,7 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
                     ue->is_rans_pkt  = true;
                     ue->rans_pkt_ptr = rec;
                     ue->rans_pkt_cap = req_len;
-                    if (!ue->apro_p0_only && rt->rans_unpack_buf && n_unpack_used < rt->uring_ring_cap)
+                    if (rt->rans_unpack_buf && n_unpack_used < rt->uring_ring_cap)
                         ue->unpack_slot = n_unpack_used++;
                 } else {
                     ue->w1_ptr = rec;
@@ -5354,12 +5357,18 @@ static bool km_lm_consume_cpu_exp(km_lm_overlap_ctx *c, int ai, float *mid) {
         ae->is_rans_pkt = false;
     } else if (ae->lru_mask_p0) {
         if (!ae->w1_ptr) return false;
-        tmp_up = (uint8_t *)malloc(c->raw_cold_tot);
-        if (!tmp_up) return false;
-        km_dual_e8_copy_plane0_raw(tmp_up, ae->w1_ptr, c->raw_cold_tot);
-        ae->w1_ptr = tmp_up;
-        ae->w3_ptr = tmp_up + s->cold_w1_bytes;
-        ae->w2_ptr = tmp_up + s->cold_w1_bytes + s->cold_w3_bytes;
+        uint8_t *up_dst = NULL;
+        if (ae->unpack_slot >= 0 && rt->rans_unpack_buf) {
+            up_dst = rt->rans_unpack_buf + (size_t)ae->unpack_slot * (size_t)s->cold_bundle_stride;
+        } else {
+            tmp_up = (uint8_t *)malloc(c->raw_cold_tot);
+            if (!tmp_up) return false;
+            up_dst = tmp_up;
+        }
+        km_dual_e8_copy_plane0_raw(up_dst, ae->w1_ptr, c->raw_cold_tot);
+        ae->w1_ptr = up_dst;
+        ae->w3_ptr = up_dst + s->cold_w1_bytes;
+        ae->w2_ptr = up_dst + s->cold_w1_bytes + s->cold_w3_bytes;
     }
     if (!ae->w1_ptr || !ae->w3_ptr || !ae->w2_ptr) {
         free(tmp_up);
@@ -5493,7 +5502,7 @@ static void km_lm_overlap_worker(void *arg, int t0, int t1) {
                                 ae->is_rans_pkt  = true;
                                 ae->rans_pkt_ptr = src;
                                 ae->rans_pkt_cap = eff_len;
-                                if (!ae->apro_p0_only && rt->rans_unpack_buf && *c->n_unpack_used_ptr < ring_cap)
+                                if (rt->rans_unpack_buf && *c->n_unpack_used_ptr < ring_cap)
                                     ae->unpack_slot = (*c->n_unpack_used_ptr)++;
                             } else {
                                 ae->w1_ptr = src;
@@ -5575,7 +5584,7 @@ static void km_lm_overlap_worker(void *arg, int t0, int t1) {
                         ae->is_rans_pkt  = true;
                         ae->rans_pkt_ptr = src;
                         ae->rans_pkt_cap = eff_len;
-                        if (!ae->apro_p0_only && rt->rans_unpack_buf && *c->n_unpack_used_ptr < ring_cap)
+                        if (rt->rans_unpack_buf && *c->n_unpack_used_ptr < ring_cap)
                             ae->unpack_slot = (*c->n_unpack_used_ptr)++;
                     } else {
                         ae->w1_ptr = src;
@@ -5981,6 +5990,9 @@ static bool km_forward_layer_major(model_t *m, km_rt *rt, const int32_t *tokens,
                         ae->w3_ptr = rec + s->cold_w1_bytes;
                         ae->w2_ptr = rec + s->cold_w1_bytes + s->cold_w3_bytes;
                         ae->lru_mask_p0 = ae->apro_p0_only;
+                        if (ae->lru_mask_p0 && !ae->run_on_gpu && rt->rans_unpack_buf &&
+                            n_unpack_used < rt->uring_ring_cap)
+                            ae->unpack_slot = n_unpack_used++;
                         if (!ae->run_on_gpu) init_cpu_q[n_init_cpu++] = ai;
                     } else if (layer_ur && rt->uring_stage_buf) {
                         uint64_t rel_off = 0ULL;
@@ -6008,7 +6020,7 @@ static bool km_forward_layer_major(model_t *m, km_rt *rt, const int32_t *tokens,
                             ae->is_rans_pkt  = true;
                             ae->rans_pkt_ptr = rec;
                             ae->rans_pkt_cap = req_len;
-                            if (!ae->apro_p0_only && rt->rans_unpack_buf && n_unpack_used < rt->uring_ring_cap)
+                            if (rt->rans_unpack_buf && n_unpack_used < rt->uring_ring_cap)
                                 ae->unpack_slot = n_unpack_used++;
                         } else {
                             ae->w1_ptr = rec;

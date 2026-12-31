@@ -431,9 +431,13 @@ static bool gguf_open_one_x(gguf_file *g, const char *path, bool header_only) {
         uint64_t total;
         if (!checked_u64_add(data_start, g->data_bytes, &total)) goto invalid;
         g->mapped_size = total;      // what the WHOLE file would be
+        g->map_path = strdup(path);
+        if (!g->map_path) goto fail;
         return true;
     }
     g->mapped_size = g->map_size;
+    g->map_path = strdup(path);
+    if (!g->map_path) goto fail;
     return true;
 
 invalid:
@@ -553,6 +557,10 @@ static bool split_part_path_ex(char *out, size_t cap, const char *path,
     snprintf(suffix, sizeof suffix, "-%05u-of-%05u.gguf", current + 1, count);
     size_t n = strlen(path), sn = strlen(suffix);
     if (n < sn || strcmp(path + n - sn, suffix) != 0) return false;
+    if (wanted == current) {
+        int wrote = snprintf(out, cap, "%s", path);
+        return wrote > 0 && (size_t)wrote < cap;
+    }
     int wrote = snprintf(out, cap, "%.*s-%05u-of-%05u.gguf",
                          (int)(n - sn), path, wanted + 1, count);
     if (!(wrote > 0 && (size_t)wrote < cap)) return false;
@@ -789,7 +797,7 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf
         char part_path[4096] = {0};
         if (i == 0) {
             snprintf(part_path, sizeof part_path, "%s", first);
-        } else if (!split_part_path_ex(part_path, sizeof part_path, first, 0, count, i,
+        } else if (!split_part_path_ex(part_path, sizeof part_path, path, current, count, i,
                                        allow_kimi_stripe, NULL)) {
             fprintf(stderr, "error: missing or unreadable split GGUF part %u/%u: %s\n",
                     i + 1, count, part_path);
@@ -878,9 +886,10 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf
     void **maps = calloc(count, sizeof(*maps));
     size_t *sizes = calloc(count, sizeof(*sizes));
     size_t *doffs = calloc(count, sizeof(*doffs));
-    if ((total && !merged) || !maps || !sizes || !doffs) {
+    char **mpaths = calloc(count, sizeof(*mpaths));
+    if ((total && !merged) || !maps || !sizes || !doffs || !mpaths) {
         if (error) error->code = GGUF_HEADER_NO_MEMORY;
-        free(merged); free(maps); free(sizes); free(doffs);
+        free(merged); free(maps); free(sizes); free(doffs); free(mpaths);
         for (uint32_t i = 0; i < count; i++) gguf_close(&parts[i]);
         free(parts);
         return false;
@@ -894,9 +903,11 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf
         maps[i] = parts[i].map;
         sizes[i] = parts[i].map_size;
         doffs[i] = parts[i].data_offset;
+        mpaths[i] = parts[i].map_path;
         all_mincore_safe = all_mincore_safe && parts[i].mincore_safe;
         parts[i].map = NULL;
         parts[i].map_size = 0;
+        parts[i].map_path = NULL;
     }
 
     *g = parts[0];
@@ -906,11 +917,13 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf
     g->maps = maps;
     g->map_sizes = sizes;
     g->map_data_offsets = doffs;
+    g->map_paths = mpaths;
     g->n_maps = count;
     g->mapped_size = mapped;
     g->map = maps[0];
     g->map_size = sizes[0];
     g->data_offset = doffs[0];
+    g->map_path = mpaths[0];
     g->mincore_safe = all_mincore_safe;
     for (uint32_t i = 1; i < count; i++) gguf_close(&parts[i]);
     free(parts);
@@ -946,30 +959,64 @@ bool gguf_attach(gguf_file *g, gguf_file *extra) {
                                   (size_t)(g->n_tensors + keep) * sizeof(*merged));
     if (!merged) return false;
     g->tensors = merged;
-    void  **maps  = calloc((size_t)n_old + n_new, sizeof(*maps));
-    size_t *sizes = calloc((size_t)n_old + n_new, sizeof(*sizes));
-    size_t *doffs = calloc((size_t)n_old + n_new, sizeof(*doffs));
-    if (!maps || !sizes || !doffs) { free(maps); free(sizes); free(doffs); return false; }
+    void  **maps   = calloc((size_t)n_old + n_new, sizeof(*maps));
+    size_t *sizes  = calloc((size_t)n_old + n_new, sizeof(*sizes));
+    size_t *doffs  = calloc((size_t)n_old + n_new, sizeof(*doffs));
+    char  **mpaths = calloc((size_t)n_old + n_new, sizeof(*mpaths));
+    if (!maps || !sizes || !doffs || !mpaths) {
+        free(maps); free(sizes); free(doffs); free(mpaths);
+        return false;
+    }
     for (uint32_t i = 0; i < n_old; i++) {
         maps[i] = gguf_map_part(g, i, &sizes[i]);
         doffs[i] = gguf_map_data_offset(g, i);
+        const char *p = gguf_map_path(g, i);
+        if (p) {
+            mpaths[i] = strdup(p);
+            if (!mpaths[i]) {
+                for (uint32_t k = 0; k < i; k++) free(mpaths[k]);
+                free(maps); free(sizes); free(doffs); free(mpaths);
+                return false;
+            }
+        }
     }
     for (uint32_t i = 0; i < n_new; i++) {
         maps[n_old + i] = gguf_map_part(extra, i, &sizes[n_old + i]);
         doffs[n_old + i] = gguf_map_data_offset(extra, i);
+        const char *p = gguf_map_path(extra, i);
+        if (p) {
+            mpaths[n_old + i] = strdup(p);
+            if (!mpaths[n_old + i]) {
+                for (uint32_t k = 0; k < n_old + i; k++) free(mpaths[k]);
+                free(maps); free(sizes); free(doffs); free(mpaths);
+                return false;
+            }
+        }
     }
     for (uint64_t i = 0; i < extra->n_tensors; i++)
         if (!gguf_find_tensor(g, extra->tensors[i].name))
             g->tensors[g->n_tensors++] = extra->tensors[i];
+    if (g->map_paths) {
+        for (uint32_t i = 0; i < g->n_maps; i++) free(g->map_paths[i]);
+        free(g->map_paths);
+    } else {
+        free(g->map_path);
+    }
     free(g->maps); free(g->map_sizes); free(g->map_data_offsets);
-    g->maps = maps; g->map_sizes = sizes; g->map_data_offsets = doffs; g->n_maps = n_old + n_new;
-    g->map = maps[0]; g->map_size = sizes[0]; g->data_offset = doffs[0];
+    g->maps = maps; g->map_sizes = sizes; g->map_data_offsets = doffs; g->map_paths = mpaths; g->n_maps = n_old + n_new;
+    g->map = maps[0]; g->map_size = sizes[0]; g->data_offset = doffs[0]; g->map_path = mpaths[0];
     g->mapped_size += extra->mapped_size;
     g->mincore_safe = g->mincore_safe && extra->mincore_safe;
     // the mappings now belong to g; drop extra's bookkeeping without unmapping
+    if (extra->map_paths) {
+        for (uint32_t i = 0; i < extra->n_maps; i++) free(extra->map_paths[i]);
+        free(extra->map_paths);
+    } else {
+        free(extra->map_path);
+    }
     free(extra->maps); free(extra->map_sizes); free(extra->map_data_offsets);
-    extra->maps = NULL; extra->map_sizes = NULL; extra->map_data_offsets = NULL; extra->n_maps = 0;
-    extra->map = NULL; extra->map_size = 0; extra->data_offset = 0;
+    extra->maps = NULL; extra->map_sizes = NULL; extra->map_data_offsets = NULL; extra->map_paths = NULL; extra->n_maps = 0;
+    extra->map = NULL; extra->map_size = 0; extra->data_offset = 0; extra->map_path = NULL;
     gguf_close(extra);
     return true;
 }
@@ -1011,13 +1058,17 @@ void gguf_close(gguf_file *g) {
     free(g->kv);
     free(g->tensors);
     if (g->maps) {
-        for (uint32_t i = 0; i < g->n_maps; i++)
+        for (uint32_t i = 0; i < g->n_maps; i++) {
             plat_munmap(g->maps[i], g->map_sizes[i]);
+            if (g->map_paths) free(g->map_paths[i]);
+        }
         free(g->maps);
         free(g->map_sizes);
         free(g->map_data_offsets);
+        free(g->map_paths);
     } else {
         plat_munmap(g->map, g->map_size);
+        free(g->map_path);
     }
     memset(g, 0, sizeof(*g));
 }
@@ -1042,6 +1093,12 @@ size_t gguf_map_data_offset(const gguf_file *g, uint32_t i) {
     if (!g || i >= gguf_map_count(g)) return 0;
     if (g->n_maps) return g->map_data_offsets ? g->map_data_offsets[i] : 0;
     return g->data_offset;
+}
+
+const char *gguf_map_path(const gguf_file *g, uint32_t i) {
+    if (!g || i >= gguf_map_count(g)) return NULL;
+    if (g->n_maps) return g->map_paths ? g->map_paths[i] : NULL;
+    return g->map_path;
 }
 
 gguf_kv *gguf_get(gguf_file *g, const char *key) {

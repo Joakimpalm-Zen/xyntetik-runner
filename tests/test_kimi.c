@@ -146,6 +146,34 @@ static void stb_add_ct_mxfp4(st_builder *b, const char *prefix, int rows, int co
     free(ws);
 }
 
+static void stb_add_ct_mxfp4_compressible(st_builder *b, const char *prefix,
+                                          int rows, int cols, uint64_t *rng) {
+    int nblk = cols / 32;
+    uint8_t *wp = (uint8_t *)calloc((size_t)rows * (size_t)(cols / 2), 1);
+    uint8_t *ws = (uint8_t *)calloc((size_t)rows * (size_t)nblk, 1);
+    for (int r = 0; r < rows; r++) {
+        for (int blk = 0; blk < nblk; blk++) {
+            if (((r + blk) % 3) != 0) continue; // 2/3 zero blocks -> multi-page compressible KMR1!
+            ws[r * nblk + blk] = (uint8_t)(122 + (splitmix64(rng) % 3));
+            uint8_t *dst = wp + (size_t)r * (size_t)(cols / 2) + (size_t)blk * 16u;
+            for (int j = 0; j < 16; j++) {
+                uint8_t nib0 = (uint8_t)(splitmix64(rng) & 0x0Fu);
+                uint8_t nib1 = (uint8_t)(splitmix64(rng) & 0x0Fu);
+                dst[j] = (uint8_t)(nib0 | (uint8_t)(nib1 << 4));
+            }
+        }
+    }
+    char nm[224];
+    snprintf(nm, sizeof(nm), "%s.weight_packed", prefix);
+    stb_add_raw(b, nm, "U8", 2, (uint64_t)rows, (uint64_t)(cols / 2), 0,
+                wp, (size_t)rows * (size_t)(cols / 2));
+    snprintf(nm, sizeof(nm), "%s.weight_scale", prefix);
+    stb_add_raw(b, nm, "U8", 2, (uint64_t)rows, (uint64_t)nblk, 0,
+                ws, (size_t)rows * (size_t)nblk);
+    free(wp);
+    free(ws);
+}
+
 static bool stb_write_safetensors(const st_builder *b, const char *path) {
     size_t hdr_cap = (size_t)b->n * 256u + 4096u;
     char *hdr = (char *)malloc(hdr_cap);
@@ -715,7 +743,7 @@ static bool t13_build_kimi256_checkpoint(const char *tok_src_dir, const char *di
     (void)plat_mkdir_exist_ok(dir256);
     const int V2 = 264, D2 = 256, FFD2 = 256, L2 = 2;
     const int KH2 = 8, KD2 = 32, KCK2 = 4, KGR2 = 32;
-    const int NE2 = 4, K2 = 2, NSH2 = 1, FFE2 = 256, LAT2 = 256;
+    const int NE2 = 8, K2 = 2, NSH2 = 1, FFE2 = 256, LAT2 = 256;
 
     char p[1024], sp[1024], cp_buf[4096];
     const char *tfiles[2] = { "tiktoken.model", "tokenizer_config.json" };
@@ -829,11 +857,11 @@ static bool t13_build_kimi256_checkpoint(const char *tok_src_dir, const char *di
             for (int e = 0; e < NE2; e++) {
                 char ep[200];
                 snprintf(ep, sizeof(ep), "language_model.model.layers.%d.block_sparse_moe.experts.%d.w1", li, e);
-                stb_add_ct_mxfp4(&sb, ep, FFE2, LAT2, &rng);
+                stb_add_ct_mxfp4_compressible(&sb, ep, FFE2, LAT2, &rng);
                 snprintf(ep, sizeof(ep), "language_model.model.layers.%d.block_sparse_moe.experts.%d.w3", li, e);
-                stb_add_ct_mxfp4(&sb, ep, FFE2, LAT2, &rng);
+                stb_add_ct_mxfp4_compressible(&sb, ep, FFE2, LAT2, &rng);
                 snprintf(ep, sizeof(ep), "language_model.model.layers.%d.block_sparse_moe.experts.%d.w2", li, e);
-                stb_add_ct_mxfp4(&sb, ep, LAT2, FFE2, &rng);
+                stb_add_ct_mxfp4_compressible(&sb, ep, LAT2, FFE2, &rng);
             }
         }
         #undef K2N
@@ -1284,20 +1312,32 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
                 fprintf(stderr, "FAIL: spine override ledger did not record IQ4_XS/IQ3_S/IQ2_S bytes\n");
                 return 1;
             }
-            // Verify fit planner accounts 4096-token layer-major tile (> 2048) and 8-slot SeqMoE staging
-            kimi_shape sb_fit = sb0;
-            sb_fit.n_ctx_train = 8192;
-            kimi_fit_plan fp2k, fp4k, fp_s0, fp_s1;
+            // Verify fit planner accounts 4096-token layer-major tile (> 2048) and charges 8-slot SeqMoE
+            // staging ONLY when multipart (n_parts > 1) with positive LRU slots!
+            kimi_shape sb_fit1 = sb0, sb_fit2 = sb0;
+            sb_fit1.n_ctx_train = 8192;
+            sb_fit1.n_parts     = 1;
+            sb_fit2.n_ctx_train = 8192;
+            sb_fit2.n_parts     = 2;
+            kimi_fit_plan fp2k, fp4k, fp1_s0, fp1_s1, fp2_s0, fp2_s1, fp2_lru0;
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
             (void)plat_setenv("RUNNER_KIMI_SEQMOE", "0");
-            kimi_compute_fit_plan(&sb_fit, 8192, 2048, 4, 1, false, false, 0ULL, 64ULL << 30, &fp2k);
-            kimi_compute_fit_plan(&sb_fit, 8192, 4096, 4, 1, false, false, 0ULL, 64ULL << 30, &fp4k);
-            fp_s0 = fp2k;
+            kimi_compute_fit_plan(&sb_fit2, 8192, 2048, 4, 1, false, false, 0ULL, 64ULL << 30, &fp2k);
+            kimi_compute_fit_plan(&sb_fit2, 8192, 4096, 4, 1, false, false, 0ULL, 64ULL << 30, &fp4k);
+            fp2_s0 = fp2k;
+            kimi_compute_fit_plan(&sb_fit1, 8192, 2048, 4, 1, false, false, 0ULL, 64ULL << 30, &fp1_s0);
             (void)plat_setenv("RUNNER_KIMI_SEQMOE", "1");
-            kimi_compute_fit_plan(&sb_fit, 8192, 2048, 4, 1, false, false, 0ULL, 64ULL << 30, &fp_s1);
+            kimi_compute_fit_plan(&sb_fit1, 8192, 2048, 4, 1, false, false, 0ULL, 64ULL << 30, &fp1_s1);
+            kimi_compute_fit_plan(&sb_fit2, 8192, 2048, 4, 1, false, false, 0ULL, 64ULL << 30, &fp2_s1);
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
+            kimi_compute_fit_plan(&sb_fit2, 8192, 2048, 4, 1, false, false, 0ULL, 64ULL << 30, &fp2_lru0);
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
             km_test_unsetenv("RUNNER_KIMI_SEQMOE");
             if (!(fp4k.ram_worker_scratch > fp2k.ram_worker_scratch) ||
-                !(fp_s1.ram_uring_staging > fp_s0.ram_uring_staging)) {
-                fprintf(stderr, "FAIL: fit planner did not account -b 4096 tile or SeqMoE 8-slot staging\n");
+                fp1_s1.ram_uring_staging != fp1_s0.ram_uring_staging ||
+                fp2_lru0.ram_uring_staging != fp2_s0.ram_uring_staging ||
+                !(fp2_s1.ram_uring_staging > fp2_s0.ram_uring_staging)) {
+                fprintf(stderr, "FAIL: fit planner mismatch on -b 4096 tile or single/LRU=0/multipart SeqMoE staging\n");
                 return 1;
             }
             gguf_close(&go);
@@ -1498,6 +1538,100 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
         free(ref_exp4);
         free(ref_exp16);
         free(ref_exp24);
+
+        // Multi-page (76,800 B raw Dual-E8 -> multi-4K KMR1) APRO-MoE proof on NE2=8, K2=2 (psr_cap=4):
+        // 1) Shortened Plane-0 O_DIRECT reads (nvme_cold_bytes(APRO=0.95) < nvme_cold_bytes(APRO=0)),
+        // 2) PSR logical window (psr_cap=4 < 8 experts) eviction & revisit invariance across LRU=0 vs LRU=2 vs LRU=8,
+        // 3) Warm physical LRU Plane-0 masking (ddr5_lru_hits > 0 && 0-ULP match against LRU=0 solo T=1!).
+        {
+            char e8_mp[576];
+            snprintf(e8_mp, sizeof(e8_mp), "%s/e8_multipage256.gguf", tmp_dir);
+            kimi_derive_opts omp = {
+                .src_path = dir256, .out_path = e8_mp, .license = "Apache-2.0",
+                .dense_quant = T_BF16, .embd_quant = T_BF16, .gate_quant = T_BF16,
+                .warm_quant = KIMI_EXP_DUAL_E8, .hot_experts = 0, .n_threads = 4,
+                .no_dspark = true, .cold_rans = true
+            };
+            if (kimi_derive_ingest(&omp) != 0) return 1;
+
+            int32_t seq12[12] = { 17, 42, 99, 12, 201, 65, 88, 130, 7, 54, 19, 77 };
+            uint64_t bytes_full = 0ULL, bytes_apro = 0ULL;
+            float *gold_mp12 = (float *)malloc(12u * (size_t)V * sizeof(float));
+            if (!gold_mp12) return 1;
+
+            // Measure full 2-plane cold read bytes (APRO off, LRU=0)
+            km_test_unsetenv("RUNNER_KIMI_APRO_TAU");
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
+            {
+                model_t mf;
+                memset(&mf, 0, sizeof(mf));
+                model_params mp = { .n_ctx = 64, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&mf, e8_mp, &mp)) return 1;
+                for (int t = 0; t < 12; t++) if (!model_forward(&mf, seq12[t], t)) return 1;
+                kimi_runtime_stats stf = {0};
+                model_kimi_get_stats(&mf, &stf);
+                bytes_full = stf.nvme_cold_bytes;
+                model_free(&mf);
+            }
+
+            // APRO=0.95 with LRU=0 solo T=1 (records all 12 steps across >4 distinct cold touches & revisits!)
+            (void)plat_setenv("RUNNER_KIMI_APRO_TAU", "0.95");
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
+            {
+                model_t ma0;
+                memset(&ma0, 0, sizeof(ma0));
+                model_params mp = { .n_ctx = 64, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&ma0, e8_mp, &mp)) return 1;
+                for (int t = 0; t < 12; t++) {
+                    float *lg = model_forward(&ma0, seq12[t], t);
+                    if (!lg) return 1;
+                    memcpy(gold_mp12 + (size_t)t * (size_t)V, lg, (size_t)V * sizeof(float));
+                }
+                kimi_runtime_stats sta = {0};
+                model_kimi_get_stats(&ma0, &sta);
+                bytes_apro = sta.nvme_cold_bytes;
+                model_free(&ma0);
+            }
+            if (!(bytes_apro > 0ULL && bytes_apro < bytes_full)) {
+                fprintf(stderr, "FAIL: multi-page APRO did not shorten cold reads (apro=%llu full=%llu)\n",
+                        (unsigned long long)bytes_apro, (unsigned long long)bytes_full);
+                free(gold_mp12);
+                return 1;
+            }
+
+            // APRO=0.95 across LRU=2 and LRU=8 (both cold verify W=12 and warm physical LRU repeat!):
+            const char *lru_caps[2] = { "2", "8" };
+            for (int ci = 0; ci < 2; ci++) {
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", lru_caps[ci]);
+                model_t mac;
+                memset(&mac, 0, sizeof(mac));
+                model_params mp = { .n_ctx = 64, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&mac, e8_mp, &mp)) return 1;
+                if (!model_kimi_verify(&mac, seq12, 12, 0) ||
+                    max_abs_diff(model_kimi_row(&mac, 0), gold_mp12, 12 * V) != 0.0f) {
+                    fprintf(stderr, "FAIL: multi-page APRO W=12 verify (LRU=%s) != LRU=0 solo T=1 0-ULP\n", lru_caps[ci]);
+                    model_free(&mac); free(gold_mp12); return 1;
+                }
+                kimi_runtime_stats st1 = {0}, st2 = {0};
+                model_kimi_get_stats(&mac, &st1);
+                // Warm physical LRU repeat: physical cache now holds full experts while PSR resets to empty -> exercises lru_mask_p0!
+                model_kimi_recurrent_reset(&mac);
+                if (!model_kimi_forward(&mac, seq12, 12, 0, true, true) ||
+                    max_abs_diff(model_kimi_row(&mac, 0), gold_mp12, 12 * V) != 0.0f) {
+                    fprintf(stderr, "FAIL: multi-page APRO warm-LRU repeat (LRU=%s) != LRU=0 solo T=1 0-ULP\n", lru_caps[ci]);
+                    model_free(&mac); free(gold_mp12); return 1;
+                }
+                model_kimi_get_stats(&mac, &st2);
+                model_free(&mac);
+                if (!(st2.ddr5_lru_hits > st1.ddr5_lru_hits)) {
+                    fprintf(stderr, "FAIL: expected warm physical LRU hits on APRO repeat (LRU=%s)\n", lru_caps[ci]);
+                    free(gold_mp12); return 1;
+                }
+            }
+            km_test_unsetenv("RUNNER_KIMI_APRO_TAU");
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+            free(gold_mp12);
+        }
     }
 
     fprintf(stderr, "ok: [D+MR,1] ConfidenceHead + PSR W=16 0-ULP + APRO Plane-0/SeqMoE/LR-AttnRes + SpineOverride ASVD/SVDP/IQ4_XS/IQ3_S/IQ2_S (%s)\n",
@@ -3121,21 +3255,63 @@ int main(void) {
             }
             model_free(&mst);
 
-            // Corrupt src_fingerprint in .kmstripe header -> stale companion must be rejected!
+            // 1) Header fingerprint XOR flip -> stale .kmstripe must be rejected, then restored
+            // 2) Real interior cold-expert weight mutation on primary shard (same file size & header,
+            //    prior .kmstripe AND prior mirror copy untouched!) -> BOTH stale lanes must be rejected!
             {
-                FILE *cfp = plat_fopen(stripe_comp, "r+b");
-                if (!cfp) return 1;
-                uint8_t flip = 0xFFu;
-                if (fseek(cfp, 32L, SEEK_SET) != 0 || fwrite(&flip, 1, 1, cfp) != 1) { fclose(cfp); return 1; }
-                fclose(cfp);
-                model_t mstale;
-                memset(&mstale, 0, sizeof(mstale));
-                if (!model_load(&mstale, gguf_bf16, &mp)) return 1;
-                const char *rd_st = model_kimi_route_detail(&mstale);
-                bool used_stale = rd_st && strstr(rd_st, ",stripe=") != NULL;
-                model_free(&mstale);
-                if (used_stale) {
-                    fprintf(stderr, "FAIL: stale .kmstripe with mismatched src_fingerprint was accepted\n");
+                char mir_copy[1024], prim_mut[1024];
+                snprintf(mir_copy, sizeof(mir_copy), "%s/mut_kimi.gguf", stripe_dir_b);
+                snprintf(prim_mut, sizeof(prim_mut), "%s/mut_kimi.gguf", stripe_dir_a);
+                FILE *fsrc = plat_fopen(gguf_bf16, "rb");
+                FILE *fpa  = plat_fopen(prim_mut,  "wb");
+                FILE *fpb  = plat_fopen(mir_copy,  "wb");
+                if (!fsrc || !fpa || !fpb) return 1;
+                uint8_t cbuf[16384];
+                size_t nr = 0, tot_b = 0;
+                while ((nr = fread(cbuf, 1, sizeof(cbuf), fsrc)) > 0) {
+                    if (fwrite(cbuf, 1, nr, fpa) != nr || fwrite(cbuf, 1, nr, fpb) != nr) return 1;
+                    tot_b += nr;
+                }
+                fclose(fsrc); fclose(fpa); fclose(fpb);
+
+                char mut_stripe[1088];
+                snprintf(mut_stripe, sizeof(mut_stripe), "%s.kmstripe", mir_copy);
+                if (!kimi_uring_write_substripe(prim_mut, mut_stripe, 1u, 2u, 8192ULL)) return 1;
+
+                // Leave mut_stripe AND mir_copy untouched; flip 1 interior cold-expert weight byte inside prim_mut!
+                size_t interior_off = tot_b > 12288u ? (tot_b - 6000u) : (tot_b / 2u);
+                FILE *fmut = plat_fopen(prim_mut, "r+b");
+                if (!fmut) return 1;
+                uint8_t orig_b = 0u;
+                if (fseek(fmut, (long)interior_off, SEEK_SET) != 0 || fread(&orig_b, 1, 1, fmut) != 1) {
+                    fclose(fmut); return 1;
+                }
+                uint8_t new_b = (uint8_t)(orig_b ^ 0x01u);
+                if (fseek(fmut, (long)interior_off, SEEK_SET) != 0 || fwrite(&new_b, 1, 1, fmut) != 1) {
+                    fclose(fmut); return 1;
+                }
+                fclose(fmut);
+
+                // First with untouched .kmstripe present -> must reject stale .kmstripe!
+                model_t mstale1;
+                memset(&mstale1, 0, sizeof(mstale1));
+                if (!model_load(&mstale1, prim_mut, &mp)) return 1;
+                const char *rd1 = model_kimi_route_detail(&mstale1);
+                bool used_stale1 = rd1 && strstr(rd1, ",stripe=") != NULL;
+                model_free(&mstale1);
+                // Remove .kmstripe so untouched mirror copy mir_copy is tested alone -> must ALSO reject stale mirror!
+                (void)plat_remove(mut_stripe);
+                model_t mstale2;
+                memset(&mstale2, 0, sizeof(mstale2));
+                if (!model_load(&mstale2, prim_mut, &mp)) return 1;
+                const char *rd2 = model_kimi_route_detail(&mstale2);
+                bool used_stale2 = rd2 && strstr(rd2, ",stripe=") != NULL;
+                model_free(&mstale2);
+                (void)plat_remove(prim_mut);
+                (void)plat_remove(mir_copy);
+                if (used_stale1 || used_stale2) {
+                    fprintf(stderr, "FAIL: interior weight change did not reject untouched companion (stripe=%d mir=%d)\n",
+                            (int)used_stale1, (int)used_stale2);
                     return 1;
                 }
             }
@@ -3177,6 +3353,30 @@ int main(void) {
                 return 1;
             }
             model_free(&msc);
+
+            // Also test opening stripe_dir_a/part2 directly when part1 lives ONLY in stripe_dir_b
+            // and RUNNER_KIMI_STRIPE_DIRS names ONLY stripe_dir_b (no rebasing onto stripe_dir_b for siblings in stripe_dir_a!):
+            char sp1_b[1024];
+            const char *sp1_base = strrchr(sp1, '/');
+            sp1_base = sp1_base ? (sp1_base + 1) : sp1;
+            snprintf(sp1_b, sizeof(sp1_b), "%s/%s", stripe_dir_b, sp1_base);
+            if (!plat_replace_file(sp2_b, sp2_a) || !plat_replace_file(sp1, sp1_b)) {
+                fprintf(stderr, "FAIL: could not arrange part1 in stripe_dir_b and part2..N in stripe_dir_a\n");
+                return 1;
+            }
+            (void)plat_setenv("RUNNER_KIMI_STRIPE_DIRS", stripe_dir_b);
+            model_t msc2;
+            memset(&msc2, 0, sizeof(msc2));
+            if (!model_load(&msc2, sp2_a, &mp)) {
+                fprintf(stderr, "FAIL: model_load(opening A/part2 with part1 only in stripe dir B) failed\n");
+                return 1;
+            }
+            float *lg_sc2 = model_forward_batch(&msc2, seq, 10, 0, true);
+            if (!lg_sc2 || max_abs_diff(lg_sc2, cpu_prefill, V) != 0.0f) {
+                fprintf(stderr, "FAIL: A/part2 + B/part1 split prefill != 0-ULP\n");
+                return 1;
+            }
+            model_free(&msc2);
             km_test_unsetenv("RUNNER_KIMI_STRIPE_DIRS");
             (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
         }

@@ -49,6 +49,7 @@ typedef struct {
 } kimi_derive_opts;
 
 typedef struct {
+    int      n_parts;              // 1 for single-file GGUF, >1 for multipart split set
     int      n_layers;
     int      n_embd;
     int      n_ff_dense;

@@ -1448,6 +1448,24 @@ static void km_gw_kv_i32(km_gw *w, const char *k, int32_t v) {
 static void km_gw_kv_u64(km_gw *w, const char *k, uint64_t v) {
     w->n_kv++; km_gw_str(w, k); km_gw_u32(w, GGUF_T_U64); km_gw_u64(w, v);
 }
+
+static uint64_t km_hash_chunk64(const void *data, size_t len, uint64_t seed) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 0xcbf29ce484222325ULL ^ (seed * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)len;
+    size_t n8 = len >> 3;
+    for (size_t i = 0; i < n8; i++) {
+        uint64_t w = 0ULL;
+        memcpy(&w, p + (i << 3), 8u);
+        h ^= w;
+        h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    }
+    for (size_t i = n8 << 3; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ULL;
+    }
+    h ^= (h >> 31);
+    return h ? h : 1ULL;
+}
 static void km_gw_kv_f32(km_gw *w, const char *k, float v) {
     w->n_kv++; km_gw_str(w, k); km_gw_u32(w, GGUF_T_F32); km_gw_f32(w, v);
 }
@@ -3013,6 +3031,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         km_gw_kv_u16(&gw, "split.count", (uint16_t)n_parts);
         km_gw_kv_i32(&gw, "split.tensors.count", (int32_t)plan.n);
     }
+    km_gw_kv_u64(&gw, "split.shard_id", 0ULL);
+    size_t p0_sid_pos = gw.pos - 8u;
 
     km_gw_kv_u32 (&gw, "kimi.block_count", (uint32_t)n_layers);
     km_gw_kv_u32 (&gw, "kimi.embedding_length", (uint32_t)n_embd);
@@ -3154,6 +3174,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         // atomically finalizes each completed output GGUF shard immediately!
         uint64_t *part_dstart = (uint64_t *)calloc((size_t)n_parts, sizeof(uint64_t));
         uint64_t *part_fsize  = (uint64_t *)calloc((size_t)n_parts, sizeof(uint64_t));
+        uint64_t *part_sids   = (uint64_t *)calloc((size_t)n_parts, sizeof(uint64_t));
+        size_t   *part_sidpos = (size_t *)calloc((size_t)n_parts, sizeof(size_t));
         int      *part_rem    = (int *)calloc((size_t)n_parts, sizeof(int));
         bool     *part_done   = (bool *)calloc((size_t)n_parts, sizeof(bool));
         FILE    **part_fps    = (FILE **)calloc((size_t)n_parts, sizeof(FILE *));
@@ -3161,8 +3183,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         int      *order       = (int *)calloc((size_t)plan.n, sizeof(int));
         bool     *scheduled   = (bool *)calloc((size_t)plan.n, sizeof(bool));
 
-        if (!part_dstart || !part_fsize || !part_rem || !part_done || !part_fps ||
-            !t_part || !order || !scheduled) {
+        if (!part_dstart || !part_fsize || !part_sids || !part_sidpos || !part_rem ||
+            !part_done || !part_fps || !t_part || !order || !scheduled) {
             ok = false;
         }
 
@@ -3175,6 +3197,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             if (pi == 0) {
                 pgw = gw;
                 memset(&gw, 0, sizeof(gw));
+                part_sidpos[0] = p0_sid_pos;
             } else {
                 km_gw_u32(&pgw, 0x46554747u);
                 km_gw_u32(&pgw, 3u);
@@ -3186,8 +3209,11 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 km_gw_kv_u16(&pgw, "split.no", (uint16_t)pi);
                 km_gw_kv_u16(&pgw, "split.count", (uint16_t)n_parts);
                 km_gw_kv_i32(&pgw, "split.tensors.count", (int32_t)plan.n);
+                km_gw_kv_u64(&pgw, "split.shard_id", 0ULL);
+                part_sidpos[pi] = pgw.pos - 8u;
                 if (!pgw.failed && pgw.buf) memcpy(pgw.buf + p_nkv_pos, &pgw.n_kv, 8);
             }
+            part_sids[pi] = 0x5348415244494431ULL ^ ((uint64_t)(uint32_t)pi * 0x9e3779b97f4a7c15ULL);
 
             uint64_t dir_bytes = 0;
             for (int i = t0; i < t1; i++) {
@@ -3327,7 +3353,10 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
                     if (atomic_load_explicit(&qc.failed, memory_order_relaxed)) ok = false;
                 }
-                if (ok) ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                if (ok) {
+                    part_sids[pi] ^= km_hash_chunk64(out_buf, (size_t)t->nbytes, target_abs);
+                    ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                }
                 free(out_buf);
             } else {
                 char lookup_key[256];
@@ -3373,6 +3402,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         tpool_run(pool, km_cold_exp_worker, &cc, bc);
                         if (atomic_load_explicit(&cc.failed, memory_order_relaxed)) { ok = false; break; }
                         size_t wb = (size_t)bc * (size_t)cold_stride;
+                        part_sids[pi] ^= km_hash_chunk64(batch_buf, wb, target_abs + (uint64_t)b0 * cold_stride);
                         if (fwrite(batch_buf, 1, wb, fp) != wb) { ok = false; break; }
                     }
                     free(batch_buf);
@@ -3430,13 +3460,19 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                             }
                         }
                     }
-                    if (ok) ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                    if (ok) {
+                        part_sids[pi] ^= km_hash_chunk64(out_buf, (size_t)t->nbytes, target_abs);
+                        ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                    }
                     free(out_buf);
                 }
             }
 
             if (ok && --part_rem[pi] == 0) {
-                if (fflush(fp) != 0 || fclose(fp) != 0) {
+                uint64_t final_sid = part_sids[pi] ? part_sids[pi] : 1ULL;
+                if (km_fseek64(fp, (uint64_t)part_sidpos[pi]) != 0 ||
+                    fwrite(&final_sid, 8, 1, fp) != 1 ||
+                    fflush(fp) != 0 || fclose(fp) != 0) {
                     part_fps[pi] = NULL;
                     ok = false;
                     break;
@@ -3479,15 +3515,18 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 part_done[pi] = true;
             }
         }
-        free(part_dstart); free(part_fsize); free(part_rem);
-        free(part_done); free(part_fps); free(t_part); free(order); free(scheduled);
+        free(part_dstart); free(part_fsize); free(part_sids); free(part_sidpos);
+        free(part_rem); free(part_done); free(part_fps); free(t_part); free(order); free(scheduled);
     } else for (int pi = 0; ok && pi < n_parts; pi++) {
         int t0 = part_t0[pi];
         int t1 = part_t1[pi];
         km_gw pgw = {0};
+        size_t cur_sid_pos = 0u;
+        uint64_t cur_sid = 0x5348415244494432ULL ^ ((uint64_t)(uint32_t)pi * 0x9e3779b97f4a7c15ULL);
         if (pi == 0) {
             pgw = gw;
             memset(&gw, 0, sizeof(gw));
+            cur_sid_pos = p0_sid_pos;
         } else {
             km_gw_u32(&pgw, 0x46554747u);
             km_gw_u32(&pgw, 3u);
@@ -3499,6 +3538,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             km_gw_kv_u16(&pgw, "split.no", (uint16_t)pi);
             km_gw_kv_u16(&pgw, "split.count", (uint16_t)n_parts);
             km_gw_kv_i32(&pgw, "split.tensors.count", (int32_t)plan.n);
+            km_gw_kv_u64(&pgw, "split.shard_id", 0ULL);
+            cur_sid_pos = pgw.pos - 8u;
             if (!pgw.failed && pgw.buf) memcpy(pgw.buf + p_nkv_pos, &pgw.n_kv, 8);
         }
 
@@ -3598,6 +3639,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     if (atomic_load_explicit(&qc.failed, memory_order_relaxed)) ok = false;
                 }
                 if (ok) {
+                    cur_sid ^= km_hash_chunk64(out_buf, (size_t)t->nbytes, file_pos);
                     ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
                     file_pos += t->nbytes;
                 }
@@ -3659,6 +3701,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     if (use_cold_rans) {
                         for (int bi = 0; bi < bc; bi++) {
                             size_t cb = csizes[bi];
+                            cur_sid ^= km_hash_chunk64(batch_buf + (uint64_t)bi * cold_stride, cb, file_pos);
                             if (fwrite(batch_buf + (uint64_t)bi * cold_stride, 1, cb, fp) != cb) {
                                 ok = false; break;
                             }
@@ -3668,6 +3711,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         }
                     } else {
                         size_t wb = (size_t)bc * (size_t)cold_stride;
+                        cur_sid ^= km_hash_chunk64(batch_buf, wb, file_pos);
                         if (fwrite(batch_buf, 1, wb, fp) != wb) { ok = false; break; }
                         file_pos += (uint64_t)wb;
                         layer_written += (uint64_t)wb;
@@ -3754,6 +3798,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             }
 
             if (ok) {
+                cur_sid ^= km_hash_chunk64(out_buf, (size_t)t->nbytes, file_pos);
                 ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
                 file_pos += t->nbytes;
             }
@@ -3790,6 +3835,12 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     break;
                 }
             }
+        }
+        if (ok) {
+            uint64_t final_sid = cur_sid ? cur_sid : 1ULL;
+            if (km_fseek64(fp, (uint64_t)cur_sid_pos) != 0 ||
+                fwrite(&final_sid, 8, 1, fp) != 1)
+                ok = false;
         }
         total_written_bytes += file_pos;
         if (fclose(fp) != 0) ok = false;
