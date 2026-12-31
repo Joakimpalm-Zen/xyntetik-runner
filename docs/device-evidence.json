@@ -75,19 +75,19 @@
         "gpu_backend": "metal"
       },
       "last_verified": {
-        "date": "2026-12-27",
-        "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
-        "ran": "Strict default, debug and T3 builds. All eight release gates including the release-gated suite, C skip audit, SDK conformance, Gemma CPU compatibility, release check, server soak, five tolerance runs, CPU gold and T3 Metal. All six Tier 1 Metal answers verified after the two Qwen4 scale-buffer corrections.",
+        "date": "2026-12-31",
+        "commit": "d167584754367474409493d871d774b58028be48",
+        "ran": "Strict default, debug and T3 builds. All eight macOS release gates passed, including the C skip audit, conformance, Gemma CPU compatibility, release check, server soak, five tolerance checks, CPU gold and T3 Metal. All six Tier 1 Metal replies matched their pins.",
         "result": "pass",
         "caps": {
-          "version": "1.30.0",
+          "version": "1.31.0",
           "os": "macos",
           "arch": "arm64",
           "cpu_cores": null,
           "gpu_backend": "metal",
           "gpu_name": null
         },
-        "evidence": "docs/device-runs-2026-12-28/macos-arm64-metal/macos-gates.md"
+        "evidence": "docs/device-runs-2026-12-31/macos-arm64-metal/macos-gates.md"
       }
     }
   ]

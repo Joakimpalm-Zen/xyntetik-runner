@@ -32,13 +32,16 @@ Runner 1.31.0 adds 3-tier `Kimi-K3.1-Pro` (`kimi`) inference, conversion, `MoonV
 
 ### Gates
 
-- Release verification in progress across Linux CUDA (GeForce RTX 5060 Ti) and macOS Metal (Apple M5) on pin `28d36ea5`.
+- Linux CUDA on the NVIDIA GeForce RTX 5060 Ti passed all 39 device checks including MoE replay, 13 smoke checks, the activation probe, all five NemoChonk device targets, `test-kimi`, the two-slot Inkling 2 Mini UD-Q8_K_XL memory-pressure test at 65,536 tokens (`14,850 MiB` held constant across plain and squeezed runs), and the release suite (`5,014` passed, `592` listed skips, `76/76` C skips listed, zero unlisted skips). [Linux results](docs/device-runs-2026-12-31/linux-x86_64-cuda/release-1.31.0.md)
+- Apple M5 passed all eight macOS gates (`5,349` Python tests passed, `257` listed skips, `52/52` C skips listed, zero unlisted skips, `576/576` API conformance tests with the optional SDKs, Gemma 4 E4B CPU compatibility, Metal server soak with `1,686` concurrent requests and zero findings, `5/5` real-file tolerance checks with zero twin refusals, and the canonical T3 Metal suite plus `12/12` compact-cache identity runs with `0.00 MiB` peak swap rise). [macOS results](docs/device-runs-2026-12-31/macos-arm64-metal/macos-gates.md)
+- Both platforms passed all 26 offline CPU reference tests (`tests/test_gold_logits.py`). Linux replayed training across the checksum-verified 1.24.0 release binary, and the Ubuntu 24.04 compatibility candidate passed `GLIBC_2.38` startup and inference checks.
+- All six Tier 1 files matched their committed Metal pins byte for byte on Apple M5 (plus `6/6` fresh-load CPU reproducibility controls), and `NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf` matched its committed Linux CUDA and CPU pins on the Ubuntu 24.04 candidate binary (the other five Tier 1 files were not locally cached on the 2 TB Linux host alongside the `1.094 TB` Kimi pack and retain their 2026-12-27 1.30.0 Linux records).
 
 ### Known limits
 
 - No physical Windows CUDA host was available for this release. Hosted Windows checks cover the build, unit and Python suites, release stamp and CPU smoke test, and `windows-x86_64-cuda` retains its 2026-12-21 1.27.0 device record.
 - `kimi` (`Kimi-K3.1-Pro`) runs on CUDA (`sm_86+`, with `sm_120a` Tensor Core acceleration on `sm_120` GPUs) and CPU; Metal builds execute `kimi` text layers on CPU with buffered `pread` while supporting `MoonViT-V2` vision on Metal. Single-NVMe unpruned `Kimi-K3.1-Pro` cold-expert streaming is bounded by storage read bandwidth, and `kimi` LoRA training runs on the CPU with frozen routers and experts.
-- NemoChonk Nano Compact H104 uses one Metal slot (`--hot-experts 104 --no-mtp`). DFlash2 requires Metal and a compatible checkpoint, NemoChonk MTP verifies at most three proposals per round on Metal, Inkling 2 does not support standalone lookup drafting, named contexts cannot include images, and DeepStack vision projectors remain unsupported.
+- NemoChonk Nano Compact H104 uses one Metal slot (`--hot-experts 104 --no-mtp`). DFlash2 requires Metal and a compatible checkpoint, NemoChonk MTP verifies at most three proposals per round on Metal, Inkling 2 does not support standalone lookup drafting, named contexts cannot include images, and DeepStack vision projectors remain unsupported. A separate standalone `T3=1` `test-train-gpu` diagnostic outside the release checklist remains red on a pre-existing scaled NVFP4 bias rounding difference (`fmaf` vs multiply-add).
 
 ## v1.30.0 - 2026-12-28
 
