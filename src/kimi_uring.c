@@ -43,7 +43,7 @@ typedef struct {
     uint64_t  unit_bytes;
     uint64_t  logical_size;
     int       inflight;
-    char      opened_path[1024];
+    char      opened_path[4096];
 
 #if defined(__linux__)
     int       ring_fd;
@@ -121,7 +121,9 @@ static bool km_lane_open(kimi_uring_lane *ln, const char *path,
 #if defined(__linux__)
     ln->ring_fd = -1;
 #endif
-    snprintf(ln->opened_path, sizeof(ln->opened_path), "%s", path);
+    size_t plen = path ? strlen(path) : 0u;
+    if (plen == 0u || plen >= sizeof(ln->opened_path)) return false;
+    memcpy(ln->opened_path, path, plen + 1u);
 
 #if defined(_WIN32)
     (void)queue_depth;
