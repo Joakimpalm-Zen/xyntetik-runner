@@ -964,6 +964,93 @@ static inline void km_dual_e8_dot_prerot_multi(const uint8_t *w_row,
     }
 }
 
+// Allocation-free block-32 stack-rotated Dual-E8 dot product (0-ULP identical to
+// km_dual_e8_hadamard32_row + km_dual_e8_dot_prerot_multi; never allocates heap memory).
+static inline void km_dual_e8_dot_unrot_multi(const uint8_t *w_row,
+                                              const float *const *x_unrot,
+                                              int nc, int n_in, float *out) {
+    const km_e8_lut *lut = km_e8_get_lut();
+    const float inv_sqrt32 = 0.17677669529663689f;
+    float lane_acc[8][32];
+    for (int c = 0; c < nc; c++)
+        for (int l = 0; l < 32; l++) lane_acc[c][l] = 0.0f;
+
+    int nb = n_in >> 5;
+    int n_pairs = nb >> 1;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *s2p;
+        const uint8_t *s1p;
+        uint8_t u_nib;
+        if (b < (n_pairs << 1)) {
+            const uint8_t *sb = w_row + (size_t)(b >> 1) * 25u;
+            int odd = b & 1;
+            s2p   = sb + (size_t)odd * 8u;
+            u_nib = odd ? (sb[16] >> 4) : (sb[16] & 0x0Fu);
+            s1p   = sb + 17u + (size_t)odd * 4u;
+        } else {
+            const uint8_t *tb = w_row + (size_t)n_pairs * 25u;
+            s2p   = tb;
+            u_nib = tb[8] & 0x0Fu;
+            s1p   = tb + 9u;
+        }
+        f16_t h1 = (f16_t)((uint16_t)s2p[0] | ((uint16_t)s2p[1] << 8));
+        float s1 = f16_to_f32(h1);
+        float hs1 = 0.5f * s1;
+        float hs2 = (u_nib > 0u) ? (0.5f * f16_to_f32(f32_to_f16(s1 * ((float)u_nib / 24.0f)))) : 0.0f;
+
+        uint16_t sym2[4];
+        sym2[0] = (uint16_t)s2p[2] | (((uint16_t)s2p[3] & 0x0Fu) << 8);
+        sym2[1] = ((uint16_t)s2p[3] >> 4) | ((uint16_t)s2p[4] << 4);
+        sym2[2] = (uint16_t)s2p[5] | (((uint16_t)s2p[6] & 0x0Fu) << 8);
+        sym2[3] = ((uint16_t)s2p[6] >> 4) | ((uint16_t)s2p[7] << 4);
+
+        float w32[32];
+        for (int m = 0; m < 4; m++) {
+            uint16_t id2 = sym2[m] < KM_E8_S2_COUNT ? sym2[m] : 0u;
+            uint8_t  id1 = s1p[m]  < KM_E8_S1_COUNT ? s1p[m]  : 0u;
+            const int8_t *c2a = lut->coords2[id2];
+            const int8_t *c2b = lut->coords2[id1];
+            for (int k = 0; k < 8; k++)
+                w32[m * 8 + k] = (float)c2a[k] * hs1 + (float)c2b[k] * hs2;
+        }
+        uint32_t sbits = km_dual_e8_block_signs32(b);
+        int col0 = b << 5;
+        for (int c = 0; c < nc; c++) {
+            const float *sv = x_unrot[c] + col0;
+            float xr[32];
+            for (int j = 0; j < 32; j++)
+                xr[j] = sv[j] * (((sbits >> j) & 1u) ? -1.0f : 1.0f);
+            for (int stride = 1; stride < 32; stride <<= 1) {
+                for (int base = 0; base < 32; base += (stride << 1)) {
+                    for (int j = 0; j < stride; j++) {
+                        float a = xr[base + j];
+                        float d = xr[base + j + stride];
+                        xr[base + j]          = a + d;
+                        xr[base + j + stride] = a - d;
+                    }
+                }
+            }
+            for (int l = 0; l < 32; l++)
+                lane_acc[c][l] += w32[l] * (xr[l] * inv_sqrt32);
+        }
+    }
+
+    for (int c = 0; c < nc; c++) {
+        float *v = lane_acc[c];
+        for (int off = 16; off > 0; off >>= 1)
+            for (int l = 0; l < off; l++) v[l] += v[l + off];
+        out[c] = v[0];
+    }
+}
+
+static inline void km_dual_e8_copy_plane0_raw(uint8_t *dst, const uint8_t *src, size_t raw_bytes) {
+    size_t n_blk = raw_bytes / 25u;
+    for (size_t b = 0; b < n_blk; b++) {
+        memcpy(dst + b * 25u, src + b * 25u, 16u);
+        memset(dst + b * 25u + 16u, 0, 9u);
+    }
+}
+
 // Inverse-Hadamard full-row dequantizer for KIMI_EXP_DUAL_E8 (used by LoRA backward dx = W^T dy)
 static inline void km_dual_e8_dequant_row(const uint8_t *w_row, float *dst, int n_in) {
     const km_e8_lut *lut = km_e8_get_lut();

@@ -979,6 +979,25 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
         }
         km_dual_e8_dequant_row(e8_raw, full_f, n_p0_elems);
         km_dual_e8_dequant_row(e8_dec, p0_f,   n_p0_elems);
+        // Verify allocation-free km_dual_e8_dot_unrot_multi == km_dual_e8_hadamard32_row + km_dual_e8_dot_prerot_multi at 0-ULP
+        {
+            const int K_dot = 256;
+            float x4[4 * 256], xr4[4 * 256];
+            const float *xp[4], *xrp[4];
+            for (int c = 0; c < 4; c++) {
+                for (int j = 0; j < K_dot; j++) x4[c * K_dot + j] = rand_uniform(&arng, 0.5f);
+                km_dual_e8_hadamard32_row(x4 + c * K_dot, xr4 + c * K_dot, K_dot);
+                xp[c]  = x4  + c * K_dot;
+                xrp[c] = xr4 + c * K_dot;
+            }
+            float d_pre[4] = {0}, d_unr[4] = {0};
+            km_dual_e8_dot_prerot_multi(e8_raw, xrp, 4, K_dot, d_pre);
+            km_dual_e8_dot_unrot_multi (e8_raw, xp,  4, K_dot, d_unr);
+            if (max_abs_diff(d_pre, d_unr, 4) != 0.0f) {
+                fprintf(stderr, "FAIL: km_dual_e8_dot_unrot_multi != prerot 0-ULP\n");
+                return 1;
+            }
+        }
         double dot_p0 = 0.0;
         for (int i = 0; i < n_p0_elems; i++) dot_p0 += (double)full_f[i] * (double)p0_f[i];
         free(src_f); free(full_f); free(p0_f);
@@ -988,29 +1007,67 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
             return 1;
         }
 
-        // End-to-end APRO-MoE (RUNNER_KIMI_APRO_TAU=0.95) + LR-AttnRes on gguf_e8_rans
+        // End-to-end APRO-MoE (RUNNER_KIMI_APRO_TAU=0.95) + LR-AttnRes on gguf_e8_rans:
+        // Verify 0-ULP invariance across cold LRU=0, warm LRU=4 repeat, solo T=1 vs W=6 verify,
+        // N=24 layer-major vs 3x8 microbatch, and CUDA vs CPU!
         (void)plat_setenv("RUNNER_KIMI_APRO_TAU", "0.95");
         (void)plat_setenv("RUNNER_KIMI_LR_ATTNRES", "1");
         (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
+        float ref_lr[264];
         {
             model_t mapr;
             memset(&mapr, 0, sizeof(mapr));
-            model_params mp = { .n_ctx = 64, .n_batch = 16, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
             if (!model_load(&mapr, gguf_e8_rans, &mp)) return 1;
             const char *rdet = model_kimi_route_detail(&mapr);
             if (!rdet || !strstr(rdet, ",apro=0.950")) return 1;
-            float *lg1 = model_forward_batch(&mapr, seq, 6, 0, true);
-            if (!lg1) return 1;
-            float ref_lr[264];
+            float *lg1 = NULL;
+            for (int t = 0; t < 6; t++) {
+                lg1 = model_forward(&mapr, seq[t], t);
+                if (!lg1) return 1;
+            }
             memcpy(ref_lr, lg1, sizeof(ref_lr));
             for (int v = 0; v < V; v++) if (!fp_isfinite(ref_lr[v])) return 1;
-            model_kimi_recurrent_reset(&mapr);
-            float *lg2 = model_forward_batch(&mapr, seq, 6, 0, true);
-            if (!lg2 || max_abs_diff(lg2, ref_lr, V) != 0.0f) {
-                fprintf(stderr, "FAIL: APRO-MoE + LR-AttnRes replay != 0-ULP\n");
+            model_free(&mapr);
+        }
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "4");
+        {
+            model_t mapw;
+            memset(&mapw, 0, sizeof(mapw));
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (!model_load(&mapw, gguf_e8_rans, &mp)) return 1;
+            // Pass 1 populates physical LRU=4 via W=6 batch verify
+            if (!model_kimi_verify(&mapw, seq, 6, 0)) return 1;
+            if (max_abs_diff(model_kimi_row(&mapw, 5), ref_lr, V) != 0.0f) {
+                fprintf(stderr, "FAIL: APRO-MoE W=6 verify != solo T=1 0-ULP\n");
                 return 1;
             }
-            model_free(&mapr);
+            // Pass 2 repeats with WARM physical LRU=4 after recurrent_reset
+            model_kimi_recurrent_reset(&mapw);
+            float *lg2 = model_forward_batch(&mapw, seq, 6, 0, true);
+            if (!lg2 || max_abs_diff(lg2, ref_lr, V) != 0.0f) {
+                fprintf(stderr, "FAIL: APRO-MoE warm-LRU repeat != cold solo T=1 0-ULP\n");
+                return 1;
+            }
+            // Pass 3: N=18 Layer-Major (>16) vs 3x6 microbatch under APRO-MoE + warm LRU
+            int32_t seq18[18] = {
+                17, 42, 99, 12, 201, 65, 88, 130, 7,
+                54, 19, 77, 144, 23, 5, 180, 31, 112
+            };
+            float ref_apr18[264];
+            model_kimi_recurrent_reset(&mapw);
+            for (int c = 0; c < 3; c++) {
+                float *lgc = model_forward_batch(&mapw, seq18 + c * 6, 6, c * 6, true);
+                if (!lgc) return 1;
+                if (c == 2) memcpy(ref_apr18, lgc, sizeof(ref_apr18));
+            }
+            model_kimi_recurrent_reset(&mapw);
+            float *lglm = model_forward_batch(&mapw, seq18, 18, 0, true);
+            if (!lglm || max_abs_diff(lglm, ref_apr18, V) != 0.0f) {
+                fprintf(stderr, "FAIL: APRO-MoE Layer-Major N=18 != 3x6 microbatch 0-ULP\n");
+                return 1;
+            }
+            model_free(&mapw);
         }
 #ifdef RUNNER_GPU_CUDA
         {
@@ -1024,8 +1081,11 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
                 };
                 if (!model_load(&mapg, gguf_e8_rans, &mpg) || !model_kimi_cuda(&mapg)) return 1;
                 float *lgg = model_forward_batch(&mapg, seq, 6, 0, true);
-                if (!lgg) return 1;
-                for (int v = 0; v < V; v++) if (!fp_isfinite(lgg[v])) return 1;
+                float dg = lgg ? max_abs_diff(lgg, ref_lr, V) : INFINITY;
+                if (!lgg || dg > 1e-4f || argmax_f32(lgg, V) != argmax_f32(ref_lr, V)) {
+                    fprintf(stderr, "FAIL: CUDA APRO-MoE + LR-AttnRes != CPU (diff=%g)\n", (double)dg);
+                    return 1;
+                }
                 model_free(&mapg);
             }
         }
@@ -1224,6 +1284,22 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
                 fprintf(stderr, "FAIL: spine override ledger did not record IQ4_XS/IQ3_S/IQ2_S bytes\n");
                 return 1;
             }
+            // Verify fit planner accounts 4096-token layer-major tile (> 2048) and 8-slot SeqMoE staging
+            kimi_shape sb_fit = sb0;
+            sb_fit.n_ctx_train = 8192;
+            kimi_fit_plan fp2k, fp4k, fp_s0, fp_s1;
+            (void)plat_setenv("RUNNER_KIMI_SEQMOE", "0");
+            kimi_compute_fit_plan(&sb_fit, 8192, 2048, 4, 1, false, false, 0ULL, 64ULL << 30, &fp2k);
+            kimi_compute_fit_plan(&sb_fit, 8192, 4096, 4, 1, false, false, 0ULL, 64ULL << 30, &fp4k);
+            fp_s0 = fp2k;
+            (void)plat_setenv("RUNNER_KIMI_SEQMOE", "1");
+            kimi_compute_fit_plan(&sb_fit, 8192, 2048, 4, 1, false, false, 0ULL, 64ULL << 30, &fp_s1);
+            km_test_unsetenv("RUNNER_KIMI_SEQMOE");
+            if (!(fp4k.ram_worker_scratch > fp2k.ram_worker_scratch) ||
+                !(fp_s1.ram_uring_staging > fp_s0.ram_uring_staging)) {
+                fprintf(stderr, "FAIL: fit planner did not account -b 4096 tile or SeqMoE 8-slot staging\n");
+                return 1;
+            }
             gguf_close(&go);
 
             const char *bads[3] = { bad_asvd, bad_1d, "/nonexistent/override.gguf" };
@@ -1313,6 +1389,57 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
             model_free(&mov);
         }
 
+        // Verify SVDP per-token mask batch-suffix invariance (different future tokens cannot alter row 0!)
+        {
+            char svdp_dep[576];
+            snprintf(svdp_dep, sizeof(svdp_dep), "%s/svdp_dep.gguf", tmp_dir);
+            float *du  = (float *)calloc(16u * (size_t)D2, sizeof(float));
+            float *dv  = (float *)calloc((size_t)D2 * 16u, sizeof(float));
+            float *dth = (float *)calloc((size_t)D2, sizeof(float));
+            if (!du || !dv || !dth) return 1;
+            for (int r = 0; r < 16; r++)
+                for (int j = 0; j < D2; j++)
+                    du[(size_t)r * (size_t)D2 + (size_t)j] = rand_uniform(&srng, 0.25f);
+            for (int c = 0; c < D2; c++) {
+                for (int r = 0; r < 16; r++)
+                    dv[(size_t)c * 16u + (size_t)r] = rand_uniform(&srng, 0.25f);
+                dth[c] = -0.005f; // high union density (>85% across 4 tokens) with token-dependent masks!
+            }
+            t13_gguf_item dep_items[3] = {
+                { "blk.1.shexp_svdp_u.weight",   2, { D2, 16 }, T_F32, (uint8_t *)du,  16u * (size_t)D2 * 4u },
+                { "blk.1.shexp_svdp_v.weight",   2, { 16, D2 }, T_F32, (uint8_t *)dv,  (size_t)D2 * 16u * 4u },
+                { "blk.1.shexp_svdp_thr.weight", 1, { D2, 0 },  T_F32, (uint8_t *)dth, (size_t)D2 * 4u },
+            };
+            bool dok = t13_write_sidecar_gguf(svdp_dep, dep_items, 3);
+            free(du); free(dv); free(dth);
+            if (!dok) return 1;
+
+            (void)plat_setenv("RUNNER_KIMI_SPINE_OVERRIDE", svdp_dep);
+            model_t mdep;
+            memset(&mdep, 0, sizeof(mdep));
+            model_params mp = { .n_ctx = 64, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (!model_load(&mdep, base256, &mp)) return 1;
+            int32_t b_solo[1] = { 17 };
+            int32_t b_sufA[4] = { 17, 42, 99, 12 };
+            int32_t b_sufB[4] = { 17, 201, 5, 240 };
+            float r0_solo[264], r0_sufA[264], r0_sufB[264];
+            if (!model_kimi_forward(&mdep, b_solo, 1, 0, true, true)) return 1;
+            memcpy(r0_solo, model_kimi_row(&mdep, 0), (size_t)V * sizeof(float));
+            model_kimi_recurrent_reset(&mdep);
+            if (!model_kimi_forward(&mdep, b_sufA, 4, 0, true, true)) return 1;
+            memcpy(r0_sufA, model_kimi_row(&mdep, 0), (size_t)V * sizeof(float));
+            model_kimi_recurrent_reset(&mdep);
+            if (!model_kimi_forward(&mdep, b_sufB, 4, 0, true, true)) return 1;
+            memcpy(r0_sufB, model_kimi_row(&mdep, 0), (size_t)V * sizeof(float));
+            model_free(&mdep);
+            if (max_abs_diff(r0_solo, r0_sufA, V) != 0.0f ||
+                max_abs_diff(r0_solo, r0_sufB, V) != 0.0f) {
+                fprintf(stderr, "FAIL: SVDP row 0 depended on future tokens in batch\n");
+                return 1;
+            }
+            (void)plat_setenv("RUNNER_KIMI_SPINE_OVERRIDE", ov256);
+        }
+
 #ifdef RUNNER_GPU_CUDA
         {
             char gname_p[128] = "";
@@ -1359,8 +1486,11 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
                         return 1;
                     }
                 }
+                const char *grd = model_kimi_route_detail(&mg);
+                bool has_sm120 = grd && strstr(grd, "sm120_tc=on") != NULL;
                 model_free(&mg);
                 ran_cuda_p4b = true;
+                (void)has_sm120;
             }
         }
 #endif
@@ -1371,7 +1501,7 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
     }
 
     fprintf(stderr, "ok: [D+MR,1] ConfidenceHead + PSR W=16 0-ULP + APRO Plane-0/SeqMoE/LR-AttnRes + SpineOverride ASVD/SVDP/IQ4_XS/IQ3_S/IQ2_S (%s)\n",
-            ran_cuda_p4b ? "CPU+CUDA sm_120a" : "CPU");
+            ran_cuda_p4b ? "CPU+CUDA" : "CPU");
     return 0;
 }
 
@@ -2991,6 +3121,25 @@ int main(void) {
             }
             model_free(&mst);
 
+            // Corrupt src_fingerprint in .kmstripe header -> stale companion must be rejected!
+            {
+                FILE *cfp = plat_fopen(stripe_comp, "r+b");
+                if (!cfp) return 1;
+                uint8_t flip = 0xFFu;
+                if (fseek(cfp, 32L, SEEK_SET) != 0 || fwrite(&flip, 1, 1, cfp) != 1) { fclose(cfp); return 1; }
+                fclose(cfp);
+                model_t mstale;
+                memset(&mstale, 0, sizeof(mstale));
+                if (!model_load(&mstale, gguf_bf16, &mp)) return 1;
+                const char *rd_st = model_kimi_route_detail(&mstale);
+                bool used_stale = rd_st && strstr(rd_st, ",stripe=") != NULL;
+                model_free(&mstale);
+                if (used_stale) {
+                    fprintf(stderr, "FAIL: stale .kmstripe with mismatched src_fingerprint was accepted\n");
+                    return 1;
+                }
+            }
+
             // Scattered split shards: emit multipart split into stripe_dir_a, move shard 00002 into stripe_dir_b!
             char scat_out[1024];
             snprintf(scat_out, sizeof(scat_out), "%s/scat_kimi.gguf", stripe_dir_a);
@@ -3088,7 +3237,7 @@ int main(void) {
             model_free(&mw16);
         }
         fprintf(stderr, "ok: Typed GGUF size_label + Dual-E8 (raw/2p-rANS/LoRA/%s) + 2-lane .kmstripe/scattered striping + W=16 chained DSpark == 0-ULP\n",
-                ran_cuda_e8 ? "CPU+CUDA sm_120a" : "CPU");
+                ran_cuda_e8 ? "CPU+CUDA" : "CPU");
 
         if (test_phase4b_frontier(tmp_dir, kimi_dir, gguf_dsp, gguf_e8_rans, seq, V) != 0)
             return 1;

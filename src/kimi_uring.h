@@ -16,18 +16,19 @@
 
 typedef struct kimi_uring kimi_uring;
 
-// 32-byte header at offset 0 of a <shard>.kmstripe dense sub-extent file
+// 40-byte header at offset 0 of a <shard>.kmstripe dense sub-extent file
 // (zero-padded to KIMI_STRIPE_DATA_OFF = 4096 so every O_DIRECT LBA stays 4K-aligned).
 typedef struct {
-    uint32_t magic;        // KIMI_STRIPE_MAGIC ("KMST")
-    uint32_t version;      // 1
-    uint32_t stripe_idx;   // 1 .. n_stripes - 1
-    uint32_t n_stripes;    // 2 .. KIMI_URING_MAX_LANES
-    uint64_t unit_bytes;   // 4096-multiple stripe unit (e.g. cold_bundle_stride)
-    uint64_t logical_size; // exact byte size of primary shard file
+    uint32_t magic;           // KIMI_STRIPE_MAGIC ("KMST")
+    uint32_t version;         // 2
+    uint32_t stripe_idx;      // 1 .. n_stripes - 1
+    uint32_t n_stripes;       // 2 .. KIMI_URING_MAX_LANES
+    uint64_t unit_bytes;      // 4096-multiple stripe unit (e.g. cold_bundle_stride)
+    uint64_t logical_size;    // exact byte size of primary shard file
+    uint64_t src_fingerprint; // 64-bit FNV-1a identity digest over primary shard header/body/tail
 } kimi_stripe_hdr;
 
-_Static_assert(sizeof(kimi_stripe_hdr) == 32, "kimi_stripe_hdr must be 32 bytes");
+_Static_assert(sizeof(kimi_stripe_hdr) == 40, "kimi_stripe_hdr must be 40 bytes");
 
 typedef struct {
     uint64_t offset;       // 4096-aligned logical file byte offset

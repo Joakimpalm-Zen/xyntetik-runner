@@ -236,8 +236,48 @@ static uint64_t km_expected_substripe_bytes(uint64_t logical_size, uint64_t unit
     return KIMI_STRIPE_DATA_OFF + pay;
 }
 
+static bool km_file_fingerprint64(const char *path, uint64_t logical_size, uint64_t *fp_out) {
+    if (!path || logical_size == 0ULL || !fp_out) return false;
+    FILE *fp = plat_fopen(path, "rb");
+    if (!fp) return false;
+    uint64_t h = 0xcbf29ce484222325ULL ^ logical_size;
+    uint8_t buf[4096];
+    const uint64_t offs[3] = {
+        0ULL,
+        logical_size > 4096ULL ? (logical_size / 2ULL) : 0ULL,
+        logical_size > 4096ULL ? (logical_size - 4096ULL) : 0ULL
+    };
+    const size_t lens[3] = {
+        (logical_size < 65536ULL) ? (size_t)logical_size : 65536u,
+        (logical_size < 4096ULL)  ? (size_t)logical_size : 4096u,
+        (logical_size < 4096ULL)  ? (size_t)logical_size : 4096u
+    };
+    bool ok = true;
+    for (int s = 0; s < 3 && ok; s++) {
+#if defined(_WIN32)
+        if (_fseeki64(fp, (__int64)offs[s], SEEK_SET) != 0) { ok = false; break; }
+#else
+        if (fseeko(fp, (off_t)offs[s], SEEK_SET) != 0) { ok = false; break; }
+#endif
+        size_t rem = lens[s];
+        while (rem > 0u) {
+            size_t step = (rem > sizeof(buf)) ? sizeof(buf) : rem;
+            if (fread(buf, 1, step, fp) != step) { ok = false; break; }
+            for (size_t i = 0; i < step; i++) {
+                h ^= (uint64_t)buf[i];
+                h *= 0x100000001b3ULL;
+            }
+            rem -= step;
+        }
+    }
+    fclose(fp);
+    if (!ok) return false;
+    *fp_out = h ? h : 1ULL;
+    return true;
+}
+
 static bool km_probe_substripe_hdr(const char *path, uint64_t expect_logical,
-                                   kimi_stripe_hdr *hdr_out) {
+                                   uint64_t expect_fp, kimi_stripe_hdr *hdr_out) {
     plat_stat_t st;
     if (plat_stat(path, &st) != 0 || (uint64_t)st.st_size < KIMI_STRIPE_DATA_OFF)
         return false;
@@ -247,11 +287,12 @@ static bool km_probe_substripe_hdr(const char *path, uint64_t expect_logical,
     bool ok = fread(&h, 1, sizeof(h), fp) == sizeof(h);
     fclose(fp);
     if (!ok) return false;
-    if (h.magic != KIMI_STRIPE_MAGIC || h.version != 1u ||
+    if (h.magic != KIMI_STRIPE_MAGIC || h.version != 2u ||
         h.n_stripes < 2u || h.n_stripes > (uint32_t)KIMI_URING_MAX_LANES ||
         h.stripe_idx == 0u || h.stripe_idx >= h.n_stripes ||
         h.unit_bytes < 4096ULL || (h.unit_bytes % 4096ULL) != 0ULL ||
-        h.logical_size != expect_logical)
+        h.logical_size != expect_logical ||
+        expect_fp == 0ULL || h.src_fingerprint != expect_fp)
         return false;
     uint64_t want_sz = km_expected_substripe_bytes(h.logical_size, h.unit_bytes,
                                                    h.stripe_idx, h.n_stripes);
@@ -292,12 +333,14 @@ kimi_uring *kimi_uring_open_striped(const char *path, const char *stripe_dirs,
         stripe_dirs = getenv("RUNNER_KIMI_STRIPE_DIRS");
     }
     if (stripe_dirs && *stripe_dirs && base_size > 0ULL) {
+        uint64_t base_fp = 0ULL;
+        (void)km_file_fingerprint64(path, base_size, &base_fp);
         const char *base = path;
         for (const char *p = path; *p; p++) {
             if (*p == '/' || *p == '\\') base = p + 1;
         }
         const char *cur = stripe_dirs;
-        while (*cur && u->n_lanes < KIMI_URING_MAX_LANES) {
+        while (*cur && u->n_lanes < KIMI_URING_MAX_LANES && base_fp != 0ULL) {
 #if defined(_WIN32)
             while (*cur == ';') cur++;
             const char *end = cur;
@@ -318,7 +361,7 @@ kimi_uring *kimi_uring_open_striped(const char *path, const char *stripe_dirs,
                 kimi_stripe_hdr shdr;
                 if (ws > 0 && (size_t)ws < sizeof(sub_cand) &&
                     !km_already_opened(u, sub_cand) &&
-                    km_probe_substripe_hdr(sub_cand, base_size, &shdr)) {
+                    km_probe_substripe_hdr(sub_cand, base_size, base_fp, &shdr)) {
                     kimi_uring_lane *ln = &u->lanes[u->n_lanes];
                     if (km_lane_open(ln, sub_cand, queue_depth, direct_io, force_pread)) {
                         ln->is_substripe = true;
@@ -332,10 +375,13 @@ kimi_uring *kimi_uring_open_striped(const char *path, const char *stripe_dirs,
                     int wm = snprintf(mir_cand, sizeof(mir_cand), "%.*s%s%s",
                                       (int)dlen, cur, sep, base);
                     plat_stat_t stm;
+                    uint64_t mir_fp = 0ULL;
                     if (wm > 0 && (size_t)wm < sizeof(mir_cand) &&
                         !km_already_opened(u, mir_cand) &&
                         plat_stat(mir_cand, &stm) == 0 &&
-                        (uint64_t)stm.st_size == base_size) {
+                        (uint64_t)stm.st_size == base_size &&
+                        km_file_fingerprint64(mir_cand, base_size, &mir_fp) &&
+                        mir_fp == base_fp) {
                         kimi_uring_lane *ln = &u->lanes[u->n_lanes];
                         if (km_lane_open(ln, mir_cand, queue_depth, direct_io, force_pread)) {
                             ln->logical_size = base_size;
@@ -637,6 +683,8 @@ bool kimi_uring_write_substripe(const char *src_path, const char *dst_path,
     plat_stat_t st;
     if (plat_stat(src_path, &st) != 0 || st.st_size <= 0) return false;
     uint64_t logical_size = (uint64_t)st.st_size;
+    uint64_t src_fp = 0ULL;
+    if (!km_file_fingerprint64(src_path, logical_size, &src_fp)) return false;
 
     FILE *sfp = plat_fopen(src_path, "rb");
     if (!sfp) return false;
@@ -652,12 +700,13 @@ bool kimi_uring_write_substripe(const char *src_path, const char *dst_path,
     uint8_t hdr_page[4096];
     memset(hdr_page, 0, sizeof(hdr_page));
     kimi_stripe_hdr hdr = {
-        .magic        = KIMI_STRIPE_MAGIC,
-        .version      = 1u,
-        .stripe_idx   = stripe_idx,
-        .n_stripes    = n_stripes,
-        .unit_bytes   = unit_bytes,
-        .logical_size = logical_size
+        .magic           = KIMI_STRIPE_MAGIC,
+        .version         = 2u,
+        .stripe_idx      = stripe_idx,
+        .n_stripes       = n_stripes,
+        .unit_bytes      = unit_bytes,
+        .logical_size    = logical_size,
+        .src_fingerprint = src_fp
     };
     memcpy(hdr_page, &hdr, sizeof(hdr));
     bool ok = fwrite(hdr_page, 1, sizeof(hdr_page), dfp) == sizeof(hdr_page);

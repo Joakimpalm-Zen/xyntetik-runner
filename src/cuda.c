@@ -26216,7 +26216,9 @@ bool gpu_cuda_vmm_fit_estimate(const model_t *pm, int n_ctx, int gpu_layers,
 // Kimi-K3.1-Pro ("kimi") sm_86 + optional NVIDIA Blackwell sm_120a CUDA device context
 // -----------------------------------------------------------------------------
 #include "kimi_ptx.h"
+#ifndef RUNNER_CANON_KERNELS
 #include "kimi_ptx120.h"
+#endif
 
 #define GPU_KIMI_MAX_EVENTS 8
 

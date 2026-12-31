@@ -73,8 +73,8 @@ static uint64_t km_tensor_bytes_checked(const gguf_tensor *t) {
     return want == t->nbytes ? want : 0ULL;
 }
 
-static const char *km_exp_type_label(int t) {
-    if (t == KIMI_EXP_DUAL_E8) return "dual_e8_rans";
+static const char *km_exp_type_label(int t, bool cold_rans) {
+    if (t == KIMI_EXP_DUAL_E8) return cold_rans ? "dual_e8_rans" : "dual_e8";
     const char *nm = ggml_type_name(t);
     return nm ? nm : "unknown";
 }
@@ -1217,7 +1217,7 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
 
     uint64_t lm_peak = 0ULL;
     if (n_batch > 16) {
-        uint64_t N_lm = (uint64_t)(n_batch < 2048 ? n_batch : 2048);
+        uint64_t N_lm = (uint64_t)(n_batch < 4096 ? n_batch : 4096);
         uint64_t max_blk = (uint64_t)(s->n_attn_res_blocks > 0 ? s->n_attn_res_blocks : 1);
         uint64_t kda_fl = N_lm * (uint64_t)(6 * s->kda_heads * s->kda_head_dim +
                                             s->kda_gate_rank + s->kda_heads + 64);
@@ -1261,11 +1261,16 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
     }
 
     p->ram_worker_scratch = persist_scr + (lm_peak > micro_peak ? lm_peak : micro_peak);
-    // Match runtime 128-slot 4 KB-aligned O_DIRECT io_uring staging ring (+ rANS unpack ring)
+    // Match runtime 128-slot 4 KB-aligned O_DIRECT io_uring staging ring (+ rANS unpack ring + 8-slot SeqMoE lookahead)
+    const char *eseq = getenv("RUNNER_KIMI_SEQMOE");
+    const char *easy = getenv("RUNNER_KIMI_ASYNC_IO");
+    bool seqmoe_on = (!eseq || !*eseq) ? true : (strcmp(eseq, "0") != 0);
+    bool async_io  = (easy && *easy && strcmp(easy, "0") != 0);
     uint64_t ring_slots = 128ULL;
     uint64_t ring_mult  = s->cold_rans ? 2ULL : 1ULL;
+    uint64_t seq_slots  = (seqmoe_on && !s->cold_rans && !async_io) ? 8ULL : 0ULL;
     p->ram_uring_staging = s->cold_bundle_stride > 0
-                         ? ring_mult * ring_slots * s->cold_bundle_stride
+                         ? (ring_mult * ring_slots + seq_slots) * s->cold_bundle_stride
                          : (64ULL * 1024ULL * 1024ULL);
 
     uint64_t fixed_ram = p->ram_spine + p->ram_worker_scratch + p->ram_uring_staging;
@@ -1488,7 +1493,7 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         return fits_3tier ? 0 : 1;
     }
 
-    const char *cold_lbl = s.n_moe_blocks > 0 ? km_exp_type_label((int)s.cold_exp_type[s.n_layers - 1]) : "none";
+    const char *cold_lbl = s.n_moe_blocks > 0 ? km_exp_type_label((int)s.cold_exp_type[s.n_layers - 1], s.cold_rans) : "none";
     printf("fit: %s\n", path);
     printf("  model         kimi (%d layers: %d KDA, %d Gated-DSA, %d AttnRes blocks; %d/%d active LatentMoE experts%s)\n",
            s.n_layers, s.n_kda_blocks, s.n_dsa_blocks, s.n_attn_res_blocks,
