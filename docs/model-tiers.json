@@ -10678,13 +10678,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.30.0",
-          "date": "2026-12-27",
+          "runner_version": "1.31.0",
+          "date": "2026-12-31",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+          "commit": "43d414664d820e3cdf0eb2b6f86a0c0dd3f52b7f",
           "caps": {
-            "version": "1.30.0",
+            "version": "1.31.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -10695,9 +10695,9 @@
           "ran": "runner -m NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=400 stream=false enable_thinking=false reasoning_effort=\"low\"",
           "evidence": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "4dc87672ec7d873ac3d2344609920939533b2321066e0ff5d2f19c09a51c450e",
+            "binary_sha256": "8426699c7977fe0935ca8d7c1a5351afad22f87c42aec563d1bffaf370100786",
             "compiler": "13.3.0",
-            "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+            "commit": "43d414664d820e3cdf0eb2b6f86a0c0dd3f52b7f",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -10718,13 +10718,13 @@
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.30.0",
-          "date": "2026-12-27",
+          "runner_version": "1.31.0",
+          "date": "2026-12-31",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+          "commit": "43d414664d820e3cdf0eb2b6f86a0c0dd3f52b7f",
           "caps": {
-            "version": "1.30.0",
+            "version": "1.31.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -10735,9 +10735,9 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=400 stream=false enable_thinking=false reasoning_effort=\"low\"",
           "evidence": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "4dc87672ec7d873ac3d2344609920939533b2321066e0ff5d2f19c09a51c450e",
+            "binary_sha256": "8426699c7977fe0935ca8d7c1a5351afad22f87c42aec563d1bffaf370100786",
             "compiler": "13.3.0",
-            "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+            "commit": "43d414664d820e3cdf0eb2b6f86a0c0dd3f52b7f",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
@@ -10758,13 +10758,13 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.30.0",
-          "date": "2026-12-27",
+          "runner_version": "1.31.0",
+          "date": "2026-12-31",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+          "commit": "d167584754367474409493d871d774b58028be48",
           "caps": {
-            "version": "1.30.0",
+            "version": "1.31.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
@@ -10773,9 +10773,9 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf --serve -c 512 -b 64 --hot-experts 512; POST /v1/chat/completions temperature=0 max_tokens=400 stream=false enable_thinking=false reasoning_effort=\"low\"",
           "evidence": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "78d4aa714686e9cff47d836902d722eb8dc8c88b7554e1e66eb0e4766a78f3fd",
+            "binary_sha256": "426a3de9b4fb957d57af6e0a44d2d16d4c1a5f34cbe89d56ea96f0c24910a503",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+            "commit": "d167584754367474409493d871d774b58028be48",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -10794,8 +10794,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.30.0",
-        "date": "2026-12-27"
+        "runner_version": "1.31.0",
+        "date": "2026-12-31"
       },
       "transitions": [
         {
@@ -13746,13 +13746,13 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.30.0",
-          "date": "2026-12-27",
+          "runner_version": "1.31.0",
+          "date": "2026-12-31",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+          "commit": "d167584754367474409493d871d774b58028be48",
           "caps": {
-            "version": "1.30.0",
+            "version": "1.31.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
@@ -13761,9 +13761,9 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "78d4aa714686e9cff47d836902d722eb8dc8c88b7554e1e66eb0e4766a78f3fd",
+            "binary_sha256": "426a3de9b4fb957d57af6e0a44d2d16d4c1a5f34cbe89d56ea96f0c24910a503",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+            "commit": "d167584754367474409493d871d774b58028be48",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -13782,8 +13782,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.30.0",
-        "date": "2026-12-27"
+        "runner_version": "1.31.0",
+        "date": "2026-12-31"
       },
       "transitions": [
         {
@@ -13936,13 +13936,13 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.30.0",
-          "date": "2026-12-27",
+          "runner_version": "1.31.0",
+          "date": "2026-12-31",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+          "commit": "d167584754367474409493d871d774b58028be48",
           "caps": {
-            "version": "1.30.0",
+            "version": "1.31.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
@@ -13951,9 +13951,9 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "78d4aa714686e9cff47d836902d722eb8dc8c88b7554e1e66eb0e4766a78f3fd",
+            "binary_sha256": "426a3de9b4fb957d57af6e0a44d2d16d4c1a5f34cbe89d56ea96f0c24910a503",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+            "commit": "d167584754367474409493d871d774b58028be48",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -13972,8 +13972,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.30.0",
-        "date": "2026-12-27"
+        "runner_version": "1.31.0",
+        "date": "2026-12-31"
       },
       "transitions": [
         {
@@ -14888,13 +14888,13 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.30.0",
-          "date": "2026-12-27",
+          "runner_version": "1.31.0",
+          "date": "2026-12-31",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+          "commit": "d167584754367474409493d871d774b58028be48",
           "caps": {
-            "version": "1.30.0",
+            "version": "1.31.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
@@ -14903,14 +14903,13 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "78d4aa714686e9cff47d836902d722eb8dc8c88b7554e1e66eb0e4766a78f3fd",
+            "binary_sha256": "426a3de9b4fb957d57af6e0a44d2d16d4c1a5f34cbe89d56ea96f0c24910a503",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+            "commit": "d167584754367474409493d871d774b58028be48",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
             "release_asset": false,
             "provenance": "local build"
           }
@@ -14925,8 +14924,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.30.0",
-        "date": "2026-12-27"
+        "runner_version": "1.31.0",
+        "date": "2026-12-31"
       },
       "transitions": [
         {
@@ -15278,13 +15277,13 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.30.0",
-          "date": "2026-12-27",
+          "runner_version": "1.31.0",
+          "date": "2026-12-31",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+          "commit": "d167584754367474409493d871d774b58028be48",
           "caps": {
-            "version": "1.30.0",
+            "version": "1.31.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
@@ -15293,14 +15292,13 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-Q2_K.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "78d4aa714686e9cff47d836902d722eb8dc8c88b7554e1e66eb0e4766a78f3fd",
+            "binary_sha256": "426a3de9b4fb957d57af6e0a44d2d16d4c1a5f34cbe89d56ea96f0c24910a503",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+            "commit": "d167584754367474409493d871d774b58028be48",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
             "release_asset": false,
             "provenance": "local build"
           }
@@ -15315,8 +15313,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.30.0",
-        "date": "2026-12-27"
+        "runner_version": "1.31.0",
+        "date": "2026-12-31"
       },
       "transitions": [
         {
@@ -15771,13 +15769,13 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.30.0",
-          "date": "2026-12-27",
+          "runner_version": "1.31.0",
+          "date": "2026-12-31",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+          "commit": "d167584754367474409493d871d774b58028be48",
           "caps": {
-            "version": "1.30.0",
+            "version": "1.31.0",
             "os": "macos",
             "arch": "arm64",
             "gpu_backend": "metal"
@@ -15786,9 +15784,9 @@
           "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-ud-q5_k_xl.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "78d4aa714686e9cff47d836902d722eb8dc8c88b7554e1e66eb0e4766a78f3fd",
+            "binary_sha256": "426a3de9b4fb957d57af6e0a44d2d16d4c1a5f34cbe89d56ea96f0c24910a503",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "e8d4623a49e4ad082d38275fe9016be8e895c695",
+            "commit": "d167584754367474409493d871d774b58028be48",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -15807,8 +15805,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.30.0",
-        "date": "2026-12-27"
+        "runner_version": "1.31.0",
+        "date": "2026-12-31"
       },
       "transitions": [
         {

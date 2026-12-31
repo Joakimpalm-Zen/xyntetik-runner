@@ -967,12 +967,12 @@ kernel void k_tmm_neon_nvfp4(device const uchar *wb [[buffer(0)]], device const 
     y[(ulong)t * a.n_out + j] = tmm_hsum(acc0 + acc1);
 }
 
-// The block-256 types vec_dot takes through its generic branch on arm64 (Q2_K, Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M), in
+// The block-256 types vec_dot takes through its generic branch on arm64 (Q2_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M), in
 // --train-gpu: each block decoded as dequant_block decodes it (the NEON dequant, eight values at a time below), then
 // dot_f32_row over its 256 values (four lane accumulators, sixteen fused steps from +0, (a0 + a1) + (a2 + a3), summed
 // across the lanes), the blocks' sums added in order; the transposed product decodes the
 // element the same way and takes matvec_t's ascending-row fmaf chain. The IQ decoders are the inference library's own
-// (iq2xxs_dec8, iq2xs_dec8, iq2s_dec8, iq1s_dec8, iq1m_dec8: dq_*_neon's products in its order); Q2_K and Q3_K decode here.
+// (iq2xxs_dec8, iq2xs_dec8, iq2s_dec8, iq1s_dec8, iq1m_dec8: dq_*_neon's products in its order); Q2_K decodes here. Q3_K uses the generic decoder only for transpose and PLE.
 // Q2_K (84 bytes: 16 scale bytes, 64 code bytes, fp16 d and dmin), dq_q2_K_neon: element e of half h = e / 128, plane
 // p = (e % 128) / 32, lane j = e % 32 is (qs[32h + j] >> 2p) & 3, scaled through st16fm: fma(q, d * (sc & 15),
 // -(dmin * (sc >> 4))) with sc = scales[8h + 2p + (j >= 16)]
@@ -1039,7 +1039,34 @@ TMM_GENERIC256_KERNEL(k_tmm_neon_q2_K, 84, tq2k_dec8)
 TMM_PLE_KERNEL(k_tmm_ple_q2_K, tmvt_w_q2_K_t)
 TMVT_W_GENERIC256(tmvt_w_q3_K_t, 110, tq3k_dec8)
 TMVT_KERNEL(k_tmvt_q3_K, tmvt_w_q3_K_t)
-TMM_GENERIC256_KERNEL(k_tmm_neon_q3_K, 110, tq3k_dec8)
+// Match dot_q3_K_neon: dot the unscaled signed codes in groups of 16, then
+// fuse each group scale into one accumulator carried across all blocks.
+kernel void k_tmm_neon_q3_K(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
+                            device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const int j = (int)gid.x, t = (int)gid.y;
+    if (j >= a.n_out || t >= a.nb) return;
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;
+    device const float *xc = x + (ulong)t * a.n_in;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < a.n_in / 256; i++) {
+        device const uchar *b = r + (ulong)i * 110;
+        char sc[16];
+        q3k_scales(b + 96, sc);
+        const float d = (float)*(device const half *)(b + 108);
+        for (int g = 0; g < 16; g++) {
+            const int lane = (g & 1) * 16;
+            const int shift = 2 * ((g / 2) % 4);
+            const uint mask = 1u << (g / 2);
+            device const uchar *q = b + 32 + 32 * (g / 8) + lane;
+            float v[16];
+            for (int k = 0; k < 16; k++)
+                v[k] = (float)((int)((q[k] >> shift) & 3u) - ((b[lane + k] & mask) ? 0 : 4));
+            acc = fma(tnv_dot16(v, xc + i * 256 + g * 16), float4(d * (float)(sc[g] - 32)), acc);
+        }
+    }
+    y[(ulong)t * a.n_out + j] = tmm_hsum(acc);
+}
 TMM_PLE_KERNEL(k_tmm_ple_q3_K, tmvt_w_q3_K_t)
 TMM_GENERIC256_KERNEL(k_tmm_neon_iq2_xxs, 66, iq2xxs_dec8)
 TMM_PLE_KERNEL(k_tmm_ple_iq2_xxs, tmvt_w_iq2_xxs)
