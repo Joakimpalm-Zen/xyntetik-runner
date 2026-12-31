@@ -322,13 +322,19 @@ static bool km_probe_gguf_shard_id(FILE *fp, uint64_t logical_size, uint64_t *si
     return sid != 0ULL;
 }
 
+static uint64_t g_km_full_hash_limit = (64ULL << 20);
+
+void kimi_uring_set_full_hash_limit_for_test(uint64_t max_bytes) {
+    g_km_full_hash_limit = max_bytes > 0ULL ? max_bytes : (64ULL << 20);
+}
+
 static bool km_file_fingerprint64(const char *path, uint64_t logical_size, uint64_t *fp_out) {
     if (!path || logical_size == 0ULL || !fp_out) return false;
     FILE *fp = plat_fopen(path, "rb");
     if (!fp) return false;
-    // Files <= 64 MiB: hash 100% of every byte (catches any in-place interior weight edit without sampling blind spots).
-    // Files > 64 MiB: require immutable full-payload `split.shard_id` embedded by runner derive; disable unbound lanes.
-    if (logical_size > (64ULL << 20)) {
+    // Files <= full-hash limit (64 MiB default): hash 100% of every byte (catches any in-place interior weight edit without sampling blind spots).
+    // Files > full-hash limit: require immutable full-payload `split.shard_id` embedded by runner derive; disable unbound lanes.
+    if (logical_size > g_km_full_hash_limit) {
         uint64_t sid = 0ULL, hh = 0ULL;
         bool ok = km_probe_gguf_shard_id(fp, logical_size, &sid, &hh);
         fclose(fp);

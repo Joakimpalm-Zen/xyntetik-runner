@@ -52,6 +52,9 @@ void        model_kimi_each_host_range(const model_t *m,
                                        void (*fn)(const void *addr, size_t len, void *ctx),
                                        void *ctx);
 void        model_kimi_get_stats(const model_t *m, kimi_runtime_stats *st);
+bool        model_kimi_seqmoe_active(const model_t *m);
+int         model_kimi_lru_total_slots(const model_t *m);
+void        model_kimi_set_avail_ram_for_test(uint64_t bytes);
 
 // Speculative verify + 3-slot + compact 8-row input-replay KDA rollback (W <= 8: 1 + 7 DSpark drafts)
 bool        model_kimi_verify(model_t *m, const int32_t *tokens, int n, int pos);

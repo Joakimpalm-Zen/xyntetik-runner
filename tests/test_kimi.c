@@ -1157,6 +1157,63 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
             }
             model_free(&msq);
         }
+
+        // Verify SeqMoE planner <-> runtime auto-LRU parity when only 4 strides vs 9 strides remain
+        // above OS reserve (8 GiB) + base fixed RAM on multipart raw split (`seq_p1`):
+        {
+            gguf_file g_sq = {0};
+            kimi_shape s_sq = {0};
+            char why_sq[256] = "";
+            if (!gguf_open_header(&g_sq, seq_p1) ||
+                kimi_validate_gguf_header(&g_sq, &s_sq, -1, false, why_sq, sizeof(why_sq)) != 0) {
+                gguf_close(&g_sq);
+                return 1;
+            }
+            gguf_close(&g_sq);
+
+            const uint64_t os_res = 8ULL << 30;
+            const uint64_t stride = s_sq.cold_bundle_stride;
+            km_test_unsetenv("RUNNER_KIMI_LRU_EXPERTS");
+            (void)plat_setenv("RUNNER_KIMI_SEQMOE", "1");
+
+            kimi_fit_plan fp0 = {0}, fp4 = {0}, fp9 = {0};
+            kimi_compute_fit_plan(&s_sq, 64, 16, 2, 1, false, false, 0ULL, os_res, &fp0);
+            uint64_t base_fixed = fp0.ram_spine + fp0.ram_worker_scratch + fp0.ram_uring_staging;
+            uint64_t avail_4 = os_res + base_fixed + 4ULL * stride;
+            uint64_t avail_9 = os_res + base_fixed + 9ULL * stride;
+            kimi_compute_fit_plan(&s_sq, 64, 16, 2, 1, false, false, 0ULL, avail_4, &fp4);
+            kimi_compute_fit_plan(&s_sq, 64, 16, 2, 1, false, false, 0ULL, avail_9, &fp9);
+            if (fp0.seqmoe_active || fp4.seqmoe_active ||
+                fp4.ram_uring_staging != fp0.ram_uring_staging ||
+                fp4.ram_exps_lru != 4ULL * stride ||
+                !fp9.seqmoe_active ||
+                fp9.ram_uring_staging != fp0.ram_uring_staging + 8ULL * stride ||
+                fp9.ram_exps_lru != 1ULL * stride) {
+                fprintf(stderr, "FAIL: SeqMoE auto-LRU planner mismatch at +4*stride / +9*stride\n");
+                return 1;
+            }
+
+            model_params mp_sq = { .n_ctx = 64, .n_batch = 16, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+            model_t m_sq4 = {0}, m_sq9 = {0};
+            model_kimi_set_avail_ram_for_test(avail_4);
+            bool ok4 = model_load(&m_sq4, seq_p1, &mp_sq) &&
+                       !model_kimi_seqmoe_active(&m_sq4) &&
+                       model_kimi_lru_total_slots(&m_sq4) == 4;
+            model_free(&m_sq4);
+
+            model_kimi_set_avail_ram_for_test(avail_9);
+            bool ok9 = model_load(&m_sq9, seq_p1, &mp_sq) &&
+                       model_kimi_seqmoe_active(&m_sq9) &&
+                       model_kimi_lru_total_slots(&m_sq9) == 1;
+            model_free(&m_sq9);
+            model_kimi_set_avail_ram_for_test(0ULL);
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+            if (!ok4 || !ok9) {
+                fprintf(stderr, "FAIL: SeqMoE runtime allocation did not match planner decision (ok4=%d ok9=%d)\n",
+                        (int)ok4, (int)ok9);
+                return 1;
+            }
+        }
         km_test_unsetenv("RUNNER_KIMI_SEQMOE");
         (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
     }
@@ -3314,6 +3371,192 @@ int main(void) {
                             (int)used_stale1, (int)used_stale2);
                     return 1;
                 }
+            }
+
+            // 3) Large-file (`> full_hash_limit`) `split.shard_id` companion verification +
+            //    `quantize_gguf` `kv_is_reauthored("split.shard_id")` stripping check:
+            {
+                // First verify generic quantize_gguf drops `split.shard_id` instead of copying a stale ID:
+                char rq_in[1024], rq_out[1024];
+                snprintf(rq_in,  sizeof(rq_in),  "%s/rq_sid_in.gguf",  stripe_dir_a);
+                snprintf(rq_out, sizeof(rq_out), "%s/rq_sid_out.gguf", stripe_dir_a);
+                {
+                    uint8_t *hb = NULL;
+                    size_t hp = 0, hc = 0;
+                    t13_gw_bytes(&hb, &hp, &hc, "GGUF", 4);
+                    t13_gw_u32(&hb, &hp, &hc, 3u);
+                    t13_gw_u64(&hb, &hp, &hc, 1ULL); // 1 tensor
+                    t13_gw_u64(&hb, &hp, &hc, 2ULL); // 2 KVs
+                    t13_gw_str(&hb, &hp, &hc, "general.architecture");
+                    t13_gw_u32(&hb, &hp, &hc, 8u);
+                    t13_gw_str(&hb, &hp, &hc, "llama");
+                    t13_gw_str(&hb, &hp, &hc, "split.shard_id");
+                    t13_gw_u32(&hb, &hp, &hc, 10u); // GGUF_T_U64
+                    t13_gw_u64(&hb, &hp, &hc, 0x123456789ABCDEF0ULL);
+                    t13_gw_str(&hb, &hp, &hc, "blk.0.ffn_up.weight");
+                    t13_gw_u32(&hb, &hp, &hc, 2u);
+                    t13_gw_u64(&hb, &hp, &hc, 256ULL);
+                    t13_gw_u64(&hb, &hp, &hc, 4ULL);
+                    t13_gw_u32(&hb, &hp, &hc, (uint32_t)T_F32);
+                    t13_gw_u64(&hb, &hp, &hc, 0ULL);
+                    uint8_t z = 0;
+                    while ((hp & 31u) != 0u) t13_gw_bytes(&hb, &hp, &hc, &z, 1);
+                    float wdat[1024];
+                    for (int i = 0; i < 1024; i++) wdat[i] = (float)(i - 512) * 0.002f;
+                    FILE *frq = plat_fopen(rq_in, "wb");
+                    if (!frq || fwrite(hb, 1, hp, frq) != hp ||
+                        fwrite(wdat, sizeof(float), 1024, frq) != 1024 || fclose(frq) != 0) {
+                        free(hb); return 1;
+                    }
+                    free(hb);
+                    if (quantize_gguf(rq_in, rq_out, T_Q8_0, NULL) != 0) {
+                        fprintf(stderr, "FAIL: quantize_gguf on rq_sid_in failed\n");
+                        return 1;
+                    }
+                    gguf_file gin = {0}, gout = {0};
+                    bool sid_in_ok  = gguf_open_header(&gin, rq_in) && gguf_get(&gin, "split.shard_id") != NULL;
+                    bool sid_out_ok = gguf_open_header(&gout, rq_out) && gguf_get(&gout, "split.shard_id") == NULL;
+                    gguf_close(&gin);
+                    gguf_close(&gout);
+                    (void)plat_remove(rq_in);
+                    (void)plat_remove(rq_out);
+                    if (!sid_in_ok || !sid_out_ok) {
+                        fprintf(stderr, "FAIL: expected quantize_gguf to drop split.shard_id via kv_is_reauthored\n");
+                        return 1;
+                    }
+                }
+
+                // Now lower full-hash limit to 1024 B so all test shards exercise the `> 64 MiB` `split.shard_id` path:
+                kimi_uring_set_full_hash_limit_for_test(1024ULL);
+                char lg_prim[1024], lg_mir[1024], lg_stripe[1088], alt_ckpt[1024], alt_dsp[1024];
+                snprintf(lg_prim,   sizeof(lg_prim),   "%s/lg_sid.gguf", stripe_dir_a);
+                snprintf(lg_mir,    sizeof(lg_mir),    "%s/lg_sid.gguf", stripe_dir_b);
+                snprintf(lg_stripe, sizeof(lg_stripe), "%s.kmstripe",    lg_mir);
+                snprintf(alt_ckpt,  sizeof(alt_ckpt),  "%s/alt_sid_ckpt", tmp_dir);
+                snprintf(alt_dsp,   sizeof(alt_dsp),   "%s/alt_sid_dsp",  tmp_dir);
+
+                kimi_derive_opts olg = {
+                    .src_path = kimi_dir, .out_path = lg_prim, .license = "Apache-2.0",
+                    .dense_quant = T_BF16, .embd_quant = T_BF16, .gate_quant = T_BF16,
+                    .warm_quant = T_MXFP4, .hot_experts = 0, .n_threads = 2,
+                    .no_dspark = true, .cold_rans = false
+                };
+                if (kimi_derive_ingest(&olg) != 0) { kimi_uring_set_full_hash_limit_for_test(0ULL); return 1; }
+                // Copy lg_prim -> lg_mir and generate matching lg_stripe under large-file split.shard_id mode:
+                {
+                    FILE *fa = plat_fopen(lg_prim, "rb"), *fb = plat_fopen(lg_mir, "wb");
+                    if (!fa || !fb) { kimi_uring_set_full_hash_limit_for_test(0ULL); return 1; }
+                    uint8_t cb[16384];
+                    size_t nr;
+                    while ((nr = fread(cb, 1, sizeof(cb), fa)) > 0)
+                        if (fwrite(cb, 1, nr, fb) != nr) { fclose(fa); fclose(fb); return 1; }
+                    fclose(fa); fclose(fb);
+                }
+                if (!kimi_uring_write_substripe(lg_prim, lg_stripe, 1u, 2u, 8192ULL)) {
+                    kimi_uring_set_full_hash_limit_for_test(0ULL); return 1;
+                }
+
+                // (i) Matching split.shard_id -> accepted (`stripe=2x`) and 0-ULP prefill!
+                {
+                    model_t m_ok = {0};
+                    if (!model_load(&m_ok, lg_prim, &mp)) { kimi_uring_set_full_hash_limit_for_test(0ULL); return 1; }
+                    const char *rd = model_kimi_route_detail(&m_ok);
+                    bool stripe_ok = rd && strstr(rd, ",stripe=2x") != NULL;
+                    float *lg0 = model_forward_batch(&m_ok, seq, 10, 0, true);
+                    bool ulp_ok = lg0 && max_abs_diff(lg0, cpu_prefill, V) == 0.0f;
+                    model_free(&m_ok);
+                    if (!stripe_ok || !ulp_ok) {
+                        kimi_uring_set_full_hash_limit_for_test(0ULL);
+                        fprintf(stderr, "FAIL: large-file matching split.shard_id companion was not accepted\n");
+                        return 1;
+                    }
+                }
+
+                // (ii) Same-length, same-layout fresh re-derive with altered interior expert weight -> new split.shard_id!
+                //      Both untouched lg_stripe and untouched lg_mir (holding old split.shard_id) must be rejected:
+                if (!build_synthetic_kimi_checkpoints(alt_ckpt, alt_dsp)) {
+                    kimi_uring_set_full_hash_limit_for_test(0ULL); return 1;
+                }
+                {
+                    char sh2_p[1088];
+                    snprintf(sh2_p, sizeof(sh2_p), "%s/model.safetensors", alt_ckpt);
+                    plat_stat_t st2;
+                    if (plat_stat(sh2_p, &st2) != 0 || st2.st_size < 128) {
+                        kimi_uring_set_full_hash_limit_for_test(0ULL); return 1;
+                    }
+                    FILE *fs2 = plat_fopen(sh2_p, "r+b");
+                    if (!fs2) { kimi_uring_set_full_hash_limit_for_test(0ULL); return 1; }
+                    uint8_t b0 = 0;
+                    long tail_off = (long)st2.st_size - 32L;
+                    if (fseek(fs2, tail_off, SEEK_SET) != 0 || fread(&b0, 1, 1, fs2) != 1) { fclose(fs2); return 1; }
+                    b0 ^= 0x3Cu;
+                    if (fseek(fs2, tail_off, SEEK_SET) != 0 || fwrite(&b0, 1, 1, fs2) != 1) { fclose(fs2); return 1; }
+                    fclose(fs2);
+                }
+                olg.src_path = alt_ckpt;
+                if (kimi_derive_ingest(&olg) != 0) { kimi_uring_set_full_hash_limit_for_test(0ULL); return 1; }
+                bool stale_str = false, stale_mir = false;
+                {
+                    model_t ms1 = {0};
+                    if (!model_load(&ms1, lg_prim, &mp)) { kimi_uring_set_full_hash_limit_for_test(0ULL); return 1; }
+                    const char *rd1 = model_kimi_route_detail(&ms1);
+                    stale_str = rd1 && strstr(rd1, ",stripe=") != NULL;
+                    model_free(&ms1);
+                    (void)plat_remove(lg_stripe);
+                    model_t ms2 = {0};
+                    if (!model_load(&ms2, lg_prim, &mp)) { kimi_uring_set_full_hash_limit_for_test(0ULL); return 1; }
+                    const char *rd2 = model_kimi_route_detail(&ms2);
+                    stale_mir = rd2 && strstr(rd2, ",stripe=") != NULL;
+                    model_free(&ms2);
+                }
+                if (stale_str || stale_mir) {
+                    kimi_uring_set_full_hash_limit_for_test(0ULL);
+                    fprintf(stderr, "FAIL: large-file stale split.shard_id accepted (stripe=%d mir=%d)\n",
+                            (int)stale_str, (int)stale_mir);
+                    return 1;
+                }
+
+                // (iii) Absent split.shard_id -> unbound large-file mirror/substripe disabled:
+                {
+                    // Strip split.shard_id key name in lg_prim ("split.shard_id" -> "split.xhard_id") and copy to lg_mir
+                    size_t plen = 0;
+                    char *pbytes = plat_read_file(lg_prim, 16ULL << 20, &plen);
+                    if (!pbytes) { kimi_uring_set_full_hash_limit_for_test(0ULL); return 1; }
+                    bool patched = false;
+                    for (size_t i = 0; i + 14 <= plen && i < 65536u; i++) {
+                        if (memcmp(pbytes + i, "split.shard_id", 14) == 0) {
+                            pbytes[i + 6] = 'x';
+                            patched = true;
+                            break;
+                        }
+                    }
+                    FILE *fa = plat_fopen(lg_prim, "wb"), *fb = plat_fopen(lg_mir, "wb");
+                    bool wok2 = patched && fa && fb &&
+                                fwrite(pbytes, 1, plen, fa) == plen &&
+                                fwrite(pbytes, 1, plen, fb) == plen;
+                    if (fa) fclose(fa);
+                    if (fb) fclose(fb);
+                    free(pbytes);
+                    if (!wok2) { kimi_uring_set_full_hash_limit_for_test(0ULL); return 1; }
+                    // write_substripe must refuse an unbound >limit file lacking split.shard_id,
+                    // and open_striped must disable the unbound mirror lg_mir!
+                    bool sub_created = kimi_uring_write_substripe(lg_prim, lg_stripe, 1u, 2u, 8192ULL);
+                    model_t m_noid = {0};
+                    if (!model_load(&m_noid, lg_prim, &mp)) { kimi_uring_set_full_hash_limit_for_test(0ULL); return 1; }
+                    const char *rdn = model_kimi_route_detail(&m_noid);
+                    bool used_unbound = rdn && strstr(rdn, ",stripe=") != NULL;
+                    model_free(&m_noid);
+                    if (sub_created || used_unbound) {
+                        kimi_uring_set_full_hash_limit_for_test(0ULL);
+                        fprintf(stderr, "FAIL: absent split.shard_id above large-file limit was not rejected (sub=%d mir=%d)\n",
+                                (int)sub_created, (int)used_unbound);
+                        return 1;
+                    }
+                }
+                (void)plat_remove(lg_prim);
+                (void)plat_remove(lg_mir);
+                (void)plat_remove(lg_stripe);
+                kimi_uring_set_full_hash_limit_for_test(0ULL);
             }
 
             // Scattered split shards: emit multipart split into stripe_dir_a, move shard 00002 into stripe_dir_b!

@@ -771,10 +771,18 @@ static void km_pack_vram_horizontal(km_packer *pk, km_rt *rt, int *full_or_moe_l
     if (full_or_moe_layers_out) *full_or_moe_layers_out = moe_vram_cnt;
 }
 
+static uint64_t g_kimi_test_avail_ram_override = 0ULL;
+
+void model_kimi_set_avail_ram_for_test(uint64_t bytes) {
+    g_kimi_test_avail_ram_override = bytes;
+}
+
 bool model_kimi_runtime(model_t *m, const model_params *p) {
     km_rt *rt = km_of(m);
     if (!rt) return false;
-    uint64_t avail_ram_start = plat_ram_available_bytes();
+    uint64_t avail_ram_start = g_kimi_test_avail_ram_override > 0ULL
+                             ? g_kimi_test_avail_ram_override
+                             : plat_ram_available_bytes();
 
     rt->n_ctx = (p && p->n_ctx > 0) ? p->n_ctx : 4096;
     if (rt->n_ctx > rt->s.n_ctx_train) rt->n_ctx = rt->s.n_ctx_train;
@@ -1123,11 +1131,13 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
         int n_cold_max = rt->s.n_expert - (int)rt->s.file_hot[rt->s.n_layers - 1];
         int tot_slots = 0;
         bool explicit_uniform = (elru && *elru);
+        bool seqmoe_budget_ok = true;
         if (explicit_uniform) {
             int lru_pl = atoi(elru);
             if (lru_pl < 0) lru_pl = 0;
             if (lru_pl > n_cold_max) lru_pl = n_cold_max;
             tot_slots = lru_pl * rt->s.n_moe_blocks;
+            seqmoe_budget_ok = (tot_slots > 0);
             for (int mi = 0; mi < rt->s.n_moe_blocks; mi++) {
                 rt->lru_layer_cap[mi] = lru_pl;
                 rt->lru_layer_off[mi] = mi * lru_pl;
@@ -1138,6 +1148,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
             kimi_compute_fit_plan(&rt->s, rt->n_ctx, rt->n_batch, rt->n_threads, 1,
                                   rt->dspark_bound, rt->on_cuda,
                                   (uint64_t)vram_budget_used, avail_ram_start, &fplan);
+            seqmoe_budget_ok = fplan.seqmoe_active;
             tot_slots = (int)(fplan.ram_exps_lru / rt->s.cold_bundle_stride);
             if (tot_slots < 0) tot_slots = 0;
             int max_tot = rt->s.n_moe_blocks * n_cold_max;
@@ -1312,7 +1323,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
             if (!rt->psr_slots || !rt->psr_stamps || !rt->psr_replay_cidx) return false;
             for (size_t i = 0; i < psr_n; i++) rt->psr_slots[i] = -1;
         }
-        if (rt->seqmoe_on && rt->urings && rt->n_urings > 1 &&
+        if (rt->seqmoe_on && seqmoe_budget_ok && rt->urings && rt->n_urings > 1 &&
             !rt->s.cold_rans && !rt->async_io && rt->lru_total_slots > 0 &&
             rt->s.cold_bundle_stride > 0) {
             rt->seqmoe_buf = (uint8_t *)kimi_alloc_aligned4k((size_t)KM_SEQMOE_SLOTS *
@@ -7046,6 +7057,14 @@ void model_kimi_get_stats(const model_t *m, kimi_runtime_stats *st) {
     if (!st) return;
     if (!rt) { memset(st, 0, sizeof(*st)); return; }
     *st = rt->stats;
+}
+bool model_kimi_seqmoe_active(const model_t *m) {
+    const km_rt *rt = km_cof(m);
+    return rt && rt->seqmoe_buf != NULL;
+}
+int model_kimi_lru_total_slots(const model_t *m) {
+    const km_rt *rt = km_cof(m);
+    return rt ? rt->lru_total_slots : 0;
 }
 
 // -----------------------------------------------------------------------------

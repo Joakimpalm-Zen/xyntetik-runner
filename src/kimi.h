@@ -162,6 +162,7 @@ typedef struct {
     int      slots;
     bool     use_gpu;
     bool     dspark_on;
+    bool     seqmoe_active;        // true when 8-slot SeqMoE lookahead staging is budgeted & enabled
     int      vram_spine_layers;    // trunk spine layers resident in GDDR7 VRAM
     int      ddr5_spine_layers;    // trunk spine layers resident in DDR5 (FreeToken dual-bus)
     int      hot_per_layer;        // VRAM hot routed experts/layer

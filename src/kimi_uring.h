@@ -76,4 +76,7 @@ int kimi_uring_inflight(const kimi_uring *u);
 void *kimi_alloc_aligned4k(size_t bytes);
 void  kimi_free_aligned4k(void *p);
 
+// Test hook overriding the full-file byte-hash threshold (0 restores default 64 MiB).
+void  kimi_uring_set_full_hash_limit_for_test(uint64_t max_bytes);
+
 #endif // RUNNER_KIMI_URING_H

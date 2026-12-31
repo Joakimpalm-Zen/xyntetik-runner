@@ -3470,14 +3470,15 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
 
             if (ok && --part_rem[pi] == 0) {
                 uint64_t final_sid = part_sids[pi] ? part_sids[pi] : 1ULL;
-                if (km_fseek64(fp, (uint64_t)part_sidpos[pi]) != 0 ||
-                    fwrite(&final_sid, 8, 1, fp) != 1 ||
-                    fflush(fp) != 0 || fclose(fp) != 0) {
-                    part_fps[pi] = NULL;
+                bool write_ok = (km_fseek64(fp, (uint64_t)part_sidpos[pi]) == 0 &&
+                                 fwrite(&final_sid, 8, 1, fp) == 1 &&
+                                 fflush(fp) == 0);
+                bool close_ok = (fclose(fp) == 0);
+                part_fps[pi] = NULL;
+                if (!write_ok || !close_ok) {
                     ok = false;
                     break;
                 }
-                part_fps[pi] = NULL;
                 // Finalize completed cold shards immediately when n_parts > 1 so uploaders can stream!
                 if (n_parts > 1 && pi > 0) {
                     char part_out[1152], tmp_out[1200];

@@ -1317,6 +1317,7 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
         seq_bytes = 0ULL;
     }
 
+    p->seqmoe_active     = (seq_bytes > 0ULL);
     p->ram_uring_staging = base_uring + seq_bytes;
     uint64_t fixed_ram = p->ram_spine + p->ram_worker_scratch + p->ram_uring_staging;
     p->ram_total = fixed_ram + p->ram_exps_lru;
