@@ -273,9 +273,10 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
                                                  (uint64_t)s->n_embd, (uint64_t)s->n_vocab, 0,
                                                  why, why_cap);
     if (!t_emb || !t_on || !t_out) return -1;
+    s->out_pack_bytes = km_tensor_bytes_checked(t_out);
     s->spine_bytes += km_tensor_bytes_checked(t_emb) +
                       km_tensor_bytes_checked(t_on) +
-                      km_tensor_bytes_checked(t_out);
+                      s->out_pack_bytes;
 
     if (s->attn_res_block_size > 0) {
         const gguf_tensor *arn = km_require_tensor(g, "output_attn_res_norm.weight", 1,
@@ -343,6 +344,18 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
             if (!tq || !tk || !tv || !tqc || !tkc || !tvc || !tfa || !tfb ||
                 !tdt || !tal || !tb || !tg || !ton || !to)
                 return -1;
+            s->tier_c_mix_bytes[l][0] = km_tensor_bytes_checked(tq);
+            s->tier_c_mix_bytes[l][1] = km_tensor_bytes_checked(tk);
+            s->tier_c_mix_bytes[l][2] = km_tensor_bytes_checked(tv);
+            s->tier_c_mix_bytes[l][3] = km_tensor_bytes_checked(tfa);
+            s->tier_c_mix_bytes[l][4] = km_tensor_bytes_checked(tfb);
+            s->tier_c_mix_bytes[l][5] = km_tensor_bytes_checked(tb);
+            s->tier_c_mix_bytes[l][6] = km_tensor_bytes_checked(tg);
+            s->tier_c_mix_bytes[l][7] = km_tensor_bytes_checked(to);
+            for (int mi = 0; mi < 8; mi++) {
+                if (s->tier_c_mix_bytes[l][mi] > s->max_2d_spine_bytes)
+                    s->max_2d_spine_bytes = s->tier_c_mix_bytes[l][mi];
+            }
             s->spine_bytes += km_tensor_bytes_checked(tq) + km_tensor_bytes_checked(tk) +
                               km_tensor_bytes_checked(tv) + km_tensor_bytes_checked(tqc) +
                               km_tensor_bytes_checked(tkc) + km_tensor_bytes_checked(tvc) +
@@ -370,6 +383,10 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
             snprintf(tname, sizeof(tname), "blk.%d.attn_output.weight", l);
             const gguf_tensor *tao = km_require_tensor(g, tname, 2, vo_dim, (uint64_t)s->n_embd, 0, why, why_cap);
             if (!tqa || !tqan || !tqb || !tkva || !tkvan || !tkvb || !tao) return -1;
+            s->tier_c_mix_bytes[l][0] = km_tensor_bytes_checked(tqa);
+            s->tier_c_mix_bytes[l][1] = km_tensor_bytes_checked(tkva);
+            s->tier_c_mix_bytes[l][2] = km_tensor_bytes_checked(tqb);
+            s->tier_c_mix_bytes[l][4] = km_tensor_bytes_checked(tao);
             s->spine_bytes += km_tensor_bytes_checked(tqa) + km_tensor_bytes_checked(tqan) +
                               km_tensor_bytes_checked(tqb) + km_tensor_bytes_checked(tkva) +
                               km_tensor_bytes_checked(tkvan) + km_tensor_bytes_checked(tkvb) +
@@ -378,7 +395,8 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
                 snprintf(tname, sizeof(tname), "blk.%d.attn_g.weight", l);
                 const gguf_tensor *tag = km_require_tensor(g, tname, 2, (uint64_t)s->n_embd, vo_dim, 0, why, why_cap);
                 if (!tag) return -1;
-                s->spine_bytes += km_tensor_bytes_checked(tag);
+                s->tier_c_mix_bytes[l][3] = km_tensor_bytes_checked(tag);
+                s->spine_bytes += s->tier_c_mix_bytes[l][3];
             }
             if (s->idx_heads > 0) {
                 uint64_t iqd = (uint64_t)s->idx_heads * (uint64_t)s->idx_dim;
@@ -393,9 +411,16 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
                 snprintf(tname, sizeof(tname), "blk.%d.idx_weights.weight", l);
                 const gguf_tensor *tiw = km_require_tensor(g, tname, 2, (uint64_t)s->n_embd, (uint64_t)s->idx_heads, 0, why, why_cap);
                 if (!tiq || !tik || !tiknw || !tiknb || !tiw) return -1;
+                s->tier_c_mix_bytes[l][5] = km_tensor_bytes_checked(tiq);
+                s->tier_c_mix_bytes[l][6] = km_tensor_bytes_checked(tik);
+                s->tier_c_mix_bytes[l][7] = km_tensor_bytes_checked(tiw);
                 s->spine_bytes += km_tensor_bytes_checked(tiq) + km_tensor_bytes_checked(tik) +
                                   km_tensor_bytes_checked(tiknw) + km_tensor_bytes_checked(tiknb) +
                                   km_tensor_bytes_checked(tiw);
+            }
+            for (int mi = 0; mi < 8; mi++) {
+                if (s->tier_c_mix_bytes[l][mi] > s->max_2d_spine_bytes)
+                    s->max_2d_spine_bytes = s->tier_c_mix_bytes[l][mi];
             }
         }
 
@@ -407,8 +432,15 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
             snprintf(tname, sizeof(tname), "blk.%d.ffn_down.weight", l);
             const gguf_tensor *fd = km_require_tensor(g, tname, 2, (uint64_t)s->n_ff_dense, (uint64_t)s->n_embd, 0, why, why_cap);
             if (!fg || !fu || !fd) return -1;
-            s->spine_bytes += km_tensor_bytes_checked(fg) + km_tensor_bytes_checked(fu) +
-                              km_tensor_bytes_checked(fd);
+            s->tier_b_ffn_bytes[l][0] = km_tensor_bytes_checked(fg);
+            s->tier_b_ffn_bytes[l][1] = km_tensor_bytes_checked(fu);
+            s->tier_b_ffn_bytes[l][2] = km_tensor_bytes_checked(fd);
+            for (int bi = 0; bi < 3; bi++) {
+                if (s->tier_b_ffn_bytes[l][bi] > s->max_2d_spine_bytes)
+                    s->max_2d_spine_bytes = s->tier_b_ffn_bytes[l][bi];
+            }
+            s->spine_bytes += s->tier_b_ffn_bytes[l][0] + s->tier_b_ffn_bytes[l][1] +
+                              s->tier_b_ffn_bytes[l][2];
         } else {
             uint64_t exp_in = (uint64_t)(s->moe_latent > 0 ? s->moe_latent : s->n_embd);
             snprintf(tname, sizeof(tname), "blk.%d.ffn_gate_inp.weight", l);
@@ -416,7 +448,8 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
             snprintf(tname, sizeof(tname), "blk.%d.exp_probs_b.bias", l);
             const gguf_tensor *teb = km_require_tensor(g, tname, 1, (uint64_t)s->n_expert, 0, 0, why, why_cap);
             if (!tgi || !teb) return -1;
-            s->spine_bytes += km_tensor_bytes_checked(tgi) + km_tensor_bytes_checked(teb);
+            s->tier_a_spine_bytes[l][0] = km_tensor_bytes_checked(tgi);
+            s->spine_bytes += s->tier_a_spine_bytes[l][0] + km_tensor_bytes_checked(teb);
 
             if (s->n_ff_shexp > 0) {
                 snprintf(tname, sizeof(tname), "blk.%d.ffn_gate_shexp.weight", l);
@@ -426,8 +459,15 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
                 snprintf(tname, sizeof(tname), "blk.%d.ffn_down_shexp.weight", l);
                 const gguf_tensor *sd = km_require_tensor(g, tname, 2, (uint64_t)s->n_ff_shexp, (uint64_t)s->n_embd, 0, why, why_cap);
                 if (!sg || !su || !sd) return -1;
-                s->spine_bytes += km_tensor_bytes_checked(sg) + km_tensor_bytes_checked(su) +
-                                  km_tensor_bytes_checked(sd);
+                s->tier_b_ffn_bytes[l][0] = km_tensor_bytes_checked(sg);
+                s->tier_b_ffn_bytes[l][1] = km_tensor_bytes_checked(su);
+                s->tier_b_ffn_bytes[l][2] = km_tensor_bytes_checked(sd);
+                for (int bi = 0; bi < 3; bi++) {
+                    if (s->tier_b_ffn_bytes[l][bi] > s->max_2d_spine_bytes)
+                        s->max_2d_spine_bytes = s->tier_b_ffn_bytes[l][bi];
+                }
+                s->spine_bytes += s->tier_b_ffn_bytes[l][0] + s->tier_b_ffn_bytes[l][1] +
+                                  s->tier_b_ffn_bytes[l][2];
             }
             if (s->moe_latent > 0) {
                 snprintf(tname, sizeof(tname), "blk.%d.ffn_latent_down.weight", l);
@@ -435,7 +475,9 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
                 snprintf(tname, sizeof(tname), "blk.%d.ffn_latent_up.weight", l);
                 const gguf_tensor *lu = km_require_tensor(g, tname, 2, exp_in, (uint64_t)s->n_embd, 0, why, why_cap);
                 if (!ld || !lu) return -1;
-                s->spine_bytes += km_tensor_bytes_checked(ld) + km_tensor_bytes_checked(lu);
+                s->tier_a_spine_bytes[l][1] = km_tensor_bytes_checked(ld);
+                s->tier_a_spine_bytes[l][2] = km_tensor_bytes_checked(lu);
+                s->spine_bytes += s->tier_a_spine_bytes[l][1] + s->tier_a_spine_bytes[l][2];
                 if (s->latent_use_norm) {
                     snprintf(tname, sizeof(tname), "blk.%d.ffn_latent_norm.weight", l);
                     const gguf_tensor *ln = km_require_tensor(g, tname, 1, exp_in, 0, 0, why, why_cap);
@@ -454,7 +496,12 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
                                                            exp_in, (uint64_t)s->file_hot[l], why, why_cap);
                 if (!hgu || !hdn) return -1;
                 s->hot_exp_type[l] = (uint8_t)hgu->type;
-                s->routed_hot_bytes += km_tensor_bytes_checked(hgu) + km_tensor_bytes_checked(hdn);
+                s->tier_a_hot_bytes[l][0] = km_tensor_bytes_checked(hgu);
+                s->tier_a_hot_bytes[l][1] = km_tensor_bytes_checked(hdn);
+                s->routed_hot_bytes += s->tier_a_hot_bytes[l][0] + s->tier_a_hot_bytes[l][1];
+                uint64_t hb = 2ULL * (uint64_t)ggml_row_size((int)hgu->type, (int64_t)exp_in) * (uint64_t)s->n_ff_exp +
+                              (uint64_t)ggml_row_size((int)hgu->type, (int64_t)s->n_ff_exp) * exp_in;
+                if (hb > s->max_hot_stage_bytes) s->max_hot_stage_bytes = hb;
             }
 
             int n_cold = s->n_expert - (int)s->file_hot[l];
@@ -556,12 +603,17 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
         uint64_t db = km_tensor_bytes_checked(dfc) + km_tensor_bytes_checked(dhn) +
                       km_tensor_bytes_checked(dn) + km_tensor_bytes_checked(mw1) +
                       km_tensor_bytes_checked(mw2);
+        s->n_dsp_pack = 0;
+        s->dsp_pack_bytes[s->n_dsp_pack++] = km_tensor_bytes_checked(dfc);
+        s->dsp_pack_bytes[s->n_dsp_pack++] = km_tensor_bytes_checked(mw2);
 
         const gguf_tensor *cpw = gguf_find_tensor(g, "dspark.conf_proj.weight");
         const gguf_tensor *cpb = gguf_find_tensor(g, "dspark.conf_proj.bias");
         if (cpw && cpb) {
             s->dspark_has_conf = true;
-            db += km_tensor_bytes_checked(cpw) + km_tensor_bytes_checked(cpb);
+            uint64_t cpw_b = km_tensor_bytes_checked(cpw);
+            db += cpw_b + km_tensor_bytes_checked(cpb);
+            s->dsp_pack_bytes[s->n_dsp_pack++] = cpw_b;
         }
 
         uint64_t dq_dim  = (uint64_t)s->dspark_heads * (uint64_t)s->dspark_head_dim;
@@ -592,6 +644,13 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
             if (!dan || !daq || !dak || !dav || !daqn || !dakn || !dao ||
                 !dfn || !dfg || !dfu || !dfd)
                 return -1;
+            s->dsp_pack_bytes[s->n_dsp_pack++] = km_tensor_bytes_checked(daq);
+            s->dsp_pack_bytes[s->n_dsp_pack++] = km_tensor_bytes_checked(dak);
+            s->dsp_pack_bytes[s->n_dsp_pack++] = km_tensor_bytes_checked(dav);
+            s->dsp_pack_bytes[s->n_dsp_pack++] = km_tensor_bytes_checked(dao);
+            s->dsp_pack_bytes[s->n_dsp_pack++] = km_tensor_bytes_checked(dfg);
+            s->dsp_pack_bytes[s->n_dsp_pack++] = km_tensor_bytes_checked(dfu);
+            s->dsp_pack_bytes[s->n_dsp_pack++] = km_tensor_bytes_checked(dfd);
             db += km_tensor_bytes_checked(dan) + km_tensor_bytes_checked(daq) +
                   km_tensor_bytes_checked(dak) + km_tensor_bytes_checked(dav) +
                   km_tensor_bytes_checked(daqn) + km_tensor_bytes_checked(dakn) +
@@ -618,6 +677,149 @@ int kimi_validate_load(gguf_file *g, kimi_shape *s, const model_params *mp,
     return 0;
 }
 
+static int km_max_runtime_dim(const kimi_shape *s, bool dspark_active) {
+    int max_dim = s->n_embd;
+    if (s->n_ff_dense > max_dim) max_dim = s->n_ff_dense;
+    if (s->kda_heads * s->kda_head_dim > max_dim) max_dim = s->kda_heads * s->kda_head_dim;
+    if (s->n_head * (s->qk_nope_dim + s->v_head_dim) > max_dim)
+        max_dim = s->n_head * (s->qk_nope_dim + s->v_head_dim);
+    if (2 * s->n_ff_exp > max_dim) max_dim = 2 * s->n_ff_exp;
+    if (s->n_ff_shexp > max_dim) max_dim = s->n_ff_shexp;
+    if (s->n_expert > max_dim) max_dim = s->n_expert;
+    if (s->idx_heads * s->idx_dim > max_dim) max_dim = s->idx_heads * s->idx_dim;
+    if (dspark_active && s->dspark_ff > max_dim) max_dim = s->dspark_ff;
+    if (dspark_active && s->n_dspark_aux * s->n_embd > max_dim)
+        max_dim = s->n_dspark_aux * s->n_embd;
+    return max_dim;
+}
+
+static bool km_sim_try_pack(uint64_t *cur_io, uint64_t cap, uint64_t nbytes,
+                            uint64_t *bucket_io) {
+    if (nbytes == 0ULL) return true;
+    uint64_t off = (*cur_io + 255ULL) & ~255ULL;
+    if (off > cap || nbytes > cap - off) return false;
+    *cur_io = off + nbytes;
+    if (bucket_io) *bucket_io += nbytes;
+    return true;
+}
+
+static void km_sim_pack_horizontal(const kimi_shape *s, bool dspark_active, uint64_t cap,
+                                   uint64_t *cur_out, uint64_t *spine_out,
+                                   uint64_t *dspark_out, uint64_t *hot_out,
+                                   int *moe_layers_out) {
+    uint64_t cur = 0ULL, sp = 0ULL, dsp = 0ULL, hot = 0ULL;
+    (void)km_sim_try_pack(&cur, cap, s->out_pack_bytes, &sp);
+
+    if (dspark_active) {
+        for (int i = 0; i < s->n_dsp_pack; i++)
+            (void)km_sim_try_pack(&cur, cap, s->dsp_pack_bytes[i], &dsp);
+    }
+
+    // Tier A: LatentMoE router + down/up projections + active hot experts
+    for (int l = 0; l < s->n_layers; l++) {
+        if (s->block_ffn[l] != 'M') continue;
+        (void)km_sim_try_pack(&cur, cap, s->tier_a_spine_bytes[l][0], &sp);
+        if (s->moe_latent > 0) {
+            (void)km_sim_try_pack(&cur, cap, s->tier_a_spine_bytes[l][1], &sp);
+            (void)km_sim_try_pack(&cur, cap, s->tier_a_spine_bytes[l][2], &sp);
+        }
+        if (s->eff_hot[l] > 0 && s->tier_a_hot_bytes[l][0] > 0ULL) {
+            (void)km_sim_try_pack(&cur, cap, s->tier_a_hot_bytes[l][0], &hot);
+            (void)km_sim_try_pack(&cur, cap, s->tier_a_hot_bytes[l][1], &hot);
+        }
+    }
+
+    // Tier B: Dense Layer 0 FFN & Shared Experts across layers (matching short-circuit &&)
+    int moe_cnt = 0;
+    for (int l = 0; l < s->n_layers; l++) {
+        bool ffn_ok = true;
+        if (s->block_ffn[l] == 'D' || s->n_ff_shexp > 0) {
+            ffn_ok = km_sim_try_pack(&cur, cap, s->tier_b_ffn_bytes[l][0], &sp) &&
+                     km_sim_try_pack(&cur, cap, s->tier_b_ffn_bytes[l][1], &sp) &&
+                     km_sim_try_pack(&cur, cap, s->tier_b_ffn_bytes[l][2], &sp);
+        }
+        if (ffn_ok) moe_cnt++;
+    }
+
+    // Tier C: KDA & Gated DSA projection matrices
+    for (int l = 0; l < s->n_layers; l++) {
+        for (int mi = 0; mi < 8; mi++)
+            (void)km_sim_try_pack(&cur, cap, s->tier_c_mix_bytes[l][mi], &sp);
+    }
+
+    if (cur_out)        *cur_out        = cur;
+    if (spine_out)      *spine_out      = sp;
+    if (dspark_out)     *dspark_out     = dsp;
+    if (hot_out)        *hot_out        = hot;
+    if (moe_layers_out) *moe_layers_out = moe_cnt;
+}
+
+bool kimi_plan_vram_horizontal(const kimi_shape *s, bool dspark_on, uint64_t free_b,
+                               uint64_t *base_reserve_out, uint64_t *dev_spine_stage_out,
+                               uint64_t *arena_bytes_out, uint64_t *vram_spine_out,
+                               uint64_t *vram_dspark_out, uint64_t *vram_hot_out,
+                               int *moe_vram_layers_out) {
+    if (base_reserve_out)    *base_reserve_out    = 0ULL;
+    if (dev_spine_stage_out) *dev_spine_stage_out = 0ULL;
+    if (arena_bytes_out)     *arena_bytes_out     = 0ULL;
+    if (vram_spine_out)      *vram_spine_out      = 0ULL;
+    if (vram_dspark_out)     *vram_dspark_out     = 0ULL;
+    if (vram_hot_out)        *vram_hot_out        = 0ULL;
+    if (moe_vram_layers_out) *moe_vram_layers_out = 0;
+    if (!s) return false;
+
+    bool dsp_act = dspark_on && s->n_dspark_layers > 0;
+    int max_dim = km_max_runtime_dim(s, dsp_act);
+    int exp_in_alloc = s->moe_latent > 0 ? s->moe_latent : s->n_embd;
+    if (exp_in_alloc < 64) exp_in_alloc = 64;
+
+    uint64_t zgath_cap = 2048ULL;
+    uint64_t pair_cap  = (free_b >= 4ULL * 1024ULL * 1024ULL * 1024ULL) ? 8192ULL : 2048ULL;
+    uint64_t scr_vec   = 16ULL * (uint64_t)max_dim * 4ULL;
+    uint64_t blk_b     = 16ULL * (uint64_t)(s->n_attn_res_blocks + 2) * (uint64_t)s->n_embd * 4ULL;
+    uint64_t pairs_b   = pair_cap * (uint64_t)exp_in_alloc * 4ULL;
+    uint64_t zgath_b   = zgath_cap * (uint64_t)exp_in_alloc * 4ULL;
+    uint64_t shexp_b   = 16ULL * (uint64_t)(2 * s->n_ff_shexp + 2 * s->n_embd + 64) * 4ULL;
+    uint64_t stage_b   = s->cold_bundle_stride > 0ULL ? s->cold_bundle_stride : 4096ULL;
+    if (s->max_hot_stage_bytes > stage_b) stage_b = s->max_hot_stage_bytes;
+
+    uint64_t base_reserve = 6ULL * scr_vec + blk_b + pairs_b + 2ULL * zgath_b + shexp_b +
+                            16ULL * (uint64_t)s->n_vocab * 4ULL +
+                            (s->cold_rans ? 3ULL : 2ULL) * stage_b +
+                            384ULL * 1024ULL * 1024ULL;
+    if (base_reserve_out) *base_reserve_out = base_reserve;
+    if (free_b <= base_reserve) return false;
+
+    uint64_t max_2d = (free_b >= 2ULL * 1024ULL * 1024ULL * 1024ULL) ? s->max_2d_spine_bytes : 0ULL;
+    uint64_t stage_2d = 0ULL;
+    if (max_2d > 0ULL) {
+        uint64_t probe_cur = 0ULL;
+        uint64_t probe_cap = free_b - base_reserve;
+        km_sim_pack_horizontal(s, dsp_act, probe_cap, &probe_cur, NULL, NULL, NULL, NULL);
+        uint64_t aligned_2d = (max_2d + 4095ULL) & ~4095ULL;
+        if (probe_cur + max_2d > probe_cap && free_b > base_reserve + aligned_2d)
+            stage_2d = aligned_2d;
+    }
+    if (dev_spine_stage_out) *dev_spine_stage_out = stage_2d;
+
+    uint64_t reserve = base_reserve + stage_2d;
+    if (free_b <= reserve) return false;
+
+    uint64_t spine_cap = free_b - reserve;
+    uint64_t dry_cur = 0ULL, v_sp = 0ULL, v_dsp = 0ULL, v_hot = 0ULL;
+    int moe_cnt = 0;
+    km_sim_pack_horizontal(s, dsp_act, spine_cap, &dry_cur, &v_sp, &v_dsp, &v_hot, &moe_cnt);
+    uint64_t arena_b = (dry_cur + 255ULL) & ~255ULL;
+    if (arena_b == 0ULL) return false;
+
+    if (arena_bytes_out)     *arena_bytes_out     = arena_b;
+    if (vram_spine_out)      *vram_spine_out      = v_sp;
+    if (vram_dspark_out)     *vram_dspark_out     = v_dsp;
+    if (vram_hot_out)        *vram_hot_out        = v_hot;
+    if (moe_vram_layers_out) *moe_vram_layers_out = moe_cnt;
+    return true;
+}
+
 void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
                            int n_threads, int slots, bool dspark_on, bool use_gpu,
                            uint64_t vram_budget, uint64_t ram_budget,
@@ -626,9 +828,10 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
     if (!s) return;
     if (n_ctx <= 0) n_ctx = 8192;
     if (n_ctx > s->n_ctx_train) n_ctx = s->n_ctx_train;
-    if (n_batch <= 0) n_batch = 512;
+    if (n_batch <= 0) n_batch = 2048;
     if (n_batch > n_ctx) n_batch = n_ctx;
-    if (n_threads <= 0) n_threads = 16;
+    if (n_threads <= 0) n_threads = plat_default_thread_count();
+    if (n_threads < 1) n_threads = 1;
     if (slots <= 0) slots = 1;
 
     p->n_ctx      = n_ctx;
@@ -656,16 +859,18 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
     uint64_t dsa_kv_total = dsa_kv_device + dsp_kv_host;
     p->kv_flat_bytes = dsa_kv_total;
 
-    // KDA recurrent FP32 state [kda_heads, kda_head_dim, kda_head_dim] + conv ring:
-    // Active slot in VRAM (or DDR5 spillover when 69 layers x 10 slots exceeds VRAM),
-    // keeping active decode state on GPU and O(1) rollback ring in pinned DDR5 when needed.
+    // KDA recurrent FP32 state [kda_heads, kda_head_dim, kda_head_dim] + (conv_k - 1) ring
+    uint64_t ck = (uint64_t)(s->kda_conv_k > 1 ? (s->kda_conv_k - 1) : 1);
     uint64_t kda_one_slot_layer = (uint64_t)s->kda_heads * (uint64_t)s->kda_head_dim *
                                   (uint64_t)s->kda_head_dim * 4ULL +
-                                  3ULL * (uint64_t)s->kda_conv_k *
+                                  3ULL * ck *
                                   (uint64_t)s->kda_heads * (uint64_t)s->kda_head_dim * 4ULL;
+    uint64_t kda_replay_row_layer = (uint64_t)(4 * s->kda_heads * s->kda_head_dim + s->kda_heads) * 4ULL;
     uint64_t kda_active_all = (uint64_t)s->n_kda_blocks * kda_one_slot_layer * (uint64_t)slots;
-    uint64_t kda_rollback_host = (uint64_t)s->n_kda_blocks * kda_one_slot_layer *
-                                 (uint64_t)(KIMI_SPEC_RING_SLOTS - 1) * (uint64_t)slots;
+    uint64_t kda_rollback_host = ((uint64_t)s->n_kda_blocks * kda_one_slot_layer *
+                                  (uint64_t)(KIMI_SPEC_RING_SLOTS - 1) +
+                                  (uint64_t)s->n_kda_blocks * kda_replay_row_layer *
+                                  (uint64_t)KIMI_MAX_VERIFY_ROWS) * (uint64_t)slots;
 
     int hot_pl = 0;
     for (int l = 0; l < s->n_layers; l++) {
@@ -673,42 +878,127 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
     }
     p->hot_per_layer = hot_pl;
 
+    bool gpu_placed = false;
+    uint64_t eff_vram_cap = vram_budget;
     if (use_gpu) {
-        p->vram_dsa_kv      = 0ULL; // KDA recurrence, Gated DSA KV, and DSpark layers execute in host RAM
-        p->vram_kda_rings   = 0ULL;
-        p->vram_dspark      = 0ULL;
-        p->vram_exps_hot    = s->routed_hot_bytes;
-        p->vram_scratch_dma = 512ULL * 1024ULL * 1024ULL; // 512 MiB compute + FreeToken PCIe H2D double buffer
+        uint64_t base_res = 0ULL, stage_2d = 0ULL, arena_b = 0ULL;
+        uint64_t v_sp = 0ULL, v_dsp = 0ULL, v_hot = 0ULL;
+        int moe_vram_cnt = 0;
+        if (kimi_plan_vram_horizontal(s, p->dspark_on, eff_vram_cap,
+                                      &base_res, &stage_2d, &arena_b,
+                                      &v_sp, &v_dsp, &v_hot, &moe_vram_cnt)) {
+            gpu_placed = true;
+            uint64_t packed_sum  = v_sp + v_dsp + v_hot;
+            uint64_t arena_pad   = arena_b > packed_sum ? (arena_b - packed_sum) : 0ULL;
+            p->vram_dsa_kv       = 0ULL;
+            p->vram_kda_rings    = 0ULL;
+            p->vram_spine        = v_sp;
+            p->vram_dspark       = v_dsp;
+            p->vram_exps_hot     = v_hot;
+            p->vram_scratch_dma  = base_res + stage_2d + arena_pad;
+            p->vram_total        = p->vram_spine + p->vram_dspark +
+                                   p->vram_exps_hot + p->vram_scratch_dma;
+            p->vram_spine_layers = moe_vram_cnt;
+            p->ddr5_spine_layers = s->n_layers - moe_vram_cnt;
 
-        uint64_t fixed_vram = p->vram_dsa_kv + p->vram_kda_rings + p->vram_dspark +
-                              p->vram_exps_hot + p->vram_scratch_dma;
-        uint64_t eff_vram_cap = vram_budget > 0 ? vram_budget : (16ULL * 1024ULL * 1024ULL * 1024ULL);
-        uint64_t avail_for_spine = eff_vram_cap > fixed_vram ? (eff_vram_cap - fixed_vram) : 0ULL;
-        uint64_t host_dsp_b = p->dspark_on ? s->dspark_bytes : 0ULL;
-
-        if (s->spine_bytes <= avail_for_spine) {
-            p->vram_spine        = s->spine_bytes;
-            p->ram_spine         = host_dsp_b + dsa_kv_total + kda_active_all;
-            p->vram_spine_layers = s->n_layers;
-            p->ddr5_spine_layers = 0;
-        } else {
-            p->vram_spine = avail_for_spine;
-            p->ram_spine  = (s->spine_bytes - avail_for_spine) + host_dsp_b + dsa_kv_total + kda_active_all;
-            p->vram_spine_layers = (int)((uint64_t)s->n_layers * p->vram_spine /
-                                         (s->spine_bytes ? s->spine_bytes : 1ULL));
-            p->ddr5_spine_layers = s->n_layers - p->vram_spine_layers;
+            uint64_t host_sp  = s->spine_bytes > v_sp ? (s->spine_bytes - v_sp) : 0ULL;
+            uint64_t tot_dsp  = p->dspark_on ? s->dspark_bytes : 0ULL;
+            uint64_t host_dsp = tot_dsp > v_dsp ? (tot_dsp - v_dsp) : 0ULL;
+            uint64_t host_hot = s->routed_hot_bytes > v_hot ? (s->routed_hot_bytes - v_hot) : 0ULL;
+            p->ram_spine      = host_sp + host_dsp + host_hot + dsa_kv_total + kda_active_all;
         }
-        p->vram_total = fixed_vram + p->vram_spine;
-    } else {
+    }
+    if (!gpu_placed) {
+        p->use_gpu           = false;
         p->ram_spine         = s->spine_bytes + (p->dspark_on ? s->dspark_bytes : 0ULL) +
                                s->routed_hot_bytes + dsa_kv_total + kda_active_all;
         p->vram_spine_layers = 0;
         p->ddr5_spine_layers = s->n_layers;
     }
 
-    p->ram_worker_scratch = (uint64_t)n_threads * 4ULL * 1024ULL * 1024ULL + kda_rollback_host;
-    // Match runtime 64/128-slot 4 KB-aligned O_DIRECT io_uring staging ring (+ rANS unpack ring)
-    uint64_t ring_slots = s->cold_bundle_stride > (4ULL * 1024ULL * 1024ULL) ? 64ULL : 128ULL;
+    // Exact persistent runtime host buffers + peak Layer-Major (N <= 2048) & Gated DSA unpack scratch
+    int max_dim = km_max_runtime_dim(s, p->dspark_on);
+    int max_batch = n_batch < 16 ? 16 : n_batch;
+    int exp_in = s->moe_latent > 0 ? s->moe_latent : s->n_embd;
+    int exp_in_alloc = exp_in < 64 ? 64 : exp_in;
+
+    uint64_t persist_scr = kda_rollback_host +
+        ((uint64_t)16 * (uint64_t)max_dim * 16ULL + (uint64_t)n_ctx * 16ULL + 65536ULL) * 4ULL +
+        256ULL * (uint64_t)exp_in_alloc * 4ULL +
+        ((uint64_t)max_batch + 1ULL) * (uint64_t)s->n_vocab * 4ULL +
+        (uint64_t)s->n_moe_blocks * (uint64_t)KIMI_MAX_EXPERTS * 4ULL;
+    if (p->dspark_on) {
+        int dsp_bcap = s->dspark_block_size > 0 ? s->dspark_block_size : 7;
+        if (dsp_bcap > 15) dsp_bcap = 15;
+        persist_scr += ((uint64_t)(max_batch + 1) * (uint64_t)s->n_dspark_aux * (uint64_t)s->n_embd +
+                        (uint64_t)dsp_bcap * (uint64_t)s->n_vocab +
+                        (uint64_t)s->n_embd) * 4ULL;
+    }
+    if (gpu_placed) {
+        uint64_t pair_cap = (eff_vram_cap >= 4ULL * 1024ULL * 1024ULL * 1024ULL) ? 8192ULL : 2048ULL;
+        persist_scr += (2ULL * 2048ULL + pair_cap) * (uint64_t)exp_in_alloc * 4ULL;
+    }
+
+    uint64_t kvtot = (uint64_t)(s->kv_lora_rank + s->qk_rope_dim);
+    uint64_t max_sel = (s->idx_heads > 0 && s->idx_topk > 0 && n_ctx > s->idx_topk)
+                     ? (uint64_t)s->idx_topk : (uint64_t)n_ctx;
+    if (max_sel < 1ULL) max_sel = 1ULL;
+
+    uint64_t micro_peak = (uint64_t)n_threads * 4ULL * 1024ULL * 1024ULL;
+    if (s->n_dsa_blocks > 0) {
+        uint64_t t_mic = (uint64_t)(n_batch < 16 ? (n_batch > 0 ? n_batch : 1) : 16);
+        micro_peak += (t_mic * max_sel * kvtot + (max_sel + 16ULL)) * 4ULL +
+                      (uint64_t)n_threads * ((t_mic + 2ULL) * (uint64_t)s->kv_lora_rank + max_sel) * 4ULL;
+    }
+
+    uint64_t lm_peak = 0ULL;
+    if (n_batch > 16) {
+        uint64_t N_lm = (uint64_t)(n_batch < 2048 ? n_batch : 2048);
+        uint64_t max_blk = (uint64_t)(s->n_attn_res_blocks > 0 ? s->n_attn_res_blocks : 1);
+        uint64_t kda_fl = N_lm * (uint64_t)(6 * s->kda_heads * s->kda_head_dim +
+                                            s->kda_gate_rank + s->kda_heads + 64);
+        uint64_t dsa_fl = N_lm * (uint64_t)(2 * s->q_lora_rank + (s->kv_lora_rank + s->qk_rope_dim) +
+                                            s->kv_lora_rank +
+                                            s->n_head * (s->qk_nope_dim + s->qk_rope_dim) +
+                                            2 * s->n_head * s->v_head_dim +
+                                            (s->idx_heads > 0
+                                             ? (s->idx_heads * s->idx_dim + 2 * s->idx_dim + s->idx_heads)
+                                             : 4) + 64);
+        uint64_t ffn_w  = (uint64_t)(2 * s->n_ff_dense > (2 * s->n_ff_shexp + exp_in + s->n_expert)
+                                     ? (2 * s->n_ff_dense)
+                                     : (2 * s->n_ff_shexp + exp_in + s->n_expert));
+        uint64_t ffn_fl = N_lm * (ffn_w + 64ULL);
+        uint64_t mix_fl = kda_fl;
+        if (dsa_fl > mix_fl) mix_fl = dsa_fl;
+        if (ffn_fl > mix_fl) mix_fl = ffn_fl;
+        if (mix_fl < 65536ULL) mix_fl = 65536ULL;
+
+        uint64_t k_used = (uint64_t)(s->n_expert_used > 0 ? s->n_expert_used : 16);
+        lm_peak = N_lm * (4ULL + max_blk) * (uint64_t)s->n_embd * 4ULL +
+                  2ULL * N_lm * (uint64_t)exp_in * 4ULL +
+                  mix_fl * 4ULL +
+                  N_lm * (1ULL + 16ULL * (2ULL + 4ULL + 4ULL + 4ULL)) +
+                  N_lm * k_used * (uint64_t)exp_in * 4ULL;
+
+        uint64_t sub_moe = (uint64_t)n_threads * (uint64_t)VEC_DOT_MULTI_MAX *
+                           (uint64_t)(s->n_ff_exp > 0 ? s->n_ff_exp : 3072) * 4ULL;
+        uint64_t sub_dsa = 0ULL;
+        if (s->n_dsa_blocks > 0) {
+            uint64_t unp_b = (uint64_t)n_ctx *
+                             (kvtot + (s->idx_heads > 0 ? (uint64_t)s->idx_dim : 0ULL)) * 4ULL +
+                             N_lm * (max_sel + 1ULL) * 4ULL;
+            uint64_t sel_t = (uint64_t)n_threads * ((uint64_t)n_ctx + 16ULL) * 4ULL;
+            uint64_t hd_t  = (uint64_t)n_threads *
+                             ((N_lm + 1ULL + (uint64_t)VEC_DOT_MULTI_MAX) * (uint64_t)s->kv_lora_rank +
+                              max_sel) * 4ULL;
+            sub_dsa = unp_b + (sel_t > hd_t ? sel_t : hd_t);
+        }
+        lm_peak += (sub_dsa > sub_moe ? sub_dsa : sub_moe);
+    }
+
+    p->ram_worker_scratch = persist_scr + (lm_peak > micro_peak ? lm_peak : micro_peak);
+    // Match runtime 128-slot 4 KB-aligned O_DIRECT io_uring staging ring (+ rANS unpack ring)
+    uint64_t ring_slots = 128ULL;
     uint64_t ring_mult  = s->cold_rans ? 2ULL : 1ULL;
     p->ram_uring_staging = s->cold_bundle_stride > 0
                          ? ring_mult * ring_slots * s->cold_bundle_stride
@@ -719,21 +1009,28 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
 
     int rem_exp = s->n_moe_blocks > 0 ? (s->n_expert - hot_pl) : 0;
     if (rem_exp > 0 && s->cold_bundle_stride > 0) {
-        // Match runtime RUNNER_KIMI_LRU_EXPERTS override and shared auto-LRU formula;
+        // Match runtime RUNNER_KIMI_LRU_EXPERTS override and shared fixed_ram-aware auto-cache formula;
         // removed once `--moe-cache` covers ARCH_KIMI.
         const char *elru = getenv("RUNNER_KIMI_LRU_EXPERTS");
-        int lru_pl = (elru && *elru)
-                   ? atoi(elru)
-                   : kimi_auto_lru_per_layer(eff_ram_cap, s->n_moe_blocks,
-                                             s->cold_bundle_stride, rem_exp);
-        if (lru_pl > rem_exp) lru_pl = rem_exp;
-        if (lru_pl < 0) lru_pl = 0;
+        int tot_slots = 0;
+        int lru_pl = 0;
+        if (elru && *elru) {
+            lru_pl = atoi(elru);
+            if (lru_pl > rem_exp) lru_pl = rem_exp;
+            if (lru_pl < 0) lru_pl = 0;
+            tot_slots = lru_pl * s->n_moe_blocks;
+        } else {
+            tot_slots = kimi_auto_lru_total_slots(eff_ram_cap, fixed_ram, s->n_moe_blocks,
+                                                  s->cold_bundle_stride, rem_exp);
+            lru_pl = tot_slots / s->n_moe_blocks;
+        }
         p->ddr5_lru_per_layer  = lru_pl;
         p->nvme_cold_per_layer = rem_exp - lru_pl;
-        p->ram_exps_lru        = (uint64_t)lru_pl * (uint64_t)s->n_moe_blocks * s->cold_bundle_stride;
-        p->nvme_cold_bytes     = (p->nvme_cold_per_layer == 0)
+        p->ram_exps_lru        = (uint64_t)tot_slots * s->cold_bundle_stride;
+        uint64_t max_tot_rem   = (uint64_t)s->n_moe_blocks * (uint64_t)rem_exp;
+        p->nvme_cold_bytes     = ((uint64_t)tot_slots >= max_tot_rem)
                                ? 0ULL
-                               : (s->routed_cold_bytes * (uint64_t)p->nvme_cold_per_layer / (uint64_t)rem_exp);
+                               : (s->routed_cold_bytes * (max_tot_rem - (uint64_t)tot_slots) / max_tot_rem);
     }
     p->ram_total = fixed_ram + p->ram_exps_lru;
 }
@@ -755,8 +1052,10 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
 
     int n_ctx = n_ctx_want > 0 ? n_ctx_want : (mp && mp->n_ctx > 0 ? mp->n_ctx : 8192);
     if (n_ctx > s.n_ctx_train) n_ctx = s.n_ctx_train;
-    int n_batch = (mp && mp->n_batch > 0) ? mp->n_batch : 512;
-    int n_threads = (mp && mp->n_threads > 0) ? mp->n_threads : 16;
+    int n_batch = (mp && mp->n_batch > 0) ? mp->n_batch : 2048;
+    if (n_batch > n_ctx) n_batch = n_ctx;
+    int n_threads = (mp && mp->n_threads > 0) ? mp->n_threads : plat_default_thread_count();
+    if (n_threads < 1) n_threads = 1;
     if (slots <= 0) slots = 1;
 
     char gpu_name[256] = "";
@@ -785,7 +1084,10 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
 
     // 3-tier fit: fits in 3-tier mode whenever active VRAM + DDR5 working set fits
     // (cold routed experts stream explicitly via 4K-aligned O_DIRECT io_uring).
-    bool vram_ok = !has_gpu || vram_budget == 0 || plan.vram_total <= vram_budget;
+    // Use plan.use_gpu (actual horizontal placement outcome, not raw has_gpu probe)
+    // so an insufficient VRAM budget (e.g. RUNNER_KIMI_VRAM_MIB=0 or 128) reports host fallback!
+    bool use_dev = plan.use_gpu;
+    bool vram_ok = !use_dev || plan.vram_total <= vram_budget;
     bool ram_ok  = ram_budget == 0 || plan.ram_total <= ram_budget;
     bool fits_3tier = vram_ok && ram_ok;
 
@@ -855,7 +1157,7 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         fj_u64_or_null(w, "available_host_bytes", ram_budget > 0, ram_budget);
         fj_i64_or_null(w, "spare_host_bytes", ram_budget > 0, fj_spare(ram_budget, plan.ram_total));
         fj_end(w);
-        if (!has_gpu) {
+        if (!use_dev) {
             fj_null(w, "device");
         } else {
             fj_obj(w, "device");
@@ -883,14 +1185,14 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
 
         fj_obj(w, "verdict");
         fj_str(w, "code", fits_3tier ? "fits" : "pages");
-        fj_str(w, "plan", has_gpu ? "device" : "host");
+        fj_str(w, "plan", use_dev ? "device" : "host");
         fj_str(w, "kv_format", "f16");
         int64_t spare = fj_spare(ram_budget, plan.ram_total);
-        if (has_gpu && vram_budget > 0) {
+        if (use_dev) {
             int64_t dspare = fj_spare(vram_budget, plan.vram_total);
             if (dspare < spare) spare = dspare;
         }
-        fj_i64_or_null(w, "spare_bytes", has_gpu || ram_budget > 0, spare);
+        fj_i64_or_null(w, "spare_bytes", use_dev || ram_budget > 0, spare);
         fj_end(w);
 
         fj_arr(w, "gates");
@@ -917,7 +1219,7 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
            (double)s.dspark_bytes / 1073741824.0,
            (double)(s.routed_hot_bytes + s.routed_cold_bytes) / 1073741824.0,
            cold_lbl);
-    if (has_gpu) {
+    if (use_dev) {
         printf("  vram tier     %s (%.2f / %.2f GiB: %d spine layers, KDA state %.2f GiB, DSA KV %.2f GiB%s)\n",
                gpu_name,
                (double)plan.vram_total / 1073741824.0,

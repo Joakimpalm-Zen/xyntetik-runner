@@ -18,7 +18,8 @@ struct fj;
 #define KIMI_MAX_EXPERTS        1024
 #define KIMI_MAX_DSPARK_LAYERS     8
 #define KIMI_MAX_DSPARK_AUX        8
-#define KIMI_SPEC_RING_SLOTS      11   // 0=active, 1=verify snap, 2..9=verify rows 0..7, 10=durable prompt mark
+#define KIMI_SPEC_RING_SLOTS       3   // 0=active, 1=verify snap, 2=durable prompt mark (compact KDA input-replay!)
+#define KIMI_MAX_VERIFY_ROWS       8   // max speculative verify batch W = 1 + 7 DSpark drafts
 
 // Custom Dual-E8 (S2 + S1 + rANS) wire codec code for cold expert bundles
 // alongside standard GGUF types (T_MXFP4, T_IQ3_XXS, T_Q2_K, T_Q4_K, T_Q8_0, T_BF16).
@@ -140,6 +141,17 @@ typedef struct {
     uint64_t dspark_bytes;         // embedded DSpark drafter tensors
     uint64_t routed_hot_bytes;     // VRAM hot expert bytes
     uint64_t routed_cold_bytes;    // DDR5 warm / NVMe cold 4K-aligned expert bundle bytes
+
+    // Exact horizontal 256B-aligned VRAM packing ledger shared by kimi_fit.c & kimi_model.c
+    uint64_t out_pack_bytes;
+    uint64_t max_2d_spine_bytes;
+    uint64_t max_hot_stage_bytes;
+    int      n_dsp_pack;
+    uint64_t dsp_pack_bytes[3 + KIMI_MAX_DSPARK_LAYERS * 7];
+    uint64_t tier_a_spine_bytes[KIMI_MAX_LAYERS][3];
+    uint64_t tier_a_hot_bytes[KIMI_MAX_LAYERS][2];
+    uint64_t tier_b_ffn_bytes[KIMI_MAX_LAYERS][3];
+    uint64_t tier_c_mix_bytes[KIMI_MAX_LAYERS][8];
 } kimi_shape;
 
 typedef struct {
@@ -196,17 +208,33 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
                            uint64_t vram_budget, uint64_t ram_budget,
                            kimi_fit_plan *p);
 
+// Shared device scratch + horizontal 256B-aligned VRAM arena sizing used identically
+// by kimi_compute_fit_plan() and model_kimi_runtime(). Returns false if free_b cannot
+// hold the device compute/staging reserve plus a non-empty weight arena.
+bool kimi_plan_vram_horizontal(const kimi_shape *s, bool dspark_on, uint64_t free_b,
+                               uint64_t *base_reserve_out, uint64_t *dev_spine_stage_out,
+                               uint64_t *arena_bytes_out, uint64_t *vram_spine_out,
+                               uint64_t *vram_dspark_out, uint64_t *vram_hot_out,
+                               int *moe_vram_layers_out);
+
+static inline int kimi_auto_lru_total_slots(uint64_t avail_ram_bytes, uint64_t fixed_ram_bytes,
+                                            int n_moe_blocks, uint64_t cold_bundle_stride,
+                                            int max_rem_exp) {
+    if (n_moe_blocks <= 0 || cold_bundle_stride == 0ULL || max_rem_exp <= 0) return 0;
+    const uint64_t os_reserve = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t usable = avail_ram_bytes > os_reserve ? (avail_ram_bytes - os_reserve) : 0ULL;
+    uint64_t budget = usable > fixed_ram_bytes ? (usable - fixed_ram_bytes) : 0ULL;
+    uint64_t tot = budget / cold_bundle_stride;
+    uint64_t max_tot = (uint64_t)n_moe_blocks * (uint64_t)max_rem_exp;
+    if (tot > max_tot) tot = max_tot;
+    return (int)tot;
+}
+
 static inline int kimi_auto_lru_per_layer(uint64_t avail_ram_bytes, int n_moe_blocks,
                                           uint64_t cold_bundle_stride, int max_rem_exp) {
-    if (n_moe_blocks <= 0 || cold_bundle_stride == 0ULL || max_rem_exp <= 0) return 0;
-    const uint64_t reserve = 8ULL * 1024ULL * 1024ULL * 1024ULL;
-    uint64_t budget = avail_ram_bytes > reserve ? (avail_ram_bytes - reserve) / 2ULL : 0ULL;
-    uint64_t per_l = budget / (uint64_t)n_moe_blocks;
-    int lru_pl = (int)(per_l / cold_bundle_stride);
-    if (lru_pl > 64) lru_pl = 64;
-    if (lru_pl > max_rem_exp) lru_pl = max_rem_exp;
-    if (lru_pl < 0) lru_pl = 0;
-    return lru_pl;
+    if (n_moe_blocks <= 0) return 0;
+    return kimi_auto_lru_total_slots(avail_ram_bytes, 0ULL, n_moe_blocks,
+                                     cold_bundle_stride, max_rem_exp) / n_moe_blocks;
 }
 
 int  model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,

@@ -8,6 +8,7 @@
 #include "engine.h"
 #include "fitjson.h"
 #include "fp16.h"
+#include "fpclass.h"
 #include "gguf.h"
 #include "gpu.h"
 #include "lora_internal.h"
@@ -442,9 +443,171 @@ static bool build_synthetic_kimi_checkpoints(const char *kimi_dir, const char *d
     return ok;
 }
 
+static bool build_synthetic_multiwave_kimi(const char *tok_src_dir, const char *mw_dir) {
+    (void)plat_mkdir_exist_ok(mw_dir);
+    const int V = 264;
+    const int D = 32, FFD = 64, L = 2;
+    const int KH = 1, KD = 32, KCK = 4, KGR = 32;
+    const int NE = 148, K = 16, NSH = 1, FFE = 32, LAT = 32;
+
+    char p[576], sp[576], cp_buf[4096];
+    const char *tfiles[2] = { "tiktoken.model", "tokenizer_config.json" };
+    for (int ti = 0; ti < 2; ti++) {
+        snprintf(sp, sizeof(sp), "%s/%s", tok_src_dir, tfiles[ti]);
+        snprintf(p,  sizeof(p),  "%s/%s", mw_dir,      tfiles[ti]);
+        FILE *fi = plat_fopen(sp, "rb"), *fo = plat_fopen(p, "wb");
+        if (!fi || !fo) { if (fi) fclose(fi); if (fo) fclose(fo); return false; }
+        size_t nr;
+        while ((nr = fread(cp_buf, 1, sizeof(cp_buf), fi)) > 0) (void)fwrite(cp_buf, 1, nr, fo);
+        fclose(fi);
+        fclose(fo);
+    }
+
+    snprintf(p, sizeof(p), "%s/config.json", mw_dir);
+    FILE *fc = plat_fopen(p, "wb");
+    if (!fc) return false;
+    fprintf(fc,
+        "{\n"
+        "  \"architectures\": [\"KimiK31ForConditionalGeneration\"],\n"
+        "  \"model_type\": \"kimi_k31\",\n"
+        "  \"text_config\": {\n"
+        "    \"model_type\": \"kimi_k31_text\",\n"
+        "    \"hidden_size\": %d,\n"
+        "    \"intermediate_size\": %d,\n"
+        "    \"num_hidden_layers\": %d,\n"
+        "    \"vocab_size\": %d,\n"
+        "    \"max_position_embeddings\": 256,\n"
+        "    \"rms_norm_eps\": 1e-5,\n"
+        "    \"attn_res_block_size\": 2,\n"
+        "    \"activation_situ_beta\": 4.0,\n"
+        "    \"activation_situ_linear_beta\": 25.0,\n"
+        "    \"first_k_dense_replace\": 1,\n"
+        "    \"moe_layer_freq\": 1,\n"
+        "    \"kda_gate_rank\": %d,\n"
+        "    \"linear_attn_config\": {\n"
+        "      \"num_heads\": %d,\n"
+        "      \"head_dim\": %d,\n"
+        "      \"short_conv_kernel_size\": %d,\n"
+        "      \"gate_lower_bound\": -5.0,\n"
+        "      \"full_attn_layers\": []\n"
+        "    },\n"
+        "    \"num_attention_heads\": 1,\n"
+        "    \"qk_nope_head_dim\": 32,\n"
+        "    \"qk_rope_head_dim\": 32,\n"
+        "    \"v_head_dim\": 32,\n"
+        "    \"q_lora_rank\": 32,\n"
+        "    \"kv_lora_rank\": 32,\n"
+        "    \"mla_use_nope\": true,\n"
+        "    \"mla_use_output_gate\": true,\n"
+        "    \"num_experts\": %d,\n"
+        "    \"num_experts_per_token\": %d,\n"
+        "    \"num_shared_experts\": %d,\n"
+        "    \"moe_intermediate_size\": %d,\n"
+        "    \"routed_expert_hidden_size\": %d,\n"
+        "    \"latent_moe_use_norm\": true,\n"
+        "    \"moe_renormalize\": true,\n"
+        "    \"routed_scaling_factor\": 1.0\n"
+        "  }\n"
+        "}\n",
+        D, FFD, L, V, KGR, KH, KD, KCK, NE, K, NSH, FFE, LAT);
+    fclose(fc);
+
+    uint64_t rng = 0x202612314D574156ULL;
+    st_builder sb = {0};
+
+    // Embed tokens 10..24 with strong orthogonal basis spikes on dims 0..14 so a 16-token
+    // or 24-token sequence deterministically activates all 148 routed experts (>128 misses!).
+    uint16_t *emb = (uint16_t *)malloc((size_t)V * (size_t)D * 2u);
+    for (int v = 0; v < V; v++) {
+        for (int d = 0; d < D; d++) {
+            float val = rand_uniform(&rng, 0.04f);
+            if (v >= 10 && v < 26 && d == (v - 10)) val += 4.0f;
+            emb[v * D + d] = f32_to_bf16_rne(val);
+        }
+    }
+    stb_add_raw(&sb, "language_model.model.embed_tokens.weight", "BF16", 2,
+                (uint64_t)V, (uint64_t)D, 0, emb, (size_t)V * (size_t)D * 2u);
+    free(emb);
+
+    stb_add_bf16_1d(&sb, "language_model.model.norm.weight", D, &rng, 1.0f, 0.10f);
+    stb_add_bf16_2d(&sb, "language_model.lm_head.weight", V, D, &rng, 0.12f);
+    stb_add_bf16_1d(&sb, "language_model.model.output_attn_res_norm.weight", D, &rng, 1.0f, 0.05f);
+    stb_add_bf16_2d(&sb, "language_model.model.output_attn_res_proj.weight", 1, D, &rng, 0.10f);
+
+    char nm[224];
+    for (int l = 0; l < L; l++) {
+        #define MWN(suf) (snprintf(nm, sizeof(nm), "language_model.model.layers.%d." suf, l), nm)
+        // Small mixer/dense projections keep token basis spikes intact into layer 1's router
+        float msc = (l == 0) ? 0.02f : 0.05f;
+        stb_add_bf16_1d(&sb, MWN("input_layernorm.weight"), D, &rng, 1.0f, 0.02f);
+        stb_add_bf16_1d(&sb, MWN("post_attention_layernorm.weight"), D, &rng, 1.0f, 0.02f);
+        stb_add_bf16_1d(&sb, MWN("self_attention_res_norm.weight"), D, &rng, 1.0f, 0.02f);
+        stb_add_bf16_2d(&sb, MWN("self_attention_res_proj.weight"), 1, D, &rng, 0.02f);
+        stb_add_bf16_1d(&sb, MWN("mlp_res_norm.weight"), D, &rng, 1.0f, 0.02f);
+        stb_add_bf16_2d(&sb, MWN("mlp_res_proj.weight"), 1, D, &rng, 0.02f);
+
+        int kdim = KH * KD;
+        stb_add_bf16_2d(&sb, MWN("self_attn.q_proj.weight"), kdim, D, &rng, msc);
+        stb_add_bf16_2d(&sb, MWN("self_attn.k_proj.weight"), kdim, D, &rng, msc);
+        stb_add_bf16_2d(&sb, MWN("self_attn.v_proj.weight"), kdim, D, &rng, msc);
+        stb_add_bf16_conv(&sb, MWN("self_attn.q_conv1d.weight"), kdim, KCK, &rng, msc);
+        stb_add_bf16_conv(&sb, MWN("self_attn.k_conv1d.weight"), kdim, KCK, &rng, msc);
+        stb_add_bf16_conv(&sb, MWN("self_attn.v_conv1d.weight"), kdim, KCK, &rng, msc);
+        stb_add_bf16_2d(&sb, MWN("self_attn.f_a_proj.weight"), KGR, D, &rng, msc);
+        stb_add_bf16_2d(&sb, MWN("self_attn.f_b_proj.weight"), kdim, KGR, &rng, msc);
+        stb_add_f32_1d (&sb, MWN("self_attn.dt_bias"), kdim, &rng, 0.02f, 0.02f);
+        stb_add_f32_1d (&sb, MWN("self_attn.A_log"), kdim, &rng, -0.5f, 0.10f);
+        stb_add_bf16_2d(&sb, MWN("self_attn.b_proj.weight"), KH, D, &rng, msc);
+        stb_add_bf16_2d(&sb, MWN("self_attn.g_proj.weight"), kdim, D, &rng, msc);
+        stb_add_f32_1d (&sb, MWN("self_attn.o_norm.weight"), KD, &rng, 1.0f, 0.02f);
+        stb_add_bf16_2d(&sb, MWN("self_attn.o_proj.weight"), D, kdim, &rng, msc);
+
+        if (l == 0) {
+            stb_add_bf16_2d(&sb, MWN("mlp.gate_proj.weight"), FFD, D, &rng, msc);
+            stb_add_bf16_2d(&sb, MWN("mlp.up_proj.weight"), FFD, D, &rng, msc);
+            stb_add_bf16_2d(&sb, MWN("mlp.down_proj.weight"), D, FFD, &rng, msc);
+        } else {
+            uint16_t *gw = (uint16_t *)malloc((size_t)NE * (size_t)D * 2u);
+            for (int e = 0; e < NE; e++) {
+                int grp = e / 10; // 0..14 -> 10 experts per token 10+grp (8 for grp=14)
+                for (int d = 0; d < D; d++) {
+                    float val = rand_uniform(&rng, 0.05f);
+                    if (d == grp) val += 6.0f;
+                    gw[e * D + d] = f32_to_bf16_rne(val);
+                }
+            }
+            stb_add_raw(&sb, MWN("block_sparse_moe.gate.weight"), "BF16", 2,
+                        (uint64_t)NE, (uint64_t)D, 0, gw, (size_t)NE * (size_t)D * 2u);
+            free(gw);
+            stb_add_f32_1d (&sb, MWN("block_sparse_moe.gate.e_score_correction_bias"), NE, &rng, 0.0f, 0.01f);
+            stb_add_bf16_2d(&sb, MWN("block_sparse_moe.shared_experts.gate_proj.weight"), NSH * FFE, D, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, MWN("block_sparse_moe.shared_experts.up_proj.weight"), NSH * FFE, D, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, MWN("block_sparse_moe.shared_experts.down_proj.weight"), D, NSH * FFE, &rng, 0.12f);
+            stb_add_bf16_2d(&sb, MWN("block_sparse_moe.routed_expert_down_proj.weight"), LAT, D, &rng, 0.15f);
+            stb_add_bf16_2d(&sb, MWN("block_sparse_moe.routed_expert_up_proj.weight"), D, LAT, &rng, 0.15f);
+            stb_add_bf16_1d(&sb, MWN("block_sparse_moe.routed_expert_norm.weight"), LAT, &rng, 1.0f, 0.05f);
+            for (int e = 0; e < NE; e++) {
+                char ep[200];
+                snprintf(ep, sizeof(ep), "language_model.model.layers.%d.block_sparse_moe.experts.%d.w1", l, e);
+                stb_add_ct_mxfp4(&sb, ep, FFE, LAT, &rng);
+                snprintf(ep, sizeof(ep), "language_model.model.layers.%d.block_sparse_moe.experts.%d.w3", l, e);
+                stb_add_ct_mxfp4(&sb, ep, FFE, LAT, &rng);
+                snprintf(ep, sizeof(ep), "language_model.model.layers.%d.block_sparse_moe.experts.%d.w2", l, e);
+                stb_add_ct_mxfp4(&sb, ep, LAT, FFE, &rng);
+            }
+        }
+        #undef MWN
+    }
+    snprintf(p, sizeof(p), "%s/model.safetensors", mw_dir);
+    bool ok = stb_write_safetensors(&sb, p);
+    stb_free(&sb);
+    return ok;
+}
+
 static float max_abs_diff(const float *a, const float *b, int n) {
     float mx = 0.0f;
     for (int i = 0; i < n; i++) {
+        if (!fp_isfinite(a[i]) || !fp_isfinite(b[i])) return INFINITY;
         float d = fabsf(a[i] - b[i]);
         if (d > mx) mx = d;
     }
@@ -749,7 +912,7 @@ int main(void) {
             tokenizer_free(&tok);
             model_free(&mc);
         }
-        fprintf(stderr, "ok: Embedded DSpark 7-token parallel drafter + 11-slot KDA rollback == plain decode bit-for-bit\n");
+        fprintf(stderr, "ok: Embedded DSpark 7-token parallel drafter + 3-slot KDA replay rollback == plain decode bit-for-bit\n");
     }
 
     // 4B. Accepted-prefix (acc = 3 of W = 8) KDA rollback + durable prompt-mark survival across verify rounds
@@ -1381,6 +1544,480 @@ int main(void) {
 #endif
         fprintf(stderr, "ok: Multipart %d-shard split-GGUF (rANS + single-pass fixed-offset) + kimi-k3.1-pro license + per-shard cold streamer == 0-ULP\n",
                 found_n);
+    }
+
+    // 10. Layer-Major Prefill (N = 24 > 16) 0-ULP parity vs sequential T = 8 chunks (CPU + CUDA)
+    //     and RUNNER_KIMI_WORKSET (KMWS0001) atomic save, reload, startup pre-warm & NaN/corrupt resilience
+    {
+        int32_t lm_seq[25] = {
+            17, 42, 99, 12, 201, 65, 88, 130, 7, 54, 19, 77,
+            144, 23, 5, 180, 31, 112, 240, 61, 93, 15, 208, 49, 121
+        };
+        float *ref_rows = (float *)malloc(24u * (size_t)V * sizeof(float));
+        float  ref_next[264];
+        if (!ref_rows) return 1;
+
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+        {
+            model_t m_seq;
+            memset(&m_seq, 0, sizeof(m_seq));
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (!model_load(&m_seq, gguf_bf16, &mp)) return 1;
+            for (int c = 0; c < 3; c++) {
+                if (!model_kimi_forward(&m_seq, lm_seq + c * 8, 8, c * 8, true, true)) return 1;
+                for (int r = 0; r < 8; r++) {
+                    const float * src_r = model_kimi_row(&m_seq, r);
+                    if (!src_r) return 1;
+                    memcpy(ref_rows + (size_t)(c * 8 + r) * (size_t)V, src_r, (size_t)V * sizeof(float));
+                }
+            }
+            float *lg24 = model_forward(&m_seq, lm_seq[24], 24);
+            if (!lg24) return 1;
+            memcpy(ref_next, lg24, sizeof(ref_next));
+            model_free(&m_seq);
+        }
+
+        char ws_path[576];
+        snprintf(ws_path, sizeof(ws_path), "%s/workset_test.kmws", tmp_dir);
+        (void)plat_remove(ws_path);
+        (void)plat_setenv("RUNNER_KIMI_WORKSET", ws_path);
+        // Pre-create a decoy <ws_path>.tmp file to verify KMWS atomic save uses an exclusive
+        // unique sibling temporary file rather than clobbering a shared <path>.tmp!
+        char decoy_tmp[600];
+        snprintf(decoy_tmp, sizeof(decoy_tmp), "%s.tmp", ws_path);
+        {
+            FILE *dfp = plat_fopen(decoy_tmp, "wb");
+            if (!dfp || fwrite("DECOY", 1, 5, dfp) != 5) return 1;
+            fclose(dfp);
+        }
+        {
+            model_t m_lm;
+            memset(&m_lm, 0, sizeof(m_lm));
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (!model_load(&m_lm, gguf_bf16, &mp)) return 1;
+            float *last_lm = model_kimi_forward(&m_lm, lm_seq, 24, 0, true, true);
+            if (!last_lm) return 1;
+            for (int r = 0; r < 24; r++) {
+                const float * cand_r = model_kimi_row(&m_lm, r);
+                if (!cand_r || max_abs_diff(cand_r, ref_rows + (size_t)r * (size_t)V, V) != 0.0f) {
+                    fprintf(stderr, "FAIL: Layer-Major CPU row %d != chunked forward (diff=%g)\n",
+                            r, cand_r ? (double)max_abs_diff(cand_r, ref_rows + (size_t)r * (size_t)V, V) : -1.0);
+                    return 1;
+                }
+            }
+            float *lg24 = model_forward(&m_lm, lm_seq[24], 24);
+            if (!lg24 || max_abs_diff(lg24, ref_next, V) != 0.0f) {
+                fprintf(stderr, "FAIL: post-Layer-Major KDA/DSA decode state != chunked forward (diff=%g)\n",
+                        lg24 ? (double)max_abs_diff(lg24, ref_next, V) : -1.0);
+                return 1;
+            }
+            model_free(&m_lm);
+        }
+        if (!plat_file_readable(ws_path)) {
+            fprintf(stderr, "FAIL: RUNNER_KIMI_WORKSET did not persist %s on model_free\n", ws_path);
+            return 1;
+        }
+        {
+            size_t dlen = 0;
+            char *dbuf = plat_read_file(decoy_tmp, 64, &dlen);
+            if (!dbuf || dlen != 5 || memcmp(dbuf, "DECOY", 5) != 0) {
+                fprintf(stderr, "FAIL: KMWS save clobbered shared %s instead of unique sibling temp\n", decoy_tmp);
+                free(dbuf);
+                return 1;
+            }
+            free(dbuf);
+            (void)plat_remove(decoy_tmp);
+        }
+
+        // Reload with persisted KMWS0001 workset + explicit positive LRU capacity (deterministic on low-RAM CI!)
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+        {
+            model_t m_ws;
+            memset(&m_ws, 0, sizeof(m_ws));
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (!model_load(&m_ws, gguf_bf16, &mp)) return 1;
+            float *lg0 = model_forward(&m_ws, lm_seq[0], 0);
+            kimi_runtime_stats wst;
+            model_kimi_get_stats(&m_ws, &wst);
+            if (!lg0 || max_abs_diff(lg0, ref_rows, V) != 0.0f || wst.ddr5_lru_hits == 0) {
+                fprintf(stderr, "FAIL: KMWS0001 startup pre-warm failed (diff=%g, lru_hits=%llu)\n",
+                        lg0 ? (double)max_abs_diff(lg0, ref_rows, V) : -1.0,
+                        (unsigned long long)wst.ddr5_lru_hits);
+                return 1;
+            }
+            model_free(&m_ws);
+        }
+
+        // Reject overly-long truncated RUNNER_KIMI_WORKSET path
+        {
+            char long_ws[1040];
+            memset(long_ws, 'a', 1000);
+            long_ws[1000] = '\0';
+            (void)plat_setenv("RUNNER_KIMI_WORKSET", long_ws);
+            model_t m_long;
+            memset(&m_long, 0, sizeof(m_long));
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (model_load(&m_long, gguf_bf16, &mp)) {
+                fprintf(stderr, "FAIL: expected overly-long RUNNER_KIMI_WORKSET path to be refused\n");
+                model_free(&m_long);
+                return 1;
+            }
+            (void)plat_setenv("RUNNER_KIMI_WORKSET", ws_path);
+        }
+
+        // Corrupt / NaN workset resilience: overwrite floats with NaN/-Inf, verify finite 0-ULP load
+        {
+            FILE *cfp = plat_fopen(ws_path, "r+b");
+            if (!cfp) return 1;
+            uint32_t bad_bits[4] = { 0x7FC00001u, 0xFF800000u, 0x7F800000u, 0xFFFFFFFFu };
+            (void)fseek(cfp, 16, SEEK_SET);
+            (void)fwrite(bad_bits, sizeof(uint32_t), 4, cfp);
+            fclose(cfp);
+
+            model_t m_bad;
+            memset(&m_bad, 0, sizeof(m_bad));
+            model_params mp = { .n_ctx = 128, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (!model_load(&m_bad, gguf_bf16, &mp)) return 1;
+            float *lg0 = model_forward(&m_bad, lm_seq[0], 0);
+            if (!lg0 || max_abs_diff(lg0, ref_rows, V) != 0.0f) {
+                fprintf(stderr, "FAIL: NaN/Inf KMWS0001 sanitization failed\n");
+                return 1;
+            }
+            model_free(&m_bad);
+        }
+        (void)plat_setenv("RUNNER_KIMI_WORKSET", "");
+
+        // Deterministic kimi_compute_fit_plan checks: low-RAM auto-LRU=0, batch/context scratch scaling,
+        // and horizontal VRAM placement parity
+        {
+            km_test_unsetenv("RUNNER_KIMI_LRU_EXPERTS");
+            gguf_file gf_fit;
+            memset(&gf_fit, 0, sizeof(gf_fit));
+            if (!gguf_open(&gf_fit, gguf_dsp)) return 1;
+            kimi_shape s_fit;
+            char why_fit[256] = "";
+            if (kimi_validate_gguf_header(&gf_fit, &s_fit, -1, true, why_fit, sizeof(why_fit)) != 0) {
+                gguf_close(&gf_fit);
+                return 1;
+            }
+            kimi_fit_plan p_low, p_b16, p_b2048, p_gpu_zero, p_gpu_tiny, p_gpu_mid;
+            const uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+            kimi_compute_fit_plan(&s_fit, 256, 32, 4, 1, true, false, 0, 6ULL * GiB, &p_low);
+            kimi_compute_fit_plan(&s_fit, 2048, 16, 4, 1, true, false, 0, 16ULL * GiB, &p_b16);
+            kimi_compute_fit_plan(&s_fit, 2048, 2048, 4, 1, true, false, 0, 16ULL * GiB, &p_b2048);
+            kimi_compute_fit_plan(&s_fit, 256, 32, 4, 1, true, true, 0ULL, 16ULL * GiB, &p_gpu_zero);
+            kimi_compute_fit_plan(&s_fit, 256, 32, 4, 1, true, true, 64ULL * 1024ULL * 1024ULL, 16ULL * GiB, &p_gpu_tiny);
+            kimi_compute_fit_plan(&s_fit, 256, 32, 4, 1, true, true, 2ULL * GiB, 16ULL * GiB, &p_gpu_mid);
+
+            // Also verify model_kimi_fit_print JSON reports host plan / null device when RUNNER_KIMI_VRAM_MIB=128
+            (void)plat_setenv("RUNNER_KIMI_VRAM_MIB", "128");
+            model_params mp_fit = { .n_ctx = 256, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_AUTO };
+            fj fjw;
+            fj_begin(&fjw, gguf_dsp);
+            (void)model_kimi_fit_print(&gf_fit, gguf_dsp, 256, &mp_fit, 1, &fjw);
+            fj_finish(&fjw);
+            bool json_host_ok = fjw.b.s && !fjw.b.failed &&
+                                strstr(fjw.b.s, "\"plan\":\"host\"") != NULL &&
+                                strstr(fjw.b.s, "\"device\":null") != NULL;
+            free(fjw.b.s);
+            km_test_unsetenv("RUNNER_KIMI_VRAM_MIB");
+            gguf_close(&gf_fit);
+
+            if (!json_host_ok) {
+                fprintf(stderr, "FAIL: expected RUNNER_KIMI_VRAM_MIB=128 fit JSON to report host plan & device:null\n");
+                return 1;
+            }
+            if (p_low.ddr5_lru_per_layer != 0 || p_low.ram_exps_lru != 0ULL) {
+                fprintf(stderr, "FAIL: expected 0 auto-LRU slots under 6 GiB RAM budget\n");
+                return 1;
+            }
+            if (p_b16.ddr5_lru_per_layer <= 0 ||
+                p_b2048.ram_worker_scratch <= p_b16.ram_worker_scratch) {
+                fprintf(stderr, "FAIL: expected Layer-Major batch=2048 scratch > batch=16 scratch (%llu vs %llu)\n",
+                        (unsigned long long)p_b2048.ram_worker_scratch,
+                        (unsigned long long)p_b16.ram_worker_scratch);
+                return 1;
+            }
+            if (p_gpu_zero.use_gpu || p_gpu_zero.vram_total != 0ULL ||
+                p_gpu_tiny.use_gpu || p_gpu_tiny.vram_total != 0ULL || p_gpu_tiny.vram_spine_layers != 0) {
+                fprintf(stderr, "FAIL: expected 0/64 MiB VRAM budget below reserve to fall back cleanly to host\n");
+                return 1;
+            }
+            if (!p_gpu_mid.use_gpu || p_gpu_mid.vram_total > 2ULL * GiB ||
+                p_gpu_mid.vram_spine == 0ULL || p_gpu_mid.vram_dspark == 0ULL) {
+                fprintf(stderr, "FAIL: expected 2 GiB VRAM horizontal fit plan to pack spine + DSpark within budget\n");
+                return 1;
+            }
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+        }
+
+        bool ran_cuda_lm = false;
+#ifdef RUNNER_GPU_CUDA
+        if (gpu_available(gname, sizeof(gname))) {
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+            model_t m_lmg;
+            memset(&m_lmg, 0, sizeof(m_lmg));
+            model_params mpg = {
+                .n_ctx = 128, .n_batch = 32, .n_threads = 4,
+                .gpu_mode = GPU_AUTO, .pcie_frac = 0.50f, .no_mtp = true
+            };
+            if (!model_load(&m_lmg, gguf_bf16, &mpg) || !model_kimi_cuda(&m_lmg)) {
+                fprintf(stderr, "FAIL: model_load(CUDA Layer-Major)\n");
+                return 1;
+            }
+            if (!model_kimi_forward(&m_lmg, lm_seq, 24, 0, true, true)) return 1;
+            for (int r = 0; r < 24; r++) {
+                const float *cand_r = model_kimi_row(&m_lmg, r);
+                float dr = cand_r ? max_abs_diff(cand_r, ref_rows + (size_t)r * (size_t)V, V) : 1.0f;
+                if (dr > 1e-4f || argmax_f32(cand_r, V) != argmax_f32(ref_rows + (size_t)r * (size_t)V, V)) {
+                    fprintf(stderr, "FAIL: CUDA Layer-Major row %d mismatch (max_diff=%g)\n", r, (double)dr);
+                    return 1;
+                }
+            }
+            float *lg24 = model_forward(&m_lmg, lm_seq[24], 24);
+            float d24 = lg24 ? max_abs_diff(lg24, ref_next, V) : 1.0f;
+            if (d24 > 1e-4f || argmax_f32(lg24, V) != argmax_f32(ref_next, V)) {
+                fprintf(stderr, "FAIL: CUDA post-Layer-Major decode mismatch (max_diff=%g)\n", (double)d24);
+                return 1;
+            }
+            model_free(&m_lmg);
+            ran_cuda_lm = true;
+        }
+#endif
+        free(ref_rows);
+        fprintf(stderr, "ok: Layer-Major prefill (N=24) == chunked forward 0-ULP (%s) + KMWS0001 workset pre-warm & NaN resilience\n",
+                ran_cuda_lm ? "CPU + CUDA" : "CPU");
+    }
+
+    // 11. Multi-Wave (>128 unique cold misses: 148 experts = 2 hot + 2 LRU + 144 cold misses)
+    //     uring_stage_buf & rans_unpack_buf wave recycling + early/late CUDA->CPU fallback parity
+    {
+        char mw_dir[576], mw_raw[576], mw_rans[576];
+        snprintf(mw_dir,  sizeof(mw_dir),  "%s/mw_ckpt",      tmp_dir);
+        snprintf(mw_raw,  sizeof(mw_raw),  "%s/mw_raw.gguf",  tmp_dir);
+        snprintf(mw_rans, sizeof(mw_rans), "%s/mw_rans.gguf", tmp_dir);
+        if (!build_synthetic_multiwave_kimi(kimi_dir, mw_dir)) {
+            fprintf(stderr, "FAIL: build_synthetic_multiwave_kimi failed\n");
+            return 1;
+        }
+        kimi_derive_opts omw = {
+            .src_path = mw_dir, .out_path = mw_raw, .license = "Apache-2.0",
+            .dense_quant = T_BF16, .embd_quant = T_BF16, .gate_quant = T_BF16,
+            .warm_quant = T_MXFP4, .hot_experts = 2, .n_threads = 4,
+            .no_dspark = true, .cold_rans = false
+        };
+        if (kimi_derive_ingest(&omw) != 0) {
+            fprintf(stderr, "FAIL: kimi_derive_ingest(mw_raw) failed\n");
+            return 1;
+        }
+        omw.out_path  = mw_rans;
+        omw.cold_rans = true;
+        if (kimi_derive_ingest(&omw) != 0) {
+            fprintf(stderr, "FAIL: kimi_derive_ingest(mw_rans) failed\n");
+            return 1;
+        }
+
+        int32_t mw_seq[24];
+        for (int i = 0; i < 24; i++) mw_seq[i] = 10 + (i % 16);
+
+        bool ran_cuda_mw = false;
+        const char *mw_paths[2] = { mw_raw, mw_rans };
+        for (int ri = 0; ri < 2; ri++) {
+            float *ref16 = (float *)malloc(16u * (size_t)V * sizeof(float));
+            float *ref24 = (float *)malloc(24u * (size_t)V * sizeof(float));
+            if (!ref16 || !ref24) return 1;
+
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+            {
+                model_t mc;
+                memset(&mc, 0, sizeof(mc));
+                model_params mp = { .n_ctx = 64, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&mc, mw_paths[ri], &mp)) return 1;
+                // Reference 3x8 chunked forward for 24 tokens
+                for (int c = 0; c < 3; c++) {
+                    if (!model_kimi_forward(&mc, mw_seq + c * 8, 8, c * 8, true, true)) return 1;
+                    for (int r = 0; r < 8; r++)
+                        memcpy(ref24 + (size_t)(c * 8 + r) * (size_t)V, model_kimi_row(&mc, r), (size_t)V * sizeof(float));
+                }
+                model_free(&mc);
+            }
+            float ref_next16[264], ref_next17[264];
+            {
+                model_t m16;
+                memset(&m16, 0, sizeof(m16));
+                model_params mp = { .n_ctx = 64, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&m16, mw_paths[ri], &mp)) return 1;
+                if (!model_kimi_forward(&m16, mw_seq, 16, 0, true, true)) return 1;
+                kimi_runtime_stats st16;
+                model_kimi_get_stats(&m16, &st16);
+                if (st16.nvme_cold_reads <= 128) {
+                    fprintf(stderr, "FAIL: expected >128 unique cold misses in T=16 multi-wave fixture, got %llu\n",
+                            (unsigned long long)st16.nvme_cold_reads);
+                    return 1;
+                }
+                for (int r = 0; r < 16; r++)
+                    memcpy(ref16 + (size_t)r * (size_t)V, model_kimi_row(&m16, r), (size_t)V * sizeof(float));
+                if (max_abs_diff(ref16, ref24, 16 * V) != 0.0f) {
+                    fprintf(stderr, "FAIL: multi-wave T=16 CPU != 2x8 CPU (rans=%d)\n", ri);
+                    return 1;
+                }
+                float *lg16 = model_forward(&m16, mw_seq[0], 16);
+                if (!lg16) return 1;
+                memcpy(ref_next16, lg16, sizeof(ref_next16));
+                float *lg17 = model_forward(&m16, mw_seq[14], 17);
+                if (!lg17) return 1;
+                memcpy(ref_next17, lg17, sizeof(ref_next17));
+                model_free(&m16);
+            }
+            // Verify synchronous CPU decode (both raw & rANS) admits misses into DDR5 LRU and hits on repeat!
+            {
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "32");
+                model_t msync;
+                memset(&msync, 0, sizeof(msync));
+                model_params mp = { .n_ctx = 64, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&msync, mw_paths[ri], &mp)) return 1;
+                if (!model_forward(&msync, mw_seq[14], 0)) return 1;
+                kimi_runtime_stats sb, sa;
+                model_kimi_get_stats(&msync, &sb);
+                if (!model_forward(&msync, mw_seq[14], 1)) return 1;
+                model_kimi_get_stats(&msync, &sa);
+                if (sa.ddr5_lru_hits <= sb.ddr5_lru_hits) {
+                    fprintf(stderr, "FAIL: synchronous CPU decode did not hit DDR5 LRU on repeat (rans=%d, %llu -> %llu)\n",
+                            ri, (unsigned long long)sb.ddr5_lru_hits, (unsigned long long)sa.ddr5_lru_hits);
+                    return 1;
+                }
+                model_free(&msync);
+            }
+            // Exercise RUNNER_KIMI_ASYNC_IO=1 + synchronous pread + full LRU=148 across >128 misses:
+            // - Early Wave-0 token mw_seq[0] at pos=16 must stay 0-ULP (never polluted by Wave-1 slot reuse)
+            // - Final-wave token mw_seq[14] at pos=17 must BOTH hit DDR5 LRU AND stay 0-ULP!
+            {
+                (void)plat_setenv("RUNNER_KIMI_ASYNC_IO", "1");
+                (void)plat_setenv("RUNNER_KIMI_FORCE_PREAD", "1");
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "148");
+                model_t mas;
+                memset(&mas, 0, sizeof(mas));
+                model_params mp = { .n_ctx = 64, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&mas, mw_paths[ri], &mp)) return 1;
+                if (!model_kimi_forward(&mas, mw_seq, 16, 0, true, true)) return 1;
+                float *lg_as = model_forward(&mas, mw_seq[0], 16);
+                if (!lg_as || max_abs_diff(lg_as, ref_next16, V) != 0.0f) {
+                    fprintf(stderr, "FAIL: multi-wave ASYNC_IO LRU reuse corrupted Wave-0 expert (rans=%d, diff=%g)\n",
+                            ri, lg_as ? (double)max_abs_diff(lg_as, ref_next16, V) : -1.0);
+                    return 1;
+                }
+                kimi_runtime_stats as_b, as_a;
+                model_kimi_get_stats(&mas, &as_b);
+                float *lg_as17 = model_forward(&mas, mw_seq[14], 17);
+                model_kimi_get_stats(&mas, &as_a);
+                if (!lg_as17 || max_abs_diff(lg_as17, ref_next17, V) != 0.0f ||
+                    as_a.ddr5_lru_hits <= as_b.ddr5_lru_hits) {
+                    fprintf(stderr, "FAIL: multi-wave ASYNC_IO final-wave repeat failed or missed LRU (rans=%d, diff=%g, hits=%llu->%llu)\n",
+                            ri, lg_as17 ? (double)max_abs_diff(lg_as17, ref_next17, V) : -1.0,
+                            (unsigned long long)as_b.ddr5_lru_hits, (unsigned long long)as_a.ddr5_lru_hits);
+                    return 1;
+                }
+                model_free(&mas);
+                (void)plat_setenv("RUNNER_KIMI_ASYNC_IO", "");
+                (void)plat_setenv("RUNNER_KIMI_FORCE_PREAD", "");
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+            }
+            {
+                model_t mlm;
+                memset(&mlm, 0, sizeof(mlm));
+                model_params mp = { .n_ctx = 64, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&mlm, mw_paths[ri], &mp)) return 1;
+                if (!model_kimi_forward(&mlm, mw_seq, 24, 0, true, true)) return 1;
+                kimi_runtime_stats st24;
+                model_kimi_get_stats(&mlm, &st24);
+                if (st24.nvme_cold_reads <= 128 || max_abs_diff(model_kimi_row(&mlm, 0), ref24, 24 * V) != 0.0f) {
+                    fprintf(stderr, "FAIL: multi-wave N=24 Layer-Major CPU != 3x8 CPU (rans=%d, reads=%llu, diff=%g)\n",
+                            ri, (unsigned long long)st24.nvme_cold_reads,
+                            (double)max_abs_diff(model_kimi_row(&mlm, 0), ref24, 24 * V));
+                    return 1;
+                }
+                model_free(&mlm);
+            }
+
+#ifdef RUNNER_GPU_CUDA
+            if (gpu_available(gname, sizeof(gname))) {
+                const int fail_points[4] = { -1, 0, 1, 136 };
+                for (int fi = 0; fi < 4; fi++) {
+                    int fp = fail_points[fi];
+                    // Exercise T=16 chunked multi-wave CUDA + fallback (with hot + pre-populated LRU + >128 misses!)
+                    {
+                        model_t mg;
+                        memset(&mg, 0, sizeof(mg));
+                        model_params mpg = {
+                            .n_ctx = 64, .n_batch = 32, .n_threads = 4,
+                            .gpu_mode = GPU_AUTO, .pcie_frac = 1.0f, .no_mtp = true
+                        };
+                        if (!model_load(&mg, mw_paths[ri], &mpg) || !model_kimi_cuda(&mg)) {
+                            fprintf(stderr, "FAIL: model_load(CUDA multi-wave T=16)\n");
+                            return 1;
+                        }
+                        // Warm 2 LRU slots first so hot + LRU + >128 cold misses coexist!
+                        model_kimi_test_set_gpu_exp_fail(-1);
+                        if (!model_forward(&mg, mw_seq[0], 0)) return 1;
+                        model_kimi_test_set_gpu_exp_fail(fp);
+                        if (!model_kimi_forward(&mg, mw_seq, 16, 0, true, true)) {
+                            fprintf(stderr, "FAIL: multi-wave T=16 forward failed at fail_at=%d (rans=%d)\n", fp, ri);
+                            model_kimi_test_set_gpu_exp_fail(-1);
+                            return 1;
+                        }
+                        model_kimi_test_set_gpu_exp_fail(-1);
+                        for (int r = 0; r < 16; r++) {
+                            const float *cr = model_kimi_row(&mg, r);
+                            float dr = cr ? max_abs_diff(cr, ref16 + (size_t)r * (size_t)V, V) : INFINITY;
+                            if (dr > 1e-4f || argmax_f32(cr, V) != argmax_f32(ref16 + (size_t)r * (size_t)V, V)) {
+                                fprintf(stderr, "FAIL: CUDA multi-wave T=16 fail_at=%d rans=%d row=%d diff=%g\n",
+                                        fp, ri, r, (double)dr);
+                                return 1;
+                            }
+                        }
+                        model_free(&mg);
+                    }
+                    // Exercise N=24 Layer-Major multi-wave CUDA + fallback (hot + LRU + >128 misses!)
+                    {
+                        model_t mg;
+                        memset(&mg, 0, sizeof(mg));
+                        model_params mpg = {
+                            .n_ctx = 64, .n_batch = 32, .n_threads = 4,
+                            .gpu_mode = GPU_AUTO, .pcie_frac = 1.0f, .no_mtp = true
+                        };
+                        if (!model_load(&mg, mw_paths[ri], &mpg) || !model_kimi_cuda(&mg)) {
+                            fprintf(stderr, "FAIL: model_load(CUDA multi-wave N=24)\n");
+                            return 1;
+                        }
+                        model_kimi_test_set_gpu_exp_fail(-1);
+                        if (!model_forward(&mg, mw_seq[0], 0)) return 1;
+                        model_kimi_test_set_gpu_exp_fail(fp);
+                        if (!model_kimi_forward(&mg, mw_seq, 24, 0, true, true)) {
+                            fprintf(stderr, "FAIL: multi-wave N=24 forward failed at fail_at=%d (rans=%d)\n", fp, ri);
+                            model_kimi_test_set_gpu_exp_fail(-1);
+                            return 1;
+                        }
+                        model_kimi_test_set_gpu_exp_fail(-1);
+                        for (int r = 0; r < 24; r++) {
+                            const float *cr = model_kimi_row(&mg, r);
+                            float dr = cr ? max_abs_diff(cr, ref24 + (size_t)r * (size_t)V, V) : INFINITY;
+                            if (dr > 1e-4f || argmax_f32(cr, V) != argmax_f32(ref24 + (size_t)r * (size_t)V, V)) {
+                                fprintf(stderr, "FAIL: CUDA multi-wave N=24 fail_at=%d rans=%d row=%d diff=%g\n",
+                                        fp, ri, r, (double)dr);
+                                return 1;
+                            }
+                        }
+                        model_free(&mg);
+                    }
+                }
+                ran_cuda_mw = true;
+            }
+#endif
+            free(ref16);
+            free(ref24);
+        }
+        fprintf(stderr, "ok: Multi-wave (>128 unique cold misses, raw + rANS) wave recycling & ASYNC_IO LRU parity (%s)\n",
+                ran_cuda_mw ? "CPU + CUDA early/late fallback fail_at={-1,0,1,136}" : "CPU");
     }
 
     char rm_cmd[320];

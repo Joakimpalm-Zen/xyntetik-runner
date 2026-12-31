@@ -1468,6 +1468,18 @@ static inline bool      gpu_kimi_dtoh_async(gpu_kimi *g, void *dst, uint64_t src
 static inline bool      gpu_kimi_memset_zero(gpu_kimi *g, uint64_t dst, size_t nbytes) {
     (void)g; (void)dst; (void)nbytes; return false;
 }
+static inline bool      gpu_kimi_memset_zero_async(gpu_kimi *g, uint64_t dst, size_t nbytes, int stream_id) {
+    (void)g; (void)dst; (void)nbytes; (void)stream_id; return false;
+}
+static inline bool      gpu_kimi_record_event(gpu_kimi *g, int ev_id, int stream_id) {
+    (void)g; (void)ev_id; (void)stream_id; return false;
+}
+static inline bool      gpu_kimi_wait_event(gpu_kimi *g, int stream_id, int ev_id) {
+    (void)g; (void)stream_id; (void)ev_id; return false;
+}
+static inline bool      gpu_kimi_sync_event(gpu_kimi *g, int ev_id) {
+    (void)g; (void)ev_id; return false;
+}
 static inline bool      gpu_kimi_launch(gpu_kimi *g, int kid, unsigned gx, unsigned gy, unsigned gz,
                                         unsigned bx, unsigned by, unsigned bz, unsigned smem,
                                         int stream_id, void **args) {
@@ -1493,6 +1505,10 @@ bool      gpu_kimi_htod_async(gpu_kimi *g, uint64_t dst, const void *src, size_t
 bool      gpu_kimi_dtoh(gpu_kimi *g, void *dst, uint64_t src, size_t nbytes);
 bool      gpu_kimi_dtoh_async(gpu_kimi *g, void *dst, uint64_t src, size_t nbytes, int stream_id);
 bool      gpu_kimi_memset_zero(gpu_kimi *g, uint64_t dst, size_t nbytes);
+bool      gpu_kimi_memset_zero_async(gpu_kimi *g, uint64_t dst, size_t nbytes, int stream_id);
+bool      gpu_kimi_record_event(gpu_kimi *g, int ev_id, int stream_id);
+bool      gpu_kimi_wait_event(gpu_kimi *g, int stream_id, int ev_id);
+bool      gpu_kimi_sync_event(gpu_kimi *g, int ev_id);
 bool      gpu_kimi_launch(gpu_kimi *g, int kid, unsigned gx, unsigned gy, unsigned gz,
                           unsigned bx, unsigned by, unsigned bz, unsigned smem,
                           int stream_id, void **args);
