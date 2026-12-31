@@ -141,6 +141,17 @@ typedef struct {
     uint64_t dspark_bytes;         // embedded DSpark drafter tensors
     uint64_t routed_hot_bytes;     // VRAM hot expert bytes
     uint64_t routed_cold_bytes;    // DDR5 warm / NVMe cold 4K-aligned expert bundle bytes
+
+    // Exact horizontal 256B-aligned VRAM packing ledger shared by kimi_fit.c & kimi_model.c
+    uint64_t out_pack_bytes;
+    uint64_t max_2d_spine_bytes;
+    uint64_t max_hot_stage_bytes;
+    int      n_dsp_pack;
+    uint64_t dsp_pack_bytes[3 + KIMI_MAX_DSPARK_LAYERS * 7];
+    uint64_t tier_a_spine_bytes[KIMI_MAX_LAYERS][3];
+    uint64_t tier_a_hot_bytes[KIMI_MAX_LAYERS][2];
+    uint64_t tier_b_ffn_bytes[KIMI_MAX_LAYERS][3];
+    uint64_t tier_c_mix_bytes[KIMI_MAX_LAYERS][8];
 } kimi_shape;
 
 typedef struct {
@@ -196,6 +207,15 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
                            int n_threads, int slots, bool dspark_on, bool use_gpu,
                            uint64_t vram_budget, uint64_t ram_budget,
                            kimi_fit_plan *p);
+
+// Shared device scratch + horizontal 256B-aligned VRAM arena sizing used identically
+// by kimi_compute_fit_plan() and model_kimi_runtime(). Returns false if free_b cannot
+// hold the device compute/staging reserve plus a non-empty weight arena.
+bool kimi_plan_vram_horizontal(const kimi_shape *s, bool dspark_on, uint64_t free_b,
+                               uint64_t *base_reserve_out, uint64_t *dev_spine_stage_out,
+                               uint64_t *arena_bytes_out, uint64_t *vram_spine_out,
+                               uint64_t *vram_dspark_out, uint64_t *vram_hot_out,
+                               int *moe_vram_layers_out);
 
 static inline int kimi_auto_lru_total_slots(uint64_t avail_ram_bytes, uint64_t fixed_ram_bytes,
                                             int n_moe_blocks, uint64_t cold_bundle_stride,

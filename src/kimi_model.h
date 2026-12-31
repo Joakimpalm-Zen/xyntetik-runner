@@ -83,4 +83,8 @@ bool         model_kimi_lora_backward(model_t *m, const int32_t *toks, int T,
                                       const float *pos_w, double *loss_out);
 bool         model_kimi_train_logits(model_t *m, const int32_t *toks, int T, float *logits);
 
+// Test-only CUDA expert fault-injection seam (<0 = disabled, 0 = fail z_lat HtoD,
+// N > 0 = fail on N-th GPU expert dispatch across the forward call).
+void         model_kimi_test_set_gpu_exp_fail(int fail_at);
+
 #endif // RUNNER_KIMI_MODEL_H
