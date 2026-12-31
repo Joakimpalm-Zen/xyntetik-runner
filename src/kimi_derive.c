@@ -710,12 +710,18 @@ static void km_quantize_row_q3_K(const float *x, uint8_t *dst, int n) {
     }
 }
 
+static inline size_t km_exp_row_bytes(int qtype, int n_in) {
+    return (qtype == KIMI_EXP_DUAL_E8)
+         ? km_dual_e8_row_bytes(n_in)
+         : ggml_row_size(qtype, (int64_t)n_in);
+}
+
 // Quantize a float32 row into `qtype` (automatically promotes 256-block K/IQ types
 // to T_Q8_0 when n_in % 256 != 0 on small unit-test fixtures).
 static int km_resolve_row_qtype(int qtype, int n_in) {
     if ((qtype == T_Q3_K || qtype == T_Q4_K || qtype == T_Q6_K || qtype == T_IQ3_XXS) && (n_in % 256) != 0)
         return (n_in % 32) == 0 ? T_Q8_0 : T_BF16;
-    if ((qtype == T_Q8_0 || qtype == T_MXFP4) && (n_in % 32) != 0)
+    if ((qtype == T_Q8_0 || qtype == T_MXFP4 || qtype == KIMI_EXP_DUAL_E8) && (n_in % 32) != 0)
         return T_BF16;
     return qtype;
 }
@@ -789,6 +795,8 @@ static bool km_encode_f32_row(int qtype, const float *src, uint8_t *dst, int n_i
                 b->qs[j] = (uint8_t)(nibs[j] | (nibs[j + 16] << 4));
         }
         return true;
+    } else if (qtype == KIMI_EXP_DUAL_E8) {
+        return km_dual_e8_encode_row(src, dst, n_in);
     }
     return false;
 }
@@ -1595,7 +1603,7 @@ static bool km_encode_one_expert_mat(const km_st_shard *sh, const char *prefix,
     snprintf(ks, sizeof(ks), "%s.experts.%d.%s.weight_scale",  prefix, orig_e, wname);
     const km_st_entry *ep = km_st_find(sh, kp);
     const km_st_entry *es = km_st_find(sh, ks);
-    size_t row_b = ggml_row_size(qtype, (int64_t)n_in);
+    size_t row_b = km_exp_row_bytes(qtype, n_in);
 
     if (ep && es) {
         const uint8_t *wp = km_st_ptr(sh, ep);
@@ -2260,9 +2268,10 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         fprintf(stderr, "error: derive(kimi): KDA/DSA protected gates must stay >= 8-bit (bf16 or q8_0)\n");
         return 1;
     }
-    if (warm_q != T_MXFP4 && warm_q != T_IQ3_XXS && warm_q != T_Q3_K &&
-        warm_q != T_Q4_K && warm_q != T_Q8_0 && warm_q != T_BF16 && warm_q != T_F32) {
-        fprintf(stderr, "error: derive(kimi): --warm-quant supports mxfp4[_rans], q3_k[_rans], iq3_xxs[_rans], q4_k[_rans], q8_0, or bf16\n");
+    if (warm_q != KIMI_EXP_DUAL_E8 && warm_q != T_MXFP4 && warm_q != T_IQ3_XXS &&
+        warm_q != T_Q3_K && warm_q != T_Q4_K && warm_q != T_Q8_0 &&
+        warm_q != T_BF16 && warm_q != T_F32) {
+        fprintf(stderr, "error: derive(kimi): --warm-quant supports dual_e8[_rans], mxfp4[_rans], q3_k[_rans], iq3_xxs[_rans], q4_k[_rans], q8_0, or bf16\n");
         return 1;
     }
     bool use_cold_rans = opts->cold_rans;
@@ -2480,9 +2489,9 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     if (km_resolve_row_qtype(eff_warm_q, n_ff_exp) != eff_warm_q)
         eff_warm_q = km_resolve_row_qtype(eff_warm_q, n_ff_exp);
 
-    uint64_t cold_w1_b = n_moe_blocks > 0 ? (uint64_t)ggml_row_size(eff_warm_q, exp_in)   * (uint64_t)n_ff_exp : 0ULL;
-    uint64_t cold_w3_b = n_moe_blocks > 0 ? (uint64_t)ggml_row_size(eff_warm_q, exp_in)   * (uint64_t)n_ff_exp : 0ULL;
-    uint64_t cold_w2_b = n_moe_blocks > 0 ? (uint64_t)ggml_row_size(eff_warm_q, n_ff_exp) * (uint64_t)exp_in   : 0ULL;
+    uint64_t cold_w1_b = n_moe_blocks > 0 ? (uint64_t)km_exp_row_bytes(eff_warm_q, exp_in)   * (uint64_t)n_ff_exp : 0ULL;
+    uint64_t cold_w3_b = n_moe_blocks > 0 ? (uint64_t)km_exp_row_bytes(eff_warm_q, exp_in)   * (uint64_t)n_ff_exp : 0ULL;
+    uint64_t cold_w2_b = n_moe_blocks > 0 ? (uint64_t)km_exp_row_bytes(eff_warm_q, n_ff_exp) * (uint64_t)exp_in   : 0ULL;
     uint64_t cold_hdr_pad = (use_cold_rans && n_moe_blocks > 0) ? 32ULL : 0ULL;
     uint64_t cold_stride = ((cold_hdr_pad + cold_w1_b + cold_w3_b + cold_w2_b + 4095ULL) & ~4095ULL);
 
@@ -2727,13 +2736,18 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             }
 
             if (hot_arr[l] > 0) {
+                int hot_q = (eff_warm_q == KIMI_EXP_DUAL_E8)
+                          ? km_resolve_row_qtype(T_IQ3_XXS, exp_in)
+                          : eff_warm_q;
+                if (km_resolve_row_qtype(hot_q, n_ff_exp) != hot_q)
+                    hot_q = km_resolve_row_qtype(hot_q, n_ff_exp);
                 snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_up_exps_hot.weight", l);
                 snprintf(sk, sizeof(sk), "%s.layers.%d.block_sparse_moe", lm_prefix, ol);
-                km_plan_add(&plan, nm, sk, l, ol, KM_SRC_HOT_GATE_UP, eff_warm_q, 3,
+                km_plan_add(&plan, nm, sk, l, ol, KM_SRC_HOT_GATE_UP, hot_q, 3,
                             (uint64_t)exp_in, 2ULL * (uint64_t)n_ff_exp, (uint64_t)hot_arr[l], false);
 
                 snprintf(nm, sizeof(nm), "blk.%d.ffn_down_exps_hot.weight", l);
-                km_plan_add(&plan, nm, sk, l, ol, KM_SRC_HOT_DOWN, eff_warm_q, 3,
+                km_plan_add(&plan, nm, sk, l, ol, KM_SRC_HOT_DOWN, hot_q, 3,
                             (uint64_t)n_ff_exp, (uint64_t)exp_in, (uint64_t)hot_arr[l], false);
             }
         }
@@ -2813,6 +2827,11 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     }
 
     // Region 1: 4096-byte aligned cold expert bundles for O_DIRECT io_uring
+    uint64_t exp_elems = 2ULL * (uint64_t)exp_in * (uint64_t)n_ff_exp +
+                         (uint64_t)n_ff_exp * (uint64_t)exp_in;
+    bool typed_cold_bundle = !use_cold_rans && eff_warm_q != KIMI_EXP_DUAL_E8 &&
+                             exp_elems > 0ULL &&
+                             (uint64_t)ggml_row_size(eff_warm_q, (int64_t)exp_elems) == cold_stride;
     for (int l = 0; l < n_layers; l++) {
         if (block_ffn[l] != 2u) continue;
         int n_cold = n_expert - (int)hot_arr[l];
@@ -2823,6 +2842,9 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         if (use_cold_rans) {
             km_plan_add(&plan, nm, sk, l, ol, KM_SRC_COLD_BUNDLE, T_F32, 2,
                         1024ULL, (cold_stride / 4096ULL) * (uint64_t)n_cold, 0, true);
+        } else if (typed_cold_bundle) {
+            km_plan_add(&plan, nm, sk, l, ol, KM_SRC_COLD_BUNDLE, eff_warm_q, 2,
+                        exp_elems, (uint64_t)n_cold, 0, true);
         } else {
             km_plan_add(&plan, nm, sk, l, ol, KM_SRC_COLD_BUNDLE, T_F32, 2,
                         cold_stride / 4ULL, (uint64_t)n_cold, 0, true);
@@ -2941,8 +2963,34 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                      ? opts->base_model
                      : "https://huggingface.co/moonshotai/Kimi-K3.1-Pro";
 
+    uint64_t logical_params = 0ULL;
+    for (int i = 0; i < plan.n; i++) {
+        const km_out_tensor *t = &plan.list[i];
+        if (t->kind == KM_SRC_COLD_BUNDLE) {
+            int n_cold_i = (t->layer_out >= 0 && t->layer_out < n_layers)
+                         ? (n_expert - (int)hot_arr[t->layer_out]) : 0;
+            if (n_cold_i > 0) logical_params += exp_elems * (uint64_t)n_cold_i;
+        } else {
+            uint64_t el = t->ne[0];
+            if (t->n_dims >= 2) el *= t->ne[1];
+            if (t->n_dims >= 3) el *= t->ne[2];
+            logical_params += el;
+        }
+    }
+    char size_label[32];
+    if (logical_params >= 1000000000000ULL)
+        snprintf(size_label, sizeof(size_label), "%.1fT", (double)logical_params / 1e12);
+    else if (logical_params >= 1000000000ULL)
+        snprintf(size_label, sizeof(size_label), "%.1fB", (double)logical_params / 1e9);
+    else if (logical_params >= 1000000ULL)
+        snprintf(size_label, sizeof(size_label), "%.1fM", (double)logical_params / 1e6);
+    else
+        snprintf(size_label, sizeof(size_label), "%lluK",
+                 (unsigned long long)((logical_params + 999ULL) / 1000ULL));
+
     km_gw_kv_str (&gw, "general.architecture", "kimi");
     km_gw_kv_str (&gw, "general.name", "Kimi-K3.1-Pro");
+    km_gw_kv_str (&gw, "general.size_label", size_label);
     km_gw_kv_str (&gw, "general.license", lic);
     if (custom_kimi_lic) {
         km_gw_kv_str(&gw, "general.license.name", "kimi-k3.1-pro");
@@ -3078,7 +3126,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     if (!gw.failed && gw.buf) memcpy(gw.buf + n_kv_pos, &gw.n_kv, 8);
 
     int n_threads = opts->n_threads > 0 ? opts->n_threads : 16;
-    if (eff_warm_q == T_IQ3_XXS) km_iq3xxs_tables_init();
+    if (eff_warm_q == T_IQ3_XXS || warm_q == KIMI_EXP_DUAL_E8) km_iq3xxs_tables_init();
+    if (eff_warm_q == KIMI_EXP_DUAL_E8) (void)km_e8_get_lut();
     tpool *pool = tpool_create(n_threads);
 
     km_st_shard cur_sh = {0};
@@ -3363,7 +3412,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         for (int hi = 0; hi < nh; hi++) {
                             int orig_e = (int)pl[hi];
                             if (t->kind == KM_SRC_HOT_GATE_UP) {
-                                size_t slice_half = (size_t)cold_w1_b;
+                                size_t slice_half = ggml_row_size(t->type, (int64_t)exp_in) * (size_t)n_ff_exp;
                                 uint8_t *base = out_buf + (size_t)hi * 2u * slice_half;
                                 if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w1",
                                                               n_ff_exp, exp_in, t->type, base) ||
@@ -3372,7 +3421,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                                     ok = false; break;
                                 }
                             } else {
-                                uint8_t *base = out_buf + (size_t)hi * (size_t)cold_w2_b;
+                                size_t dn_slice = ggml_row_size(t->type, (int64_t)n_ff_exp) * (size_t)exp_in;
+                                uint8_t *base = out_buf + (size_t)hi * dn_slice;
                                 if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w2",
                                                               exp_in, n_ff_exp, t->type, base)) {
                                     ok = false; break;
@@ -3684,7 +3734,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 for (int hi = 0; hi < nh; hi++) {
                     int orig_e = (int)pl[hi];
                     if (t->kind == KM_SRC_HOT_GATE_UP) {
-                        size_t slice_half = (size_t)cold_w1_b;
+                        size_t slice_half = ggml_row_size(t->type, (int64_t)exp_in) * (size_t)n_ff_exp;
                         uint8_t *base = out_buf + (size_t)hi * 2u * slice_half;
                         if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w1",
                                                       n_ff_exp, exp_in, t->type, base) ||
@@ -3693,7 +3743,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                             ok = false; break;
                         }
                     } else {
-                        uint8_t *base = out_buf + (size_t)hi * (size_t)cold_w2_b;
+                        size_t dn_slice = ggml_row_size(t->type, (int64_t)n_ff_exp) * (size_t)exp_in;
+                        uint8_t *base = out_buf + (size_t)hi * dn_slice;
                         if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w2",
                                                       exp_in, n_ff_exp, t->type, base)) {
                             ok = false; break;

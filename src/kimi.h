@@ -19,7 +19,7 @@ struct fj;
 #define KIMI_MAX_DSPARK_LAYERS     8
 #define KIMI_MAX_DSPARK_AUX        8
 #define KIMI_SPEC_RING_SLOTS       3   // 0=active, 1=verify snap, 2=durable prompt mark (compact KDA input-replay!)
-#define KIMI_MAX_VERIFY_ROWS       8   // max speculative verify batch W = 1 + 7 DSpark drafts
+#define KIMI_MAX_VERIFY_ROWS      16   // max speculative verify batch W = 1 + 15 (2-block chained DSpark drafts)
 
 // Custom Dual-E8 (S2 + S1 + rANS) wire codec code for cold expert bundles
 // alongside standard GGUF types (T_MXFP4, T_IQ3_XXS, T_Q2_K, T_Q4_K, T_Q8_0, T_BF16).
@@ -202,6 +202,9 @@ int  kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
 
 int  kimi_validate_load(gguf_file *g, kimi_shape *s, const model_params *mp,
                         int n_ctx, int slots, char *why, size_t why_cap);
+
+int  kimi_apply_spine_override_ledger(gguf_file *base_g, gguf_file *ov_g,
+                                      kimi_shape *s, char *why, size_t why_cap);
 
 void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
                            int n_threads, int slots, bool dspark_on, bool use_gpu,

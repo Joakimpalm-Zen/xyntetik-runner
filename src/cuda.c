@@ -26213,9 +26213,10 @@ bool gpu_cuda_vmm_fit_estimate(const model_t *pm, int n_ctx, int gpu_layers,
 }
 
 // -----------------------------------------------------------------------------
-// Kimi-K3.1-Pro ("kimi") sm_120 CUDA device context and kernel launcher
+// Kimi-K3.1-Pro ("kimi") sm_86 + optional NVIDIA Blackwell sm_120a CUDA device context
 // -----------------------------------------------------------------------------
 #include "kimi_ptx.h"
+#include "kimi_ptx120.h"
 
 #define GPU_KIMI_MAX_EVENTS 8
 
@@ -26223,6 +26224,7 @@ struct gpu_kimi {
     CUdevice   dev;
     CUcontext  ctx;
     CUmodule   mod;
+    CUmodule   mod120;
     CUfunction fn[GPU_KIMI_K_COUNT];
     CUstream   streams[2];
     bool       has_stream[2];
@@ -26261,19 +26263,43 @@ gpu_kimi *gpu_kimi_open(void) {
         [GPU_KIMI_K_DSA_CACHE_STORE]      = "km_dsa_cache_store",
         [GPU_KIMI_K_DSA_IDX_SCORE]        = "km_dsa_idx_score",
         [GPU_KIMI_K_DSA_MLA_ABSORBED_CTX] = "km_dsa_mla_absorbed_ctx",
+        [GPU_KIMI_K_DSA_ABSORB_Q_WKB]     = "km_dsa_absorb_q_wkb",
+        [GPU_KIMI_K_DSA_PROJ_WVB_GATED]   = "km_dsa_proj_wvb_gated",
         [GPU_KIMI_K_MLA_APPLY_GATE]       = "km_mla_apply_gate",
         [GPU_KIMI_K_MATVEC_UNIVERSAL]     = "km_matvec_universal",
         [GPU_KIMI_K_RANS_DECODE_PLANE]    = "km_rans_decode_plane",
         [GPU_KIMI_K_DSPARK_QKNORM_ROPE]   = "km_dspark_qknorm_rope",
         [GPU_KIMI_K_DSPARK_SWA_GQA]       = "km_dspark_swa_gqa",
         [GPU_KIMI_K_DSPARK_STORE_KV]      = "km_dspark_store_kv",
+        [GPU_KIMI_K_SM120_GEMM_MXF8F6F4]  = NULL,
     };
     for (int i = 0; i < GPU_KIMI_K_COUNT; i++) {
+        if (!k_names[i]) continue;
         if (cu.ModuleGetFunction(&g->fn[i], g->mod, k_names[i]) != 0 || !g->fn[i]) {
             gpu_kimi_close(g);
             return NULL;
         }
     }
+#ifndef RUNNER_CANON_KERNELS
+    {
+        int maj = 0, min = 0;
+        if (cu.DeviceGetAttribute &&
+            cu.DeviceGetAttribute(&maj, CU_DEV_ATTR_CC_MAJOR, g->dev) == 0 &&
+            cu.DeviceGetAttribute(&min, CU_DEV_ATTR_CC_MINOR, g->dev) == 0 &&
+            maj == 12 && min == 0) {
+            if (cu.ModuleLoadData(&g->mod120, g_kimi_ptx120_src) == 0 && g->mod120) {
+                if (cu.ModuleGetFunction(&g->fn[GPU_KIMI_K_SM120_GEMM_MXF8F6F4],
+                                         g->mod120, "km_sm120_gemm_mxf8f6f4") != 0) {
+                    g->fn[GPU_KIMI_K_SM120_GEMM_MXF8F6F4] = NULL;
+                    cu.ModuleUnload(g->mod120);
+                    g->mod120 = NULL;
+                }
+            } else {
+                g->mod120 = NULL;
+            }
+        }
+    }
+#endif
     if (cu.StreamCreate) {
         for (int s = 0; s < 2; s++) {
             if (cu.StreamCreate(&g->streams[s], 0u) == 0)
@@ -26300,10 +26326,15 @@ void gpu_kimi_close(gpu_kimi *g) {
             if (g->has_stream[s] && cu.StreamDestroy)
                 cu.StreamDestroy(g->streams[s]);
         }
+        if (g->mod120) cu.ModuleUnload(g->mod120);
         if (g->mod) cu.ModuleUnload(g->mod);
     }
     cu.PrimaryCtxRelease(g->dev);
     free(g);
+}
+
+bool gpu_kimi_has_kernel(const gpu_kimi *g, int kid) {
+    return g && kid >= 0 && kid < GPU_KIMI_K_COUNT && g->fn[kid] != NULL;
 }
 
 bool gpu_kimi_activate(gpu_kimi *g) {

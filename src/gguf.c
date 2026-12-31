@@ -501,6 +501,47 @@ bool gguf_open_header_with_error(gguf_file *g, const char *path, gguf_header_err
     return gguf_open_set(g, path, true, error);
 }
 
+static void split_resolve_stripe_dirs(char *out, size_t cap) {
+    plat_stat_t st;
+    if (plat_stat(out, &st) == 0) return;
+    // Multi-mount cold shard directory search list; removed once --stripe-dirs lands on CLI.
+    const char *dirs = getenv("RUNNER_KIMI_STRIPE_DIRS");
+    if (!dirs || !*dirs) return;
+
+    const char *base = out;
+    for (const char *p = out; *p; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    if (!*base) return;
+
+    const char *cur = dirs;
+    while (*cur) {
+#if defined(_WIN32)
+        while (*cur == ';') cur++;
+        const char *end = cur;
+        while (*end && *end != ';') end++;
+#else
+        while (*cur == ':' || *cur == ';') cur++;
+        const char *end = cur;
+        while (*end && *end != ':' && *end != ';') end++;
+#endif
+        size_t dlen = (size_t)(end - cur);
+        while (dlen > 1u && (cur[dlen - 1u] == '/' || cur[dlen - 1u] == '\\'))
+            dlen--;
+        if (dlen > 0u && dlen < 3072u) {
+            char cand[4096];
+            const char *sep = (cur[dlen - 1u] == '/' || cur[dlen - 1u] == '\\') ? "" : "/";
+            int w = snprintf(cand, sizeof cand, "%.*s%s%s", (int)dlen, cur, sep, base);
+            if (w > 0 && (size_t)w < sizeof cand && (size_t)w < cap &&
+                plat_stat(cand, &st) == 0) {
+                memcpy(out, cand, (size_t)w + 1u);
+                return;
+            }
+        }
+        cur = end;
+    }
+}
+
 static bool split_part_path(char *out, size_t cap, const char *path,
                             uint32_t current, uint32_t count, uint32_t wanted) {
     char suffix[64];
@@ -509,7 +550,9 @@ static bool split_part_path(char *out, size_t cap, const char *path,
     if (n < sn || strcmp(path + n - sn, suffix) != 0) return false;
     int wrote = snprintf(out, cap, "%.*s-%05u-of-%05u.gguf",
                          (int)(n - sn), path, wanted + 1, count);
-    return wrote > 0 && (size_t)wrote < cap;
+    if (!(wrote > 0 && (size_t)wrote < cap)) return false;
+    split_resolve_stripe_dirs(out, cap);
+    return true;
 }
 
 // a scalar array element's stored size by GGUF type (0: not a scalar)

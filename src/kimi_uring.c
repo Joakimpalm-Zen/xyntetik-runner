@@ -1,7 +1,8 @@
 // Clean-room Linux io_uring + O_DIRECT 4 KB-aligned asynchronous expert streamer
-// for ARCH_KIMI ("kimi") cold NVMe routed-expert streaming.
+// for ARCH_KIMI ("kimi") cold NVMe routed-expert streaming, with RAID-free
+// multi-directory mirror and dense `.kmstripe` multi-NVMe queue striping.
 // Uses <linux/io_uring.h> + raw syscalls directly (zero liburing dependency),
-// with a clean POSIX pread / Windows ReadFile fallback off-Linux.
+// with a clean POSIX pread / Windows _read fallback off-Linux.
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -11,8 +12,10 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -30,11 +33,17 @@
 
 #define KIMI_URING_MAX_CAP 512
 
-struct kimi_uring {
+typedef struct {
     int       fd;
     bool      direct_io;
     bool      use_uring;
+    bool      is_substripe;
+    uint32_t  stripe_idx;
+    uint32_t  n_stripes;
+    uint64_t  unit_bytes;
+    uint64_t  logical_size;
     int       inflight;
+    char      opened_path[1024];
 
 #if defined(__linux__)
     int       ring_fd;
@@ -61,6 +70,16 @@ struct kimi_uring {
     kimi_io_cqe pread_cq[KIMI_URING_MAX_CAP];
     int         pread_cq_head;
     int         pread_cq_tail;
+} kimi_uring_lane;
+
+struct kimi_uring {
+    kimi_uring_lane lanes[KIMI_URING_MAX_LANES];
+    int             n_lanes;
+    int             n_full_lanes;
+    int             full_lane_ids[KIMI_URING_MAX_LANES];
+    uint32_t        rr_cursor;
+    uint32_t        harvest_cursor;
+    int             total_inflight;
 };
 
 #if defined(__linux__)
@@ -75,28 +94,43 @@ static int km_sys_io_uring_enter(int ring_fd, unsigned to_submit,
 }
 #endif
 
-kimi_uring *kimi_uring_open(const char *path, uint32_t queue_depth, bool direct_io, bool force_pread) {
-    if (!path) return NULL;
-    if (queue_depth < 4u) queue_depth = 4u;
-    if (queue_depth > (uint32_t)KIMI_URING_MAX_CAP) queue_depth = (uint32_t)KIMI_URING_MAX_CAP;
-
-    kimi_uring *u = (kimi_uring *)calloc(1, sizeof(*u));
-    if (!u) return NULL;
-    u->fd = -1;
+static void km_lane_close(kimi_uring_lane *ln) {
+    if (!ln) return;
 #if defined(__linux__)
-    u->ring_fd = -1;
+    if (ln->sqes)        munmap(ln->sqes, ln->sqes_sz);
+    if (ln->cq_ring_ptr) munmap(ln->cq_ring_ptr, ln->cq_ring_sz);
+    if (ln->sq_ring_ptr) munmap(ln->sq_ring_ptr, ln->sq_ring_sz);
+    if (ln->ring_fd >= 0) close(ln->ring_fd);
+    ln->sqes = NULL;
+    ln->cq_ring_ptr = NULL;
+    ln->sq_ring_ptr = NULL;
+    ln->ring_fd = -1;
 #endif
+#if defined(_WIN32)
+    if (ln->fd >= 0) _close(ln->fd);
+#else
+    if (ln->fd >= 0) close(ln->fd);
+#endif
+    ln->fd = -1;
+}
+
+static bool km_lane_open(kimi_uring_lane *ln, const char *path,
+                         uint32_t queue_depth, bool direct_io, bool force_pread) {
+    memset(ln, 0, sizeof(*ln));
+    ln->fd = -1;
+#if defined(__linux__)
+    ln->ring_fd = -1;
+#endif
+    snprintf(ln->opened_path, sizeof(ln->opened_path), "%s", path);
 
 #if defined(_WIN32)
+    (void)queue_depth;
     (void)direct_io;
     (void)force_pread;
     int fd = plat_open(path, _O_RDONLY | _O_BINARY, 0);
-    if (fd < 0) {
-        free(u);
-        return NULL;
-    }
-    u->fd = fd;
-    u->direct_io = false;
+    if (fd < 0) return false;
+    ln->fd = fd;
+    ln->direct_io = false;
 #else
     int flags = O_RDONLY;
 #if defined(O_DIRECT)
@@ -111,12 +145,9 @@ kimi_uring *kimi_uring_open(const char *path, uint32_t queue_depth, bool direct_
         direct_io = false;
     }
 #endif
-    if (fd < 0) {
-        free(u);
-        return NULL;
-    }
-    u->fd = fd;
-    u->direct_io = direct_io;
+    if (fd < 0) return false;
+    ln->fd = fd;
+    ln->direct_io = direct_io;
 
 #if defined(__linux__)
     if (!force_pread) {
@@ -124,7 +155,7 @@ kimi_uring *kimi_uring_open(const char *path, uint32_t queue_depth, bool direct_
         memset(&p, 0, sizeof(p));
         int rfd = km_sys_io_uring_setup(queue_depth, &p);
         if (rfd >= 0) {
-            u->ring_fd = rfd;
+            ln->ring_fd = rfd;
             size_t sq_sz = p.sq_off.array + (size_t)p.sq_entries * sizeof(uint32_t);
             size_t cq_sz = p.cq_off.cqes  + (size_t)p.cq_entries * sizeof(struct io_uring_cqe);
             bool single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0u;
@@ -133,206 +164,539 @@ kimi_uring *kimi_uring_open(const char *path, uint32_t queue_depth, bool direct_
             void *sq_ptr = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE,
                                 MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQ_RING);
             if (sq_ptr != MAP_FAILED) {
-                u->sq_ring_ptr = sq_ptr;
-                u->sq_ring_sz  = sq_sz;
+                ln->sq_ring_ptr = sq_ptr;
+                ln->sq_ring_sz  = sq_sz;
                 void *cq_ptr = single_mmap
                     ? sq_ptr
                     : mmap(NULL, cq_sz, PROT_READ | PROT_WRITE,
                            MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_CQ_RING);
                 if (cq_ptr != MAP_FAILED) {
                     if (!single_mmap) {
-                        u->cq_ring_ptr = cq_ptr;
-                        u->cq_ring_sz  = cq_sz;
+                        ln->cq_ring_ptr = cq_ptr;
+                        ln->cq_ring_sz  = cq_sz;
                     }
                     size_t sqes_sz = (size_t)p.sq_entries * sizeof(struct io_uring_sqe);
                     void *sqes_ptr = mmap(NULL, sqes_sz, PROT_READ | PROT_WRITE,
                                           MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQES);
                     if (sqes_ptr != MAP_FAILED) {
-                        u->sqes         = (struct io_uring_sqe *)sqes_ptr;
-                        u->sqes_sz      = sqes_sz;
-                        u->sq_head      = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.head);
-                        u->sq_tail      = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.tail);
-                        u->sq_ring_mask = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.ring_mask);
-                        u->sq_array     = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.array);
-                        u->sq_entries   = p.sq_entries;
+                        ln->sqes         = (struct io_uring_sqe *)sqes_ptr;
+                        ln->sqes_sz      = sqes_sz;
+                        ln->sq_head      = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.head);
+                        ln->sq_tail      = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.tail);
+                        ln->sq_ring_mask = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.ring_mask);
+                        ln->sq_array     = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.array);
+                        ln->sq_entries   = p.sq_entries;
 
-                        u->cq_head      = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.head);
-                        u->cq_tail      = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.tail);
-                        u->cq_ring_mask = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.ring_mask);
-                        u->cqes         = (struct io_uring_cqe *)((uint8_t *)cq_ptr + p.cq_off.cqes);
-                        u->cq_entries   = p.cq_entries;
-                        u->use_uring    = true;
+                        ln->cq_head      = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.head);
+                        ln->cq_tail      = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.tail);
+                        ln->cq_ring_mask = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.ring_mask);
+                        ln->cqes         = (struct io_uring_cqe *)((uint8_t *)cq_ptr + p.cq_off.cqes);
+                        ln->cq_entries   = p.cq_entries;
+                        ln->use_uring    = true;
                     }
                 }
             }
-            if (!u->use_uring) {
-                if (u->sqes) munmap(u->sqes, u->sqes_sz);
-                if (u->cq_ring_ptr) munmap(u->cq_ring_ptr, u->cq_ring_sz);
-                if (u->sq_ring_ptr) munmap(u->sq_ring_ptr, u->sq_ring_sz);
-                close(u->ring_fd);
-                u->ring_fd = -1;
-                u->sqes = NULL;
-                u->cq_ring_ptr = NULL;
-                u->sq_ring_ptr = NULL;
+            if (!ln->use_uring) {
+                if (ln->sqes) munmap(ln->sqes, ln->sqes_sz);
+                if (ln->cq_ring_ptr) munmap(ln->cq_ring_ptr, ln->cq_ring_sz);
+                if (ln->sq_ring_ptr) munmap(ln->sq_ring_ptr, ln->sq_ring_sz);
+                close(ln->ring_fd);
+                ln->ring_fd = -1;
+                ln->sqes = NULL;
+                ln->cq_ring_ptr = NULL;
+                ln->sq_ring_ptr = NULL;
             }
         }
     }
 #else
+    (void)queue_depth;
     (void)force_pread;
 #endif
 #endif
+    return true;
+}
 
+static bool km_already_opened(const kimi_uring *u, const char *cand) {
+    for (int i = 0; i < u->n_lanes; i++) {
+        if (strcmp(u->lanes[i].opened_path, cand) == 0) return true;
+    }
+    return false;
+}
+
+static uint64_t km_expected_substripe_bytes(uint64_t logical_size, uint64_t unit_bytes,
+                                            uint32_t stripe_idx, uint32_t n_stripes) {
+    if (unit_bytes == 0ULL || n_stripes < 2u || stripe_idx >= n_stripes) return 0ULL;
+    uint64_t n_units = (logical_size + unit_bytes - 1ULL) / unit_bytes;
+    uint64_t pay = 0ULL;
+    for (uint64_t k = stripe_idx; k < n_units; k += (uint64_t)n_stripes) {
+        uint64_t off = k * unit_bytes;
+        uint64_t rem = logical_size - off;
+        pay += (rem < unit_bytes) ? rem : unit_bytes;
+    }
+    return KIMI_STRIPE_DATA_OFF + pay;
+}
+
+static bool km_probe_substripe_hdr(const char *path, uint64_t expect_logical,
+                                   kimi_stripe_hdr *hdr_out) {
+    plat_stat_t st;
+    if (plat_stat(path, &st) != 0 || (uint64_t)st.st_size < KIMI_STRIPE_DATA_OFF)
+        return false;
+    FILE *fp = plat_fopen(path, "rb");
+    if (!fp) return false;
+    kimi_stripe_hdr h;
+    bool ok = fread(&h, 1, sizeof(h), fp) == sizeof(h);
+    fclose(fp);
+    if (!ok) return false;
+    if (h.magic != KIMI_STRIPE_MAGIC || h.version != 1u ||
+        h.n_stripes < 2u || h.n_stripes > (uint32_t)KIMI_URING_MAX_LANES ||
+        h.stripe_idx == 0u || h.stripe_idx >= h.n_stripes ||
+        h.unit_bytes < 4096ULL || (h.unit_bytes % 4096ULL) != 0ULL ||
+        h.logical_size != expect_logical)
+        return false;
+    uint64_t want_sz = km_expected_substripe_bytes(h.logical_size, h.unit_bytes,
+                                                   h.stripe_idx, h.n_stripes);
+    if ((uint64_t)st.st_size < want_sz) return false;
+    *hdr_out = h;
+    return true;
+}
+
+kimi_uring *kimi_uring_open_striped(const char *path, const char *stripe_dirs,
+                                    uint32_t queue_depth, bool direct_io, bool force_pread) {
+    if (!path) return NULL;
+    if (queue_depth < 4u) queue_depth = 4u;
+    if (queue_depth > (uint32_t)KIMI_URING_MAX_CAP) queue_depth = (uint32_t)KIMI_URING_MAX_CAP;
+
+    kimi_uring *u = (kimi_uring *)calloc(1, sizeof(*u));
+    if (!u) return NULL;
+    for (int i = 0; i < KIMI_URING_MAX_LANES; i++) {
+        u->lanes[i].fd = -1;
+#if defined(__linux__)
+        u->lanes[i].ring_fd = -1;
+#endif
+    }
+
+    if (!km_lane_open(&u->lanes[0], path, queue_depth, direct_io, force_pread)) {
+        free(u);
+        return NULL;
+    }
+    plat_stat_t st0;
+    uint64_t base_size = (plat_stat(path, &st0) == 0 && st0.st_size > 0)
+                       ? (uint64_t)st0.st_size : 0ULL;
+    u->lanes[0].logical_size = base_size;
+    u->n_lanes = 1;
+    u->full_lane_ids[0] = 0;
+    u->n_full_lanes = 1;
+
+    if (!stripe_dirs) {
+        // Multi-mount cold shard directory search list; removed once --stripe-dirs lands on CLI.
+        stripe_dirs = getenv("RUNNER_KIMI_STRIPE_DIRS");
+    }
+    if (stripe_dirs && *stripe_dirs && base_size > 0ULL) {
+        const char *base = path;
+        for (const char *p = path; *p; p++) {
+            if (*p == '/' || *p == '\\') base = p + 1;
+        }
+        const char *cur = stripe_dirs;
+        while (*cur && u->n_lanes < KIMI_URING_MAX_LANES) {
+#if defined(_WIN32)
+            while (*cur == ';') cur++;
+            const char *end = cur;
+            while (*end && *end != ';') end++;
+#else
+            while (*cur == ':' || *cur == ';') cur++;
+            const char *end = cur;
+            while (*end && *end != ':' && *end != ';') end++;
+#endif
+            size_t dlen = (size_t)(end - cur);
+            while (dlen > 1u && (cur[dlen - 1u] == '/' || cur[dlen - 1u] == '\\'))
+                dlen--;
+            if (dlen > 0u && dlen < 3072u && *base) {
+                const char *sep = (cur[dlen - 1u] == '/' || cur[dlen - 1u] == '\\') ? "" : "/";
+                char sub_cand[4096], mir_cand[4096];
+                int ws = snprintf(sub_cand, sizeof(sub_cand), "%.*s%s%s.kmstripe",
+                                  (int)dlen, cur, sep, base);
+                kimi_stripe_hdr shdr;
+                if (ws > 0 && (size_t)ws < sizeof(sub_cand) &&
+                    !km_already_opened(u, sub_cand) &&
+                    km_probe_substripe_hdr(sub_cand, base_size, &shdr)) {
+                    kimi_uring_lane *ln = &u->lanes[u->n_lanes];
+                    if (km_lane_open(ln, sub_cand, queue_depth, direct_io, force_pread)) {
+                        ln->is_substripe = true;
+                        ln->stripe_idx   = shdr.stripe_idx;
+                        ln->n_stripes    = shdr.n_stripes;
+                        ln->unit_bytes   = shdr.unit_bytes;
+                        ln->logical_size = shdr.logical_size;
+                        u->n_lanes++;
+                    }
+                } else {
+                    int wm = snprintf(mir_cand, sizeof(mir_cand), "%.*s%s%s",
+                                      (int)dlen, cur, sep, base);
+                    plat_stat_t stm;
+                    if (wm > 0 && (size_t)wm < sizeof(mir_cand) &&
+                        !km_already_opened(u, mir_cand) &&
+                        plat_stat(mir_cand, &stm) == 0 &&
+                        (uint64_t)stm.st_size == base_size) {
+                        kimi_uring_lane *ln = &u->lanes[u->n_lanes];
+                        if (km_lane_open(ln, mir_cand, queue_depth, direct_io, force_pread)) {
+                            ln->logical_size = base_size;
+                            u->full_lane_ids[u->n_full_lanes++] = u->n_lanes;
+                            u->n_lanes++;
+                        }
+                    }
+                }
+            }
+            cur = end;
+        }
+    }
     return u;
+}
+
+kimi_uring *kimi_uring_open(const char *path, uint32_t queue_depth, bool direct_io, bool force_pread) {
+    return kimi_uring_open_striped(path, NULL, queue_depth, direct_io, force_pread);
 }
 
 void kimi_uring_close(kimi_uring *u) {
     if (!u) return;
-#if defined(__linux__)
-    if (u->sqes)        munmap(u->sqes, u->sqes_sz);
-    if (u->cq_ring_ptr) munmap(u->cq_ring_ptr, u->cq_ring_sz);
-    if (u->sq_ring_ptr) munmap(u->sq_ring_ptr, u->sq_ring_sz);
-    if (u->ring_fd >= 0) close(u->ring_fd);
-#endif
-#if defined(_WIN32)
-    if (u->fd >= 0) _close(u->fd);
-#else
-    if (u->fd >= 0) close(u->fd);
-#endif
+    for (int i = 0; i < u->n_lanes; i++)
+        km_lane_close(&u->lanes[i]);
     free(u);
 }
 
 const char *kimi_uring_backend(const kimi_uring *u) {
-    if (!u) return "none";
-    return u->use_uring ? "io_uring" : "pread";
+    if (!u || u->n_lanes <= 0) return "none";
+    return u->lanes[0].use_uring ? "io_uring" : "pread";
 }
 
 int kimi_uring_fd(const kimi_uring *u) {
-    return u ? u->fd : -1;
+    return (u && u->n_lanes > 0) ? u->lanes[0].fd : -1;
 }
 
 bool kimi_uring_is_direct(const kimi_uring *u) {
-    return u ? u->direct_io : false;
+    return (u && u->n_lanes > 0) ? u->lanes[0].direct_io : false;
+}
+
+int kimi_uring_lanes(const kimi_uring *u) {
+    return u ? u->n_lanes : 0;
 }
 
 int kimi_uring_inflight(const kimi_uring *u) {
-    return u ? u->inflight : 0;
+    return u ? u->total_inflight : 0;
+}
+
+static void km_lane_pread_one(kimi_uring_lane *ln, uint64_t phys_off,
+                              void *dst, uint32_t len, uint32_t user_tag) {
+    int next_tail = (ln->pread_cq_tail + 1) % KIMI_URING_MAX_CAP;
+#if defined(_WIN32)
+    int32_t got = -1;
+    if (_lseeki64(ln->fd, (__int64)phys_off, SEEK_SET) >= 0) {
+        int r = _read(ln->fd, dst, len);
+        got = (r >= 0) ? (int32_t)r : (int32_t)(-errno);
+    }
+    ln->pread_cq[ln->pread_cq_tail].user_tag = user_tag;
+    ln->pread_cq[ln->pread_cq_tail].res      = got;
+#else
+    ssize_t r;
+    do {
+        r = pread(ln->fd, dst, len, (off_t)phys_off);
+    } while (r < 0 && errno == EINTR);
+    ln->pread_cq[ln->pread_cq_tail].user_tag = user_tag;
+    ln->pread_cq[ln->pread_cq_tail].res      = (r >= 0) ? (int32_t)r : (int32_t)(-errno);
+#endif
+    ln->pread_cq_tail = next_tail;
+    ln->inflight++;
+}
+
+static int km_lane_pread_free_slots(const kimi_uring_lane *ln) {
+    int used = (ln->pread_cq_tail - ln->pread_cq_head + KIMI_URING_MAX_CAP) % KIMI_URING_MAX_CAP;
+    return (KIMI_URING_MAX_CAP - 1) - used;
 }
 
 int kimi_uring_submit_reads(kimi_uring *u, const kimi_io_req *reqs, int n_reqs) {
-    if (!u || !reqs || n_reqs <= 0) return 0;
+    if (!u || u->n_lanes <= 0 || !reqs || n_reqs <= 0) return 0;
+    if (n_reqs > KIMI_URING_MAX_CAP) n_reqs = KIMI_URING_MAX_CAP;
+
+    int lane_q[KIMI_URING_MAX_LANES] = {0};
+    int lane_pread_free[KIMI_URING_MAX_LANES];
+#if defined(__linux__)
+    uint32_t base_tail[KIMI_URING_MAX_LANES] = {0};
+    uint32_t sq_free[KIMI_URING_MAX_LANES] = {0};
+#endif
+    for (int li = 0; li < u->n_lanes; li++) {
+        kimi_uring_lane *ln = &u->lanes[li];
+        lane_pread_free[li] = km_lane_pread_free_slots(ln);
+#if defined(__linux__)
+        if (ln->use_uring) {
+            base_tail[li] = *ln->sq_tail;
+            uint32_t head = atomic_load_explicit((_Atomic uint32_t *)ln->sq_head, memory_order_acquire);
+            uint32_t used = base_tail[li] - head;
+            sq_free[li] = (used < ln->sq_entries) ? (ln->sq_entries - used) : 0u;
+        }
+#endif
+    }
+
+    int      req_lane[KIMI_URING_MAX_CAP];
+    uint64_t req_poff[KIMI_URING_MAX_CAP];
+    uint32_t rr_tmp = u->rr_cursor;
+    int      queued = 0;
+
+    for (int i = 0; i < n_reqs; i++) {
+        int chosen = -1;
+        uint64_t phys_off = reqs[i].offset;
+
+        for (int li = 1; li < u->n_lanes; li++) {
+            const kimi_uring_lane *ln = &u->lanes[li];
+            if (!ln->is_substripe || reqs[i].len == 0u) continue;
+            if (reqs[i].offset + (uint64_t)reqs[i].len > ln->logical_size) continue;
+            uint64_t u0 = reqs[i].offset / ln->unit_bytes;
+            uint64_t u1 = (reqs[i].offset + (uint64_t)reqs[i].len - 1ULL) / ln->unit_bytes;
+            if (u0 == u1 && (uint32_t)(u0 % (uint64_t)ln->n_stripes) == ln->stripe_idx) {
+                chosen = li;
+                phys_off = KIMI_STRIPE_DATA_OFF +
+                           (u0 / (uint64_t)ln->n_stripes) * ln->unit_bytes +
+                           (reqs[i].offset % ln->unit_bytes);
+                break;
+            }
+        }
+        bool used_rr = false;
+        if (chosen < 0) {
+            chosen = u->full_lane_ids[rr_tmp % (uint32_t)u->n_full_lanes];
+            used_rr = true;
+        }
+
+        const kimi_uring_lane *cln = &u->lanes[chosen];
+        if (lane_q[chosen] >= lane_pread_free[chosen]) break;
+#if defined(__linux__)
+        if (cln->use_uring && (uint32_t)lane_q[chosen] >= sq_free[chosen]) break;
+#else
+        (void)cln;
+#endif
+        if (used_rr) rr_tmp++;
+        req_lane[queued] = chosen;
+        req_poff[queued] = phys_off;
+        lane_q[chosen]++;
+        queued++;
+    }
+
+    if (queued == 0) return 0;
+    u->rr_cursor = rr_tmp;
+
+    for (int li = 0; li < u->n_lanes; li++) {
+        if (lane_q[li] <= 0) continue;
+        kimi_uring_lane *ln = &u->lanes[li];
 
 #if defined(__linux__)
-    if (u->use_uring) {
-        uint32_t base_tail = *u->sq_tail;
-        uint32_t tail = base_tail;
-        uint32_t head = atomic_load_explicit((_Atomic uint32_t *)u->sq_head, memory_order_acquire);
-        uint32_t mask = *u->sq_ring_mask;
-        int queued = 0;
-
-        for (int i = 0; i < n_reqs; i++) {
-            if ((tail - head) >= u->sq_entries) break;
-            uint32_t idx = tail & mask;
-            struct io_uring_sqe *sqe = &u->sqes[idx];
-            memset(sqe, 0, sizeof(*sqe));
-            sqe->opcode    = IORING_OP_READ;
-            sqe->fd        = u->fd;
-            sqe->off       = reqs[i].offset;
-            sqe->addr      = (uint64_t)(uintptr_t)reqs[i].dst;
-            sqe->len       = reqs[i].len;
-            sqe->user_data = (uint64_t)reqs[i].user_tag;
-            u->sq_array[idx] = idx;
-            tail++;
-            queued++;
-        }
-        if (queued == 0) return 0;
-        atomic_store_explicit((_Atomic uint32_t *)u->sq_tail, tail, memory_order_release);
-        int submitted = 0;
-        while (submitted < queued) {
-            int ret;
-            do {
-                ret = km_sys_io_uring_enter(u->ring_fd, (unsigned)(queued - submitted), 0u, 0u);
-            } while (ret < 0 && errno == EINTR);
-            if (ret <= 0) {
-                atomic_store_explicit((_Atomic uint32_t *)u->sq_tail,
-                                      base_tail + (uint32_t)submitted, memory_order_release);
-                u->inflight += submitted;
-                return (submitted > 0) ? submitted : -1;
+        if (ln->use_uring) {
+            uint32_t tail = base_tail[li];
+            uint32_t mask = *ln->sq_ring_mask;
+            int lane_ord[KIMI_URING_MAX_CAP];
+            int k = 0;
+            for (int i = 0; i < queued; i++) {
+                if (req_lane[i] != li) continue;
+                uint32_t idx = tail & mask;
+                struct io_uring_sqe *sqe = &ln->sqes[idx];
+                memset(sqe, 0, sizeof(*sqe));
+                sqe->opcode    = IORING_OP_READ;
+                sqe->fd        = ln->fd;
+                sqe->off       = req_poff[i];
+                sqe->addr      = (uint64_t)(uintptr_t)reqs[i].dst;
+                sqe->len       = reqs[i].len;
+                sqe->user_data = (uint64_t)reqs[i].user_tag;
+                ln->sq_array[idx] = idx;
+                lane_ord[k++] = i;
+                tail++;
             }
-            submitted += ret;
+            atomic_store_explicit((_Atomic uint32_t *)ln->sq_tail, tail, memory_order_release);
+            int submitted = 0;
+            bool short_err = false;
+            while (submitted < k) {
+                int ret;
+                do {
+                    ret = km_sys_io_uring_enter(ln->ring_fd, (unsigned)(k - submitted), 0u, 0u);
+                } while (ret < 0 && errno == EINTR);
+                if (ret <= 0) {
+                    atomic_store_explicit((_Atomic uint32_t *)ln->sq_tail,
+                                          base_tail[li] + (uint32_t)submitted,
+                                          memory_order_release);
+                    ln->inflight += submitted;
+                    u->total_inflight += submitted;
+                    if (u->n_lanes == 1) {
+                        return (submitted > 0) ? submitted : -1;
+                    }
+                    // Multi-lane partial/short enter: complete remaining SQEs of this lane
+                    // synchronously into pread_cq so the contiguous prefix [0..queued) stays intact.
+                    for (int j = submitted; j < k; j++) {
+                        int ri = lane_ord[j];
+                        km_lane_pread_one(ln, req_poff[ri], reqs[ri].dst,
+                                          reqs[ri].len, reqs[ri].user_tag);
+                        u->total_inflight++;
+                    }
+                    short_err = true;
+                    break;
+                }
+                submitted += ret;
+            }
+            if (!short_err) {
+                ln->inflight += submitted;
+                u->total_inflight += submitted;
+            }
+            continue;
         }
-        u->inflight += submitted;
-        return submitted;
-    }
 #endif
 
-    int done = 0;
-    for (int i = 0; i < n_reqs; i++) {
-        int next_tail = (u->pread_cq_tail + 1) % KIMI_URING_MAX_CAP;
-        if (next_tail == u->pread_cq_head) break;
-#if defined(_WIN32)
-        int32_t got = -1;
-        if (_lseeki64(u->fd, (__int64)reqs[i].offset, SEEK_SET) >= 0) {
-            int r = _read(u->fd, reqs[i].dst, reqs[i].len);
-            got = (r >= 0) ? (int32_t)r : (int32_t)(-errno);
+        for (int i = 0; i < queued; i++) {
+            if (req_lane[i] != li) continue;
+            km_lane_pread_one(ln, req_poff[i], reqs[i].dst, reqs[i].len, reqs[i].user_tag);
+            u->total_inflight++;
         }
-        u->pread_cq[u->pread_cq_tail].user_tag = reqs[i].user_tag;
-        u->pread_cq[u->pread_cq_tail].res      = got;
-#else
-        ssize_t r;
-        do {
-            r = pread(u->fd, reqs[i].dst, reqs[i].len, (off_t)reqs[i].offset);
-        } while (r < 0 && errno == EINTR);
-        u->pread_cq[u->pread_cq_tail].user_tag = reqs[i].user_tag;
-        u->pread_cq[u->pread_cq_tail].res      = (r >= 0) ? (int32_t)r : (int32_t)(-errno);
-#endif
-        u->pread_cq_tail = next_tail;
-        u->inflight++;
-        done++;
     }
-    return done;
+    return queued;
 }
 
 int kimi_uring_harvest(kimi_uring *u, kimi_io_cqe *out, int max_out, int min_complete) {
-    if (!u || !out || max_out <= 0) return 0;
-    if (min_complete > u->inflight) min_complete = u->inflight;
+    if (!u || u->n_lanes <= 0 || !out || max_out <= 0) return 0;
+    if (min_complete > u->total_inflight) min_complete = u->total_inflight;
     if (min_complete > max_out) min_complete = max_out;
 
-#if defined(__linux__)
-    if (u->use_uring) {
-        int total = 0;
-        while (total < max_out) {
-            uint32_t head = *u->cq_head;
-            uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)u->cq_tail, memory_order_acquire);
-            uint32_t mask = *u->cq_ring_mask;
-            while (head != tail && total < max_out) {
-                struct io_uring_cqe *cqe = &u->cqes[head & mask];
-                out[total].user_tag = (uint32_t)cqe->user_data;
-                out[total].res      = cqe->res;
-                head++;
-                total++;
-                u->inflight--;
-            }
-            atomic_store_explicit((_Atomic uint32_t *)u->cq_head, head, memory_order_release);
-            if (total >= min_complete) break;
-
-            unsigned wait_n = (unsigned)(min_complete - total);
-            int ret;
-            do {
-                ret = km_sys_io_uring_enter(u->ring_fd, 0u, wait_n, IORING_ENTER_GETEVENTS);
-            } while (ret < 0 && errno == EINTR);
-            if (ret < 0) return (total > 0) ? total : -1;
-        }
-        return total;
-    }
-#endif
-
     int total = 0;
-    while (u->pread_cq_head != u->pread_cq_tail && total < max_out) {
-        out[total++] = u->pread_cq[u->pread_cq_head];
-        u->pread_cq_head = (u->pread_cq_head + 1) % KIMI_URING_MAX_CAP;
-        u->inflight--;
+    while (total < max_out) {
+        for (int step = 0; step < u->n_lanes && total < max_out; step++) {
+            int li = (int)((u->harvest_cursor + (uint32_t)step) % (uint32_t)u->n_lanes);
+            kimi_uring_lane *ln = &u->lanes[li];
+
+            while (ln->pread_cq_head != ln->pread_cq_tail && total < max_out) {
+                out[total++] = ln->pread_cq[ln->pread_cq_head];
+                ln->pread_cq_head = (ln->pread_cq_head + 1) % KIMI_URING_MAX_CAP;
+                ln->inflight--;
+                u->total_inflight--;
+            }
+
+#if defined(__linux__)
+            if (ln->use_uring && total < max_out) {
+                uint32_t head = *ln->cq_head;
+                uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)ln->cq_tail,
+                                                     memory_order_acquire);
+                uint32_t mask = *ln->cq_ring_mask;
+                int got = 0;
+                while (head != tail && total < max_out) {
+                    struct io_uring_cqe *cqe = &ln->cqes[head & mask];
+                    out[total].user_tag = (uint32_t)cqe->user_data;
+                    out[total].res      = cqe->res;
+                    head++;
+                    total++;
+                    got++;
+                    ln->inflight--;
+                    u->total_inflight--;
+                }
+                if (got > 0) {
+                    atomic_store_explicit((_Atomic uint32_t *)ln->cq_head, head,
+                                          memory_order_release);
+                }
+            }
+#endif
+        }
+
+        if (total >= min_complete || u->total_inflight <= 0) break;
+
+#if defined(__linux__)
+        int active_uring_lanes = 0;
+        int wait_li = -1;
+        for (int step = 0; step < u->n_lanes; step++) {
+            int li = (int)((u->harvest_cursor + (uint32_t)step) % (uint32_t)u->n_lanes);
+            if (u->lanes[li].use_uring && u->lanes[li].inflight > 0) {
+                active_uring_lanes++;
+                if (wait_li < 0) wait_li = li;
+            }
+        }
+        if (wait_li < 0) break;
+        u->harvest_cursor = (uint32_t)(wait_li + 1);
+        unsigned wait_n = (active_uring_lanes == 1)
+                        ? (unsigned)(min_complete - total)
+                        : 1u;
+        if (wait_n > (unsigned)u->lanes[wait_li].inflight)
+            wait_n = (unsigned)u->lanes[wait_li].inflight;
+        int ret;
+        do {
+            ret = km_sys_io_uring_enter(u->lanes[wait_li].ring_fd, 0u,
+                                        wait_n, IORING_ENTER_GETEVENTS);
+        } while (ret < 0 && errno == EINTR);
+        if (ret < 0) return (total > 0) ? total : -1;
+#else
+        break;
+#endif
     }
     return total;
+}
+
+bool kimi_uring_write_substripe(const char *src_path, const char *dst_path,
+                                uint32_t stripe_idx, uint32_t n_stripes, uint64_t unit_bytes) {
+    if (!src_path || !dst_path || n_stripes < 2u || n_stripes > (uint32_t)KIMI_URING_MAX_LANES ||
+        stripe_idx == 0u || stripe_idx >= n_stripes ||
+        unit_bytes < 4096ULL || (unit_bytes % 4096ULL) != 0ULL)
+        return false;
+
+    plat_stat_t st;
+    if (plat_stat(src_path, &st) != 0 || st.st_size <= 0) return false;
+    uint64_t logical_size = (uint64_t)st.st_size;
+
+    FILE *sfp = plat_fopen(src_path, "rb");
+    if (!sfp) return false;
+
+    char tmp_p[4096];
+    bool made = false;
+    FILE *dfp = plat_fopen_partial(dst_path, "tmp", tmp_p, sizeof(tmp_p), &made);
+    if (!dfp) {
+        fclose(sfp);
+        return false;
+    }
+
+    uint8_t hdr_page[4096];
+    memset(hdr_page, 0, sizeof(hdr_page));
+    kimi_stripe_hdr hdr = {
+        .magic        = KIMI_STRIPE_MAGIC,
+        .version      = 1u,
+        .stripe_idx   = stripe_idx,
+        .n_stripes    = n_stripes,
+        .unit_bytes   = unit_bytes,
+        .logical_size = logical_size
+    };
+    memcpy(hdr_page, &hdr, sizeof(hdr));
+    bool ok = fwrite(hdr_page, 1, sizeof(hdr_page), dfp) == sizeof(hdr_page);
+
+    size_t chunk_cap = (unit_bytes < (4ULL << 20)) ? (size_t)unit_bytes : (size_t)(4ULL << 20);
+    uint8_t *buf = (uint8_t *)malloc(chunk_cap);
+    if (!buf) ok = false;
+
+    uint64_t n_units = (logical_size + unit_bytes - 1ULL) / unit_bytes;
+    for (uint64_t k = stripe_idx; ok && k < n_units; k += (uint64_t)n_stripes) {
+        uint64_t off = k * unit_bytes;
+        uint64_t rem = logical_size - off;
+        if (rem > unit_bytes) rem = unit_bytes;
+#if defined(_WIN32)
+        if (_fseeki64(sfp, (__int64)off, SEEK_SET) != 0) { ok = false; break; }
+#else
+        if (fseeko(sfp, (off_t)off, SEEK_SET) != 0) { ok = false; break; }
+#endif
+        while (rem > 0ULL) {
+            size_t step = (rem > (uint64_t)chunk_cap) ? chunk_cap : (size_t)rem;
+            if (fread(buf, 1, step, sfp) != step ||
+                fwrite(buf, 1, step, dfp) != step) {
+                ok = false;
+                break;
+            }
+            rem -= (uint64_t)step;
+        }
+    }
+
+    free(buf);
+    if (ok) ok = (fflush(dfp) == 0 && !ferror(dfp));
+    if (fclose(dfp) != 0) ok = false;
+    fclose(sfp);
+
+    if (!ok || !plat_replace_file(tmp_p, dst_path)) {
+        if (made) (void)plat_remove(tmp_p);
+        return false;
+    }
+    return true;
 }
 
 void *kimi_alloc_aligned4k(size_t bytes) {

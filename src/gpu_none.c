@@ -1038,4 +1038,5 @@ bool      gpu_kimi_launch(gpu_kimi *g, int kid, unsigned gx, unsigned gy, unsign
 }
 bool      gpu_kimi_sync_stream(gpu_kimi *g, int stream_id) { (void)g; (void)stream_id; return false; }
 bool      gpu_kimi_sync(gpu_kimi *g) { (void)g; return false; }
+bool      gpu_kimi_has_kernel(const gpu_kimi *g, int kid) { (void)g; (void)kid; return false; }
 #endif

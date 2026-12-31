@@ -829,7 +829,7 @@ $(OBJDIR)/mldsa_%.o: src/mldsa/%.c $(wildcard src/mldsa/*.h) src/mldsa.h
 
 # cuda.c embeds kernels_ptx.h, metal.m the shader headers: a regenerated
 # header must rebuild the backend object (the same rule `runner` carries)
-$(OBJDIR)/cuda.o: src/cuda.c $(HDR) src/kernels_ptx.h src/kimi_ptx.h
+$(OBJDIR)/cuda.o: src/cuda.c $(HDR) src/kernels_ptx.h src/kimi_ptx.h src/kimi_ptx120.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
 $(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h src/kernels_metal_ink2.h src/kernels_metal_nc.h src/kernels_metal_mpp.h
