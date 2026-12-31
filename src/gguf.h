@@ -49,9 +49,11 @@ typedef struct {
     void       *map;
     size_t      map_size;
     size_t      data_offset; // byte offset of tensor data in `map` (past header)
+    char       *map_path;    // exact opened path of `map` (single file or part 0)
     void      **maps;       // split GGUF ownership; NULL for a single file
     size_t     *map_sizes;
     size_t     *map_data_offsets; // per-part tensor data offset; NULL for single file
+    char      **map_paths;  // exact opened path per split part; NULL for single file
     uint32_t    n_maps;
     uint64_t    mapped_size; // mapped bytes, or estimated bytes for header-only handles
     uint32_t    version;
@@ -93,6 +95,7 @@ void        *gguf_map_part(const gguf_file *g, uint32_t i, size_t *size);
 // Byte offset of the tensor data section within mapping part `i` (skipping
 // the GGUF header and metadata prefix). Returns 0 if out of range.
 size_t       gguf_map_data_offset(const gguf_file *g, uint32_t i);
+const char  *gguf_map_path(const gguf_file *g, uint32_t i);
 // Parse metadata and tensor DESCRIPTORS from a file whose data section may be
 // absent or short -- a header-only download, or the first few megabytes of a
 // remote file. This is a separate read path on purpose: gguf_open() refuses a

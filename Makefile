@@ -673,7 +673,7 @@ TEST_KIMI_SRC = tests/test_kimi.c $(OBJDIR)/kimi_derive.o $(OBJDIR)/uring_io.o $
                 $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o \
                 $(OBJDIR)/sample.o $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/engine.o \
                 $(OBJDIR)/vramreg.o $(OBJDIR)/json.o $(OBJDIR)/envelope.o \
-                $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(QUANTS_OBJ) $(PMATH_OBJ) $(GPU_OBJ)
+                $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(QUANTS_OBJ) $(QUANTIZE_OBJ) $(PMATH_OBJ) $(GPU_OBJ)
 $(TEST_KIMI): $(TEST_KIMI_SRC) $(HDR)
 	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_KIMI_SRC) -o $@ $(LDFLAGS)
 
@@ -829,7 +829,7 @@ $(OBJDIR)/mldsa_%.o: src/mldsa/%.c $(wildcard src/mldsa/*.h) src/mldsa.h
 
 # cuda.c embeds kernels_ptx.h, metal.m the shader headers: a regenerated
 # header must rebuild the backend object (the same rule `runner` carries)
-$(OBJDIR)/cuda.o: src/cuda.c $(HDR) src/kernels_ptx.h src/kimi_ptx.h
+$(OBJDIR)/cuda.o: src/cuda.c $(HDR) src/kernels_ptx.h src/kimi_ptx.h src/kimi_ptx120.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
 $(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h src/kernels_metal_ink2.h src/kernels_metal_nc.h src/kernels_metal_mpp.h

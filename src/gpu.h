@@ -1424,12 +1424,15 @@ enum {
     GPU_KIMI_K_DSA_CACHE_STORE,
     GPU_KIMI_K_DSA_IDX_SCORE,
     GPU_KIMI_K_DSA_MLA_ABSORBED_CTX,
+    GPU_KIMI_K_DSA_ABSORB_Q_WKB,
+    GPU_KIMI_K_DSA_PROJ_WVB_GATED,
     GPU_KIMI_K_MLA_APPLY_GATE,
     GPU_KIMI_K_MATVEC_UNIVERSAL,
     GPU_KIMI_K_RANS_DECODE_PLANE,
     GPU_KIMI_K_DSPARK_QKNORM_ROPE,
     GPU_KIMI_K_DSPARK_SWA_GQA,
     GPU_KIMI_K_DSPARK_STORE_KV,
+    GPU_KIMI_K_SM120_GEMM_MXF8F6F4,
     GPU_KIMI_K_COUNT
 };
 
@@ -1490,10 +1493,14 @@ static inline bool      gpu_kimi_sync_stream(gpu_kimi *g, int stream_id) {
     (void)g; (void)stream_id; return false;
 }
 static inline bool      gpu_kimi_sync(gpu_kimi *g) { (void)g; return false; }
+static inline bool      gpu_kimi_has_kernel(const gpu_kimi *g, int kid) {
+    (void)g; (void)kid; return false;
+}
 #else
 gpu_kimi *gpu_kimi_open(void);
 void      gpu_kimi_close(gpu_kimi *g);
 bool      gpu_kimi_activate(gpu_kimi *g);
+bool      gpu_kimi_has_kernel(const gpu_kimi *g, int kid);
 bool      gpu_kimi_alloc(gpu_kimi *g, uint64_t *dptr, size_t nbytes);
 void      gpu_kimi_free_ptr(gpu_kimi *g, uint64_t dptr);
 void     *gpu_kimi_host_alloc(gpu_kimi *g, size_t nbytes, bool *pinned_out);

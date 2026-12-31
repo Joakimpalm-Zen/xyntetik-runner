@@ -431,9 +431,13 @@ static bool gguf_open_one_x(gguf_file *g, const char *path, bool header_only) {
         uint64_t total;
         if (!checked_u64_add(data_start, g->data_bytes, &total)) goto invalid;
         g->mapped_size = total;      // what the WHOLE file would be
+        g->map_path = strdup(path);
+        if (!g->map_path) goto fail;
         return true;
     }
     g->mapped_size = g->map_size;
+    g->map_path = strdup(path);
+    if (!g->map_path) goto fail;
     return true;
 
 invalid:
@@ -501,15 +505,67 @@ bool gguf_open_header_with_error(gguf_file *g, const char *path, gguf_header_err
     return gguf_open_set(g, path, true, error);
 }
 
-static bool split_part_path(char *out, size_t cap, const char *path,
-                            uint32_t current, uint32_t count, uint32_t wanted) {
+static bool split_resolve_stripe_dirs(char *out, size_t cap, bool *used_stripe_out) {
+    if (used_stripe_out) *used_stripe_out = false;
+    plat_stat_t st;
+    if (plat_stat(out, &st) == 0) return true;
+    // Multi-mount cold shard directory search list; removed once --stripe-dirs lands on CLI.
+    const char *dirs = getenv("RUNNER_KIMI_STRIPE_DIRS");
+    if (!dirs || !*dirs) return true;
+
+    const char *base = out;
+    for (const char *p = out; *p; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    if (!*base) return true;
+
+    const char *cur = dirs;
+    while (*cur) {
+#if defined(_WIN32)
+        while (*cur == ';') cur++;
+        const char *end = cur;
+        while (*end && *end != ';') end++;
+#else
+        while (*cur == ':' || *cur == ';') cur++;
+        const char *end = cur;
+        while (*end && *end != ':' && *end != ';') end++;
+#endif
+        size_t dlen = (size_t)(end - cur);
+        while (dlen > 1u && (cur[dlen - 1u] == '/' || cur[dlen - 1u] == '\\'))
+            dlen--;
+        if (dlen > 0u && dlen < 3072u) {
+            char cand[4096];
+            const char *sep = (cur[dlen - 1u] == '/' || cur[dlen - 1u] == '\\') ? "" : "/";
+            int w = snprintf(cand, sizeof cand, "%.*s%s%s", (int)dlen, cur, sep, base);
+            if (w > 0 && (size_t)w < sizeof cand && (size_t)w < cap &&
+                plat_stat(cand, &st) == 0) {
+                memcpy(out, cand, (size_t)w + 1u);
+                if (used_stripe_out) *used_stripe_out = true;
+                return true;
+            }
+        }
+        cur = end;
+    }
+    return true;
+}
+
+static bool split_part_path_ex(char *out, size_t cap, const char *path,
+                               uint32_t current, uint32_t count, uint32_t wanted,
+                               bool allow_kimi_stripe, bool *used_stripe_out) {
+    if (used_stripe_out) *used_stripe_out = false;
     char suffix[64];
     snprintf(suffix, sizeof suffix, "-%05u-of-%05u.gguf", current + 1, count);
     size_t n = strlen(path), sn = strlen(suffix);
     if (n < sn || strcmp(path + n - sn, suffix) != 0) return false;
+    if (wanted == current) {
+        int wrote = snprintf(out, cap, "%s", path);
+        return wrote > 0 && (size_t)wrote < cap;
+    }
     int wrote = snprintf(out, cap, "%.*s-%05u-of-%05u.gguf",
                          (int)(n - sn), path, wanted + 1, count);
-    return wrote > 0 && (size_t)wrote < cap;
+    if (!(wrote > 0 && (size_t)wrote < cap)) return false;
+    if (allow_kimi_stripe) split_resolve_stripe_dirs(out, cap, used_stripe_out);
+    return true;
 }
 
 // a scalar array element's stored size by GGUF type (0: not a scalar)
@@ -605,36 +661,56 @@ static const gguf_kv *split_kv_contradiction(gguf_file *p0, gguf_file *pi, const
 // part count; a single file is itself (1 part, its own size). false: the path cannot be read.
 // Which part of its set this file is, from its own header (split.no of split.count; a single file is part 0 of 1).
 // The one header read a caller of the set's paths needs: each part's path is then the name's arithmetic.
-static bool split_probe(const char *path, uint32_t *current, uint32_t *count) {
+static bool split_probe(const char *path, uint32_t *current, uint32_t *count, bool *is_kimi_out) {
     gguf_file probe;
     if (!gguf_open_one_x(&probe, path, true)) return false;
     uint32_t n = gguf_get_u32(&probe, "split.count", 0);
     *current = gguf_get_u32(&probe, "split.no", UINT32_MAX);
+    const char *arch = gguf_get_str(&probe, "general.architecture", NULL);
+    bool maybe_kimi = (arch != NULL) ? (strcmp(arch, "kimi") == 0) : (*current > 0 && n > 1);
     gguf_close(&probe);
     *count = n <= 1 ? 1 : n;
+    if (is_kimi_out) *is_kimi_out = maybe_kimi;
     return true;
 }
 
 // part i's path, for a file that is part `current` of `count` (split_probe's answer)
-static bool split_sibling(const char *path, uint32_t current, uint32_t count, uint32_t i, char *out, size_t cap) {
+static bool split_sibling(const char *path, uint32_t current, uint32_t count, uint32_t i,
+                          bool allow_kimi_stripe, char *out, size_t cap) {
     if (count <= 1) {
         if (i != 0) return false;
         int wrote = snprintf(out, cap, "%s", path);
         return wrote > 0 && (size_t)wrote < cap;
     }
     if (current >= count || i >= count) return false;
-    return split_part_path(out, cap, path, current, count, i);
+    return split_part_path_ex(out, cap, path, current, count, i, allow_kimi_stripe, NULL);
 }
 
 bool gguf_set_name(const char *path, char *first, size_t cap, uint32_t *n_parts, long long *bytes) {
     uint32_t cur = 0, n = 1;
-    if (!split_probe(path, &cur, &n) || !split_sibling(path, cur, n, 0, first, cap)) return false;
+    bool maybe_kimi = false;
+    if (!split_probe(path, &cur, &n, &maybe_kimi)) return false;
+    bool first_used_stripe = false;
+    if (n <= 1) {
+        if (!split_sibling(path, cur, n, 0, false, first, cap)) return false;
+    } else {
+        if (cur >= n || !split_part_path_ex(first, cap, path, cur, n, 0, maybe_kimi, &first_used_stripe))
+            return false;
+        if (cur > 0 && maybe_kimi) {
+            gguf_file p0;
+            if (!gguf_open_one_x(&p0, first, true)) return false;
+            const char *a0 = gguf_get_str(&p0, "general.architecture", NULL);
+            maybe_kimi = (a0 != NULL && strcmp(a0, "kimi") == 0);
+            gguf_close(&p0);
+            if (!maybe_kimi && first_used_stripe) return false;
+        }
+    }
     if (bytes) {   // each part's size from the file system: no part's header is read again
         long long total = 0;
         for (uint32_t i = 0; i < n; i++) {
             char part[4096];
             plat_stat_t st;
-            if (!split_sibling(path, cur, n, i, part, sizeof part) || plat_stat(part, &st) != 0) { total = -1; break; }
+            if (!split_sibling(path, cur, n, i, maybe_kimi, part, sizeof part) || plat_stat(part, &st) != 0) { total = -1; break; }
             total += (long long)st.st_size;
         }
         *bytes = total;
@@ -645,10 +721,22 @@ bool gguf_set_name(const char *path, char *first, size_t cap, uint32_t *n_parts,
 
 bool gguf_split_part_path(const char *path, uint32_t i, char *out, size_t cap, uint32_t *count) {
     uint32_t cur = 0, n = 1;
+    bool maybe_kimi = false;
     // this part's own header: the question is which part this file is
-    if (!split_probe(path, &cur, &n)) return false;
+    if (!split_probe(path, &cur, &n, &maybe_kimi)) return false;
+    if (cur > 0 && n > 1 && maybe_kimi) {
+        char first[4096];
+        bool first_used_stripe = false;
+        if (!split_part_path_ex(first, sizeof first, path, cur, n, 0, true, &first_used_stripe)) return false;
+        gguf_file p0;
+        if (!gguf_open_one_x(&p0, first, true)) return false;
+        const char *a0 = gguf_get_str(&p0, "general.architecture", NULL);
+        maybe_kimi = (a0 != NULL && strcmp(a0, "kimi") == 0);
+        gguf_close(&p0);
+        if (!maybe_kimi && first_used_stripe) return false;
+    }
     if (count) *count = n;
-    return split_sibling(path, cur, n, i, out, cap);
+    return split_sibling(path, cur, n, i, maybe_kimi, out, cap);
 }
 
 bool gguf_open(gguf_file *g, const char *path) {
@@ -684,8 +772,12 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf
         return false;
     }
 
+    const char *probe_arch = gguf_get_str(&probe, "general.architecture", NULL);
+    bool allow_kimi_stripe = (probe_arch != NULL) ? (strcmp(probe_arch, "kimi") == 0) : (current > 0);
+    bool first_used_stripe = false;
     char first[4096];
-    if (!split_part_path(first, sizeof first, path, current, count, 0)) {
+    if (!split_part_path_ex(first, sizeof first, path, current, count, 0,
+                            allow_kimi_stripe, &first_used_stripe)) {
         fprintf(stderr, "error: split GGUF filename does not follow "
                 "<prefix>-00001-of-%05u.gguf: %s\n", count, path);
         if (error) error->code = GGUF_HEADER_INVALID_SPLIT;
@@ -703,13 +795,32 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf
     gguf_header_error failure = { .part_count = count };
     for (uint32_t i = 0; i < count; i++) {
         char part_path[4096] = {0};
-        if (!split_part_path(part_path, sizeof part_path, first, 0, count, i) ||
-            !gguf_open_one_x(&parts[i], part_path, header_only)) {
+        if (i == 0) {
+            snprintf(part_path, sizeof part_path, "%s", first);
+        } else if (!split_part_path_ex(part_path, sizeof part_path, path, current, count, i,
+                                       allow_kimi_stripe, NULL)) {
             fprintf(stderr, "error: missing or unreadable split GGUF part %u/%u: %s\n",
                     i + 1, count, part_path);
             failure.code = GGUF_HEADER_UNREADABLE_PART;
             failure.part = i + 1;
             break;
+        }
+        if (!gguf_open_one_x(&parts[i], part_path, header_only)) {
+            fprintf(stderr, "error: missing or unreadable split GGUF part %u/%u: %s\n",
+                    i + 1, count, part_path);
+            failure.code = GGUF_HEADER_UNREADABLE_PART;
+            failure.part = i + 1;
+            break;
+        }
+        const char *arch0_chk = gguf_get_str(&parts[0], "general.architecture", NULL);
+        if (i == 0) {
+            allow_kimi_stripe = (arch0_chk != NULL && strcmp(arch0_chk, "kimi") == 0);
+            if (!allow_kimi_stripe && first_used_stripe) {
+                fprintf(stderr, "error: missing or unreadable split GGUF part 1/%u\n", count);
+                failure.code = GGUF_HEADER_UNREADABLE_PART;
+                failure.part = 1;
+                break;
+            }
         }
         uint32_t no = gguf_get_u32(&parts[i], "split.no", UINT32_MAX);
         uint32_t nc = gguf_get_u32(&parts[i], "split.count", 0);
@@ -775,9 +886,10 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf
     void **maps = calloc(count, sizeof(*maps));
     size_t *sizes = calloc(count, sizeof(*sizes));
     size_t *doffs = calloc(count, sizeof(*doffs));
-    if ((total && !merged) || !maps || !sizes || !doffs) {
+    char **mpaths = calloc(count, sizeof(*mpaths));
+    if ((total && !merged) || !maps || !sizes || !doffs || !mpaths) {
         if (error) error->code = GGUF_HEADER_NO_MEMORY;
-        free(merged); free(maps); free(sizes); free(doffs);
+        free(merged); free(maps); free(sizes); free(doffs); free(mpaths);
         for (uint32_t i = 0; i < count; i++) gguf_close(&parts[i]);
         free(parts);
         return false;
@@ -791,9 +903,11 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf
         maps[i] = parts[i].map;
         sizes[i] = parts[i].map_size;
         doffs[i] = parts[i].data_offset;
+        mpaths[i] = parts[i].map_path;
         all_mincore_safe = all_mincore_safe && parts[i].mincore_safe;
         parts[i].map = NULL;
         parts[i].map_size = 0;
+        parts[i].map_path = NULL;
     }
 
     *g = parts[0];
@@ -803,11 +917,13 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf
     g->maps = maps;
     g->map_sizes = sizes;
     g->map_data_offsets = doffs;
+    g->map_paths = mpaths;
     g->n_maps = count;
     g->mapped_size = mapped;
     g->map = maps[0];
     g->map_size = sizes[0];
     g->data_offset = doffs[0];
+    g->map_path = mpaths[0];
     g->mincore_safe = all_mincore_safe;
     for (uint32_t i = 1; i < count; i++) gguf_close(&parts[i]);
     free(parts);
@@ -843,30 +959,64 @@ bool gguf_attach(gguf_file *g, gguf_file *extra) {
                                   (size_t)(g->n_tensors + keep) * sizeof(*merged));
     if (!merged) return false;
     g->tensors = merged;
-    void  **maps  = calloc((size_t)n_old + n_new, sizeof(*maps));
-    size_t *sizes = calloc((size_t)n_old + n_new, sizeof(*sizes));
-    size_t *doffs = calloc((size_t)n_old + n_new, sizeof(*doffs));
-    if (!maps || !sizes || !doffs) { free(maps); free(sizes); free(doffs); return false; }
+    void  **maps   = calloc((size_t)n_old + n_new, sizeof(*maps));
+    size_t *sizes  = calloc((size_t)n_old + n_new, sizeof(*sizes));
+    size_t *doffs  = calloc((size_t)n_old + n_new, sizeof(*doffs));
+    char  **mpaths = calloc((size_t)n_old + n_new, sizeof(*mpaths));
+    if (!maps || !sizes || !doffs || !mpaths) {
+        free(maps); free(sizes); free(doffs); free(mpaths);
+        return false;
+    }
     for (uint32_t i = 0; i < n_old; i++) {
         maps[i] = gguf_map_part(g, i, &sizes[i]);
         doffs[i] = gguf_map_data_offset(g, i);
+        const char *p = gguf_map_path(g, i);
+        if (p) {
+            mpaths[i] = strdup(p);
+            if (!mpaths[i]) {
+                for (uint32_t k = 0; k < i; k++) free(mpaths[k]);
+                free(maps); free(sizes); free(doffs); free(mpaths);
+                return false;
+            }
+        }
     }
     for (uint32_t i = 0; i < n_new; i++) {
         maps[n_old + i] = gguf_map_part(extra, i, &sizes[n_old + i]);
         doffs[n_old + i] = gguf_map_data_offset(extra, i);
+        const char *p = gguf_map_path(extra, i);
+        if (p) {
+            mpaths[n_old + i] = strdup(p);
+            if (!mpaths[n_old + i]) {
+                for (uint32_t k = 0; k < n_old + i; k++) free(mpaths[k]);
+                free(maps); free(sizes); free(doffs); free(mpaths);
+                return false;
+            }
+        }
     }
     for (uint64_t i = 0; i < extra->n_tensors; i++)
         if (!gguf_find_tensor(g, extra->tensors[i].name))
             g->tensors[g->n_tensors++] = extra->tensors[i];
+    if (g->map_paths) {
+        for (uint32_t i = 0; i < g->n_maps; i++) free(g->map_paths[i]);
+        free(g->map_paths);
+    } else {
+        free(g->map_path);
+    }
     free(g->maps); free(g->map_sizes); free(g->map_data_offsets);
-    g->maps = maps; g->map_sizes = sizes; g->map_data_offsets = doffs; g->n_maps = n_old + n_new;
-    g->map = maps[0]; g->map_size = sizes[0]; g->data_offset = doffs[0];
+    g->maps = maps; g->map_sizes = sizes; g->map_data_offsets = doffs; g->map_paths = mpaths; g->n_maps = n_old + n_new;
+    g->map = maps[0]; g->map_size = sizes[0]; g->data_offset = doffs[0]; g->map_path = mpaths[0];
     g->mapped_size += extra->mapped_size;
     g->mincore_safe = g->mincore_safe && extra->mincore_safe;
     // the mappings now belong to g; drop extra's bookkeeping without unmapping
+    if (extra->map_paths) {
+        for (uint32_t i = 0; i < extra->n_maps; i++) free(extra->map_paths[i]);
+        free(extra->map_paths);
+    } else {
+        free(extra->map_path);
+    }
     free(extra->maps); free(extra->map_sizes); free(extra->map_data_offsets);
-    extra->maps = NULL; extra->map_sizes = NULL; extra->map_data_offsets = NULL; extra->n_maps = 0;
-    extra->map = NULL; extra->map_size = 0; extra->data_offset = 0;
+    extra->maps = NULL; extra->map_sizes = NULL; extra->map_data_offsets = NULL; extra->map_paths = NULL; extra->n_maps = 0;
+    extra->map = NULL; extra->map_size = 0; extra->data_offset = 0; extra->map_path = NULL;
     gguf_close(extra);
     return true;
 }
@@ -908,13 +1058,17 @@ void gguf_close(gguf_file *g) {
     free(g->kv);
     free(g->tensors);
     if (g->maps) {
-        for (uint32_t i = 0; i < g->n_maps; i++)
+        for (uint32_t i = 0; i < g->n_maps; i++) {
             plat_munmap(g->maps[i], g->map_sizes[i]);
+            if (g->map_paths) free(g->map_paths[i]);
+        }
         free(g->maps);
         free(g->map_sizes);
         free(g->map_data_offsets);
+        free(g->map_paths);
     } else {
         plat_munmap(g->map, g->map_size);
+        free(g->map_path);
     }
     memset(g, 0, sizeof(*g));
 }
@@ -939,6 +1093,12 @@ size_t gguf_map_data_offset(const gguf_file *g, uint32_t i) {
     if (!g || i >= gguf_map_count(g)) return 0;
     if (g->n_maps) return g->map_data_offsets ? g->map_data_offsets[i] : 0;
     return g->data_offset;
+}
+
+const char *gguf_map_path(const gguf_file *g, uint32_t i) {
+    if (!g || i >= gguf_map_count(g)) return NULL;
+    if (g->n_maps) return g->map_paths ? g->map_paths[i] : NULL;
+    return g->map_path;
 }
 
 gguf_kv *gguf_get(gguf_file *g, const char *key) {

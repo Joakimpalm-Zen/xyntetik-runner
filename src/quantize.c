@@ -2157,7 +2157,8 @@ static void wr_scalar(writer *w, const gguf_kv *kv, uint32_t type) {
 // model past a few tens of GB ships.
 static bool kv_is_reauthored(const char *key) {
     static const char *const keys[] = {
-        "general.file_type", "split.no", "split.count", "split.tensors.count",
+        "general.file_type", "split.no", "split.count",
+        "split.tensors.count", "split.shard_id",
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++)
         if (!strcmp(key, keys[i])) return true;

@@ -710,12 +710,18 @@ static void km_quantize_row_q3_K(const float *x, uint8_t *dst, int n) {
     }
 }
 
+static inline size_t km_exp_row_bytes(int qtype, int n_in) {
+    return (qtype == KIMI_EXP_DUAL_E8)
+         ? km_dual_e8_row_bytes(n_in)
+         : ggml_row_size(qtype, (int64_t)n_in);
+}
+
 // Quantize a float32 row into `qtype` (automatically promotes 256-block K/IQ types
 // to T_Q8_0 when n_in % 256 != 0 on small unit-test fixtures).
 static int km_resolve_row_qtype(int qtype, int n_in) {
     if ((qtype == T_Q3_K || qtype == T_Q4_K || qtype == T_Q6_K || qtype == T_IQ3_XXS) && (n_in % 256) != 0)
         return (n_in % 32) == 0 ? T_Q8_0 : T_BF16;
-    if ((qtype == T_Q8_0 || qtype == T_MXFP4) && (n_in % 32) != 0)
+    if ((qtype == T_Q8_0 || qtype == T_MXFP4 || qtype == KIMI_EXP_DUAL_E8) && (n_in % 32) != 0)
         return T_BF16;
     return qtype;
 }
@@ -789,6 +795,8 @@ static bool km_encode_f32_row(int qtype, const float *src, uint8_t *dst, int n_i
                 b->qs[j] = (uint8_t)(nibs[j] | (nibs[j + 16] << 4));
         }
         return true;
+    } else if (qtype == KIMI_EXP_DUAL_E8) {
+        return km_dual_e8_encode_row(src, dst, n_in);
     }
     return false;
 }
@@ -1440,6 +1448,24 @@ static void km_gw_kv_i32(km_gw *w, const char *k, int32_t v) {
 static void km_gw_kv_u64(km_gw *w, const char *k, uint64_t v) {
     w->n_kv++; km_gw_str(w, k); km_gw_u32(w, GGUF_T_U64); km_gw_u64(w, v);
 }
+
+static uint64_t km_hash_chunk64(const void *data, size_t len, uint64_t seed) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 0xcbf29ce484222325ULL ^ (seed * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)len;
+    size_t n8 = len >> 3;
+    for (size_t i = 0; i < n8; i++) {
+        uint64_t w = 0ULL;
+        memcpy(&w, p + (i << 3), 8u);
+        h ^= w;
+        h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    }
+    for (size_t i = n8 << 3; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ULL;
+    }
+    h ^= (h >> 31);
+    return h ? h : 1ULL;
+}
 static void km_gw_kv_f32(km_gw *w, const char *k, float v) {
     w->n_kv++; km_gw_str(w, k); km_gw_u32(w, GGUF_T_F32); km_gw_f32(w, v);
 }
@@ -1595,7 +1621,7 @@ static bool km_encode_one_expert_mat(const km_st_shard *sh, const char *prefix,
     snprintf(ks, sizeof(ks), "%s.experts.%d.%s.weight_scale",  prefix, orig_e, wname);
     const km_st_entry *ep = km_st_find(sh, kp);
     const km_st_entry *es = km_st_find(sh, ks);
-    size_t row_b = ggml_row_size(qtype, (int64_t)n_in);
+    size_t row_b = km_exp_row_bytes(qtype, n_in);
 
     if (ep && es) {
         const uint8_t *wp = km_st_ptr(sh, ep);
@@ -2203,7 +2229,7 @@ static int km_derive_mmproj(const kimi_derive_opts *opts) {
     if (pool) tpool_destroy(pool);
     if (fclose(fp) != 0) ok = false;
     if (ok) {
-        if (plat_rename(tmp_out, opts->out_path) != 0) ok = false;
+        if (!plat_replace_file(tmp_out, opts->out_path)) ok = false;
     }
     if (!ok) {
         (void)plat_remove(tmp_out);
@@ -2260,9 +2286,10 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         fprintf(stderr, "error: derive(kimi): KDA/DSA protected gates must stay >= 8-bit (bf16 or q8_0)\n");
         return 1;
     }
-    if (warm_q != T_MXFP4 && warm_q != T_IQ3_XXS && warm_q != T_Q3_K &&
-        warm_q != T_Q4_K && warm_q != T_Q8_0 && warm_q != T_BF16 && warm_q != T_F32) {
-        fprintf(stderr, "error: derive(kimi): --warm-quant supports mxfp4[_rans], q3_k[_rans], iq3_xxs[_rans], q4_k[_rans], q8_0, or bf16\n");
+    if (warm_q != KIMI_EXP_DUAL_E8 && warm_q != T_MXFP4 && warm_q != T_IQ3_XXS &&
+        warm_q != T_Q3_K && warm_q != T_Q4_K && warm_q != T_Q8_0 &&
+        warm_q != T_BF16 && warm_q != T_F32) {
+        fprintf(stderr, "error: derive(kimi): --warm-quant supports dual_e8[_rans], mxfp4[_rans], q3_k[_rans], iq3_xxs[_rans], q4_k[_rans], q8_0, or bf16\n");
         return 1;
     }
     bool use_cold_rans = opts->cold_rans;
@@ -2480,9 +2507,9 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     if (km_resolve_row_qtype(eff_warm_q, n_ff_exp) != eff_warm_q)
         eff_warm_q = km_resolve_row_qtype(eff_warm_q, n_ff_exp);
 
-    uint64_t cold_w1_b = n_moe_blocks > 0 ? (uint64_t)ggml_row_size(eff_warm_q, exp_in)   * (uint64_t)n_ff_exp : 0ULL;
-    uint64_t cold_w3_b = n_moe_blocks > 0 ? (uint64_t)ggml_row_size(eff_warm_q, exp_in)   * (uint64_t)n_ff_exp : 0ULL;
-    uint64_t cold_w2_b = n_moe_blocks > 0 ? (uint64_t)ggml_row_size(eff_warm_q, n_ff_exp) * (uint64_t)exp_in   : 0ULL;
+    uint64_t cold_w1_b = n_moe_blocks > 0 ? (uint64_t)km_exp_row_bytes(eff_warm_q, exp_in)   * (uint64_t)n_ff_exp : 0ULL;
+    uint64_t cold_w3_b = n_moe_blocks > 0 ? (uint64_t)km_exp_row_bytes(eff_warm_q, exp_in)   * (uint64_t)n_ff_exp : 0ULL;
+    uint64_t cold_w2_b = n_moe_blocks > 0 ? (uint64_t)km_exp_row_bytes(eff_warm_q, n_ff_exp) * (uint64_t)exp_in   : 0ULL;
     uint64_t cold_hdr_pad = (use_cold_rans && n_moe_blocks > 0) ? 32ULL : 0ULL;
     uint64_t cold_stride = ((cold_hdr_pad + cold_w1_b + cold_w3_b + cold_w2_b + 4095ULL) & ~4095ULL);
 
@@ -2727,13 +2754,18 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             }
 
             if (hot_arr[l] > 0) {
+                int hot_q = (eff_warm_q == KIMI_EXP_DUAL_E8)
+                          ? km_resolve_row_qtype(T_IQ3_XXS, exp_in)
+                          : eff_warm_q;
+                if (km_resolve_row_qtype(hot_q, n_ff_exp) != hot_q)
+                    hot_q = km_resolve_row_qtype(hot_q, n_ff_exp);
                 snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_up_exps_hot.weight", l);
                 snprintf(sk, sizeof(sk), "%s.layers.%d.block_sparse_moe", lm_prefix, ol);
-                km_plan_add(&plan, nm, sk, l, ol, KM_SRC_HOT_GATE_UP, eff_warm_q, 3,
+                km_plan_add(&plan, nm, sk, l, ol, KM_SRC_HOT_GATE_UP, hot_q, 3,
                             (uint64_t)exp_in, 2ULL * (uint64_t)n_ff_exp, (uint64_t)hot_arr[l], false);
 
                 snprintf(nm, sizeof(nm), "blk.%d.ffn_down_exps_hot.weight", l);
-                km_plan_add(&plan, nm, sk, l, ol, KM_SRC_HOT_DOWN, eff_warm_q, 3,
+                km_plan_add(&plan, nm, sk, l, ol, KM_SRC_HOT_DOWN, hot_q, 3,
                             (uint64_t)n_ff_exp, (uint64_t)exp_in, (uint64_t)hot_arr[l], false);
             }
         }
@@ -2813,6 +2845,11 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     }
 
     // Region 1: 4096-byte aligned cold expert bundles for O_DIRECT io_uring
+    uint64_t exp_elems = 2ULL * (uint64_t)exp_in * (uint64_t)n_ff_exp +
+                         (uint64_t)n_ff_exp * (uint64_t)exp_in;
+    bool typed_cold_bundle = !use_cold_rans && eff_warm_q != KIMI_EXP_DUAL_E8 &&
+                             exp_elems > 0ULL &&
+                             (uint64_t)ggml_row_size(eff_warm_q, (int64_t)exp_elems) == cold_stride;
     for (int l = 0; l < n_layers; l++) {
         if (block_ffn[l] != 2u) continue;
         int n_cold = n_expert - (int)hot_arr[l];
@@ -2823,6 +2860,9 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         if (use_cold_rans) {
             km_plan_add(&plan, nm, sk, l, ol, KM_SRC_COLD_BUNDLE, T_F32, 2,
                         1024ULL, (cold_stride / 4096ULL) * (uint64_t)n_cold, 0, true);
+        } else if (typed_cold_bundle) {
+            km_plan_add(&plan, nm, sk, l, ol, KM_SRC_COLD_BUNDLE, eff_warm_q, 2,
+                        exp_elems, (uint64_t)n_cold, 0, true);
         } else {
             km_plan_add(&plan, nm, sk, l, ol, KM_SRC_COLD_BUNDLE, T_F32, 2,
                         cold_stride / 4ULL, (uint64_t)n_cold, 0, true);
@@ -2941,8 +2981,34 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                      ? opts->base_model
                      : "https://huggingface.co/moonshotai/Kimi-K3.1-Pro";
 
+    uint64_t logical_params = 0ULL;
+    for (int i = 0; i < plan.n; i++) {
+        const km_out_tensor *t = &plan.list[i];
+        if (t->kind == KM_SRC_COLD_BUNDLE) {
+            int n_cold_i = (t->layer_out >= 0 && t->layer_out < n_layers)
+                         ? (n_expert - (int)hot_arr[t->layer_out]) : 0;
+            if (n_cold_i > 0) logical_params += exp_elems * (uint64_t)n_cold_i;
+        } else {
+            uint64_t el = t->ne[0];
+            if (t->n_dims >= 2) el *= t->ne[1];
+            if (t->n_dims >= 3) el *= t->ne[2];
+            logical_params += el;
+        }
+    }
+    char size_label[32];
+    if (logical_params >= 1000000000000ULL)
+        snprintf(size_label, sizeof(size_label), "%.1fT", (double)logical_params / 1e12);
+    else if (logical_params >= 1000000000ULL)
+        snprintf(size_label, sizeof(size_label), "%.1fB", (double)logical_params / 1e9);
+    else if (logical_params >= 1000000ULL)
+        snprintf(size_label, sizeof(size_label), "%.1fM", (double)logical_params / 1e6);
+    else
+        snprintf(size_label, sizeof(size_label), "%lluK",
+                 (unsigned long long)((logical_params + 999ULL) / 1000ULL));
+
     km_gw_kv_str (&gw, "general.architecture", "kimi");
     km_gw_kv_str (&gw, "general.name", "Kimi-K3.1-Pro");
+    km_gw_kv_str (&gw, "general.size_label", size_label);
     km_gw_kv_str (&gw, "general.license", lic);
     if (custom_kimi_lic) {
         km_gw_kv_str(&gw, "general.license.name", "kimi-k3.1-pro");
@@ -2965,6 +3031,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         km_gw_kv_u16(&gw, "split.count", (uint16_t)n_parts);
         km_gw_kv_i32(&gw, "split.tensors.count", (int32_t)plan.n);
     }
+    km_gw_kv_u64(&gw, "split.shard_id", 0ULL);
+    size_t p0_sid_pos = gw.pos - 8u;
 
     km_gw_kv_u32 (&gw, "kimi.block_count", (uint32_t)n_layers);
     km_gw_kv_u32 (&gw, "kimi.embedding_length", (uint32_t)n_embd);
@@ -3078,7 +3146,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     if (!gw.failed && gw.buf) memcpy(gw.buf + n_kv_pos, &gw.n_kv, 8);
 
     int n_threads = opts->n_threads > 0 ? opts->n_threads : 16;
-    if (eff_warm_q == T_IQ3_XXS) km_iq3xxs_tables_init();
+    if (eff_warm_q == T_IQ3_XXS || warm_q == KIMI_EXP_DUAL_E8) km_iq3xxs_tables_init();
+    if (eff_warm_q == KIMI_EXP_DUAL_E8) (void)km_e8_get_lut();
     tpool *pool = tpool_create(n_threads);
 
     km_st_shard cur_sh = {0};
@@ -3105,6 +3174,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         // atomically finalizes each completed output GGUF shard immediately!
         uint64_t *part_dstart = (uint64_t *)calloc((size_t)n_parts, sizeof(uint64_t));
         uint64_t *part_fsize  = (uint64_t *)calloc((size_t)n_parts, sizeof(uint64_t));
+        uint64_t *part_sids   = (uint64_t *)calloc((size_t)n_parts, sizeof(uint64_t));
+        size_t   *part_sidpos = (size_t *)calloc((size_t)n_parts, sizeof(size_t));
         int      *part_rem    = (int *)calloc((size_t)n_parts, sizeof(int));
         bool     *part_done   = (bool *)calloc((size_t)n_parts, sizeof(bool));
         FILE    **part_fps    = (FILE **)calloc((size_t)n_parts, sizeof(FILE *));
@@ -3112,8 +3183,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         int      *order       = (int *)calloc((size_t)plan.n, sizeof(int));
         bool     *scheduled   = (bool *)calloc((size_t)plan.n, sizeof(bool));
 
-        if (!part_dstart || !part_fsize || !part_rem || !part_done || !part_fps ||
-            !t_part || !order || !scheduled) {
+        if (!part_dstart || !part_fsize || !part_sids || !part_sidpos || !part_rem ||
+            !part_done || !part_fps || !t_part || !order || !scheduled) {
             ok = false;
         }
 
@@ -3126,6 +3197,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             if (pi == 0) {
                 pgw = gw;
                 memset(&gw, 0, sizeof(gw));
+                part_sidpos[0] = p0_sid_pos;
             } else {
                 km_gw_u32(&pgw, 0x46554747u);
                 km_gw_u32(&pgw, 3u);
@@ -3137,8 +3209,11 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 km_gw_kv_u16(&pgw, "split.no", (uint16_t)pi);
                 km_gw_kv_u16(&pgw, "split.count", (uint16_t)n_parts);
                 km_gw_kv_i32(&pgw, "split.tensors.count", (int32_t)plan.n);
+                km_gw_kv_u64(&pgw, "split.shard_id", 0ULL);
+                part_sidpos[pi] = pgw.pos - 8u;
                 if (!pgw.failed && pgw.buf) memcpy(pgw.buf + p_nkv_pos, &pgw.n_kv, 8);
             }
+            part_sids[pi] = 0x5348415244494431ULL ^ ((uint64_t)(uint32_t)pi * 0x9e3779b97f4a7c15ULL);
 
             uint64_t dir_bytes = 0;
             for (int i = t0; i < t1; i++) {
@@ -3278,7 +3353,10 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     tpool_run(pool, km_q2d_worker, &qc, qc.n_out);
                     if (atomic_load_explicit(&qc.failed, memory_order_relaxed)) ok = false;
                 }
-                if (ok) ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                if (ok) {
+                    part_sids[pi] ^= km_hash_chunk64(out_buf, (size_t)t->nbytes, target_abs);
+                    ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                }
                 free(out_buf);
             } else {
                 char lookup_key[256];
@@ -3324,6 +3402,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         tpool_run(pool, km_cold_exp_worker, &cc, bc);
                         if (atomic_load_explicit(&cc.failed, memory_order_relaxed)) { ok = false; break; }
                         size_t wb = (size_t)bc * (size_t)cold_stride;
+                        part_sids[pi] ^= km_hash_chunk64(batch_buf, wb, target_abs + (uint64_t)b0 * cold_stride);
                         if (fwrite(batch_buf, 1, wb, fp) != wb) { ok = false; break; }
                     }
                     free(batch_buf);
@@ -3363,7 +3442,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         for (int hi = 0; hi < nh; hi++) {
                             int orig_e = (int)pl[hi];
                             if (t->kind == KM_SRC_HOT_GATE_UP) {
-                                size_t slice_half = (size_t)cold_w1_b;
+                                size_t slice_half = ggml_row_size(t->type, (int64_t)exp_in) * (size_t)n_ff_exp;
                                 uint8_t *base = out_buf + (size_t)hi * 2u * slice_half;
                                 if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w1",
                                                               n_ff_exp, exp_in, t->type, base) ||
@@ -3372,7 +3451,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                                     ok = false; break;
                                 }
                             } else {
-                                uint8_t *base = out_buf + (size_t)hi * (size_t)cold_w2_b;
+                                size_t dn_slice = ggml_row_size(t->type, (int64_t)n_ff_exp) * (size_t)exp_in;
+                                uint8_t *base = out_buf + (size_t)hi * dn_slice;
                                 if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w2",
                                                               exp_in, n_ff_exp, t->type, base)) {
                                     ok = false; break;
@@ -3380,24 +3460,31 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                             }
                         }
                     }
-                    if (ok) ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                    if (ok) {
+                        part_sids[pi] ^= km_hash_chunk64(out_buf, (size_t)t->nbytes, target_abs);
+                        ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
+                    }
                     free(out_buf);
                 }
             }
 
             if (ok && --part_rem[pi] == 0) {
-                if (fflush(fp) != 0 || fclose(fp) != 0) {
-                    part_fps[pi] = NULL;
+                uint64_t final_sid = part_sids[pi] ? part_sids[pi] : 1ULL;
+                bool write_ok = (km_fseek64(fp, (uint64_t)part_sidpos[pi]) == 0 &&
+                                 fwrite(&final_sid, 8, 1, fp) == 1 &&
+                                 fflush(fp) == 0);
+                bool close_ok = (fclose(fp) == 0);
+                part_fps[pi] = NULL;
+                if (!write_ok || !close_ok) {
                     ok = false;
                     break;
                 }
-                part_fps[pi] = NULL;
                 // Finalize completed cold shards immediately when n_parts > 1 so uploaders can stream!
                 if (n_parts > 1 && pi > 0) {
                     char part_out[1152], tmp_out[1200];
                     snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
                     snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
-                    if (plat_rename(tmp_out, part_out) != 0) { ok = false; break; }
+                    if (!plat_replace_file(tmp_out, part_out)) { ok = false; break; }
                     part_done[pi] = true;
                     fprintf(stderr, "derive(kimi): finalized shard %d/%d -> %s (%.2f GiB)\n",
                             pi + 1, n_parts, part_out, (double)part_fsize[pi] / 1073741824.0);
@@ -3425,19 +3512,22 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 else
                     snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
                 snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
-                if (plat_rename(tmp_out, part_out) != 0) { ok = false; break; }
+                if (!plat_replace_file(tmp_out, part_out)) { ok = false; break; }
                 part_done[pi] = true;
             }
         }
-        free(part_dstart); free(part_fsize); free(part_rem);
-        free(part_done); free(part_fps); free(t_part); free(order); free(scheduled);
+        free(part_dstart); free(part_fsize); free(part_sids); free(part_sidpos);
+        free(part_rem); free(part_done); free(part_fps); free(t_part); free(order); free(scheduled);
     } else for (int pi = 0; ok && pi < n_parts; pi++) {
         int t0 = part_t0[pi];
         int t1 = part_t1[pi];
         km_gw pgw = {0};
+        size_t cur_sid_pos = 0u;
+        uint64_t cur_sid = 0x5348415244494432ULL ^ ((uint64_t)(uint32_t)pi * 0x9e3779b97f4a7c15ULL);
         if (pi == 0) {
             pgw = gw;
             memset(&gw, 0, sizeof(gw));
+            cur_sid_pos = p0_sid_pos;
         } else {
             km_gw_u32(&pgw, 0x46554747u);
             km_gw_u32(&pgw, 3u);
@@ -3449,6 +3539,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             km_gw_kv_u16(&pgw, "split.no", (uint16_t)pi);
             km_gw_kv_u16(&pgw, "split.count", (uint16_t)n_parts);
             km_gw_kv_i32(&pgw, "split.tensors.count", (int32_t)plan.n);
+            km_gw_kv_u64(&pgw, "split.shard_id", 0ULL);
+            cur_sid_pos = pgw.pos - 8u;
             if (!pgw.failed && pgw.buf) memcpy(pgw.buf + p_nkv_pos, &pgw.n_kv, 8);
         }
 
@@ -3548,6 +3640,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     if (atomic_load_explicit(&qc.failed, memory_order_relaxed)) ok = false;
                 }
                 if (ok) {
+                    cur_sid ^= km_hash_chunk64(out_buf, (size_t)t->nbytes, file_pos);
                     ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
                     file_pos += t->nbytes;
                 }
@@ -3609,6 +3702,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     if (use_cold_rans) {
                         for (int bi = 0; bi < bc; bi++) {
                             size_t cb = csizes[bi];
+                            cur_sid ^= km_hash_chunk64(batch_buf + (uint64_t)bi * cold_stride, cb, file_pos);
                             if (fwrite(batch_buf + (uint64_t)bi * cold_stride, 1, cb, fp) != cb) {
                                 ok = false; break;
                             }
@@ -3618,6 +3712,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         }
                     } else {
                         size_t wb = (size_t)bc * (size_t)cold_stride;
+                        cur_sid ^= km_hash_chunk64(batch_buf, wb, file_pos);
                         if (fwrite(batch_buf, 1, wb, fp) != wb) { ok = false; break; }
                         file_pos += (uint64_t)wb;
                         layer_written += (uint64_t)wb;
@@ -3684,7 +3779,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 for (int hi = 0; hi < nh; hi++) {
                     int orig_e = (int)pl[hi];
                     if (t->kind == KM_SRC_HOT_GATE_UP) {
-                        size_t slice_half = (size_t)cold_w1_b;
+                        size_t slice_half = ggml_row_size(t->type, (int64_t)exp_in) * (size_t)n_ff_exp;
                         uint8_t *base = out_buf + (size_t)hi * 2u * slice_half;
                         if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w1",
                                                       n_ff_exp, exp_in, t->type, base) ||
@@ -3693,7 +3788,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                             ok = false; break;
                         }
                     } else {
-                        uint8_t *base = out_buf + (size_t)hi * (size_t)cold_w2_b;
+                        size_t dn_slice = ggml_row_size(t->type, (int64_t)n_ff_exp) * (size_t)exp_in;
+                        uint8_t *base = out_buf + (size_t)hi * dn_slice;
                         if (!km_encode_one_expert_mat(&cur_sh, t->st_key, orig_e, "w2",
                                                       exp_in, n_ff_exp, t->type, base)) {
                             ok = false; break;
@@ -3703,6 +3799,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             }
 
             if (ok) {
+                cur_sid ^= km_hash_chunk64(out_buf, (size_t)t->nbytes, file_pos);
                 ok = fwrite(out_buf, 1, (size_t)t->nbytes, fp) == (size_t)t->nbytes;
                 file_pos += t->nbytes;
             }
@@ -3739,6 +3836,12 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     break;
                 }
             }
+        }
+        if (ok) {
+            uint64_t final_sid = cur_sid ? cur_sid : 1ULL;
+            if (km_fseek64(fp, (uint64_t)cur_sid_pos) != 0 ||
+                fwrite(&final_sid, 8, 1, fp) != 1)
+                ok = false;
         }
         total_written_bytes += file_pos;
         if (fclose(fp) != 0) ok = false;
@@ -3789,7 +3892,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
             else
                 snprintf(part_out, sizeof(part_out), "%s-%05d-of-%05d.gguf", out_stem, pi + 1, n_parts);
             snprintf(tmp_out, sizeof(tmp_out), "%s.tmp", part_out);
-            if (plat_rename(tmp_out, part_out) != 0) {
+            if (!plat_replace_file(tmp_out, part_out)) {
                 fprintf(stderr, "error: derive(kimi): rename %s -> %s failed\n", tmp_out, part_out);
                 ok = false;
                 break;
