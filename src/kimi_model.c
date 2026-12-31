@@ -2700,7 +2700,7 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
                     km_lru_meta *mslot = &rt->lru_meta[lru_off + uniq[ui].direct_lru_s];
                     mslot->cold_idx   = uniq[ui].cold_idx;
                     mslot->last_stamp = ++rt->lru_clock;
-                } else if ((s->cold_rans || rt->async_io) && gpu_ok) {
+                } else if ((s->cold_rans || rt->async_io) && (!rt->on_cuda || gpu_ok)) {
                     uint8_t *cached = km_lru_insert(rt, ly->moe_idx, uniq[ui].cold_idx);
                     if (cached) memcpy(cached, uniq[ui].w1_ptr, raw_cold_tot);
                 }

@@ -1821,7 +1821,7 @@ int main(void) {
                 }
                 model_free(&mc);
             }
-            float ref_next16[264];
+            float ref_next16[264], ref_next17[264];
             {
                 model_t m16;
                 memset(&m16, 0, sizeof(m16));
@@ -1844,10 +1844,33 @@ int main(void) {
                 float *lg16 = model_forward(&m16, mw_seq[0], 16);
                 if (!lg16) return 1;
                 memcpy(ref_next16, lg16, sizeof(ref_next16));
+                float *lg17 = model_forward(&m16, mw_seq[14], 17);
+                if (!lg17) return 1;
+                memcpy(ref_next17, lg17, sizeof(ref_next17));
                 model_free(&m16);
             }
-            // Exercise RUNNER_KIMI_ASYNC_IO=1 + synchronous pread + full LRU=148 across >128 misses,
-            // then reuse Wave-0 token mw_seq[0] at pos=16 to prove Wave-1 slot reuse never pollutes LRU!
+            // Verify synchronous CPU decode (both raw & rANS) admits misses into DDR5 LRU and hits on repeat!
+            {
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "32");
+                model_t msync;
+                memset(&msync, 0, sizeof(msync));
+                model_params mp = { .n_ctx = 64, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&msync, mw_paths[ri], &mp)) return 1;
+                if (!model_forward(&msync, mw_seq[14], 0)) return 1;
+                kimi_runtime_stats sb, sa;
+                model_kimi_get_stats(&msync, &sb);
+                if (!model_forward(&msync, mw_seq[14], 1)) return 1;
+                model_kimi_get_stats(&msync, &sa);
+                if (sa.ddr5_lru_hits <= sb.ddr5_lru_hits) {
+                    fprintf(stderr, "FAIL: synchronous CPU decode did not hit DDR5 LRU on repeat (rans=%d, %llu -> %llu)\n",
+                            ri, (unsigned long long)sb.ddr5_lru_hits, (unsigned long long)sa.ddr5_lru_hits);
+                    return 1;
+                }
+                model_free(&msync);
+            }
+            // Exercise RUNNER_KIMI_ASYNC_IO=1 + synchronous pread + full LRU=148 across >128 misses:
+            // - Early Wave-0 token mw_seq[0] at pos=16 must stay 0-ULP (never polluted by Wave-1 slot reuse)
+            // - Final-wave token mw_seq[14] at pos=17 must BOTH hit DDR5 LRU AND stay 0-ULP!
             {
                 (void)plat_setenv("RUNNER_KIMI_ASYNC_IO", "1");
                 (void)plat_setenv("RUNNER_KIMI_FORCE_PREAD", "1");
@@ -1861,6 +1884,17 @@ int main(void) {
                 if (!lg_as || max_abs_diff(lg_as, ref_next16, V) != 0.0f) {
                     fprintf(stderr, "FAIL: multi-wave ASYNC_IO LRU reuse corrupted Wave-0 expert (rans=%d, diff=%g)\n",
                             ri, lg_as ? (double)max_abs_diff(lg_as, ref_next16, V) : -1.0);
+                    return 1;
+                }
+                kimi_runtime_stats as_b, as_a;
+                model_kimi_get_stats(&mas, &as_b);
+                float *lg_as17 = model_forward(&mas, mw_seq[14], 17);
+                model_kimi_get_stats(&mas, &as_a);
+                if (!lg_as17 || max_abs_diff(lg_as17, ref_next17, V) != 0.0f ||
+                    as_a.ddr5_lru_hits <= as_b.ddr5_lru_hits) {
+                    fprintf(stderr, "FAIL: multi-wave ASYNC_IO final-wave repeat failed or missed LRU (rans=%d, diff=%g, hits=%llu->%llu)\n",
+                            ri, lg_as17 ? (double)max_abs_diff(lg_as17, ref_next17, V) : -1.0,
+                            (unsigned long long)as_b.ddr5_lru_hits, (unsigned long long)as_a.ddr5_lru_hits);
                     return 1;
                 }
                 model_free(&mas);
