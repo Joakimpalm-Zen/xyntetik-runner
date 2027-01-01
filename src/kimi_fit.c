@@ -1323,7 +1323,9 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
     int rem_exp = s->n_moe_blocks > 0 ? (s->n_expert - hot_pl) : 0;
     bool can_seqmoe = (seqmoe_on && s->n_parts > 1 && !s->cold_rans && !async_io &&
                        s->cold_bundle_stride > 0 && rem_exp > 0);
-    uint64_t eff_ram_cap = ram_budget > 0 ? ram_budget : (54ULL * 1024ULL * 1024ULL * 1024ULL);
+    uint64_t eff_ram_cap = (ram_budget != KIMI_RAM_BUDGET_UNKNOWN)
+                         ? ram_budget
+                         : (54ULL * 1024ULL * 1024ULL * 1024ULL);
     const char *elru = getenv("RUNNER_KIMI_LRU_EXPERTS");
     int tot_slots = 0;
     int lru_pl = 0;
@@ -1449,7 +1451,8 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         uint64_t cap_b = (uint64_t)strtoull(evram, NULL, 10) * 1024ULL * 1024ULL;
         if (cap_b < vram_budget) vram_budget = cap_b;
     }
-    uint64_t ram_budget  = ram_avail > 0 ? ram_avail : (ram_total * 85ULL / 100ULL);
+    uint64_t ram_budget  = ram_avail > 0 ? ram_avail
+                         : (ram_total > 0 ? (ram_total * 85ULL / 100ULL) : KIMI_RAM_BUDGET_UNKNOWN);
 
     kimi_fit_plan plan;
     kimi_compute_fit_plan(&s, n_ctx, n_batch, n_threads, slots, dspark_on, has_gpu,
@@ -1461,7 +1464,7 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     // so an insufficient VRAM budget (e.g. RUNNER_KIMI_VRAM_MIB=0 or 128) reports host fallback!
     bool use_dev = plan.use_gpu;
     bool vram_ok = !use_dev || plan.vram_total <= vram_budget;
-    bool ram_ok  = ram_budget == 0 || plan.ram_total <= ram_budget;
+    bool ram_ok  = (ram_budget == KIMI_RAM_BUDGET_UNKNOWN) || (plan.ram_total <= ram_budget);
     bool fits_3tier = vram_ok && ram_ok;
 
     if (w) {

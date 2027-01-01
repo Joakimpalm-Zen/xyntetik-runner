@@ -1788,15 +1788,14 @@ static bool km_prepare_layer_e8_gptq(const km_st_shard *sh, const char *layer_pr
 }
 
 // Deterministic 1D Nearest-Neighbor + 2-Opt TSP Co-Activation Seriation over normalized router rows
-static void km_seriate_router_clique_tsp(const float *gate_f32, const float *bias_f32,
+static bool km_seriate_router_clique_tsp(const float *gate_f32, const float *bias_f32,
                                          int n_expert, int n_embd, int hot_cnt,
                                          uint16_t *perm_out) {
     float *u_rows = (float *)calloc((size_t)n_expert * (size_t)n_embd, sizeof(float));
     bool  *used   = (bool *)calloc((size_t)n_expert, sizeof(bool));
     if (!u_rows || !used) {
         free(u_rows); free(used);
-        for (int e = 0; e < n_expert; e++) perm_out[e] = (uint16_t)e;
-        return;
+        return false;
     }
     for (int e = 0; e < n_expert; e++) {
         const float *gr = gate_f32 + (size_t)e * (size_t)n_embd;
@@ -1887,6 +1886,7 @@ static void km_seriate_router_clique_tsp(const float *gate_f32, const float *bia
     }
     free(u_rows);
     free(used);
+    return true;
 }
 
 bool kimi_derive_is_checkpoint(const char *path) {
@@ -3108,28 +3108,39 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         break;
                     }
                     memset(b_buf, 0, (size_t)n_expert * sizeof(float));
-                    const km_st_entry *be = km_st_find(&r_sh, bk);
-                    if (be) {
-                        const uint8_t *braw = km_st_ptr(&r_sh, be);
-                        if (!braw || be->n_dims != 1 || be->shape[0] != (int64_t)n_expert ||
-                            (strcmp(be->dtype, "F32") != 0 && strcmp(be->dtype, "BF16") != 0 &&
-                             strcmp(be->dtype, "F16") != 0)) {
-                            fprintf(stderr, "error: derive(kimi): invalid router bias '%s' for --hot-experts-profile %s\n",
-                                    bk, opts->hot_profile_path);
-                            auto_ok = false;
-                            break;
-                        }
-                        km_read_elem_as_f32(braw, be->dtype, (size_t)n_expert, b_buf);
-                        for (int bi = 0; bi < n_expert; bi++) {
-                            if (!fp_isfinite(b_buf[bi])) { auto_ok = false; break; }
-                        }
-                        if (!auto_ok) {
-                            fprintf(stderr, "error: derive(kimi): non-finite router bias in '%s'\n", bk);
-                            break;
-                        }
+                    const char *bsrel = km_index_shard_for(weight_map, bk);
+                    char bspath[1280];
+                    snprintf(bspath, sizeof(bspath), "%s/%s", opts->src_path, bsrel);
+                    if (!plat_file_readable(bspath) ||
+                        !km_ensure_shard(&r_sh, opts->src_path, bsrel, NULL, NULL)) {
+                        fprintf(stderr, "error: derive(kimi): --hot-experts-profile %s requires locally readable router bias shard '%s'\n",
+                                opts->hot_profile_path, bspath);
+                        auto_ok = false;
+                        break;
                     }
-                    km_seriate_router_clique_tsp(g_buf, b_buf, n_expert, n_embd,
-                                                 (int)hot_arr[l], &perm_all[l * n_expert]);
+                    const km_st_entry *be = km_st_find(&r_sh, bk);
+                    const uint8_t *braw = km_st_ptr(&r_sh, be);
+                    if (!be || !braw || be->n_dims != 1 || be->shape[0] != (int64_t)n_expert ||
+                        (strcmp(be->dtype, "F32") != 0 && strcmp(be->dtype, "BF16") != 0 &&
+                         strcmp(be->dtype, "F16") != 0)) {
+                        fprintf(stderr, "error: derive(kimi): invalid or missing router bias '%s' for --hot-experts-profile %s\n",
+                                bk, opts->hot_profile_path);
+                        auto_ok = false;
+                        break;
+                    }
+                    km_read_elem_as_f32(braw, be->dtype, (size_t)n_expert, b_buf);
+                    for (int bi = 0; bi < n_expert; bi++) {
+                        if (!fp_isfinite(b_buf[bi])) { auto_ok = false; break; }
+                    }
+                    if (!auto_ok) {
+                        fprintf(stderr, "error: derive(kimi): non-finite router bias in '%s'\n", bk);
+                        break;
+                    }
+                    if (!km_seriate_router_clique_tsp(g_buf, b_buf, n_expert, n_embd,
+                                                      (int)hot_arr[l], &perm_all[l * n_expert])) {
+                        auto_ok = false;
+                        break;
+                    }
                 }
                 free(g_buf);
                 free(b_buf);

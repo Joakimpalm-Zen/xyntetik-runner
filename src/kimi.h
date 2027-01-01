@@ -235,6 +235,10 @@ int  kimi_validate_load(gguf_file *g, kimi_shape *s, const model_params *mp,
 int  kimi_apply_spine_override_ledger(gguf_file *base_g, gguf_file *ov_g,
                                       kimi_shape *s, char *why, size_t why_cap);
 
+// Sentinel passed as `ram_budget` to `kimi_compute_fit_plan()` when host RAM probes
+// are unavailable (distinct from `0ULL`, which means an exhausted 0-byte measured budget).
+#define KIMI_RAM_BUDGET_UNKNOWN  UINT64_MAX
+
 void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
                            int n_threads, int slots, bool dspark_on, bool use_gpu,
                            uint64_t vram_budget, uint64_t ram_budget,

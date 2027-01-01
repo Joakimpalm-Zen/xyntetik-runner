@@ -870,46 +870,84 @@ static void km_pack_vram_horizontal(km_packer *pk, km_rt *rt, int *full_or_moe_l
 }
 
 static uint64_t g_kimi_test_avail_ram_override = 0ULL;
+static bool     g_kimi_test_ram_samples_active = false;
+static uint64_t g_kimi_test_ram_s_start = 0ULL;
+static uint64_t g_kimi_test_ram_s_pre   = 0ULL;
+static uint64_t g_kimi_test_ram_s_post  = 0ULL;
 
 void model_kimi_set_avail_ram_for_test(uint64_t bytes) {
     g_kimi_test_avail_ram_override = bytes;
 }
 
+void model_kimi_set_avail_ram_samples_for_test(bool active, uint64_t avail_start,
+                                               uint64_t avail_pre_up, uint64_t avail_post_up) {
+    g_kimi_test_ram_samples_active = active;
+    g_kimi_test_ram_s_start = avail_start;
+    g_kimi_test_ram_s_pre   = avail_pre_up;
+    g_kimi_test_ram_s_post  = avail_post_up;
+}
+
 uint64_t kimi_adjust_avail_ram_post_upload(uint64_t avail_start, uint64_t avail_pre_up,
                                            uint64_t avail_post_up, uint64_t host_alloc_so_far,
                                            uint64_t released_host_bytes) {
-    // 1) Subtract any external MemAvailable drop between entry (avail_start) and pre-upload
-    //    (avail_pre_up) that exceeds Runner's own persistent host buffer allocations so far.
+    if (avail_start == KIMI_RAM_BUDGET_UNKNOWN || avail_start == 0ULL)
+        return avail_start;
+    // Zero-valued pre/post readings indicate an unavailable OS MemAvailable probe and
+    // must never be misinterpreted as real memory drops or rebounds.
+    if (avail_pre_up == 0ULL && avail_post_up == 0ULL)
+        return avail_start;
+
     uint64_t eff = avail_start;
-    uint64_t expected_floor = (avail_start > host_alloc_so_far) ? (avail_start - host_alloc_so_far) : 0ULL;
-    if (avail_pre_up < expected_floor) {
-        uint64_t ext_drop = expected_floor - avail_pre_up;
-        eff = (eff > ext_drop) ? (eff - ext_drop) : 0ULL;
+    if (avail_pre_up > 0ULL) {
+        // 1) Subtract any external MemAvailable drop between entry (avail_start) and pre-upload
+        //    (avail_pre_up) that exceeds Runner's own persistent host buffer allocations so far.
+        uint64_t expected_floor = (avail_start > host_alloc_so_far) ? (avail_start - host_alloc_so_far) : 0ULL;
+        if (avail_pre_up < expected_floor) {
+            uint64_t ext_drop = expected_floor - avail_pre_up;
+            eff = (eff > ext_drop) ? (eff - ext_drop) : 0ULL;
+        }
     }
-    // 2) Apply upload delta: credit clean mmap rebound up to released_host_bytes, or subtract
-    //    any further external drop observed during GPU upload.
-    if (avail_post_up >= avail_pre_up) {
-        uint64_t rebound = avail_post_up - avail_pre_up;
-        if (rebound > released_host_bytes) rebound = released_host_bytes;
-        if (eff <= UINT64_MAX - rebound) eff += rebound;
-    } else {
-        uint64_t up_drop = avail_pre_up - avail_post_up;
-        eff = (eff > up_drop) ? (eff - up_drop) : 0ULL;
+    if (avail_pre_up > 0ULL && avail_post_up > 0ULL) {
+        // 2) Apply upload delta: credit clean mmap rebound up to released_host_bytes, or subtract
+        //    any further external drop observed during GPU upload.
+        if (avail_post_up >= avail_pre_up) {
+            uint64_t rebound = avail_post_up - avail_pre_up;
+            if (rebound > released_host_bytes) rebound = released_host_bytes;
+            if (eff <= UINT64_MAX - 1ULL - rebound) eff += rebound;
+            else eff = UINT64_MAX - 1ULL;
+        } else {
+            uint64_t up_drop = avail_pre_up - avail_post_up;
+            eff = (eff > up_drop) ? (eff - up_drop) : 0ULL;
+        }
     }
-    // 3) Never exceed actual post-upload live MemAvailable + Runner's already-allocated host buffers
-    //    (which kimi_compute_fit_plan subtracts inside ram_fixed_total).
-    uint64_t live_ceil = (avail_post_up <= UINT64_MAX - host_alloc_so_far)
-                       ? (avail_post_up + host_alloc_so_far) : UINT64_MAX;
-    if (eff > live_ceil) eff = live_ceil;
+    if (avail_post_up > 0ULL) {
+        // 3) Never exceed actual post-upload live MemAvailable + Runner's already-allocated host buffers
+        //    (which kimi_compute_fit_plan subtracts inside ram_fixed_total).
+        uint64_t live_ceil = (avail_post_up <= UINT64_MAX - 1ULL - host_alloc_so_far)
+                           ? (avail_post_up + host_alloc_so_far) : (UINT64_MAX - 1ULL);
+        if (eff > live_ceil) eff = live_ceil;
+    }
+    if (eff == KIMI_RAM_BUDGET_UNKNOWN) eff = KIMI_RAM_BUDGET_UNKNOWN - 1ULL;
     return eff;
 }
 
 bool model_kimi_runtime(model_t *m, const model_params *p) {
     km_rt *rt = km_of(m);
     if (!rt) return false;
-    uint64_t avail_ram_start = g_kimi_test_avail_ram_override > 0ULL
-                             ? g_kimi_test_avail_ram_override
-                             : plat_ram_available_bytes();
+    uint64_t avail_ram_start = KIMI_RAM_BUDGET_UNKNOWN;
+    if (g_kimi_test_ram_samples_active) {
+        avail_ram_start = g_kimi_test_ram_s_start;
+    } else if (g_kimi_test_avail_ram_override > 0ULL) {
+        avail_ram_start = g_kimi_test_avail_ram_override;
+    } else {
+        uint64_t probed = plat_ram_available_bytes();
+        if (probed > 0ULL) {
+            avail_ram_start = probed;
+        } else {
+            uint64_t rtot = plat_ram_bytes();
+            avail_ram_start = (rtot > 0ULL) ? (rtot * 85ULL / 100ULL) : KIMI_RAM_BUDGET_UNKNOWN;
+        }
+    }
 
     rt->n_ctx = (p && p->n_ctx > 0) ? p->n_ctx : 4096;
     if (rt->n_ctx > rt->s.n_ctx_train) rt->n_ctx = rt->s.n_ctx_train;
@@ -1138,13 +1176,16 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
                         .gpu = rt->gpu, .base = rt->dev_spine_arena,
                         .cap = rt->dev_spine_bytes, .upload = true, .ok = true
                     };
-                    avail_pre_up = (g_kimi_test_avail_ram_override == 0ULL)
-                                 ? plat_ram_available_bytes() : 0ULL;
+                    avail_pre_up = g_kimi_test_ram_samples_active
+                                 ? g_kimi_test_ram_s_pre
+                                 : ((g_kimi_test_avail_ram_override == 0ULL) ? plat_ram_available_bytes() : 0ULL);
                     km_pack_vram_horizontal(&up, rt, NULL);
                     dev_ok = up.ok;
                     released_up = (uint64_t)up.released_host_bytes;
-                    avail_post_up = (dev_ok && g_kimi_test_avail_ram_override == 0ULL)
-                                  ? plat_ram_available_bytes() : 0ULL;
+                    avail_post_up = !dev_ok ? 0ULL
+                                  : (g_kimi_test_ram_samples_active
+                                     ? g_kimi_test_ram_s_post
+                                     : ((g_kimi_test_avail_ram_override == 0ULL) ? plat_ram_available_bytes() : 0ULL));
                 } else {
                     dev_ok = false;
                 }
@@ -1184,7 +1225,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
 
             if (dev_ok) {
                 rt->on_cuda = true;
-                if (g_kimi_test_avail_ram_override == 0ULL) {
+                if (g_kimi_test_ram_samples_active || g_kimi_test_avail_ram_override == 0ULL) {
                     uint64_t staging_so_far = (rt->uring_stage_buf ? (uint64_t)rt->uring_ring_cap * rt->s.cold_bundle_stride : 0ULL) +
                                               (rt->rans_unpack_buf ? (uint64_t)rt->uring_ring_cap * rt->s.cold_bundle_stride : 0ULL);
                     avail_ram_start = kimi_adjust_avail_ram_post_upload(
@@ -1295,6 +1336,13 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
             }
             rt->lru_slots_per_layer = lru_pl;
         } else {
+            if (g_kimi_test_ram_samples_active && !rt->on_cuda) {
+                uint64_t staging_so_far = (rt->uring_stage_buf ? (uint64_t)rt->uring_ring_cap * rt->s.cold_bundle_stride : 0ULL) +
+                                          (rt->rans_unpack_buf ? (uint64_t)rt->uring_ring_cap * rt->s.cold_bundle_stride : 0ULL);
+                avail_ram_start = kimi_adjust_avail_ram_post_upload(
+                    avail_ram_start, g_kimi_test_ram_s_pre, g_kimi_test_ram_s_post,
+                    host_alloc_so_far + staging_so_far, 0ULL);
+            }
             kimi_fit_plan fplan;
             kimi_compute_fit_plan(&rt->s, rt->n_ctx, rt->n_batch, rt->n_threads, 1,
                                   rt->dspark_bound, rt->on_cuda,

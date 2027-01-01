@@ -859,7 +859,9 @@ static bool t13_build_kimi256_checkpoint(const char *tok_src_dir, const char *di
             }
             stb_add_raw(&sb, K2N("block_sparse_moe.gate.weight"), "BF16", 2,
                         (uint64_t)NE2, (uint64_t)D2, 0, gw2, sizeof(gw2));
-            stb_add_f32_1d (&sb, K2N("block_sparse_moe.gate.e_score_correction_bias"), NE2, &rng, 0.0f, 0.05f);
+            float eb2[8] = { -0.10f, -0.35f, -0.20f, 2.50f, -0.45f, 0.15f, 1.80f, 1.10f };
+            stb_add_raw(&sb, K2N("block_sparse_moe.gate.e_score_correction_bias"), "F32", 1,
+                        (uint64_t)NE2, 0, 0, eb2, sizeof(eb2));
             stb_add_bf16_2d(&sb, K2N("block_sparse_moe.shared_experts.gate_proj.weight"), NSH2 * FFE2, D2, &rng, 0.08f);
             stb_add_bf16_2d(&sb, K2N("block_sparse_moe.shared_experts.up_proj.weight"), NSH2 * FFE2, D2, &rng, 0.08f);
             stb_add_bf16_2d(&sb, K2N("block_sparse_moe.shared_experts.down_proj.weight"), D2, NSH2 * FFE2, &rng, 0.08f);
@@ -1432,10 +1434,22 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
                        model_kimi_lru_total_slots(&m_sq9) == 1;
             model_free(&m_sq9);
             model_kimi_set_avail_ram_for_test(0ULL);
+
+            // Exhausted adjusted budget (start=12 GiB, pre=18 GiB, post=5 GiB -> eff=0 B) must yield
+            // LRU=0 and SeqMoE=off, never colliding with KIMI_RAM_BUDGET_UNKNOWN's 54 GiB fallback!
+            const uint64_t GiB_sq = 1ULL << 30;
+            model_t m_sq0 = {0};
+            model_kimi_set_avail_ram_samples_for_test(true, 12ULL * GiB_sq, 18ULL * GiB_sq, 5ULL * GiB_sq);
+            bool ok0_exh = model_load(&m_sq0, seq_p1, &mp_sq) &&
+                           !model_kimi_seqmoe_active(&m_sq0) &&
+                           model_kimi_lru_total_slots(&m_sq0) == 0;
+            model_free(&m_sq0);
+            model_kimi_set_avail_ram_samples_for_test(false, 0ULL, 0ULL, 0ULL);
+
             (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
-            if (!ok4 || !ok9) {
-                fprintf(stderr, "FAIL: SeqMoE runtime allocation did not match planner decision (ok4=%d ok9=%d)\n",
-                        (int)ok4, (int)ok9);
+            if (!ok4 || !ok9 || !ok0_exh) {
+                fprintf(stderr, "FAIL: SeqMoE runtime allocation did not match planner decision (ok4=%d ok9=%d ok0=%d)\n",
+                        (int)ok4, (int)ok9, (int)ok0_exh);
                 return 1;
             }
         }
@@ -1641,10 +1655,19 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
                 uint64_t c2 = kimi_adjust_avail_ram_post_upload(40 * GiB, 36 * GiB, 60 * GiB, 4 * GiB, 14 * GiB);
                 uint64_t c3 = kimi_adjust_avail_ram_post_upload(40 * GiB, 28 * GiB, 34 * GiB, 4 * GiB, 14 * GiB);
                 uint64_t c4 = kimi_adjust_avail_ram_post_upload(40 * GiB, 36 * GiB, 33 * GiB, 4 * GiB, 14 * GiB);
-                if (c1 != 54 * GiB || c2 != 54 * GiB || c3 != 38 * GiB || c4 != 37 * GiB) {
-                    fprintf(stderr, "FAIL: post-upload MemAvailable recovery mismatch (%llu, %llu, %llu, %llu)\n",
-                            (unsigned long long)(c1 / GiB), (unsigned long long)(c2 / GiB),
-                            (unsigned long long)(c3 / GiB), (unsigned long long)(c4 / GiB));
+                uint64_t c5 = kimi_adjust_avail_ram_post_upload(12 * GiB, 18 * GiB,  5 * GiB, 4 * GiB,  2 * GiB);
+                uint64_t c6 = kimi_adjust_avail_ram_post_upload(40 * GiB,  0ULL,    50 * GiB, 4 * GiB, 14 * GiB);
+                uint64_t c7 = kimi_adjust_avail_ram_post_upload(40 * GiB, 36 * GiB,  0ULL,    4 * GiB, 14 * GiB);
+                uint64_t c8 = kimi_adjust_avail_ram_post_upload(KIMI_RAM_BUDGET_UNKNOWN, 0ULL, 0ULL, 4 * GiB, 14 * GiB);
+                kimi_fit_plan fp_exh = {0}, fp_unk = {0};
+                km_test_unsetenv("RUNNER_KIMI_LRU_EXPERTS");
+                kimi_compute_fit_plan(&sb_fit2, 8192, 2048, 4, 1, false, false, 0ULL, c5, &fp_exh);
+                kimi_compute_fit_plan(&sb_fit2, 8192, 2048, 4, 1, false, false, 0ULL, c8, &fp_unk);
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+                if (c1 != 54 * GiB || c2 != 54 * GiB || c3 != 38 * GiB || c4 != 37 * GiB ||
+                    c5 != 0ULL || c6 != 40 * GiB || c7 != 40 * GiB || c8 != KIMI_RAM_BUDGET_UNKNOWN ||
+                    fp_exh.ram_exps_lru != 0ULL || fp_exh.seqmoe_active || fp_unk.ram_exps_lru == 0ULL) {
+                    fprintf(stderr, "FAIL: post-upload MemAvailable recovery/exhausted/unknown check failed\n");
                     return 1;
                 }
             }
@@ -2514,6 +2537,138 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
                     return 1;
                 }
                 (void)sta;
+            }
+
+            // 2b) Same checkpoint with gate.weight in shard 1 and e_score_correction_bias split into shard 2
+            //     at nonzero hot_experts = 2 must produce identical expert_permutation and 0-ULP logits!
+            {
+                char dir_sp[576], g_coloc_h2[576], g_split_h2[576], p_st_src[640], p_sh1[640], p_sh2[640], p_idx_j[640];
+                snprintf(dir_sp,     sizeof(dir_sp),     "%s/ck256_split_bias",   tmp_dir);
+                snprintf(g_coloc_h2, sizeof(g_coloc_h2), "%s/auto_coloc_h2.gguf", tmp_dir);
+                snprintf(g_split_h2, sizeof(g_split_h2), "%s/auto_split_h2.gguf", tmp_dir);
+                (void)plat_mkdir(dir_sp, 0700);
+                const char *cfiles[3] = { "config.json", "tiktoken.model", "tokenizer_config.json" };
+                for (int ci = 0; ci < 3; ci++) {
+                    char cs[640], cd[640];
+                    snprintf(cs, sizeof(cs), "%s/%s", dir256, cfiles[ci]);
+                    snprintf(cd, sizeof(cd), "%s/%s", dir_sp, cfiles[ci]);
+                    size_t csz = 0;
+                    void *cb = plat_read_file(cs, 16ULL << 20, &csz);
+                    if (!cb) return 1;
+                    FILE *cf = fopen(cd, "wb");
+                    if (!cf || fwrite(cb, 1, csz, cf) != csz) { if (cf) fclose(cf); free(cb); return 1; }
+                    fclose(cf);
+                    free(cb);
+                }
+                snprintf(p_st_src, sizeof(p_st_src), "%s/model.safetensors", dir256);
+                snprintf(p_sh1,    sizeof(p_sh1),    "%s/model-00001-of-00002.safetensors", dir_sp);
+                snprintf(p_sh2,    sizeof(p_sh2),    "%s/model-00002-of-00002.safetensors", dir_sp);
+                snprintf(p_idx_j,  sizeof(p_idx_j),  "%s/model.safetensors.index.json",     dir_sp);
+
+                size_t st_sz = 0;
+                uint8_t *st_bytes = (uint8_t *)plat_read_file(p_st_src, 64ULL << 20, &st_sz);
+                if (!st_bytes || st_sz < 64u) { free(st_bytes); return 1; }
+                uint64_t hlen64 = 0ULL;
+                memcpy(&hlen64, st_bytes, 8u);
+                if (8ULL + hlen64 > (uint64_t)st_sz) { free(st_bytes); return 1; }
+
+                const char *bkey = "language_model.model.layers.1.block_sparse_moe.gate.e_score_correction_bias";
+                const char *rkey = "language_model.model.layers.1.block_sparse_moe.gate._omitted_from_shard1___";
+                size_t bk_len = strlen(bkey); // 75 == strlen(rkey)
+                if (bk_len != strlen(rkey)) { free(st_bytes); return 1; }
+
+                // Parse JSON header to build index.json mapping every key to shard 1 except bkey -> shard 2,
+                // and locate bkey's 32-byte F32 payload for shard 2!
+                char *hdr_str = (char *)malloc((size_t)hlen64 + 1u);
+                if (!hdr_str) { free(st_bytes); return 1; }
+                memcpy(hdr_str, st_bytes + 8u, (size_t)hlen64);
+                hdr_str[hlen64] = '\0';
+                jv *hroot = json_parse(hdr_str, (size_t)hlen64);
+                if (!hroot || hroot->type != J_OBJ) { jv_free(hroot); free(hdr_str); free(st_bytes); return 1; }
+                jv *be_obj = jv_get(hroot, bkey);
+                jv *boffs  = jv_get(be_obj, "data_offsets");
+                if (!boffs || boffs->type != J_ARR || boffs->n < 2) {
+                    jv_free(hroot); free(hdr_str); free(st_bytes); return 1;
+                }
+                uint64_t b_off0 = (uint64_t)jv_num(boffs->items[0], 0.0);
+                uint64_t b_off1 = (uint64_t)jv_num(boffs->items[1], 0.0);
+                if (b_off1 - b_off0 != 32ULL || 8ULL + hlen64 + b_off1 > (uint64_t)st_sz) {
+                    jv_free(hroot); free(hdr_str); free(st_bytes); return 1;
+                }
+                FILE *fidx = fopen(p_idx_j, "wb");
+                if (!fidx) { jv_free(hroot); free(hdr_str); free(st_bytes); return 1; }
+                fprintf(fidx, "{\n  \"weight_map\": {\n");
+                bool first_wm = true;
+                for (int ki = 0; ki < hroot->n; ki++) {
+                    const char *kn = hroot->keys[ki];
+                    if (!strcmp(kn, "__metadata__")) continue;
+                    const char *sh_dst = !strcmp(kn, bkey)
+                                       ? "model-00002-of-00002.safetensors"
+                                       : "model-00001-of-00002.safetensors";
+                    fprintf(fidx, "%s    \"%s\": \"%s\"", first_wm ? "" : ",\n", kn, sh_dst);
+                    first_wm = false;
+                }
+                fprintf(fidx, "\n  }\n}\n");
+                fclose(fidx);
+                jv_free(hroot);
+
+                // Write shard 2 with ONLY bkey (32 bytes)
+                st_builder sb2 = {0};
+                stb_add_raw(&sb2, bkey, "F32", 1, 8ULL, 0, 0, st_bytes + 8u + (size_t)hlen64 + (size_t)b_off0, 32u);
+                bool sh2_ok = stb_write_safetensors(&sb2, p_sh2);
+                stb_free(&sb2);
+                if (!sh2_ok) { free(hdr_str); free(st_bytes); return 1; }
+
+                // Rename bkey in shard 1's header in-place so shard 1 genuinely lacks bkey!
+                char *hit = strstr(hdr_str, bkey);
+                if (!hit) { free(hdr_str); free(st_bytes); return 1; }
+                memcpy(st_bytes + 8u + (size_t)(hit - hdr_str), rkey, bk_len);
+                free(hdr_str);
+                FILE *fsh1 = fopen(p_sh1, "wb");
+                if (!fsh1 || fwrite(st_bytes, 1, st_sz, fsh1) != st_sz) {
+                    if (fsh1) fclose(fsh1);
+                    free(st_bytes);
+                    return 1;
+                }
+                fclose(fsh1);
+                free(st_bytes);
+
+                kimi_derive_opts ocol = oauto;
+                ocol.out_path    = g_coloc_h2;
+                ocol.hot_experts = 2;
+                kimi_derive_opts ospl = ocol;
+                ospl.src_path    = dir_sp;
+                ospl.out_path    = g_split_h2;
+                if (kimi_derive_ingest(&ocol) != 0 || kimi_derive_ingest(&ospl) != 0) return 1;
+
+                gguf_file gc_h = {0}, gs_h = {0};
+                kimi_shape sc_h = {0}, ss_h = {0};
+                char why_sp[256] = "";
+                bool sp_ok = gguf_open_header(&gc_h, g_coloc_h2) &&
+                             gguf_open_header(&gs_h, g_split_h2) &&
+                             kimi_validate_gguf_header(&gc_h, &sc_h, -1, false, why_sp, sizeof(why_sp)) == 0 &&
+                             kimi_validate_gguf_header(&gs_h, &ss_h, -1, false, why_sp, sizeof(why_sp)) == 0 &&
+                             sc_h.has_perm && ss_h.has_perm &&
+                             sc_h.perm[1 * 8 + 0] == 3u && sc_h.perm[1 * 8 + 1] == 6u &&
+                             memcmp(sc_h.perm, ss_h.perm, 2u * 8u * sizeof(uint16_t)) == 0;
+                gguf_close(&gc_h);
+                gguf_close(&gs_h);
+                if (!sp_ok) {
+                    fprintf(stderr, "FAIL: split vs co-located router bias changed auto hot/TSP permutation\n");
+                    return 1;
+                }
+                model_t mc2 = {0}, ms2 = {0};
+                model_params mp2 = { .n_ctx = 64, .n_batch = 16, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&mc2, g_coloc_h2, &mp2) || !model_load(&ms2, g_split_h2, &mp2)) return 1;
+                float *lc2 = model_forward_batch(&mc2, seq, 6, 0, true);
+                float *ls2 = model_forward_batch(&ms2, seq, 6, 0, true);
+                float df2  = (lc2 && ls2) ? max_abs_diff(lc2, ls2, V) : INFINITY;
+                model_free(&mc2);
+                model_free(&ms2);
+                if (df2 != 0.0f) {
+                    fprintf(stderr, "FAIL: split vs co-located router bias auto GGUF differed (diff=%g)\n", (double)df2);
+                    return 1;
+                }
             }
 
             // 3) Valid KMC1 profile with reversed bijection + 6/8 tail Single-E8 experts + anisotropic Hessians
