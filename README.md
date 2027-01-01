@@ -56,9 +56,9 @@ daemon. Free forever under Apache 2.0, built in Sweden.
   selective-precision file and scores it against the publisher's float32
   reference; `runner train` trains a deterministic LoRA adapter directly
   through the 4-bit GGUF. [Derive](#models-and-conversion) · [Training](#adaptation)
-- **Built for coding agents, and verifiable.** Truncated tool calls still parse
-  as valid JSON, thinking loops are bounded, and any run can be cryptographically
-  recorded and replayed. [Agent reliability](#truncation) · [Receipts](#record-and-verify-a-run)
+- **Built for coding agents, and verifiable.** Runner can complete a truncated
+  JSON tool call and bound thinking loops. You can record and replay a run
+  with a cryptographic receipt. [Agent reliability](#truncation) · [Receipts](#record-and-verify-a-run)
 
 It takes about a minute to try: [quick start](#quick-start).
 
@@ -436,12 +436,16 @@ is cut in half by `max_tokens`, a reasoning trace burns the whole context
 budget before answering, or generation falls into a repetition loop. Runner
 handles all three inside the server:
 
-- **Truncated tool-call closure (always on).** Tested across six engines
+- **Truncated JSON tool-call closure.** Tested across six engines
   (Runner, vLLM, llama.cpp, Ollama, TensorRT-LLM and SGLang) on a tool call cut
   short at every budget from 1 to 16 tokens, Runner was the only engine to
   return an executable schema-valid call at every budget, recording synthesized
   fields in `runner_telemetry.closure`.
   [Method and raw responses](docs/truncation-benchmark.md) · [Details](MANUAL.md#truncation)
+- **Optional Qwen tool calls.** Set `"conditional_tool_calls": true` in
+  Chat Completions to allow prose and enforce the declared schema once a
+  Qwen XML function opens. A cut call is discarded without filling in arguments.
+  [Supported templates and limits](MANUAL.md#conditional-tool-calls)
 - <a id="reasoning-budget"></a><a id="loop-guard"></a>**Bounded thinking and
   loop recovery.** `--reasoning-budget 512` caps tokens spent inside thinking
   blocks so the model transitions to its final answer or tool call, and

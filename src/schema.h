@@ -82,6 +82,8 @@ struct snode {
     // SN_RAW's terminator. Its own field: this used to borrow the pattern
     // prefix, which tied two unrelated features to one pointer.
     char   *sentinel; int sentinel_len;
+    uint8_t raw_ws_at;             // optional whitespace inside a raw marker, zero for literal matching
+    bool    no_auto_close;          // incomplete optional tool calls must never gain synthesized arguments
     bool    raw_control_sentinel;   // sentinel is a single control token (Inkling <|end_message|>)
     bool    has_control_sentinel;   // root schema uses single control-token raw sentinels (Inkling)
 };

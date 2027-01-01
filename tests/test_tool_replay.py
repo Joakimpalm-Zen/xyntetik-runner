@@ -235,3 +235,13 @@ def test_tool_result_continuation_replays_its_grammar_start(runner_bin, model, t
         assert json.loads(call["function"]["arguments"]) == {"value": 7}
     rc, out = _verify(runner_bin, model, path)
     assert rc == 0 and "VERIFIED" in out, out[-1000:]
+
+
+def test_conditional_xml_replays(runner_bin, model, tmp_path):
+    path, rec, _ = _serve_turn(runner_bin, model, tmp_path, tool_choice="auto",
+                               conditional_tool_calls=True, max_tokens=24)
+    constraint, = rec["constraints"]
+    assert constraint["protocol"] == "qwen3_xml"
+    assert constraint["choice"] == "auto"
+    rc, out = _verify(runner_bin, model, path)
+    assert rc == 0 and "VERIFIED" in out, out[-1000:]

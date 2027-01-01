@@ -5492,9 +5492,9 @@ and admits as many calls as `parallel_tool_calls` allows. `--info tools`
 reports `qwen3_xml` for this family and `qwen_json` for the ChatML JSON
 protocol, both native. Not measured here: any checkpoint's task quality.
 
-A `tool_choice: auto` turn in this XML is parsed, not constrained (under the
-XML grammar Qwen3-Coder-30B read 2 of 6 cases at its own temperature,
-2026-09-14), so the parser alone
+By default, Runner parses an XML `tool_choice: auto` turn without constraining
+generation. Under the XML grammar Qwen3-Coder-30B read 2 of 6 cases at its
+own temperature on 2026-09-14. On the default path the parser alone
 decides what the model's framing means. One tolerance, on that path only: a
 call whose function block is complete (every parameter closed and valid
 against its declaration, then `</function>`) may be closed by the next call's
@@ -5753,8 +5753,35 @@ rounds included, the two render the same bytes. They differ in three places:
 - a user turn straight after tool results renders here as the later revision
   renders it, where the GGUF's template raises (it wants an assistant answer first).
 
-Qwen3-Coder, Qwen 3.8, Granite 4.2 and Ornith speak the same
-function/parameter XML and share one contract. A `tool_choice: auto` turn
+<a id="conditional-tool-calls"></a>
+
+**Conditional XML tool calls.** On `POST /v1/chat/completions`, add
+`"conditional_tool_calls": true` alongside `tools` and `"tool_choice": "auto"`
+(or omit `tool_choice`). This option defaults to false. It works with the
+`qwen4`, `qwen38` and `qwen3-coder` templates.
+
+A turn can end with ordinary prose. When the model emits `<tool_call>`
+followed by optional whitespace and `<function=`, Runner limits generation
+to declared functions and their parameter schemas. Mentioning the first
+tag alone stays prose. The full sequence starts a call even in a quoted
+example. The model still decides whether to call, which tool to use and
+which values to supply. A valid call can still be the wrong action.
+
+The default allows up to eight calls. Set `"parallel_tool_calls": false`
+to allow at most one. A token limit keeps completed calls, drops the
+unfinished one and reports `length` in both buffered and streamed responses.
+Runner never supplies missing argument values on this path. Check
+`runner_telemetry.tool_protocol` for `constrained: true` and
+`parse_only: false`. On thinking turns the constraint reserves half the
+token budget for the answer.
+
+Use object parameters with named properties. Unsupported XML schemas
+(including raw strings with length or pattern restrictions), JSON answer
+formats, missing tools and other tool choices return HTTP 400. The option
+also returns 400 on the Responses, Messages and text completions endpoints.
+
+Qwen3-Coder, Qwen 3.8, Qwen4, Granite 4.2 and Ornith speak the same
+function/parameter XML and share a default contract. A `tool_choice: auto` turn
 (the shipped default, what every agent client sends) is the model's own free
 turn in the syntax its template teaches, parsed by the same demultiplexer
 buffered and streamed, on the Chat, Responses and Anthropic surfaces; a
@@ -5774,7 +5801,7 @@ request that declares one uses the generic JSON envelope instead, prompt and
 grammar switching together, and
 `runner_telemetry.tool_protocol.family` then reads `generic` for that
 request. Parsing does not depend on a grammar being active, so a family
-without one still streams its calls as calls, not prose. Qwen3-Coder's auto
+without one still streams its calls as calls, not prose. Qwen3-Coder's default auto
 turn is unconstrained: under the grammar the 30B-A3B Q4_K_M at its
 temperature 0.7 read 2 of 6 cases, the model fighting the raw-string
 closers, and reads clean unconstrained.

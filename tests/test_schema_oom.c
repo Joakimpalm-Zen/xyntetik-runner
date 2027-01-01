@@ -424,6 +424,9 @@ static snode *n_qwen_named(jv *t, jv *f, char *e, int c) {
 static snode *n_qwen_xml(jv *t, jv *f, char *e, int c) {
     return schema_compile_qwen_xml_turn(t, true, NULL, f, false, e, c);
 }
+static snode *n_qwen_xml_auto(jv *t, jv *f, char *e, int c) {
+    (void)f; return schema_compile_qwen_xml_turn(t, true, NULL, NULL, false, e, c);
+}
 static snode *n_qwen_xml_named(jv *t, jv *f, char *e, int c) {
     (void)f; return schema_compile_qwen_xml_turn(t, false, "add", NULL, false, e, c);
 }
@@ -479,6 +482,7 @@ static const struct { const char *name; native_fn fn; } NATIVE[] = {
     { "qwen_parallel",    n_qwen_parallel },
     { "qwen_named",       n_qwen_named },
     { "qwen_xml",         n_qwen_xml },
+    { "qwen_xml_auto",    n_qwen_xml_auto },
     { "qwen_xml_named",   n_qwen_xml_named },
     { "qwen_xml_parallel", n_qwen_xml_parallel },
     { "nemotron",         n_nemotron },

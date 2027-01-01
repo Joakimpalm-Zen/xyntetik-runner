@@ -1058,9 +1058,20 @@ static void handle_chat_render_ex(slot_t *s, sock_t fd, jv *req,
     // XML protocol out of the generic JSON envelope; that also kept them out
     // of the streaming demultiplexer, and every streamed call they made
     // reached the client as prose (2026-09-14 Windows report). tool_decl_native
-    // now gives them the XML protocol on the envelope, parse-only (no
-    // grammar), so the same parser serves them buffered and streamed.
+    // now gives them the XML protocol on the envelope, parse-only by
+    // default, so the same parser serves them buffered and streamed.
     bool strict = rc == 1;
+    if (!request_bool(req, "conditional_tool_calls", false, &env.conditional)) {
+        send_error(fd, 400, "conditional_tool_calls must be a boolean");
+        goto out;
+    }
+    if (env.conditional &&
+        (!strict || env.kind != TCH_AUTO ||
+         (s->tmpl != TMPL_QWEN4 && s->tmpl != TMPL_QWEN38 && s->tmpl != TMPL_QWEN3_CODER))) {
+        send_error(fd, 400, "conditional_tool_calls requires tools with automatic choice "
+                            "on qwen4, qwen38 or qwen3-coder");
+        goto out;
+    }
     // A template that refuses some declarations itself (K2-Horizon's
     // validate_tools) is answered with its reason, not rendered around
     {
@@ -1341,6 +1352,17 @@ static void handle_chat_render_ex(slot_t *s, sock_t fd, jv *req,
     if (!prompt) {
         send_error(fd, 500, "out of memory building chat prompt");
         goto out;
+    }
+    if (env.conditional) {
+        // Keep the original declarations in the prompt. The XML reader and
+        // grammar need the same resolved types for raw strings such as "123".
+        jv *resolved_tools = NULL;
+        env.tools = schema_resolve_tool_refs(env.tools, &resolved_tools, terr, sizeof terr);
+        env.owns_tools = resolved_tools != NULL;
+        if (!env.tools) {
+            send_error(fd, schema_err_oom(terr) ? 500 : 400, terr);
+            goto out;
+        }
     }
     run(s, fd, prompt, req, strict ? &env : NULL, want_state ? &rs : NULL);
 out:

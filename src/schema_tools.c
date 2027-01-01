@@ -729,13 +729,17 @@ static snode *qwen_or_final(snode *body, jv *final_schema,
 // Free assistant text with a native-call handoff. Unlike a catch-all final
 // branch, seeing the FULL opener commits to the tool grammar even after prose.
 // SN_RAW owns one optional marker/continuation pair (lits[0], alts[0]).
-static snode *qwen_text_handoff(snode *call) {
+static snode *qwen_text_handoff(snode *call, bool xml) {
     snode *raw=atem_raw("<|im_end|>");
     if (!raw) { schema_free(call); return NULL; }
     raw->lits=calloc(1,sizeof(*raw->lits));
     raw->alts=calloc(1,sizeof(*raw->alts));
     if (!raw->lits || !raw->alts) { schema_free(call);schema_free(raw);return NULL; }
-    raw->lits[0]=strdup("<tool_call>");raw->n_lits=1;
+    // A reference to the tag in prose must not force a tool. Match the
+    // same two-part opener as the XML reader, including its optional gap.
+    raw->lits[0]=strdup(xml ? "<tool_call><function=" : "<tool_call>");
+    raw->n_lits=1;
+    if (xml) raw->raw_ws_at = sizeof("<tool_call>") - 1;
     raw->alts[0]=call;raw->n_alts=1;
     if (!raw->lits[0] || !call) { schema_free(raw);return NULL; }
     raw->whitespace_significant=true;
@@ -756,7 +760,7 @@ static snode *qwen_text_calls(jv *tools, const char *only_tool, int remaining,
         schema_free(seq);schema_free(call);schema_free(tail);return NULL;
     }
     atem_seq_add(seq,call);atem_seq_add(seq,tail);
-    return qwen_text_handoff(seq);
+    return qwen_text_handoff(seq, false);
 }
 
 static snode *schema_compile_qwen_turn_raw(jv *tools, bool allow_final,
@@ -1310,7 +1314,10 @@ static snode *coder_call_tail(jv *tool, char *err, int errcap) {
     atem_seq_add(seq,members);return seq;
 }
 
-static snode *coder_call(jv *tools, const char *only, bool lead, char *err, int errcap) {
+enum coder_prefix { CODER_FULL, CODER_AFTER_TAG, CODER_AFTER_FUNCTION };
+
+static snode *coder_call_body(jv *tools, const char *only, enum coder_prefix prefix,
+                              char *err, int errcap) {
     snode *seq=atem_seq(3), *names=sn_new(SN_ENUM), *choice=sn_new(SN_COND);
     if (!seq || !names || !choice) goto bad;
     names->lits=calloc((size_t)tools->n,sizeof(*names->lits));
@@ -1335,8 +1342,9 @@ static snode *coder_call(jv *tools, const char *only, bool lead, char *err, int 
         choice->alts[choice->n_alts++]=tail;
     }
     if (!names->n_lits) { snprintf(err,errcap,"named Qwen3-Coder tool is not declared");goto bad; }
-    if (!enum_index(names) ||
-        !atem_seq_add(seq,lead?native_lead_lit("<tool_call>\n<function="):atem_lit("\n<function="))) goto bad;
+    if (!enum_index(names)) goto bad;
+    if (prefix == CODER_FULL && !atem_seq_add(seq, native_lead_lit("<tool_call>\n<function="))) goto bad;
+    if (prefix == CODER_AFTER_TAG && !atem_seq_add(seq, atem_lit("\n<function="))) goto bad;
     atem_seq_add(seq,names);atem_seq_add(seq,choice);return seq;
 bad:
     schema_free(seq);schema_free(names);schema_free(choice);
@@ -1344,12 +1352,18 @@ bad:
     return NULL;
 }
 
+static snode *coder_call(jv *tools, const char *only, bool lead, char *err, int errcap) {
+    return coder_call_body(tools, only, lead ? CODER_FULL : CODER_AFTER_TAG, err, errcap);
+}
+
 static snode *coder_text_calls(jv *tools, const char *only, int left, char *err, int errcap) {
-    if (!left) return atem_raw_bounded("<|im_end|>", NATIVE_END_BYTES);
-    snode *seq=atem_seq(2), *call=coder_call(tools,only,false,err,errcap);
+    // Only the stop token or spelled sentinel can follow the last call.
+    // Even a small raw gap could leak part of a second opener into prose.
+    if (!left) return atem_raw_bounded("<|im_end|>", 0);
+    snode *seq=atem_seq(2), *call=coder_call_body(tools,only,CODER_AFTER_FUNCTION,err,errcap);
     snode *tail=call ? coder_text_calls(tools,only,left-1,err,errcap) : NULL;
     if (!seq || !call || !tail) { schema_free(seq);schema_free(call);schema_free(tail);return NULL; }
-    atem_seq_add(seq,call);atem_seq_add(seq,tail);return qwen_text_handoff(seq);
+    atem_seq_add(seq,call);atem_seq_add(seq,tail);return qwen_text_handoff(seq, true);
 }
 
 static snode *schema_compile_qwen_xml_turn_raw(jv *tools, bool allow_final,
@@ -1359,7 +1373,30 @@ static snode *schema_compile_qwen_xml_turn_raw(jv *tools, bool allow_final,
     if (!tools || tools->type!=J_ARR || !tools->n || tools->n>60) {
         snprintf(err,errcap,"Qwen3-Coder requires 1..60 tool declarations");return NULL;
     }
-    if (allow_final && !final_schema) return coder_text_calls(tools,only,parallel?8:1,err,errcap);
+    if (allow_final && !final_schema) {
+        // The XML machine compiles individual members. Check the enclosing
+        // parameter schema once too, just as the completed-call reader does.
+        for (int i = 0; i < tools->n; i++) {
+            jv *fn = jv_get(tools->items[i], "function");
+            jv *params = jv_get(fn ? fn : tools->items[i], "parameters");
+            if (!params) continue;
+            snode *obj = compile_node(params, err, errcap, 0);
+            if (!obj) return NULL;
+            bool plain = (obj->kind == SN_OBJ || obj->kind == SN_ANY) &&
+                         !jv_get(params, "oneOf") && !jv_get(params, "anyOf") &&
+                         !jv_get(params, "allOf");
+            schema_free(obj);
+            if (!plain) {
+                snprintf(err, errcap, "conditional XML tools require object parameters with named properties");
+                return NULL;
+            }
+        }
+        snode *root = coder_text_calls(tools, only, parallel ? NATIVE_PARALLEL_MAX_CALLS : 1,
+                                       err, errcap);
+        // Never complete a partial call when the turn runs out of tokens.
+        if (root) root->no_auto_close = true;
+        return root;
+    }
     snode *call=coder_call(tools,only,true,err,errcap);
     if (!call) return NULL;
     if (allow_final) return qwen_or_final(call,final_schema,err,errcap);
@@ -2386,6 +2423,7 @@ snode *schema_compile_qwen_xml_turn(struct jv *tools, bool allow_final,
     if (!refd_init(&r, tools, final_schema, err, errcap)) return NULL;
     snode *n = schema_compile_qwen_xml_turn_raw(r.tools, allow_final, only_tool, r.final,
                                                 parallel, err, errcap);
+    if (!n && !err[0]) snprintf(err, errcap, "out of memory compiling Qwen XML turn");
     refd_free(&r);
     return n;
 }

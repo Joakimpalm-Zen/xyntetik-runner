@@ -1002,6 +1002,7 @@ typedef struct {
     // voiding the whole turn, a partial block at the end is dropped and never
     // completed, and max_calls is a parser bound rather than a grammar's.
     bool  parse_only;
+    bool  conditional;     // Qwen XML auto with a grammar after the native opener
     // Muse-Glimmer-1.5 (TMPL_MUSE15) on TP_ATEM: its template teaches a `to=commentary` message -- a user-visible
     // update before or between calls -- so the grammar admits one at each recipient and the demultiplexer
     // forwards its text as content. Muse-Glimmer-30B's turn has no such recipient and keeps the grammar it had.

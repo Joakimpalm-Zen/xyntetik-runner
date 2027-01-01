@@ -8534,15 +8534,8 @@ void tool_envelope_free(tool_envelope *e) {
 const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
                            jv *tools, tool_envelope *env, bool *skip_generic) {
     bool qwen = tmpl_hermes_json(tmpl);
-    // The function/parameter XML families. Qwen3-Coder's turn is constrained
-    // to the XML grammar (schema_tools.c) as it has been since the template was
-    // admitted; Qwen 3.8, Granite 4.2 and Ornith speak the same wire protocol
-    // and are parsed by the same demultiplexer, but their sampler is not
-    // constrained: their templates open a reasoning block the XML grammar
-    // has no branch for, and a constrained turn there is a separate,
-    // measured decision (template.h, tool_envelope.parse_only). Both choices
-    // reach the client through one parser, so a call is a call on every
-    // surface, streamed or buffered.
+    // The function/parameter XML families use the same parser for
+    // streamed and buffered responses. Auto is parse-only by default.
     bool xml = tmpl == TMPL_QWEN38 || tmpl == TMPL_QWEN4 || tmpl_granite42_like(tmpl) ||
                tmpl_ornith_like(tmpl) || tmpl == TMPL_QWEN3_CODER;
     // A required or named choice on these families is held by the XML
@@ -8628,14 +8621,14 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
     } else if (strict && xml && !xml_fellback) {
         env->proto = TP_QWEN_XML;
         env->tools = tools;
-        // One contract for the four: an auto turn is the model's own free
+        // By default an auto turn is the model's own free
         // turn in its native syntax, parsed (Qwen3-Coder-30B-A3B under the
         // XML grammar at its own temperature read 2 of 6 on the 2026-09-14
         // report's cases, the model fighting the raw-string grammar's
         // closers; unconstrained, the family writes its format as trained).
-        // A required or named choice keeps the grammar, because a prompt
-        // alone cannot enforce a choice the caller insisted on.
-        if (env->kind == TCH_AUTO) {
+        // Required and named choices keep the grammar. With conditional
+        // auto, the grammar accepts free prose until a function opens.
+        if (env->kind == TCH_AUTO && !env->conditional) {
             env->parse_only = true;
             // a parser bound, not a grammar's: the model was never told how
             // many calls a turn may carry, so parallel_tool_calls is not
@@ -11184,15 +11177,20 @@ static bool ts_starts(const tool_stream *s, const char *lit) {
 #define QWEN_CALL_END  "</tool_call>"
 #define QWEN_TURN_END  "<|im_end|>"
 
-// True when a held `<tool_call>` block opens (or could still open) a
-// function: `<tool_call>`, optional whitespace, then a prefix of
-// `<function=`. A block that never does is prose that mentioned the tag.
-static bool ts_qwen_block_is_call(const tool_stream *s) {
+// Conditional XML must commit at exactly the same bytes as the grammar.
+// Only the lenient parser also skips internal prompt marks.
+static size_t ts_qwen_after_tag(const tool_stream *s) {
     size_t at = strlen(QWEN_CALL_OPEN);
-    while (at < s->head_n && ts_ws(s->head[at])) at++;
+    while (at < s->head_n && (s->env->conditional ? json_is_ws((uint8_t)s->head[at])
+                                                  : ts_ws(s->head[at]))) at++;
+    return at;
+}
+
+static bool ts_qwen_block_is_call(const tool_stream *s) {
+    size_t at = ts_qwen_after_tag(s);
     size_t left = s->head_n - at, fl = strlen("<function=");
-    size_t k = left < fl ? left : fl;
-    return !memcmp(s->head + at, "<function=", k);
+    if (s->env->conditional && left < fl) return false;
+    return !memcmp(s->head + at, "<function=", left < fl ? left : fl);
 }
 
 // How far the function block held at `p` (`<tool_call>`, `<function=NAME>`,
@@ -11233,7 +11231,7 @@ static int ts_qwen(tool_stream *s, const char *bytes, int n) {
     for (;;) {
         if (s->state==TS_DONE || !s->head_n) return 0;
         if (s->state==TS_QWEN_CALLS) {
-            if (lenient) {
+            if (lenient || (s->env && s->env->conditional)) {
                 // What follows the opener decides what the opener was. A
                 // second opener (Granite 4.2 8B at temperature 1.0 writes
                 // `<tool_call>\n<tool_call>\n<function=` in about half its
@@ -11242,12 +11240,11 @@ static int ts_qwen(tool_stream *s, const char *bytes, int n) {
                 // content like the sentence around it. Only `<function=`
                 // makes it a call, held until its close. A prefix of either
                 // marker waits for the bytes that decide.
-                size_t at=strlen(QWEN_CALL_OPEN);
-                while (at<s->head_n && ts_ws(s->head[at])) at++;
+                size_t at=ts_qwen_after_tag(s);
                 size_t left=s->head_n-at, ol=strlen(QWEN_CALL_OPEN), fl=strlen("<function=");
                 if (!left) return 0;
                 size_t ko=left<ol?left:ol, kf=left<fl?left:fl;
-                if (!memcmp(s->head+at,QWEN_CALL_OPEN,ko)) {
+                if (lenient && !memcmp(s->head+at,QWEN_CALL_OPEN,ko)) {
                     if (left<ol) return 0;
                     head_drop(s,at);
                     continue;
@@ -11260,7 +11257,7 @@ static int ts_qwen(tool_stream *s, const char *bytes, int n) {
                     bool own_line = s->head[ol]=='\n' ||
                                     (s->head[ol]=='\r' && ol+1<s->head_n && s->head[ol+1]=='\n');
                     int rc=0;
-                    if (own_line) head_drop(s,at);
+                    if (lenient && own_line) head_drop(s,at);
                     else {
                         rc=s->sink.content
                             ? s->sink.content(s->sink.ud,s->head,(int)ol) : 0;
@@ -12501,10 +12498,14 @@ int tool_stream_finish_ex(tool_stream *s, bool truncated) {
     if (s->state == TS_QWEN_START || s->state == TS_QWEN_CALLS ||
         s->state == TS_QWEN_TEXT) {
         int rc = s->state == TS_QWEN_CALLS ? -1 : 0;
+        // Past the call limit only the turn terminator can follow. Its
+        // partial spelling is framing too, even on a budget cut.
+        bool at_limit = s->env && s->env->conditional && s->n_calls >= s->env->max_calls;
         bool framing = s->state == TS_QWEN_CALLS ||
-                       (s->state == TS_QWEN_START &&
-                        ts_partial(s, QWEN_CALL_OPEN));
-        if (s->state == TS_QWEN_CALLS && s->env && s->env->parse_only) {
+                       (s->state == TS_QWEN_START && ts_partial(s, QWEN_CALL_OPEN)) ||
+                       (at_limit && ts_partial(s, QWEN_TURN_END));
+        if (s->state == TS_QWEN_CALLS && s->env &&
+            (s->env->parse_only || s->env->conditional)) {
             // No grammar closed this block, so what it means depends on why
             // the turn ended. A budget or deadline cut: a truncated call,
             // dropped and never completed, and the caller keeps "length".

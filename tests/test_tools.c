@@ -4738,6 +4738,10 @@ static void test_coder_constrained_turn(void) {
     assert(root);
     const char *doc="Checking.\n<tool_call>\n<function=add>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>";
     assert(accepts(root,doc));
+    assert(accepts(root,"Tag <tool_call>\nexample<|im_end|>"));
+    assert(accepts(root,"<tool_call>\n<func<|im_end|>"));
+    assert(!accepts(root,"Checking. <tool_call><function=undeclared>"));
+    assert(!accepts(root,"Checking. <tool_call>\r\n\t <function=undeclared>"));
     assert(!accepts(root,"Checking. <tool_call>\n<function=undeclared>"));
     assert(!accepts(root,"<tool_call>\n<function=add>\n</function>\n</tool_call>"));
     tool_envelope e;bool skip=false;
