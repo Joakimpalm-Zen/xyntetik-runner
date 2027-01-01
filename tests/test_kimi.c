@@ -643,13 +643,11 @@ static float max_abs_diff(const float *a, const float *b, int n) {
     return mx;
 }
 
-#ifdef RUNNER_GPU_CUDA
 static int argmax_f32(const float *x, int n) {
     int best = 0;
     for (int i = 1; i < n; i++) if (x[i] > x[best]) best = i;
     return best;
 }
-#endif
 
 typedef struct {
     char     name[128];
@@ -846,8 +844,24 @@ static bool t13_build_kimi256_checkpoint(const char *tok_src_dir, const char *di
             stb_add_bf16_2d(&sb, K2N("mlp.up_proj.weight"), FFD2, D2, &rng, 0.08f);
             stb_add_bf16_2d(&sb, K2N("mlp.down_proj.weight"), D2, FFD2, &rng, 0.08f);
         } else {
-            stb_add_bf16_2d(&sb, K2N("block_sparse_moe.gate.weight"), NE2, D2, &rng, 0.15f);
-            stb_add_f32_1d (&sb, K2N("block_sparse_moe.gate.e_score_correction_bias"), NE2, &rng, 0.0f, 0.05f);
+            uint16_t gw2[8 * 256];
+            for (int e = 0; e < NE2; e++) {
+                for (int d = 0; d < D2; d++) {
+                    float val = rand_uniform(&rng, 0.15f);
+                    // Pair experts (0, 5) strongly along +dim0 and put expert 1 along -dim0 so
+                    // auto router-cosine 1D-TSP deterministically picks a non-identity permutation!
+                    if (d == 0) {
+                        if (e == 0 || e == 5) val = 4.0f;
+                        else if (e == 1) val = -4.0f;
+                    }
+                    gw2[e * D2 + d] = f32_to_bf16_rne(val);
+                }
+            }
+            stb_add_raw(&sb, K2N("block_sparse_moe.gate.weight"), "BF16", 2,
+                        (uint64_t)NE2, (uint64_t)D2, 0, gw2, sizeof(gw2));
+            float eb2[8] = { -0.10f, -0.35f, -0.20f, 2.50f, -0.45f, 0.15f, 1.80f, 1.10f };
+            stb_add_raw(&sb, K2N("block_sparse_moe.gate.e_score_correction_bias"), "F32", 1,
+                        (uint64_t)NE2, 0, 0, eb2, sizeof(eb2));
             stb_add_bf16_2d(&sb, K2N("block_sparse_moe.shared_experts.gate_proj.weight"), NSH2 * FFE2, D2, &rng, 0.08f);
             stb_add_bf16_2d(&sb, K2N("block_sparse_moe.shared_experts.up_proj.weight"), NSH2 * FFE2, D2, &rng, 0.08f);
             stb_add_bf16_2d(&sb, K2N("block_sparse_moe.shared_experts.down_proj.weight"), D2, NSH2 * FFE2, &rng, 0.08f);
@@ -919,6 +933,219 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
             fprintf(stderr, "FAIL: [D+MR,1] ConfidenceHead gating expected (7, 1, >=1), got (%d, %d, %d)\n",
                     cnt_zero, cnt_hi, cnt_auto);
             return 1;
+        }
+
+        // Verify Marginal-I/O Bellman Renewal-Reward adaptive stopping (low vs high ConfidenceHead bias)
+        // and PSR/sentinel-router Cache-Steered near-tie draft selection (0-ULP physical-LRU invariant):
+        char dsp_lo_ov[576], dsp_hi_ov[576];
+        snprintf(dsp_lo_ov, sizeof(dsp_lo_ov), "%s/dsp_conf_lo.gguf", tmp_dir);
+        snprintf(dsp_hi_ov, sizeof(dsp_hi_ov), "%s/dsp_conf_hi.gguf", tmp_dir);
+        float b_lo[1] = { -1.5f }, b_hi[1] = { 8.0f };
+        t13_gguf_item ilo[1] = { { "dspark.conf_proj.bias", 1, { 1, 0 }, T_F32, (uint8_t *)b_lo, sizeof(b_lo) } };
+        t13_gguf_item ihi[1] = { { "dspark.conf_proj.bias", 1, { 1, 0 }, T_F32, (uint8_t *)b_hi, sizeof(b_hi) } };
+        if (!t13_write_sidecar_gguf(dsp_lo_ov, ilo, 1) ||
+            !t13_write_sidecar_gguf(dsp_hi_ov, ihi, 1))
+            return 1;
+
+        int b_cnt[2] = { 0, 0 };
+        const char *b_ovs[2] = { dsp_lo_ov, dsp_hi_ov };
+        for (int bi = 0; bi < 2; bi++) {
+            (void)plat_setenv("RUNNER_KIMI_SPINE_OVERRIDE", b_ovs[bi]);
+            (void)plat_setenv("RUNNER_KIMI_DSPARK_CONF_MIN", "auto:nosteer");
+            model_t mb;
+            memset(&mb, 0, sizeof(mb));
+            model_params mpb = { .n_ctx = 128, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF };
+            if (!model_load(&mb, gguf_dsp, &mpb)) return 1;
+            if (!model_forward_batch(&mb, seq, 8, 0, true)) return 1;
+            model_mtp_reset(&mb, 8);
+            for (int i = 0; i < 8; i++) {
+                model_kimi_mtp_note_row(&mb, 0);
+                if (!model_mtp_feed(&mb, seq[i])) return 1;
+            }
+            int d0 = model_mtp_draft_token(&mb);
+            int np = (d0 >= 0) ? 1 : 0;
+            int pv = d0;
+            for (int q = 1; d0 >= 0 && q < 7; q++) {
+                int dq = model_mtp_step_token(&mb, model_mtp_hidden(&mb), pv, 8 + q);
+                if (dq < 0) break;
+                pv = dq;
+                np++;
+            }
+            model_free(&mb);
+            b_cnt[bi] = np;
+        }
+        km_test_unsetenv("RUNNER_KIMI_SPINE_OVERRIDE");
+        km_test_unsetenv("RUNNER_KIMI_DSPARK_CONF_MIN");
+        if (b_cnt[0] != 1 || b_cnt[1] != 7) {
+            fprintf(stderr, "FAIL: Bellman marginal-I/O adaptive stopping expected (1, 7), got (%d, %d)\n",
+                    b_cnt[0], b_cnt[1]);
+            return 1;
+        }
+
+        // Verify PSR/sentinel-router Cache-Steered near-tie draft selection (`dspark_cache_steered >= 1`,
+        // `model_mtp_draft_token == argmax(model_mtp_draft_logits)`, physical-LRU invariance, 0-ULP verify):
+        {
+            // Read tok_embd from gguf_dsp (D=64, NE=8, K=3, file_hot=2 -> 6 cold slots 2..7, psr_cap=4).
+            // First inspect unsteered top-2 draft tokens (id0, id1) on blk.2-only sentinel (blk.1 untouched,
+            // and DSpark aux layers are {0,1,2} — wait: to keep DSpark's own input auxiliary states 100%
+            // identical before and after, re-verify unsteered top-2 directly on steer_ov itself!):
+            int id0 = -1, id1 = -1;
+            float gap01 = 0.0f;
+            {
+                (void)plat_setenv("RUNNER_KIMI_DSPARK_CONF_MIN", "auto:nosteer");
+                model_t mu = {0};
+                model_params mpu = { .n_ctx = 128, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF };
+                if (!model_load(&mu, gguf_dsp, &mpu)) return 1;
+                if (!model_forward_batch(&mu, seq, 8, 0, true)) return 1;
+                model_mtp_reset(&mu, 8);
+                for (int i = 0; i < 8; i++) {
+                    model_kimi_mtp_note_row(&mu, 0);
+                    if (!model_mtp_feed(&mu, seq[i])) return 1;
+                }
+                const float *dl = model_mtp_draft_logits(&mu);
+                if (!dl) { model_free(&mu); return 1; }
+                float v0 = -1e30f, v1 = -1e30f;
+                for (int v = 0; v < V; v++) {
+                    if (dl[v] > v0) { v1 = v0; id1 = id0; v0 = dl[v]; id0 = v; }
+                    else if (dl[v] > v1) { v1 = dl[v]; id1 = v; }
+                }
+                gap01 = v0 - v1;
+                model_free(&mu);
+            }
+            if (id0 < 0 || id1 < 0 || id0 == id1) return 1;
+
+            gguf_file gd = {0};
+            if (!gguf_open(&gd, gguf_dsp)) return 1;
+            const gguf_tensor *temb = gguf_find_tensor(&gd, "token_embd.weight");
+            const gguf_tensor *tg1  = gguf_find_tensor(&gd, "blk.1.ffn_gate_inp.weight");
+            const gguf_tensor *tfn1 = gguf_find_tensor(&gd, "blk.1.ffn_norm.weight");
+            const gguf_tensor *tfn2 = gguf_find_tensor(&gd, "blk.2.ffn_norm.weight");
+            if (!temb || !tg1 || !tfn1 || !tfn2 || tg1->ne[0] != 64 || tg1->ne[1] != 8) {
+                gguf_close(&gd);
+                return 1;
+            }
+            float e0[64], e1[64], fn1[64], fn2[64];
+            size_t erb = ggml_row_size(temb->type, 64);
+            dequant_row(temb->type, (const uint8_t *)temb->data + (size_t)id0 * erb, e0, 64);
+            dequant_row(temb->type, (const uint8_t *)temb->data + (size_t)id1 * erb, e1, 64);
+            memcpy(fn1, tfn1->data, sizeof(fn1));
+            memcpy(fn2, tfn2->data, sizeof(fn2));
+            gguf_close(&gd);
+
+            // Two-step fixed point: build steer_ov, query steer_ov's exact unsteered top-2 (id0, id1),
+            // then align router hyperplane with (unit(emb[id1]) - unit(emb[id0])) for steer_ov's exact top-2!
+            char steer_ov[576], steer_env[128];
+            snprintf(steer_ov, sizeof(steer_ov), "%s/dsp_steer_ov.gguf", tmp_dir);
+            for (int pass = 0; pass < 2; pass++) {
+                gguf_file gd2 = {0};
+                if (!gguf_open(&gd2, gguf_dsp)) return 1;
+                const gguf_tensor *te2 = gguf_find_tensor(&gd2, "token_embd.weight");
+                dequant_row(te2->type, (const uint8_t *)te2->data + (size_t)id0 * erb, e0, 64);
+                dequant_row(te2->type, (const uint8_t *)te2->data + (size_t)id1 * erb, e1, 64);
+                gguf_close(&gd2);
+                double sse0 = 0.0, sse1 = 0.0;
+                for (int d = 0; d < 64; d++) { sse0 += (double)e0[d] * e0[d]; sse1 += (double)e1[d] * e1[d]; }
+                float n0 = 1.0f / sqrtf((float)(sse0 / 64.0) + 1e-6f);
+                float n1 = 1.0f / sqrtf((float)(sse1 / 64.0) + 1e-6f);
+                float diff1[64], diff2[64];
+                double dn1 = 0.0, dn2 = 0.0;
+                for (int d = 0; d < 64; d++) {
+                    float du = e1[d] * n1 - e0[d] * n0;
+                    diff1[d] = du / (fabsf(fn1[d]) > 1e-3f ? fn1[d] : 1.0f);
+                    diff2[d] = du / (fabsf(fn2[d]) > 1e-3f ? fn2[d] : 1.0f);
+                    dn1 += (double)diff1[d] * diff1[d];
+                    dn2 += (double)diff2[d] * diff2[d];
+                }
+                float inv1 = dn1 > 1e-12 ? (float)(40.0 / sqrt(dn1)) : 1.0f;
+                float inv2 = dn2 > 1e-12 ? (float)(40.0 / sqrt(dn2)) : 1.0f;
+                uint16_t gate1_bf16[8 * 64], gate2_bf16[8 * 64];
+                float    bias_f32[8] = { -8.0f, -8.0f, 0.45f, 0.45f, 0.45f, 0.0f, 0.0f, 0.0f };
+                for (int e = 0; e < 8; e++) {
+                    float sgn = (e >= 2 && e <= 4) ? 1.0f : (e >= 5 ? -1.0f : 0.0f);
+                    for (int d = 0; d < 64; d++) {
+                        float fv1 = sgn * diff1[d] * inv1;
+                        float fv2 = sgn * diff2[d] * inv2;
+                        uint32_t b1 = 0, b2 = 0;
+                        memcpy(&b1, &fv1, 4);
+                        memcpy(&b2, &fv2, 4);
+                        gate1_bf16[e * 64 + d] = (uint16_t)((b1 + 0x8000u) >> 16);
+                        gate2_bf16[e * 64 + d] = (uint16_t)((b2 + 0x8000u) >> 16);
+                    }
+                }
+                t13_gguf_item sitems[5] = {
+                    { "blk.1.ffn_gate_inp.weight", 2, { 64, 8 }, T_BF16, (uint8_t *)gate1_bf16, sizeof(gate1_bf16) },
+                    { "blk.1.exp_probs_b.bias",    1, { 8,  0 }, T_F32,  (uint8_t *)bias_f32,   sizeof(bias_f32)   },
+                    { "blk.2.ffn_gate_inp.weight", 2, { 64, 8 }, T_BF16, (uint8_t *)gate2_bf16, sizeof(gate2_bf16) },
+                    { "blk.2.exp_probs_b.bias",    1, { 8,  0 }, T_F32,  (uint8_t *)bias_f32,   sizeof(bias_f32)   },
+                    { "dspark.conf_proj.bias",     1, { 1,  0 }, T_F32,  (uint8_t *)b_hi,       sizeof(b_hi)       },
+                };
+                if (!t13_write_sidecar_gguf(steer_ov, sitems, 5)) return 1;
+
+                // Measure exact unsteered top-2 under steer_ov
+                (void)plat_setenv("RUNNER_KIMI_SPINE_OVERRIDE", steer_ov);
+                (void)plat_setenv("RUNNER_KIMI_DSPARK_CONF_MIN", "auto:nosteer");
+                model_t mu2 = {0};
+                model_params mpu2 = { .n_ctx = 128, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF };
+                if (!model_load(&mu2, gguf_dsp, &mpu2)) return 1;
+                if (!model_forward_batch(&mu2, seq, 8, 0, true)) return 1;
+                model_mtp_reset(&mu2, 8);
+                for (int i = 0; i < 8; i++) {
+                    model_kimi_mtp_note_row(&mu2, 0);
+                    if (!model_mtp_feed(&mu2, seq[i])) return 1;
+                }
+                const float *dl2 = model_mtp_draft_logits(&mu2);
+                if (!dl2) { model_free(&mu2); return 1; }
+                float v0 = -1e30f, v1 = -1e30f;
+                id0 = -1; id1 = -1;
+                for (int v = 0; v < V; v++) {
+                    if (dl2[v] > v0) { v1 = v0; id1 = id0; v0 = dl2[v]; id0 = v; }
+                    else if (dl2[v] > v1) { v1 = dl2[v]; id1 = v; }
+                }
+                gap01 = v0 - v1;
+                model_free(&mu2);
+            }
+
+            snprintf(steer_env, sizeof(steer_env), "auto:steer=%.4f", (double)(gap01 + 2.5f));
+            (void)plat_setenv("RUNNER_KIMI_SPINE_OVERRIDE", steer_ov);
+            int tok_lru0 = -1, tok_lru6 = -1, tok_lg_arg = -1;
+            uint64_t steered_cnt = 0ULL;
+            for (int li = 0; li < 2; li++) {
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", li == 0 ? "0" : "6");
+                (void)plat_setenv("RUNNER_KIMI_DSPARK_CONF_MIN", steer_env);
+                model_t ms = {0};
+                model_params mps = { .n_ctx = 128, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF };
+                if (!model_load(&ms, gguf_dsp, &mps)) return 1;
+                if (!model_forward_batch(&ms, seq, 8, 0, true)) return 1;
+                model_mtp_reset(&ms, 8);
+                for (int i = 0; i < 8; i++) {
+                    model_kimi_mtp_note_row(&ms, 0);
+                    if (!model_mtp_feed(&ms, seq[i])) return 1;
+                }
+                if (li == 0) {
+                    tok_lru0 = model_mtp_draft_token(&ms);
+                    kimi_runtime_stats sts = {0};
+                    model_kimi_get_stats(&ms, &sts);
+                    steered_cnt = sts.dspark_cache_steered;
+                } else {
+                    const float *dlg = model_mtp_draft_logits(&ms);
+                    tok_lg_arg = dlg ? argmax_f32(dlg, V) : -1;
+                    model_mtp_reset(&ms, 8);
+                    for (int i = 0; i < 8; i++) {
+                        model_kimi_mtp_note_row(&ms, 0);
+                        if (!model_mtp_feed(&ms, seq[i])) return 1;
+                    }
+                    tok_lru6 = model_mtp_draft_token(&ms);
+                }
+                model_free(&ms);
+            }
+            km_test_unsetenv("RUNNER_KIMI_SPINE_OVERRIDE");
+            km_test_unsetenv("RUNNER_KIMI_DSPARK_CONF_MIN");
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+            if (steered_cnt == 0ULL || tok_lru0 != id1 || tok_lru6 != id1 || tok_lg_arg != id1) {
+                fprintf(stderr, "FAIL: Cache-Steered DSpark expected id1=%d (steered=%llu lru0=%d lru6=%d lg_arg=%d)\n",
+                        id1, (unsigned long long)steered_cnt, tok_lru0, tok_lru6, tok_lg_arg);
+                return 1;
+            }
         }
     }
 
@@ -1207,10 +1434,22 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
                        model_kimi_lru_total_slots(&m_sq9) == 1;
             model_free(&m_sq9);
             model_kimi_set_avail_ram_for_test(0ULL);
+
+            // Exhausted adjusted budget (start=12 GiB, pre=18 GiB, post=5 GiB -> eff=0 B) must yield
+            // LRU=0 and SeqMoE=off, never colliding with KIMI_RAM_BUDGET_UNKNOWN's 54 GiB fallback!
+            const uint64_t GiB_sq = 1ULL << 30;
+            model_t m_sq0 = {0};
+            model_kimi_set_avail_ram_samples_for_test(true, 12ULL * GiB_sq, 18ULL * GiB_sq, 5ULL * GiB_sq);
+            bool ok0_exh = model_load(&m_sq0, seq_p1, &mp_sq) &&
+                           !model_kimi_seqmoe_active(&m_sq0) &&
+                           model_kimi_lru_total_slots(&m_sq0) == 0;
+            model_free(&m_sq0);
+            model_kimi_set_avail_ram_samples_for_test(false, 0ULL, 0ULL, 0ULL);
+
             (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
-            if (!ok4 || !ok9) {
-                fprintf(stderr, "FAIL: SeqMoE runtime allocation did not match planner decision (ok4=%d ok9=%d)\n",
-                        (int)ok4, (int)ok9);
+            if (!ok4 || !ok9 || !ok0_exh) {
+                fprintf(stderr, "FAIL: SeqMoE runtime allocation did not match planner decision (ok4=%d ok9=%d ok0=%d)\n",
+                        (int)ok4, (int)ok9, (int)ok0_exh);
                 return 1;
             }
         }
@@ -1224,13 +1463,14 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
     //         exact equivalence against expanded matrices,
     //       - --info fit JSON spine_bytes reduction + negative malformed sidecar refusals.
     {
-        char dir256[576], base256[576], ov256[576], exp256[576], bad_asvd[576], bad_1d[576];
+        char dir256[576], base256[576], ov256[576], exp256[576], bad_asvd[576], bad_1d[576], bad_conv[576];
         snprintf(dir256,   sizeof(dir256),   "%s/ck256",           tmp_dir);
         snprintf(base256,  sizeof(base256),  "%s/base256.gguf",    tmp_dir);
         snprintf(ov256,    sizeof(ov256),    "%s/ov256.gguf",      tmp_dir);
         snprintf(exp256,   sizeof(exp256),   "%s/exp256.gguf",     tmp_dir);
         snprintf(bad_asvd, sizeof(bad_asvd), "%s/bad_asvd.gguf",   tmp_dir);
         snprintf(bad_1d,   sizeof(bad_1d),   "%s/bad_1d.gguf",     tmp_dir);
+        snprintf(bad_conv, sizeof(bad_conv), "%s/bad_conv.gguf",   tmp_dir);
 
         if (!t13_build_kimi256_checkpoint(kimi_dir, dir256)) return 1;
         kimi_derive_opts o256 = {
@@ -1329,7 +1569,8 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
             { "blk.1.ffn_up_shexp.weight",   2, { D2, D2 }, T_F32,    (uint8_t *)sh_up,     (size_t)(D2 * D2) * 4u },
             { "blk.1.ffn_down_shexp.weight", 2, { D2, D2 }, T_F32,    (uint8_t *)sh_dn,     (size_t)(D2 * D2) * 4u },
         };
-        // Negative controls: (1) orphan ASVD _u without _v, (2) 1D norm tensor with T_BF16
+        // Negative controls: (1) orphan ASVD _u without _v, (2) 1D norm tensor with T_BF16,
+        //                    (3) 2D KDA conv1d tap tensor with T_BF16 (fixed F32 required)
         t13_gguf_item bad_asvd_item[1] = {
             { "blk.1.kda_q_asvd_u.weight", 2, { D2, H2 * R2 }, T_F32, (uint8_t *)asvd_u, (size_t)(H2 * R2 * D2) * 4u }
         };
@@ -1337,11 +1578,16 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
         t13_gguf_item bad_1d_item[1] = {
             { "output_norm.weight", 1, { D2, 0 }, T_BF16, (uint8_t *)bf16_norm, sizeof(bf16_norm) }
         };
+        uint16_t bf16_conv[4 * 256] = {0};
+        t13_gguf_item bad_conv_item[1] = {
+            { "blk.0.kda_q_conv.weight", 2, { 4, D2 }, T_BF16, (uint8_t *)bf16_conv, sizeof(bf16_conv) }
+        };
 
         bool wok = t13_write_sidecar_gguf(ov256,    ov_items,      12) &&
                    t13_write_sidecar_gguf(exp256,   exp_items,      7) &&
                    t13_write_sidecar_gguf(bad_asvd, bad_asvd_item,  1) &&
-                   t13_write_sidecar_gguf(bad_1d,   bad_1d_item,    1);
+                   t13_write_sidecar_gguf(bad_1d,   bad_1d_item,    1) &&
+                   t13_write_sidecar_gguf(bad_conv, bad_conv_item,  1);
         free(w_iq4xs); free(w_iq3s); free(w_iq2s); free(w_q5k);
         free(asvd_u); free(asvd_v); free(kda_q_exp);
         free(sh_up); free(sh_dn); free(sh_dn_col);
@@ -1398,10 +1644,37 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
                 return 1;
             }
             gguf_close(&go);
+            // Deterministic unit checks for post-VRAM-upload MemAvailable recovery:
+            //   (i) warm populate() rebound <= released_host_bytes is credited,
+            //   (ii) unrelated background spike > released_host_bytes is capped at released_host_bytes,
+            //   (iii) external drop before upload + partial rebound tracks net loss and obeys live_ceil,
+            //   (iv) drop during upload reduces effective budget.
+            {
+                const uint64_t GiB = 1ULL << 30;
+                uint64_t c1 = kimi_adjust_avail_ram_post_upload(40 * GiB, 36 * GiB, 50 * GiB, 4 * GiB, 14 * GiB);
+                uint64_t c2 = kimi_adjust_avail_ram_post_upload(40 * GiB, 36 * GiB, 60 * GiB, 4 * GiB, 14 * GiB);
+                uint64_t c3 = kimi_adjust_avail_ram_post_upload(40 * GiB, 28 * GiB, 34 * GiB, 4 * GiB, 14 * GiB);
+                uint64_t c4 = kimi_adjust_avail_ram_post_upload(40 * GiB, 36 * GiB, 33 * GiB, 4 * GiB, 14 * GiB);
+                uint64_t c5 = kimi_adjust_avail_ram_post_upload(12 * GiB, 18 * GiB,  5 * GiB, 4 * GiB,  2 * GiB);
+                uint64_t c6 = kimi_adjust_avail_ram_post_upload(40 * GiB,  0ULL,    50 * GiB, 4 * GiB, 14 * GiB);
+                uint64_t c7 = kimi_adjust_avail_ram_post_upload(40 * GiB, 36 * GiB,  0ULL,    4 * GiB, 14 * GiB);
+                uint64_t c8 = kimi_adjust_avail_ram_post_upload(KIMI_RAM_BUDGET_UNKNOWN, 0ULL, 0ULL, 4 * GiB, 14 * GiB);
+                kimi_fit_plan fp_exh = {0}, fp_unk = {0};
+                km_test_unsetenv("RUNNER_KIMI_LRU_EXPERTS");
+                kimi_compute_fit_plan(&sb_fit2, 8192, 2048, 4, 1, false, false, 0ULL, c5, &fp_exh);
+                kimi_compute_fit_plan(&sb_fit2, 8192, 2048, 4, 1, false, false, 0ULL, c8, &fp_unk);
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+                if (c1 != 54 * GiB || c2 != 54 * GiB || c3 != 38 * GiB || c4 != 37 * GiB ||
+                    c5 != 0ULL || c6 != 40 * GiB || c7 != 40 * GiB || c8 != KIMI_RAM_BUDGET_UNKNOWN ||
+                    fp_exh.ram_exps_lru != 0ULL || fp_exh.seqmoe_active || fp_unk.ram_exps_lru == 0ULL) {
+                    fprintf(stderr, "FAIL: post-upload MemAvailable recovery/exhausted/unknown check failed\n");
+                    return 1;
+                }
+            }
 
-            const char *bads[3] = { bad_asvd, bad_1d, "/nonexistent/override.gguf" };
+            const char *bads[4] = { bad_asvd, bad_1d, bad_conv, "/nonexistent/override.gguf" };
             model_params mpf = { .n_ctx = 64, .n_batch = 16, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
-            for (int bi = 0; bi < 3; bi++) {
+            for (int bi = 0; bi < 4; bi++) {
                 (void)plat_setenv("RUNNER_KIMI_SPINE_OVERRIDE", bads[bi]);
                 fj fjw;
                 fj_begin(&fjw, base256);
@@ -1484,6 +1757,156 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
                 return 1;
             }
             model_free(&mov);
+        }
+
+        // Verify stacked semicolon-separated RUNNER_KIMI_SPINE_OVERRIDE ("stack_a.gguf;stack_b.gguf")
+        // handles overlapping 2D tensor overrides without double-subtracting spine_bytes and matches exp256 at 0-ULP:
+        {
+            char st_a[576], st_b[576], st_pair[1200];
+            snprintf(st_a, sizeof(st_a), "%s/stack_a256.gguf", tmp_dir);
+            snprintf(st_b, sizeof(st_b), "%s/stack_b256.gguf", tmp_dir);
+            snprintf(st_pair, sizeof(st_pair), "%s;%s", st_a, st_b);
+
+            gguf_file g_exp = {0}, g_base = {0};
+            if (!gguf_open(&g_exp, exp256) || !gguf_open(&g_base, base256)) return 1;
+            const gguf_tensor *t_g0  = gguf_find_tensor(&g_exp,  "blk.0.ffn_gate.weight");
+            const gguf_tensor *t_u0  = gguf_find_tensor(&g_exp,  "blk.0.ffn_up.weight");
+            const gguf_tensor *t_d0b = gguf_find_tensor(&g_base, "blk.0.ffn_down.weight");
+            const gguf_tensor *t_d0e = gguf_find_tensor(&g_exp,  "blk.0.ffn_down.weight");
+            const gguf_tensor *t_kg0 = gguf_find_tensor(&g_exp,  "blk.0.kda_g.weight");
+            const gguf_tensor *t_kq1 = gguf_find_tensor(&g_exp,  "blk.1.kda_q.weight");
+            const gguf_tensor *t_su1 = gguf_find_tensor(&g_exp,  "blk.1.ffn_up_shexp.weight");
+            const gguf_tensor *t_sd1 = gguf_find_tensor(&g_exp,  "blk.1.ffn_down_shexp.weight");
+            if (!t_g0 || !t_u0 || !t_d0b || !t_d0e || !t_kg0 || !t_kq1 || !t_su1 || !t_sd1) return 1;
+
+            // stack_a overrides blk.0.ffn_down with BF16; stack_b re-overrides blk.0.ffn_down with IQ2_S!
+            t13_gguf_item items_a[3] = {
+                { "blk.0.ffn_gate.weight", 2, { D2, D2 }, (int)t_g0->type,  (uint8_t *)(uintptr_t)t_g0->data,  (size_t)t_g0->nbytes },
+                { "blk.0.ffn_up.weight",   2, { D2, D2 }, (int)t_u0->type,  (uint8_t *)(uintptr_t)t_u0->data,  (size_t)t_u0->nbytes },
+                { "blk.0.ffn_down.weight", 2, { D2, D2 }, (int)t_d0b->type, (uint8_t *)(uintptr_t)t_d0b->data, (size_t)t_d0b->nbytes },
+            };
+            t13_gguf_item items_b[5] = {
+                { "blk.0.ffn_down.weight",       2, { D2, D2 }, (int)t_d0e->type, (uint8_t *)(uintptr_t)t_d0e->data, (size_t)t_d0e->nbytes },
+                { "blk.0.kda_g.weight",          2, { D2, D2 }, (int)t_kg0->type, (uint8_t *)(uintptr_t)t_kg0->data, (size_t)t_kg0->nbytes },
+                { "blk.1.kda_q.weight",          2, { D2, D2 }, (int)t_kq1->type, (uint8_t *)(uintptr_t)t_kq1->data, (size_t)t_kq1->nbytes },
+                { "blk.1.ffn_up_shexp.weight",   2, { D2, D2 }, (int)t_su1->type, (uint8_t *)(uintptr_t)t_su1->data, (size_t)t_su1->nbytes },
+                { "blk.1.ffn_down_shexp.weight", 2, { D2, D2 }, (int)t_sd1->type, (uint8_t *)(uintptr_t)t_sd1->data, (size_t)t_sd1->nbytes },
+            };
+            bool ok_st = t13_write_sidecar_gguf(st_a, items_a, 3) &&
+                         t13_write_sidecar_gguf(st_b, items_b, 5);
+            kimi_shape sh_single = {0}, sh_stack = {0};
+            char why_s[256] = "";
+            gguf_file ga = {0}, gb2 = {0};
+            ok_st = ok_st && gguf_open_header(&ga, st_a) && gguf_open_header(&gb2, st_b) &&
+                    kimi_validate_gguf_header(&g_base, &sh_single, -1, false, why_s, sizeof(why_s)) == 0;
+            sh_stack = sh_single;
+            ok_st = ok_st &&
+                    kimi_apply_spine_override_ledger(&g_base, &g_exp, &sh_single, why_s, sizeof(why_s)) == 0 &&
+                    kimi_apply_spine_override_ledger(&g_base, &ga,    &sh_stack,  why_s, sizeof(why_s)) == 0 &&
+                    kimi_apply_spine_override_ledger(&g_base, &gb2,   &sh_stack,  why_s, sizeof(why_s)) == 0;
+            gguf_close(&ga); gguf_close(&gb2);
+            gguf_close(&g_exp); gguf_close(&g_base);
+            if (!ok_st || sh_stack.spine_bytes != sh_single.spine_bytes) {
+                fprintf(stderr, "FAIL: stacked spine override spine_bytes=%llu != single=%llu\n",
+                        (unsigned long long)sh_stack.spine_bytes, (unsigned long long)sh_single.spine_bytes);
+                return 1;
+            }
+
+            (void)plat_setenv("RUNNER_KIMI_SPINE_OVERRIDE", st_pair);
+            model_t mst = {0};
+            model_params mp_st = { .n_ctx = 64, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF, .no_mtp = true };
+            if (!model_load(&mst, base256, &mp_st) ||
+                !model_kimi_forward(&mst, seq24, 4, 0, true, true) ||
+                max_abs_diff(model_kimi_row(&mst, 0), ref_exp4, 4 * V) != 0.0f) {
+                fprintf(stderr, "FAIL: stacked RUNNER_KIMI_SPINE_OVERRIDE forward != single sidecar 0-ULP\n");
+                model_free(&mst);
+                return 1;
+            }
+            model_free(&mst);
+
+            // Also stack ASVD+SVDP+col FIRST (blk.1) followed by unrelated blk.0 weights SECOND,
+            // verifying that km_bind_wt misses on sidecar #2 never zero sidecar #1's ASVD/SVDP U tensors!
+            char st_ov1[576], st_ov0[576], st_asvd_first[1200];
+            snprintf(st_ov1, sizeof(st_ov1), "%s/stack_asvd_svdp1.gguf", tmp_dir);
+            snprintf(st_ov0, sizeof(st_ov0), "%s/stack_unrel0.gguf",     tmp_dir);
+            snprintf(st_asvd_first, sizeof(st_asvd_first), "%s;%s", st_ov1, st_ov0);
+            gguf_file g_ov_src = {0}, g_base2 = {0};
+            if (!gguf_open(&g_ov_src, ov256) || !gguf_open(&g_base2, base256)) return 1;
+            const char *ov1_names[8] = {
+                "blk.1.kda_q_asvd_u.weight", "blk.1.kda_q_asvd_v.weight",
+                "blk.1.ffn_up_shexp.weight", "blk.1.ffn_down_shexp.weight",
+                "blk.1.ffn_down_shexp_col.weight", "blk.1.shexp_svdp_u.weight",
+                "blk.1.shexp_svdp_v.weight", "blk.1.shexp_svdp_thr.weight"
+            };
+            const char *ov0_names[4] = {
+                "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight",
+                "blk.0.ffn_down.weight", "blk.0.kda_g.weight"
+            };
+            t13_gguf_item items_ov1[8], items_ov0[4];
+            for (int ii = 0; ii < 8; ii++) {
+                const gguf_tensor *tt = gguf_find_tensor(&g_ov_src, ov1_names[ii]);
+                if (!tt) return 1;
+                memset(&items_ov1[ii], 0, sizeof(items_ov1[ii]));
+                snprintf(items_ov1[ii].name, sizeof(items_ov1[ii].name), "%s", ov1_names[ii]);
+                items_ov1[ii].ndims  = tt->n_dims;
+                items_ov1[ii].ne[0]  = tt->ne[0];
+                items_ov1[ii].ne[1]  = tt->ne[1];
+                items_ov1[ii].ttype  = tt->type;
+                items_ov1[ii].data   = (uint8_t *)(uintptr_t)tt->data;
+                items_ov1[ii].nbytes = (size_t)tt->nbytes;
+            }
+            for (int ii = 0; ii < 4; ii++) {
+                const gguf_tensor *tt = gguf_find_tensor(&g_ov_src, ov0_names[ii]);
+                if (!tt) return 1;
+                memset(&items_ov0[ii], 0, sizeof(items_ov0[ii]));
+                snprintf(items_ov0[ii].name, sizeof(items_ov0[ii].name), "%s", ov0_names[ii]);
+                items_ov0[ii].ndims  = tt->n_dims;
+                items_ov0[ii].ne[0]  = tt->ne[0];
+                items_ov0[ii].ne[1]  = tt->ne[1];
+                items_ov0[ii].ttype  = tt->type;
+                items_ov0[ii].data   = (uint8_t *)(uintptr_t)tt->data;
+                items_ov0[ii].nbytes = (size_t)tt->nbytes;
+            }
+            bool ok_af = t13_write_sidecar_gguf(st_ov1, items_ov1, 8) &&
+                         t13_write_sidecar_gguf(st_ov0, items_ov0, 4);
+            gguf_file go1 = {0}, go0 = {0};
+            kimi_shape sh_ov_one = {0}, sh_ov_stk = {0};
+            ok_af = ok_af && gguf_open_header(&go1, st_ov1) && gguf_open_header(&go0, st_ov0) &&
+                    kimi_validate_gguf_header(&g_base2, &sh_ov_one, -1, false, why_s, sizeof(why_s)) == 0;
+            sh_ov_stk = sh_ov_one;
+            ok_af = ok_af &&
+                    kimi_apply_spine_override_ledger(&g_base2, &g_ov_src, &sh_ov_one, why_s, sizeof(why_s)) == 0 &&
+                    kimi_apply_spine_override_ledger(&g_base2, &go1,      &sh_ov_stk, why_s, sizeof(why_s)) == 0 &&
+                    kimi_apply_spine_override_ledger(&g_base2, &go0,      &sh_ov_stk, why_s, sizeof(why_s)) == 0;
+            gguf_close(&go1); gguf_close(&go0);
+            gguf_close(&g_ov_src); gguf_close(&g_base2);
+            if (!ok_af || sh_ov_stk.spine_bytes != sh_ov_one.spine_bytes) {
+                fprintf(stderr, "FAIL: ASVD+SVDP-first stacked ledger spine_bytes=%llu != single=%llu\n",
+                        (unsigned long long)sh_ov_stk.spine_bytes, (unsigned long long)sh_ov_one.spine_bytes);
+                return 1;
+            }
+            float ref_ov4[4 * 264];
+            (void)plat_setenv("RUNNER_KIMI_SPINE_OVERRIDE", ov256);
+            {
+                model_t m1 = {0};
+                if (!model_load(&m1, base256, &mp_st) ||
+                    !model_kimi_forward(&m1, seq24, 4, 0, true, true)) return 1;
+                memcpy(ref_ov4, model_kimi_row(&m1, 0), 4u * (size_t)V * sizeof(float));
+                model_free(&m1);
+            }
+            (void)plat_setenv("RUNNER_KIMI_SPINE_OVERRIDE", st_asvd_first);
+            {
+                model_t m2 = {0};
+                if (!model_load(&m2, base256, &mp_st) ||
+                    !model_kimi_forward(&m2, seq24, 4, 0, true, true) ||
+                    max_abs_diff(model_kimi_row(&m2, 0), ref_ov4, 4 * V) != 0.0f) {
+                    fprintf(stderr, "FAIL: ASVD+SVDP-first stacked sidecar != single ov256 0-ULP\n");
+                    model_free(&m2);
+                    return 1;
+                }
+                model_free(&m2);
+            }
+            (void)plat_setenv("RUNNER_KIMI_SPINE_OVERRIDE", ov256);
         }
 
         // Verify SVDP per-token mask batch-suffix invariance (different future tokens cannot alter row 0!)
@@ -1693,6 +2116,657 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
 
     fprintf(stderr, "ok: [D+MR,1] ConfidenceHead + PSR W=16 0-ULP + APRO Plane-0/SeqMoE/LR-AttnRes + SpineOverride ASVD/SVDP/IQ4_XS/IQ3_S/IQ2_S (%s)\n",
             ran_cuda_p4b ? "CPU+CUDA" : "CPU");
+
+    // -------------------------------------------------------------------------
+    // Test 14: Wave-2 Frontier Engine & Foundry:
+    //   (a) Scatter-Gather READV / preadv contiguous-LBA coalescing + max_out=1 CQE spillover,
+    //   (b) Block-32 Rotated Cholesky GPTQ Dual-E8 anisotropic MSE anchor + 1-plane Single-E8 KMR1,
+    //   (c) KMC1 Co-Activation Clique 1D-TSP LBA permutation + "auto" router TSP + heterogeneous
+    //       Dual-E8 hot clique / Single-E8 Hessian tail (smaller GGUF, fewer cold bytes, CPU == CUDA).
+    // -------------------------------------------------------------------------
+    {
+        bool ran_cuda_w2 = false;
+        bool saw_real_uring = false;
+        // 14(a) Direct kimi_uring scatter-gather READV + preadv coalescing & max_out=1 harvest spillover
+        char coal_bin[576];
+        snprintf(coal_bin, sizeof(coal_bin), "%s/uring_coal_test.bin", tmp_dir);
+        {
+            uint8_t *fbuf = (uint8_t *)kimi_alloc_aligned4k(6u * 4096u);
+            if (!fbuf) return 1;
+            for (size_t i = 0; i < 6u * 4096u; i++)
+                fbuf[i] = (uint8_t)(((i >> 12) * 37u + (i & 255u)) & 0xFFu);
+            FILE *cf = fopen(coal_bin, "wb");
+            if (!cf || fwrite(fbuf, 1, 6u * 4096u, cf) != 6u * 4096u) {
+                if (cf) fclose(cf);
+                kimi_free_aligned4k(fbuf);
+                return 1;
+            }
+            fclose(cf);
+
+            for (int force_p = 0; force_p < 2; force_p++) {
+                kimi_uring *cu = kimi_uring_open(coal_bin, 32, true, force_p != 0);
+                if (!cu) { kimi_free_aligned4k(fbuf); return 1; }
+                if (force_p == 0 && !strcmp(kimi_uring_backend(cu), "io_uring"))
+                    saw_real_uring = true;
+                if (force_p == 1 && strcmp(kimi_uring_backend(cu), "pread") != 0) {
+                    fprintf(stderr, "FAIL: force_pread=1 still reported backend %s\n", kimi_uring_backend(cu));
+                    kimi_uring_close(cu);
+                    kimi_free_aligned4k(fbuf);
+                    return 1;
+                }
+                // Non-contiguous destination buffers (pages 3, 1, 0, 2) for contiguous disk pages {0,1,2} + gap {5}!
+                uint8_t *d0 = (uint8_t *)kimi_alloc_aligned4k(4096u);
+                uint8_t *d1 = (uint8_t *)kimi_alloc_aligned4k(4096u);
+                uint8_t *d2 = (uint8_t *)kimi_alloc_aligned4k(4096u);
+                uint8_t *d5 = (uint8_t *)kimi_alloc_aligned4k(4096u);
+                if (!d0 || !d1 || !d2 || !d5) return 1;
+                memset(d0, 0, 4096u); memset(d1, 0, 4096u);
+                memset(d2, 0, 4096u); memset(d5, 0, 4096u);
+
+                kimi_io_req rqs[4] = {
+                    { 0u * 4096ULL, d0, 4096u, 10u },
+                    { 1u * 4096ULL, d1, 4096u, 20u },
+                    { 2u * 4096ULL, d2, 4096u, 30u },
+                    { 5u * 4096ULL, d5, 4096u, 50u },
+                };
+                if (kimi_uring_submit_reads(cu, rqs, 4) != 4) return 1;
+#if !defined(_WIN32)
+                if (kimi_uring_coalesced_reads(cu) != 2ULL) {
+                    fprintf(stderr, "FAIL: expected 2 coalesced reads (force_pread=%d), got %llu\n",
+                            force_p, (unsigned long long)kimi_uring_coalesced_reads(cu));
+                    return 1;
+                }
+#endif
+                // Harvest ONE CQE at a time (max_out = 1) to exercise pread_cq fan-out spillover!
+                bool seen_t[4] = {false, false, false, false};
+                for (int hi = 0; hi < 4; hi++) {
+                    kimi_io_cqe one = {0, -1};
+                    if (kimi_uring_harvest(cu, &one, 1, 1) != 1 || one.res != 4096) {
+                        fprintf(stderr, "FAIL: coalesced max_out=1 harvest %d failed (res=%d)\n", hi, one.res);
+                        return 1;
+                    }
+                    if (one.user_tag == 10u) seen_t[0] = true;
+                    else if (one.user_tag == 20u) seen_t[1] = true;
+                    else if (one.user_tag == 30u) seen_t[2] = true;
+                    else if (one.user_tag == 50u) seen_t[3] = true;
+                }
+                if (kimi_uring_inflight(cu) != 0 || !seen_t[0] || !seen_t[1] || !seen_t[2] || !seen_t[3] ||
+                    memcmp(d0, fbuf + 0u * 4096u, 4096u) != 0 ||
+                    memcmp(d1, fbuf + 1u * 4096u, 4096u) != 0 ||
+                    memcmp(d2, fbuf + 2u * 4096u, 4096u) != 0 ||
+                    memcmp(d5, fbuf + 5u * 4096u, 4096u) != 0) {
+                    fprintf(stderr, "FAIL: scatter-gather READV/preadv payload or tag mismatch\n");
+                    return 1;
+                }
+                kimi_free_aligned4k(d0); kimi_free_aligned4k(d1);
+                kimi_free_aligned4k(d2); kimi_free_aligned4k(d5);
+                kimi_uring_close(cu);
+            }
+#if defined(__linux__)
+            // When Linux io_uring is active, inject partial-prefix enter + EIO across 1-lane and 2-lane mirrors!
+            if (saw_real_uring) {
+                uint8_t *d0 = (uint8_t *)kimi_alloc_aligned4k(4096u);
+                uint8_t *d1 = (uint8_t *)kimi_alloc_aligned4k(4096u);
+                uint8_t *d2 = (uint8_t *)kimi_alloc_aligned4k(4096u);
+                uint8_t *d5 = (uint8_t *)kimi_alloc_aligned4k(4096u);
+                if (!d0 || !d1 || !d2 || !d5) return 1;
+                kimi_io_req rqs[4] = {
+                    { 0u * 4096ULL, d0, 4096u, 10u },
+                    { 1u * 4096ULL, d1, 4096u, 20u },
+                    { 4u * 4096ULL, d2, 4096u, 30u },
+                    { 5u * 4096ULL, d5, 4096u, 50u },
+                };
+                // (i) 1-lane partial io_uring_enter (1st coalesced SQE = 2 items succeeds; 2nd coalesced SQE fails -EIO)
+                kimi_uring *cu1 = kimi_uring_open(coal_bin, 32, true, false);
+                if (!cu1) return 1;
+                kimi_uring_test_set_enter_limit(1);
+                int sub1 = kimi_uring_submit_reads(cu1, rqs, 4);
+                kimi_uring_test_set_enter_limit(-1);
+                kimi_io_cqe cq1[4] = {0};
+                int got1 = (sub1 == 2) ? kimi_uring_harvest(cu1, cq1, 4, 2) : -1;
+                if (sub1 != 2 || got1 != 2 || kimi_uring_inflight(cu1) != 0 ||
+                    kimi_uring_coalesced_reads(cu1) != 1ULL ||
+                    memcmp(d0, fbuf + 0u * 4096u, 4096u) != 0 ||
+                    memcmp(d1, fbuf + 1u * 4096u, 4096u) != 0) {
+                    fprintf(stderr, "FAIL: 1-lane partial io_uring_enter prefix/slot release failed (sub=%d got=%d)\n",
+                            sub1, got1);
+                    return 1;
+                }
+                kimi_uring_close(cu1);
+
+                // (ii) 2-lane mirror partial io_uring_enter (lane 0 succeeds, lane 1 hits -EIO -> synchronous pread_cq fallback!)
+                char mir_dir[576], mir_bin[640];
+                snprintf(mir_dir, sizeof(mir_dir), "%s/coal_mir", tmp_dir);
+                (void)plat_mkdir(mir_dir, 0700);
+                snprintf(mir_bin, sizeof(mir_bin), "%s/uring_coal_test.bin", mir_dir);
+                FILE *mf = fopen(mir_bin, "wb");
+                if (!mf || fwrite(fbuf, 1, 6u * 4096u, mf) != 6u * 4096u) { if (mf) fclose(mf); return 1; }
+                fclose(mf);
+                (void)plat_setenv("RUNNER_KIMI_STRIPE_DIRS", mir_dir);
+                kimi_uring *cu2 = kimi_uring_open(coal_bin, 32, true, false);
+                km_test_unsetenv("RUNNER_KIMI_STRIPE_DIRS");
+                if (!cu2 || kimi_uring_lanes(cu2) < 2) return 1;
+                memset(d0, 0, 4096u); memset(d1, 0, 4096u);
+                memset(d2, 0, 4096u); memset(d5, 0, 4096u);
+                kimi_uring_test_set_enter_limit(1);
+                int sub2 = kimi_uring_submit_reads(cu2, rqs, 4);
+                kimi_uring_test_set_enter_limit(-1);
+                kimi_io_cqe cq2[4] = {0};
+                int got2 = (sub2 == 4) ? kimi_uring_harvest(cu2, cq2, 4, 4) : -1;
+                if (sub2 != 4 || got2 != 4 || kimi_uring_inflight(cu2) != 0 ||
+                    memcmp(d0, fbuf + 0u * 4096u, 4096u) != 0 ||
+                    memcmp(d1, fbuf + 1u * 4096u, 4096u) != 0 ||
+                    memcmp(d2, fbuf + 4u * 4096u, 4096u) != 0 ||
+                    memcmp(d5, fbuf + 5u * 4096u, 4096u) != 0) {
+                    fprintf(stderr, "FAIL: 2-lane mirror partial io_uring_enter pread fallback failed (sub=%d got=%d)\n",
+                            sub2, got2);
+                    return 1;
+                }
+                kimi_uring_close(cu2);
+                kimi_free_aligned4k(d0); kimi_free_aligned4k(d1);
+                kimi_free_aligned4k(d2); kimi_free_aligned4k(d5);
+            }
+#endif
+            kimi_free_aligned4k(fbuf);
+        }
+
+        // 14(b) Block-32 Rotated Cholesky GPTQ Dual-E8 mathematical anchor & 1-plane Single-E8 KMR1
+        {
+            const int K_g = 256, R_g = 128;
+            float h_aniso[256];
+            uint64_t grng = 0x2027010147505451ULL;
+            for (int j = 0; j < K_g; j++) {
+                // Strong 1:100 channel anisotropy (every 8th channel carries high activation energy)
+                h_aniso[j] = ((j & 7) == 0) ? 100.0f : 1.0f;
+            }
+            km_dual_e8_gptq_plan gp = {0};
+            if (!km_dual_e8_gptq_plan_init(&gp, K_g, h_aniso) || !gp.has_aniso) return 1;
+
+            size_t rb = km_dual_e8_row_bytes(K_g);
+            uint8_t *q_rtn  = (uint8_t *)malloc((size_t)R_g * rb);
+            uint8_t *q_gptq = (uint8_t *)malloc((size_t)R_g * rb);
+            uint8_t *q_tail = (uint8_t *)malloc((size_t)R_g * rb);
+            uint8_t *q_tdec = (uint8_t *)malloc((size_t)R_g * rb);
+            if (!q_rtn || !q_gptq || !q_tail || !q_tdec) return 1;
+
+            double mse_rtn = 0.0, mse_gptq = 0.0;
+            for (int r = 0; r < R_g; r++) {
+                float w_orig[256], w_rtn[256], w_gptq[256];
+                for (int j = 0; j < K_g; j++) {
+                    float u1 = rand_uniform(&grng, 0.45f);
+                    float u2 = fabsf(rand_uniform(&grng, 1.0f));
+                    w_orig[j] = u1 * u2 * u2; // heavy-tailed LLM-like weight distribution
+                }
+                if (!km_dual_e8_encode_row(w_orig, q_rtn + (size_t)r * rb, K_g) ||
+                    !km_dual_e8_encode_row_gptq(w_orig, &gp, false, q_gptq + (size_t)r * rb, K_g) ||
+                    !km_dual_e8_encode_row_gptq(w_orig, &gp, true,  q_tail + (size_t)r * rb, K_g))
+                    return 1;
+                km_dual_e8_dequant_row(q_rtn  + (size_t)r * rb, w_rtn,  K_g);
+                km_dual_e8_dequant_row(q_gptq + (size_t)r * rb, w_gptq, K_g);
+                for (int j = 0; j < K_g; j++) {
+                    double dr = (double)w_orig[j] - (double)w_rtn[j];
+                    double dg = (double)w_orig[j] - (double)w_gptq[j];
+                    mse_rtn  += (double)h_aniso[j] * dr * dr;
+                    mse_gptq += (double)h_aniso[j] * dg * dg;
+                }
+            }
+            km_dual_e8_gptq_plan_free(&gp);
+            if (!(mse_gptq < 0.85 * mse_rtn)) {
+                fprintf(stderr, "FAIL: Rotated Cholesky GPTQ Dual-E8 did not beat RTN on anisotropic activations (gptq=%g rtn=%g)\n",
+                        mse_gptq, mse_rtn);
+                return 1;
+            }
+
+            size_t tot_rb = (size_t)R_g * rb;
+            size_t cap_4k = ((32u + tot_rb + 8191u) & ~(size_t)4095u);
+            uint8_t *pkt2 = (uint8_t *)calloc(cap_4k, 1);
+            uint8_t *pkt1 = (uint8_t *)calloc(cap_4k, 1);
+            if (!pkt2 || !pkt1) return 1;
+            size_t b2 = km_rans_encode_capsule_ex(q_gptq, tot_rb, KIMI_EXP_DUAL_E8, false, pkt2, cap_4k);
+            size_t b1 = km_rans_encode_capsule_ex(q_tail, tot_rb, KIMI_EXP_DUAL_E8, true,  pkt1, cap_4k);
+            km_rans_hdr h2, h1;
+            memcpy(&h2, pkt2, 32u);
+            memcpy(&h1, pkt1, 32u);
+            if (b1 == 0 || b2 == 0 || h1.plane_mode != 2u || h1.n_planes != 1u ||
+                !(h1.comp_bytes < h2.comp_bytes) ||
+                !km_rans_decode_capsule_cpu_ex(pkt1, b1, tot_rb, false, q_tdec, NULL) ||
+                memcmp(q_tdec, q_tail, tot_rb) != 0) {
+                fprintf(stderr, "FAIL: 1-plane Single-E8 KMR1 roundtrip or compression check failed (comp1=%u comp2=%u)\n",
+                        h1.comp_bytes, h2.comp_bytes);
+                return 1;
+            }
+            free(pkt2); free(pkt1);
+            free(q_rtn); free(q_gptq); free(q_tail); free(q_tdec);
+
+            // Odd-32 row-tail edge case: exp_in = 96 (38 B/row, 13-byte half-pair tail), n_ff_exp = 1600 (625 B/row)
+            // -> aggregate raw_bytes = 2*(1600*38) + 96*625 = 181,600 (divisible by 25 despite 13-byte row tails!).
+            {
+                const int EI = 96, EF = 1600;
+                size_t rb_ei = km_dual_e8_row_bytes(EI); // 38
+                size_t rb_ef = km_dual_e8_row_bytes(EF); // 625
+                size_t odd_tot = 2u * (size_t)EF * rb_ei + (size_t)EI * rb_ef; // 181,600
+                if (rb_ei != 38u || rb_ef != 625u || odd_tot != 181600u || (odd_tot % 25u) != 0u) return 1;
+                size_t odd_cap = (32u + odd_tot + 8191u) & ~(size_t)4095u;
+                uint8_t *odd_raw = (uint8_t *)malloc(odd_tot);
+                uint8_t *odd_pkt = (uint8_t *)calloc(odd_cap, 1);
+                uint8_t *odd_dec = (uint8_t *)malloc(odd_tot);
+                float   *odd_f   = (float *)malloc((size_t)EF * sizeof(float));
+                if (!odd_raw || !odd_pkt || !odd_dec || !odd_f) return 1;
+                for (int tail_mode = 0; tail_mode < 2; tail_mode++) {
+                    for (int r = 0; r < 2 * EF; r++) {
+                        for (int j = 0; j < EI; j++) odd_f[j] = rand_uniform(&grng, 0.35f);
+                        if (!km_dual_e8_encode_row_gptq(odd_f, NULL, tail_mode != 0,
+                                                        odd_raw + (size_t)r * rb_ei, EI)) return 1;
+                    }
+                    uint8_t *w2p = odd_raw + 2u * (size_t)EF * rb_ei;
+                    for (int r = 0; r < EI; r++) {
+                        for (int j = 0; j < EF; j++) odd_f[j] = rand_uniform(&grng, 0.35f);
+                        if (!km_dual_e8_encode_row_gptq(odd_f, NULL, tail_mode != 0,
+                                                        w2p + (size_t)r * rb_ef, EF)) return 1;
+                    }
+                    size_t ob = km_rans_encode_capsule_dual_e8(odd_raw, odd_tot, EI, EF,
+                                                               tail_mode != 0, odd_pkt, odd_cap);
+                    if (ob == 0 || !km_rans_decode_capsule_cpu_ex(odd_pkt, ob, odd_tot, false, odd_dec, NULL) ||
+                        memcmp(odd_dec, odd_raw, odd_tot) != 0) {
+                        fprintf(stderr, "FAIL: odd-32 row-tail (96x1600 = 181600 B) Dual-E8/Single-E8 roundtrip failed (tail=%d)\n",
+                                tail_mode);
+                        return 1;
+                    }
+                }
+                free(odd_raw); free(odd_pkt); free(odd_dec); free(odd_f);
+            }
+        }
+
+        // 14(c) End-to-end KMC1 Co-Activation Clique 1D-TSP LBA permutation + "auto" router TSP +
+        //       heterogeneous Dual-E8 hot clique / Single-E8 Hessian tail on ck256 (CPU + CUDA)
+        {
+            char dir256[576], kmc_bad[576], kmc_ok[576], g_auto[576], g_full_e8[576], g_het_e8[576];
+            snprintf(dir256,    sizeof(dir256),    "%s/ck256",            tmp_dir);
+            snprintf(kmc_bad,   sizeof(kmc_bad),   "%s/bad.kmc1",         tmp_dir);
+            snprintf(kmc_ok,    sizeof(kmc_ok),    "%s/clique256.kmc1",   tmp_dir);
+            snprintf(g_auto,    sizeof(g_auto),    "%s/auto_tsp256.gguf", tmp_dir);
+            snprintf(g_full_e8, sizeof(g_full_e8), "%s/full_e8_256.gguf", tmp_dir);
+            snprintf(g_het_e8,  sizeof(g_het_e8),  "%s/het_e8_256.gguf",  tmp_dir);
+
+            // 1) Reject malformed KMC1 / non-profile / missing-shard auto cases:
+            //    (a) non-bijective KMC1, (b) truncated KMC1 header (8 B), (c) surplus trailing bytes,
+            //    (d) non-binary tail flag (2), (e) negative/NaN Hessian, (f) arbitrary short non-profile,
+            //    (g) missing local safetensors shard on --hot-experts-profile auto!
+            {
+                kimi_derive_opts obad = {
+                    .src_path = dir256, .out_path = g_het_e8, .hot_profile_path = kmc_bad,
+                    .license = "Apache-2.0", .dense_quant = T_BF16, .embd_quant = T_BF16,
+                    .gate_quant = T_BF16, .warm_quant = KIMI_EXP_DUAL_E8, .hot_experts = 0,
+                    .n_threads = 2, .no_dspark = true, .cold_rans = true
+                };
+                kimi_clique_profile_hdr bh = { KIMI_CLIQUE_PROF_MAGIC, 1u, 2u, 8u, 0u, 0u };
+                uint16_t bperm[16] = {0};
+                uint16_t idperm[16];
+                for (int l = 0; l < 2; l++)
+                    for (int e = 0; e < 8; e++) idperm[l * 8 + e] = (uint16_t)e;
+                uint8_t  btail[16] = {0};
+
+                // (a) Non-bijective
+                FILE *bf = fopen(kmc_bad, "wb");
+                if (!bf) return 1;
+                (void)fwrite(&bh, sizeof(bh), 1, bf);
+                (void)fwrite(bperm, sizeof(bperm), 1, bf);
+                (void)fwrite(btail, sizeof(btail), 1, bf);
+                fclose(bf);
+                if (kimi_derive_ingest(&obad) == 0) return 1;
+
+                // (b) Truncated 8-byte KMC1 header
+                bf = fopen(kmc_bad, "wb");
+                if (!bf) return 1;
+                (void)fwrite(&bh, 8u, 1, bf);
+                fclose(bf);
+                if (kimi_derive_ingest(&obad) == 0) return 1;
+
+                // (c) Surplus trailing bytes
+                uint32_t extra_u32 = 0xDEADBEEFu;
+                bf = fopen(kmc_bad, "wb");
+                if (!bf) return 1;
+                (void)fwrite(&bh, sizeof(bh), 1, bf);
+                (void)fwrite(idperm, sizeof(idperm), 1, bf);
+                (void)fwrite(btail, sizeof(btail), 1, bf);
+                (void)fwrite(&extra_u32, sizeof(extra_u32), 1, bf);
+                fclose(bf);
+                if (kimi_derive_ingest(&obad) == 0) return 1;
+
+                // (d) Non-binary tail flag (2)
+                btail[3] = 2u;
+                bf = fopen(kmc_bad, "wb");
+                if (!bf) return 1;
+                (void)fwrite(&bh, sizeof(bh), 1, bf);
+                (void)fwrite(idperm, sizeof(idperm), 1, bf);
+                (void)fwrite(btail, sizeof(btail), 1, bf);
+                fclose(bf);
+                btail[3] = 0u;
+                if (kimi_derive_ingest(&obad) == 0) return 1;
+
+                // (e) Negative Hessian entry
+                kimi_clique_profile_hdr bh_h = { KIMI_CLIQUE_PROF_MAGIC, 1u, 2u, 8u, 256u, 0u };
+                float bad_hin[2 * 256];
+                for (int i = 0; i < 512; i++) bad_hin[i] = 1.0f;
+                bad_hin[7] = -1.0f;
+                bf = fopen(kmc_bad, "wb");
+                if (!bf) return 1;
+                (void)fwrite(&bh_h, sizeof(bh_h), 1, bf);
+                (void)fwrite(idperm, sizeof(idperm), 1, bf);
+                (void)fwrite(btail, sizeof(btail), 1, bf);
+                (void)fwrite(bad_hin, sizeof(bad_hin), 1, bf);
+                fclose(bf);
+                if (kimi_derive_ingest(&obad) == 0) return 1;
+
+                // (f) Arbitrary 12-byte non-profile
+                const char *junk12 = "NOT_A_PROF!!";
+                bf = fopen(kmc_bad, "wb");
+                if (!bf) return 1;
+                (void)fwrite(junk12, 12u, 1, bf);
+                fclose(bf);
+                if (kimi_derive_ingest(&obad) == 0) return 1;
+
+                // (g) Missing local safetensors shard on --hot-experts-profile auto
+                char dir_miss[576], p_src[640], p_dst[640];
+                snprintf(dir_miss, sizeof(dir_miss), "%s/ck256_noshard", tmp_dir);
+                (void)plat_mkdir(dir_miss, 0700);
+                const char *mfiles[3] = { "config.json", "tiktoken.model", "tokenizer_config.json" };
+                for (int mi = 0; mi < 3; mi++) {
+                    snprintf(p_src, sizeof(p_src), "%s/%s", dir256, mfiles[mi]);
+                    snprintf(p_dst, sizeof(p_dst), "%s/%s", dir_miss, mfiles[mi]);
+                    size_t msz = 0;
+                    void *mb = plat_read_file(p_src, 16ULL << 20, &msz);
+                    if (!mb) return 1;
+                    FILE *mf = fopen(p_dst, "wb");
+                    if (!mf) { free(mb); return 1; }
+                    (void)fwrite(mb, 1, msz, mf);
+                    fclose(mf);
+                    free(mb);
+                }
+                kimi_derive_opts omiss = obad;
+                omiss.src_path = dir_miss;
+                omiss.hot_profile_path = "auto";
+                if (kimi_derive_ingest(&omiss) == 0) return 1;
+            }
+
+            // 2) "auto" router-cosine 1D TSP seriation on lossless T_MXFP4 matches base256
+            char base256[576];
+            snprintf(base256, sizeof(base256), "%s/base256.gguf", tmp_dir);
+            kimi_derive_opts oauto = {
+                .src_path = dir256, .out_path = g_auto, .hot_profile_path = "auto",
+                .license = "Apache-2.0", .dense_quant = T_BF16, .embd_quant = T_BF16,
+                .gate_quant = T_BF16, .warm_quant = T_MXFP4, .hot_experts = 0,
+                .n_threads = 2, .no_dspark = true, .cold_rans = false
+            };
+            if (kimi_derive_ingest(&oauto) != 0) return 1;
+            {
+                // Verify kimi.expert_permutation on layer 1 is a valid bijection AND strictly non-identity!
+                gguf_file ga_hdr = {0};
+                kimi_shape sa_hdr = {0};
+                char why_a[256] = "";
+                if (!gguf_open_header(&ga_hdr, g_auto) ||
+                    kimi_validate_gguf_header(&ga_hdr, &sa_hdr, -1, false, why_a, sizeof(why_a)) != 0 ||
+                    !sa_hdr.has_perm) {
+                    gguf_close(&ga_hdr);
+                    return 1;
+                }
+                gguf_close(&ga_hdr);
+                bool any_non_id = false;
+                for (int e = 0; e < sa_hdr.n_expert; e++) {
+                    if (sa_hdr.perm[1 * sa_hdr.n_expert + e] != (uint16_t)e)
+                        any_non_id = true;
+                }
+                if (!any_non_id) {
+                    fprintf(stderr, "FAIL: --hot-experts-profile auto produced identity permutation on paired-direction fixture\n");
+                    return 1;
+                }
+
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
+                model_t mb0 = {0}, mat = {0};
+                model_params mp = { .n_ctx = 64, .n_batch = 16, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&mb0, base256, &mp) || !model_load(&mat, g_auto, &mp)) return 1;
+                float *lb = model_forward_batch(&mb0, seq, 6, 0, true);
+                float *la = model_forward_batch(&mat, seq, 6, 0, true);
+                float df = (lb && la) ? max_abs_diff(lb, la, V) : INFINITY;
+                kimi_runtime_stats sta = {0};
+                model_kimi_get_stats(&mat, &sta);
+                model_free(&mb0);
+                model_free(&mat);
+                if (df > 1e-5f) {
+                    fprintf(stderr, "FAIL: router-cosine 1D TSP LBA permutation changed logits (diff=%g)\n", (double)df);
+                    return 1;
+                }
+                (void)sta;
+            }
+
+            // 2b) Same checkpoint with gate.weight in shard 1 and e_score_correction_bias split into shard 2
+            //     at nonzero hot_experts = 2 must produce identical expert_permutation and 0-ULP logits!
+            {
+                char dir_sp[576], g_coloc_h2[576], g_split_h2[576], p_st_src[640], p_sh1[640], p_sh2[640], p_idx_j[640];
+                snprintf(dir_sp,     sizeof(dir_sp),     "%s/ck256_split_bias",   tmp_dir);
+                snprintf(g_coloc_h2, sizeof(g_coloc_h2), "%s/auto_coloc_h2.gguf", tmp_dir);
+                snprintf(g_split_h2, sizeof(g_split_h2), "%s/auto_split_h2.gguf", tmp_dir);
+                (void)plat_mkdir(dir_sp, 0700);
+                const char *cfiles[3] = { "config.json", "tiktoken.model", "tokenizer_config.json" };
+                for (int ci = 0; ci < 3; ci++) {
+                    char cs[640], cd[640];
+                    snprintf(cs, sizeof(cs), "%s/%s", dir256, cfiles[ci]);
+                    snprintf(cd, sizeof(cd), "%s/%s", dir_sp, cfiles[ci]);
+                    size_t csz = 0;
+                    void *cb = plat_read_file(cs, 16ULL << 20, &csz);
+                    if (!cb) return 1;
+                    FILE *cf = fopen(cd, "wb");
+                    if (!cf || fwrite(cb, 1, csz, cf) != csz) { if (cf) fclose(cf); free(cb); return 1; }
+                    fclose(cf);
+                    free(cb);
+                }
+                snprintf(p_st_src, sizeof(p_st_src), "%s/model.safetensors", dir256);
+                snprintf(p_sh1,    sizeof(p_sh1),    "%s/model-00001-of-00002.safetensors", dir_sp);
+                snprintf(p_sh2,    sizeof(p_sh2),    "%s/model-00002-of-00002.safetensors", dir_sp);
+                snprintf(p_idx_j,  sizeof(p_idx_j),  "%s/model.safetensors.index.json",     dir_sp);
+
+                size_t st_sz = 0;
+                uint8_t *st_bytes = (uint8_t *)plat_read_file(p_st_src, 64ULL << 20, &st_sz);
+                if (!st_bytes || st_sz < 64u) { free(st_bytes); return 1; }
+                uint64_t hlen64 = 0ULL;
+                memcpy(&hlen64, st_bytes, 8u);
+                if (8ULL + hlen64 > (uint64_t)st_sz) { free(st_bytes); return 1; }
+
+                const char *bkey = "language_model.model.layers.1.block_sparse_moe.gate.e_score_correction_bias";
+                const char *rkey = "language_model.model.layers.1.block_sparse_moe.gate._omitted_from_shard1___";
+                size_t bk_len = strlen(bkey); // 75 == strlen(rkey)
+                if (bk_len != strlen(rkey)) { free(st_bytes); return 1; }
+
+                // Parse JSON header to build index.json mapping every key to shard 1 except bkey -> shard 2,
+                // and locate bkey's 32-byte F32 payload for shard 2!
+                char *hdr_str = (char *)malloc((size_t)hlen64 + 1u);
+                if (!hdr_str) { free(st_bytes); return 1; }
+                memcpy(hdr_str, st_bytes + 8u, (size_t)hlen64);
+                hdr_str[hlen64] = '\0';
+                jv *hroot = json_parse(hdr_str, (size_t)hlen64);
+                if (!hroot || hroot->type != J_OBJ) { jv_free(hroot); free(hdr_str); free(st_bytes); return 1; }
+                jv *be_obj = jv_get(hroot, bkey);
+                jv *boffs  = jv_get(be_obj, "data_offsets");
+                if (!boffs || boffs->type != J_ARR || boffs->n < 2) {
+                    jv_free(hroot); free(hdr_str); free(st_bytes); return 1;
+                }
+                uint64_t b_off0 = (uint64_t)jv_num(boffs->items[0], 0.0);
+                uint64_t b_off1 = (uint64_t)jv_num(boffs->items[1], 0.0);
+                if (b_off1 - b_off0 != 32ULL || 8ULL + hlen64 + b_off1 > (uint64_t)st_sz) {
+                    jv_free(hroot); free(hdr_str); free(st_bytes); return 1;
+                }
+                FILE *fidx = fopen(p_idx_j, "wb");
+                if (!fidx) { jv_free(hroot); free(hdr_str); free(st_bytes); return 1; }
+                fprintf(fidx, "{\n  \"weight_map\": {\n");
+                bool first_wm = true;
+                for (int ki = 0; ki < hroot->n; ki++) {
+                    const char *kn = hroot->keys[ki];
+                    if (!strcmp(kn, "__metadata__")) continue;
+                    const char *sh_dst = !strcmp(kn, bkey)
+                                       ? "model-00002-of-00002.safetensors"
+                                       : "model-00001-of-00002.safetensors";
+                    fprintf(fidx, "%s    \"%s\": \"%s\"", first_wm ? "" : ",\n", kn, sh_dst);
+                    first_wm = false;
+                }
+                fprintf(fidx, "\n  }\n}\n");
+                fclose(fidx);
+                jv_free(hroot);
+
+                // Write shard 2 with ONLY bkey (32 bytes)
+                st_builder sb2 = {0};
+                stb_add_raw(&sb2, bkey, "F32", 1, 8ULL, 0, 0, st_bytes + 8u + (size_t)hlen64 + (size_t)b_off0, 32u);
+                bool sh2_ok = stb_write_safetensors(&sb2, p_sh2);
+                stb_free(&sb2);
+                if (!sh2_ok) { free(hdr_str); free(st_bytes); return 1; }
+
+                // Rename bkey in shard 1's header in-place so shard 1 genuinely lacks bkey!
+                char *hit = strstr(hdr_str, bkey);
+                if (!hit) { free(hdr_str); free(st_bytes); return 1; }
+                memcpy(st_bytes + 8u + (size_t)(hit - hdr_str), rkey, bk_len);
+                free(hdr_str);
+                FILE *fsh1 = fopen(p_sh1, "wb");
+                if (!fsh1 || fwrite(st_bytes, 1, st_sz, fsh1) != st_sz) {
+                    if (fsh1) fclose(fsh1);
+                    free(st_bytes);
+                    return 1;
+                }
+                fclose(fsh1);
+                free(st_bytes);
+
+                kimi_derive_opts ocol = oauto;
+                ocol.out_path    = g_coloc_h2;
+                ocol.hot_experts = 2;
+                kimi_derive_opts ospl = ocol;
+                ospl.src_path    = dir_sp;
+                ospl.out_path    = g_split_h2;
+                if (kimi_derive_ingest(&ocol) != 0 || kimi_derive_ingest(&ospl) != 0) return 1;
+
+                gguf_file gc_h = {0}, gs_h = {0};
+                kimi_shape sc_h = {0}, ss_h = {0};
+                char why_sp[256] = "";
+                bool sp_ok = gguf_open_header(&gc_h, g_coloc_h2) &&
+                             gguf_open_header(&gs_h, g_split_h2) &&
+                             kimi_validate_gguf_header(&gc_h, &sc_h, -1, false, why_sp, sizeof(why_sp)) == 0 &&
+                             kimi_validate_gguf_header(&gs_h, &ss_h, -1, false, why_sp, sizeof(why_sp)) == 0 &&
+                             sc_h.has_perm && ss_h.has_perm &&
+                             sc_h.perm[1 * 8 + 0] == 3u && sc_h.perm[1 * 8 + 1] == 6u &&
+                             memcmp(sc_h.perm, ss_h.perm, 2u * 8u * sizeof(uint16_t)) == 0;
+                gguf_close(&gc_h);
+                gguf_close(&gs_h);
+                if (!sp_ok) {
+                    fprintf(stderr, "FAIL: split vs co-located router bias changed auto hot/TSP permutation\n");
+                    return 1;
+                }
+                model_t mc2 = {0}, ms2 = {0};
+                model_params mp2 = { .n_ctx = 64, .n_batch = 16, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&mc2, g_coloc_h2, &mp2) || !model_load(&ms2, g_split_h2, &mp2)) return 1;
+                float *lc2 = model_forward_batch(&mc2, seq, 6, 0, true);
+                float *ls2 = model_forward_batch(&ms2, seq, 6, 0, true);
+                float df2  = (lc2 && ls2) ? max_abs_diff(lc2, ls2, V) : INFINITY;
+                model_free(&mc2);
+                model_free(&ms2);
+                if (df2 != 0.0f) {
+                    fprintf(stderr, "FAIL: split vs co-located router bias auto GGUF differed (diff=%g)\n", (double)df2);
+                    return 1;
+                }
+            }
+
+            // 3) Valid KMC1 profile with reversed bijection + 6/8 tail Single-E8 experts + anisotropic Hessians
+            {
+                kimi_clique_profile_hdr kh = { KIMI_CLIQUE_PROF_MAGIC, 1u, 2u, 8u, 256u, 256u };
+                uint16_t kperm[16];
+                uint8_t  ktail[16];
+                float    kh_in[2 * 256], kh_ff[2 * 256];
+                for (int l = 0; l < 2; l++) {
+                    for (int e = 0; e < 8; e++) {
+                        kperm[l * 8 + e] = (uint16_t)(7 - e);
+                        ktail[l * 8 + e] = (e >= 2) ? 1u : 0u; // top-2 full Dual-E8, 6 tail Single-E8!
+                    }
+                    for (int j = 0; j < 256; j++) kh_in[l * 256 + j] = (j & 3) ? 1.0f : 16.0f;
+                    for (int j = 0; j < 256; j++) kh_ff[l * 256 + j] = (j & 7) ? 1.0f : 25.0f;
+                }
+                FILE *kf = fopen(kmc_ok, "wb");
+                if (!kf) return 1;
+                (void)fwrite(&kh, sizeof(kh), 1, kf);
+                (void)fwrite(kperm, sizeof(kperm), 1, kf);
+                (void)fwrite(ktail, sizeof(ktail), 1, kf);
+                (void)fwrite(kh_in, sizeof(kh_in), 1, kf);
+                (void)fwrite(kh_ff, sizeof(kh_ff), 1, kf);
+                fclose(kf);
+
+                kimi_derive_opts ofull = {
+                    .src_path = dir256, .out_path = g_full_e8, .license = "Apache-2.0",
+                    .dense_quant = T_BF16, .embd_quant = T_BF16, .gate_quant = T_BF16,
+                    .warm_quant = KIMI_EXP_DUAL_E8, .hot_experts = 0, .n_threads = 2,
+                    .no_dspark = true, .cold_rans = true
+                };
+                kimi_derive_opts ohet = ofull;
+                ohet.out_path = g_het_e8;
+                ohet.hot_profile_path = kmc_ok;
+                if (kimi_derive_ingest(&ofull) != 0 || kimi_derive_ingest(&ohet) != 0) return 1;
+
+                plat_stat_t st_full, st_het;
+                if (plat_stat(g_full_e8, &st_full) != 0 || plat_stat(g_het_e8, &st_het) != 0 ||
+                    !(st_het.st_size < st_full.st_size)) {
+                    fprintf(stderr, "FAIL: heterogeneous Single-E8 tail GGUF (%lld B) not smaller than uniform Dual-E8 (%lld B)\n",
+                            (long long)st_het.st_size, (long long)st_full.st_size);
+                    return 1;
+                }
+
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
+                int32_t seq16[16] = { 17, 42, 99, 12, 201, 65, 88, 130, 7, 54, 19, 77, 144, 23, 5, 180 };
+                uint64_t cold_b_full = 0ULL, cold_b_het = 0ULL;
+                float cpu_het16[264];
+                {
+                    model_t mf2 = {0}, mh2 = {0};
+                    model_params mp = { .n_ctx = 64, .n_batch = 32, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+                    if (!model_load(&mf2, g_full_e8, &mp) || !model_load(&mh2, g_het_e8, &mp)) return 1;
+                    if (!model_forward_batch(&mf2, seq16, 16, 0, true)) return 1;
+                    float *lh = model_forward_batch(&mh2, seq16, 16, 0, true);
+                    if (!lh) return 1;
+                    memcpy(cpu_het16, lh, sizeof(cpu_het16));
+                    kimi_runtime_stats sf2 = {0}, sh2 = {0};
+                    model_kimi_get_stats(&mf2, &sf2);
+                    model_kimi_get_stats(&mh2, &sh2);
+                    cold_b_full = sf2.nvme_cold_bytes;
+                    cold_b_het  = sh2.nvme_cold_bytes;
+                    model_free(&mf2);
+                    model_free(&mh2);
+                }
+                if (!(cold_b_het > 0ULL && cold_b_het < cold_b_full)) {
+                    fprintf(stderr, "FAIL: heterogeneous Single-E8 tail cold read bytes (%llu) not smaller than uniform (%llu)\n",
+                            (unsigned long long)cold_b_het, (unsigned long long)cold_b_full);
+                    return 1;
+                }
+#ifdef RUNNER_GPU_CUDA
+                {
+                    char gname_h[128] = "";
+                    if (gpu_available(gname_h, sizeof(gname_h))) {
+                        model_t mhg = {0};
+                        model_params mpg = {
+                            .n_ctx = 64, .n_batch = 32, .n_threads = 2,
+                            .gpu_mode = GPU_AUTO, .pcie_frac = 1.0f, .no_mtp = true
+                        };
+                        if (!model_load(&mhg, g_het_e8, &mpg) || !model_kimi_cuda(&mhg)) return 1;
+                        float *lhg = model_forward_batch(&mhg, seq16, 16, 0, true);
+                        float dh = lhg ? max_abs_diff(lhg, cpu_het16, V) : INFINITY;
+                        int arg_g = lhg ? argmax_f32(lhg, V) : -1;
+                        model_free(&mhg);
+                        if (!lhg || dh > 1e-4f || arg_g != argmax_f32(cpu_het16, V)) {
+                            fprintf(stderr, "FAIL: CUDA heterogeneous Single-E8/Dual-E8 T=16 != CPU (diff=%g)\n", (double)dh);
+                            return 1;
+                        }
+                        ran_cuda_w2 = true;
+                    }
+                }
+#endif
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+            }
+        }
+        fprintf(stderr, "ok: READV/preadv extent coalescing (%s) + Rotated-Cholesky-GPTQ Dual-E8 + KMC1 1D-TSP & 1-plane Single-E8 tail (%s)\n",
+                saw_real_uring ? "io_uring+preadv" : "preadv",
+                ran_cuda_w2 ? "CPU+CUDA" : "CPU");
+    }
     return 0;
 }
 
@@ -1738,6 +2812,10 @@ int main(void) {
     };
     if (kimi_derive_ingest(&o1) != 0) {
         fprintf(stderr, "FAIL: kimi_derive_ingest(bf16) failed\n");
+        return 1;
+    }
+    if (f16_to_f32(0x3C00u) != 1.0f) {
+        fprintf(stderr, "FAIL: kimi_derive_ingest did not initialize f16_init() lookup table\n");
         return 1;
     }
 
@@ -2060,7 +3138,79 @@ int main(void) {
             fprintf(stderr, "FAIL: expected CED-MoE to defer cold tail picks at theta=0.25\n");
             return 1;
         }
+        float ced_lru0[264];
+        memcpy(ced_lru0, lg, sizeof(ced_lru0));
         model_free(&mc);
+
+        // Verify PSR-gated CED-MoE is 0-ULP invariant to physical DDR5 LRU capacity & warmth!
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "6");
+        memset(&mc, 0, sizeof(mc));
+        if (!model_load(&mc, gguf_bf16, &mp)) return 1;
+        float *lg_warm = model_forward_batch(&mc, seq, 8, 0, true);
+        if (!lg_warm || max_abs_diff(lg_warm, ced_lru0, V) != 0.0f) {
+            fprintf(stderr, "FAIL: CED-MoE output depended on physical LRU size (diff=%g)\n",
+                    lg_warm ? (double)max_abs_diff(lg_warm, ced_lru0, V) : -1.0);
+            model_free(&mc);
+            return 1;
+        }
+        model_kimi_recurrent_reset(&mc);
+        lg_warm = model_forward_batch(&mc, seq, 8, 0, true);
+        if (!lg_warm || max_abs_diff(lg_warm, ced_lru0, V) != 0.0f) {
+            fprintf(stderr, "FAIL: CED-MoE output changed on warm physical LRU repeat (diff=%g)\n",
+                    lg_warm ? (double)max_abs_diff(lg_warm, ced_lru0, V) : -1.0);
+            model_free(&mc);
+            return 1;
+        }
+        model_free(&mc);
+
+        // Also cover layer-major N = 20 (> 16) + speculative verify rollback under CED-MoE across LRU = 0 vs 6!
+        int32_t seq20_ced[20] = {
+            17, 42, 99, 12, 201, 65, 88, 130, 19, 77,
+            144, 23, 5, 180, 31, 112, 240, 61, 93, 15
+        };
+        float ced20_lru0[264], ced_rb_lru0[264];
+        for (int li = 0; li < 2; li++) {
+            (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", li == 0 ? "0" : "6");
+            model_t mlm = {0};
+            if (!model_load(&mlm, gguf_bf16, &mp)) return 1;
+            float *l20 = model_forward_batch(&mlm, seq20_ced, 20, 0, true);
+            if (!l20) { model_free(&mlm); return 1; }
+            if (li == 0) {
+                memcpy(ced20_lru0, l20, sizeof(ced20_lru0));
+            } else if (max_abs_diff(l20, ced20_lru0, V) != 0.0f) {
+                fprintf(stderr, "FAIL: layer-major N=20 CED-MoE depended on physical LRU\n");
+                model_free(&mlm);
+                return 1;
+            }
+            // Speculative W=8 verify + restore_row(2) (acc=3) + bonus token 23 at pos 11 vs solo prefix forward!
+            model_kimi_recurrent_reset(&mlm);
+            if (!model_forward_batch(&mlm, seq, 8, 0, true)) return 1;
+            int32_t vb_ced[8] = { 19, 77, 144, 99, 88, 12, 65, 201 };
+            if (!model_kimi_verify(&mlm, vb_ced, 8, 8) ||
+                !model_kimi_recurrent_restore_row(&mlm, 2)) return 1;
+            float *l_rb = model_forward(&mlm, 23, 11);
+            if (!l_rb) { model_free(&mlm); return 1; }
+            float cur_rb[264];
+            memcpy(cur_rb, l_rb, sizeof(cur_rb));
+
+            model_kimi_recurrent_reset(&mlm);
+            if (!model_forward_batch(&mlm, seq, 8, 0, true)) return 1;
+            int32_t solo_p[4] = { 19, 77, 144, 23 };
+            float *l_solo = NULL;
+            for (int si = 0; si < 4; si++) {
+                l_solo = model_forward(&mlm, solo_p[si], 8 + si);
+                if (!l_solo) { model_free(&mlm); return 1; }
+            }
+            if (max_abs_diff(cur_rb, l_solo, V) != 0.0f ||
+                (li == 1 && max_abs_diff(cur_rb, ced_rb_lru0, V) != 0.0f)) {
+                fprintf(stderr, "FAIL: CED-MoE speculative rollback != solo prefix or LRU-0 0-ULP\n");
+                model_free(&mlm);
+                return 1;
+            }
+            if (li == 0) memcpy(ced_rb_lru0, cur_rb, sizeof(ced_rb_lru0));
+            model_free(&mlm);
+        }
+        (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
         km_test_unsetenv("RUNNER_KIMI_CED_THETA");
         fprintf(stderr, "ok: CED-MoE unnormalized cold-tail deferral active (%llu slots deferred)\n",
                 (unsigned long long)st.ced_deferred_slots);
@@ -2795,6 +3945,93 @@ int main(void) {
                                 strstr(fjw.b.s, "\"device\":null") != NULL;
             free(fjw.b.s);
             km_test_unsetenv("RUNNER_KIMI_VRAM_MIB");
+
+            // Verify model_kimi_fit_print JSON + text serialization when RAM probes are unavailable
+            // (KIMI_RAM_BUDGET_UNKNOWN: nulls in JSON, "unknown" in text, device-only spare when GPU active,
+            // never 18446744073709551615 or negative int64 overflow) vs explicit 0-byte known budget!
+            {
+                char fit_txt_p[576];
+                snprintf(fit_txt_p, sizeof(fit_txt_p), "%s/fit_txt_ser.txt", tmp_dir);
+                model_params mp_h = { .n_ctx = 256, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
+
+                // (i) Unknown RAM probes (0, 0) on host: null host bytes/spare, "unknown" in text, rc == 0
+                kimi_fit_test_set_ram_probes(1, 0ULL, 0ULL);
+                fj fju;
+                fj_begin(&fju, gguf_dsp);
+                int rcu_j = model_kimi_fit_print(&gf_fit, gguf_dsp, 256, &mp_h, 1, &fju);
+                fj_finish(&fju);
+                bool unk_j_ok = (rcu_j == 0) && fju.b.s && !fju.b.failed &&
+                                strstr(fju.b.s, "\"available_ram_bytes\":null") != NULL &&
+                                strstr(fju.b.s, "\"available_host_bytes\":null") != NULL &&
+                                strstr(fju.b.s, "\"spare_host_bytes\":null") != NULL &&
+                                strstr(fju.b.s, "\"spare_bytes\":null") != NULL &&
+                                strstr(fju.b.s, "18446744073709551615") == NULL;
+                free(fju.b.s);
+
+                FILE *ftu = fopen(fit_txt_p, "wb");
+                if (!ftu) { kimi_fit_test_set_ram_probes(0, 0ULL, 0ULL); gguf_close(&gf_fit); return 1; }
+                int rcu_t = model_kimi_fit_print_to(&gf_fit, gguf_dsp, 256, &mp_h, 1, NULL, ftu);
+                fclose(ftu);
+                size_t tsz = 0;
+                char *tbuf = (char *)plat_read_file(fit_txt_p, 1ULL << 20, &tsz);
+                bool unk_t_ok = (rcu_t == 0) && tbuf &&
+                                strstr(tbuf, "GiB / unknown (") != NULL &&
+                                strstr(tbuf, "17179869184") == NULL;
+                free(tbuf);
+
+                // (ii) Explicit 0-byte known RAM budget on host: 0 available_host_bytes, negative spare, DOES NOT FIT
+                kimi_fit_test_set_ram_probes(2, 0ULL, 0ULL);
+                fj fjz;
+                fj_begin(&fjz, gguf_dsp);
+                int rcz_j = model_kimi_fit_print(&gf_fit, gguf_dsp, 256, &mp_h, 1, &fjz);
+                fj_finish(&fjz);
+                bool zero_j_ok = (rcz_j == 1) && fjz.b.s && !fjz.b.failed &&
+                                 strstr(fjz.b.s, "\"code\":\"pages\"") != NULL &&
+                                 strstr(fjz.b.s, "\"available_ram_bytes\":0") != NULL &&
+                                 strstr(fjz.b.s, "\"available_host_bytes\":0") != NULL &&
+                                 strstr(fjz.b.s, "\"spare_host_bytes\":-") != NULL &&
+                                 strstr(fjz.b.s, "\"spare_bytes\":-") != NULL;
+                free(fjz.b.s);
+
+                FILE *ftz = fopen(fit_txt_p, "wb");
+                if (!ftz) { kimi_fit_test_set_ram_probes(0, 0ULL, 0ULL); gguf_close(&gf_fit); return 1; }
+                int rcz_t = model_kimi_fit_print_to(&gf_fit, gguf_dsp, 256, &mp_h, 1, NULL, ftz);
+                fclose(ftz);
+                tbuf = (char *)plat_read_file(fit_txt_p, 1ULL << 20, &tsz);
+                bool zero_t_ok = (rcz_t == 1) && tbuf &&
+                                 strstr(tbuf, " / 0.00 GiB (") != NULL &&
+                                 strstr(tbuf, "DOES NOT FIT") != NULL;
+                free(tbuf);
+
+                // (iii) When CUDA device placement is active + unknown RAM probes: spare_bytes reports positive device spare!
+                bool unk_dev_ok = true;
+#ifdef RUNNER_GPU_CUDA
+                if (gpu_available(gname, sizeof(gname))) {
+                    kimi_fit_test_set_ram_probes(1, 0ULL, 0ULL);
+                    (void)plat_setenv("RUNNER_KIMI_VRAM_MIB", "2048");
+                    fj fjd;
+                    fj_begin(&fjd, gguf_dsp);
+                    int rcd = model_kimi_fit_print(&gf_fit, gguf_dsp, 256, &mp_fit, 1, &fjd);
+                    fj_finish(&fjd);
+                    km_test_unsetenv("RUNNER_KIMI_VRAM_MIB");
+                    unk_dev_ok = (rcd == 0) && fjd.b.s && !fjd.b.failed &&
+                                 strstr(fjd.b.s, "\"plan\":\"device\"") != NULL &&
+                                 strstr(fjd.b.s, "\"available_host_bytes\":null") != NULL &&
+                                 strstr(fjd.b.s, "\"spare_host_bytes\":null") != NULL &&
+                                 strstr(fjd.b.s, "\"spare_bytes\":null") == NULL &&
+                                 strstr(fjd.b.s, "\"spare_bytes\":-") == NULL &&
+                                 strstr(fjd.b.s, "18446744073709551615") == NULL;
+                    free(fjd.b.s);
+                }
+#endif
+                kimi_fit_test_set_ram_probes(0, 0ULL, 0ULL);
+                if (!unk_j_ok || !unk_t_ok || !zero_j_ok || !zero_t_ok || !unk_dev_ok) {
+                    fprintf(stderr, "FAIL: fit unknown/zero RAM serialization check failed (%d,%d,%d,%d,%d)\n",
+                            (int)unk_j_ok, (int)unk_t_ok, (int)zero_j_ok, (int)zero_t_ok, (int)unk_dev_ok);
+                    gguf_close(&gf_fit);
+                    return 1;
+                }
+            }
             gguf_close(&gf_fit);
 
             if (!json_host_ok) {
