@@ -284,8 +284,9 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
                                                  (uint64_t)s->n_embd, (uint64_t)s->n_vocab, 0,
                                                  why, why_cap);
     if (!t_emb || !t_on || !t_out) return -1;
+    s->tok_embd_bytes = km_tensor_bytes_checked(t_emb);
     s->out_pack_bytes = km_tensor_bytes_checked(t_out);
-    s->spine_bytes += km_tensor_bytes_checked(t_emb) +
+    s->spine_bytes += s->tok_embd_bytes +
                       km_tensor_bytes_checked(t_on) +
                       s->out_pack_bytes;
 
@@ -398,9 +399,10 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
             s->tier_c_mix_bytes[l][1] = km_tensor_bytes_checked(tkva);
             s->tier_c_mix_bytes[l][2] = km_tensor_bytes_checked(tqb);
             s->tier_c_mix_bytes[l][4] = km_tensor_bytes_checked(tao);
+            s->attn_kv_b_bytes[l]     = km_tensor_bytes_checked(tkvb);
             s->spine_bytes += km_tensor_bytes_checked(tqa) + km_tensor_bytes_checked(tqan) +
                               km_tensor_bytes_checked(tqb) + km_tensor_bytes_checked(tkva) +
-                              km_tensor_bytes_checked(tkvan) + km_tensor_bytes_checked(tkvb) +
+                              km_tensor_bytes_checked(tkvan) + s->attn_kv_b_bytes[l] +
                               km_tensor_bytes_checked(tao);
             if (s->mla_use_output_gate) {
                 snprintf(tname, sizeof(tname), "blk.%d.attn_g.weight", l);
@@ -730,7 +732,7 @@ static bool km_ov_replace_1(gguf_file *base_g, gguf_file *ov_g, const char *tnam
         return false;
     }
     uint64_t ob = km_tensor_bytes_checked(ot);
-    uint64_t bb = km_tensor_bytes_checked(bt);
+    uint64_t bb = (slot_io && *slot_io > 0ULL) ? *slot_io : km_tensor_bytes_checked(bt);
     if (ob == 0ULL) {
         km_fail(why, why_cap, "spine-override tensor '%s' has invalid byte size", tname);
         return false;
@@ -744,7 +746,7 @@ static bool km_ov_replace_1(gguf_file *base_g, gguf_file *ov_g, const char *tnam
 int kimi_apply_spine_override_ledger(gguf_file *base_g, gguf_file *ov_g,
                                      kimi_shape *s, char *why, size_t why_cap) {
     if (!base_g || !ov_g || !s) return 0;
-    if (!km_ov_replace_1(base_g, ov_g, "token_embd.weight", &s->spine_bytes, NULL, why, why_cap) ||
+    if (!km_ov_replace_1(base_g, ov_g, "token_embd.weight", &s->spine_bytes, &s->tok_embd_bytes, why, why_cap) ||
         !km_ov_replace_1(base_g, ov_g, "output_norm.weight", &s->spine_bytes, NULL, why, why_cap) ||
         !km_ov_replace_1(base_g, ov_g, "output.weight", &s->spine_bytes, &s->out_pack_bytes, why, why_cap))
         return -1;
@@ -774,6 +776,14 @@ int kimi_apply_spine_override_ledger(gguf_file *base_g, gguf_file *ov_g,
                                   "kda_fb.weight", "kda_b.weight", "kda_g.weight", "kda_o.weight" };
             for (int ki = 0; ki < 8; ki++) {
                 snprintf(tname, sizeof(tname), "blk.%d.%s", l, ks[ki]);
+                if (gguf_find_tensor(ov_g, tname)) {
+                    int ai_clr = (ki == 0) ? 0 : (ki == 1) ? 1 : (ki == 6) ? 2 : -1;
+                    if (ai_clr >= 0 && s->asvd_v_bytes[l][ai_clr] > 0ULL) {
+                        if (s->spine_bytes >= s->asvd_v_bytes[l][ai_clr])
+                            s->spine_bytes -= s->asvd_v_bytes[l][ai_clr];
+                        s->asvd_v_bytes[l][ai_clr] = 0ULL;
+                    }
+                }
                 if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, &s->tier_c_mix_bytes[l][ki], why, why_cap))
                     return -1;
             }
@@ -809,12 +819,13 @@ int kimi_apply_spine_override_ledger(gguf_file *base_g, gguf_file *ov_g,
                     }
                     uint64_t ub = km_tensor_bytes_checked(tu);
                     uint64_t vb = km_tensor_bytes_checked(tv);
-                    uint64_t old_b = s->tier_c_mix_bytes[l][asvd_slot[ai]];
+                    uint64_t old_b = s->tier_c_mix_bytes[l][asvd_slot[ai]] + s->asvd_v_bytes[l][ai];
                     if (ub == 0ULL || vb == 0ULL)
                         return km_fail(why, why_cap, "invalid ASVD byte size on '%s'", unm);
                     if (s->spine_bytes >= old_b) s->spine_bytes = (s->spine_bytes - old_b) + ub + vb;
                     else s->spine_bytes += ub + vb;
                     s->tier_c_mix_bytes[l][asvd_slot[ai]] = ub;
+                    s->asvd_v_bytes[l][ai] = vb;
                 }
             }
         } else {
@@ -831,7 +842,7 @@ int kimi_apply_spine_override_ledger(gguf_file *base_g, gguf_file *ov_g,
             snprintf(tname, sizeof(tname), "blk.%d.attn_output.weight", l);
             if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, &s->tier_c_mix_bytes[l][4], why, why_cap)) return -1;
             snprintf(tname, sizeof(tname), "blk.%d.attn_kv_b.weight", l);
-            if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, NULL, why, why_cap)) return -1;
+            if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, &s->attn_kv_b_bytes[l], why, why_cap)) return -1;
             snprintf(tname, sizeof(tname), "blk.%d.attn_q_a_norm.weight", l);
             if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, NULL, why, why_cap)) return -1;
             snprintf(tname, sizeof(tname), "blk.%d.attn_kv_a_norm.weight", l);
@@ -873,12 +884,16 @@ int kimi_apply_spine_override_ledger(gguf_file *base_g, gguf_file *ov_g,
                 }
             }
             if (s->n_ff_shexp > 0) {
-                snprintf(tname, sizeof(tname), "blk.%d.ffn_gate_shexp.weight", l);
-                if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, &s->tier_b_ffn_bytes[l][0], why, why_cap)) return -1;
-                snprintf(tname, sizeof(tname), "blk.%d.ffn_up_shexp.weight", l);
-                if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, &s->tier_b_ffn_bytes[l][1], why, why_cap)) return -1;
-                snprintf(tname, sizeof(tname), "blk.%d.ffn_down_shexp.weight", l);
-                if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, &s->tier_b_ffn_bytes[l][2], why, why_cap)) return -1;
+                char g_nm[128], u_nm[128], d_nm[128];
+                snprintf(g_nm, sizeof(g_nm), "blk.%d.ffn_gate_shexp.weight", l);
+                snprintf(u_nm, sizeof(u_nm), "blk.%d.ffn_up_shexp.weight", l);
+                snprintf(d_nm, sizeof(d_nm), "blk.%d.ffn_down_shexp.weight", l);
+                bool shexp_overridden = gguf_find_tensor(ov_g, g_nm) ||
+                                        gguf_find_tensor(ov_g, u_nm) ||
+                                        gguf_find_tensor(ov_g, d_nm);
+                if (!km_ov_replace_1(base_g, ov_g, g_nm, &s->spine_bytes, &s->tier_b_ffn_bytes[l][0], why, why_cap)) return -1;
+                if (!km_ov_replace_1(base_g, ov_g, u_nm, &s->spine_bytes, &s->tier_b_ffn_bytes[l][1], why, why_cap)) return -1;
+                if (!km_ov_replace_1(base_g, ov_g, d_nm, &s->spine_bytes, &s->tier_b_ffn_bytes[l][2], why, why_cap)) return -1;
 
                 // Optional SVDP contextual sparsity predictors (shexp_svdp_{u,v,thr}) + optional channel-major down
                 snprintf(unm, sizeof(unm), "blk.%d.shexp_svdp_u.weight", l);
@@ -890,6 +905,10 @@ int kimi_apply_spine_override_ledger(gguf_file *base_g, gguf_file *ov_g,
                 char col_nm[128];
                 snprintf(col_nm, sizeof(col_nm), "blk.%d.ffn_down_shexp_col.weight", l);
                 const gguf_tensor *scol = gguf_find_tensor(ov_g, col_nm);
+                if ((shexp_overridden || su || sv || st || scol) && s->svdp_bytes[l] > 0ULL) {
+                    if (s->spine_bytes >= s->svdp_bytes[l]) s->spine_bytes -= s->svdp_bytes[l];
+                    s->svdp_bytes[l] = 0ULL;
+                }
                 if (su || sv || st || scol) {
                     uint64_t sub_b = su ? km_tensor_bytes_checked(su) : 0ULL;
                     uint64_t svb_b = sv ? km_tensor_bytes_checked(sv) : 0ULL;
@@ -910,7 +929,8 @@ int kimi_apply_spine_override_ledger(gguf_file *base_g, gguf_file *ov_g,
                             return km_fail(why, why_cap, "invalid '%s' shape/type at layer %d", col_nm, l);
                         }
                     }
-                    s->spine_bytes += sub_b + svb_b + stb_b + scol_b;
+                    s->svdp_bytes[l] = sub_b + svb_b + stb_b + scol_b;
+                    s->spine_bytes += s->svdp_bytes[l];
                 }
             }
         }
@@ -1337,24 +1357,48 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         fprintf(stderr, "error: %s: %s\n", path, why);
         return 1;
     }
-    // Apply optional companion Zone-1 spine sidecar ledger when RUNNER_KIMI_SPINE_OVERRIDE is set;
+    // Apply optional companion Zone-1 spine sidecar ledger when RUNNER_KIMI_SPINE_OVERRIDE is set
+    // (supports up to 4 semicolon-separated stacked sidecars applied left-to-right);
     // removed once `--spine-override` is exposed as a first-class CLI flag.
     const char *eso = getenv("RUNNER_KIMI_SPINE_OVERRIDE");
     if (eso && *eso) {
-        gguf_file ov_g;
-        memset(&ov_g, 0, sizeof(ov_g));
-        if (!gguf_open_header(&ov_g, eso) ||
-            kimi_apply_spine_override_ledger(g, &ov_g, &s, why, sizeof(why)) != 0) {
-            gguf_close(&ov_g);
-            if (!why[0]) snprintf(why, sizeof(why), "failed to open spine override '%s'", eso);
-            if (w) {
-                fj_refusal(w, "will_not_load", "invalid_kimi_spine_override", why, 0, 0);
+        const char *cur = eso;
+        int n_ov = 0;
+        while (*cur) {
+            while (*cur == ';') cur++;
+            if (!*cur) break;
+            const char *end = cur;
+            while (*end && *end != ';') end++;
+            size_t plen = (size_t)(end - cur);
+            if (n_ov >= 4 || plen == 0u || plen >= 4096u) {
+                snprintf(why, sizeof(why), "spine override list exceeds 4 entries or path limit");
+                if (w) {
+                    fj_refusal(w, "will_not_load", "invalid_kimi_spine_override", why, 0, 0);
+                    return 1;
+                }
+                fprintf(stderr, "error: %s: %s\n", eso, why);
                 return 1;
             }
-            fprintf(stderr, "error: %s: %s\n", eso, why);
-            return 1;
+            char one_p[4096];
+            memcpy(one_p, cur, plen);
+            one_p[plen] = '\0';
+            gguf_file ov_g;
+            memset(&ov_g, 0, sizeof(ov_g));
+            if (!gguf_open_header(&ov_g, one_p) ||
+                kimi_apply_spine_override_ledger(g, &ov_g, &s, why, sizeof(why)) != 0) {
+                gguf_close(&ov_g);
+                if (!why[0]) snprintf(why, sizeof(why), "failed to open spine override '%.380s'", one_p);
+                if (w) {
+                    fj_refusal(w, "will_not_load", "invalid_kimi_spine_override", why, 0, 0);
+                    return 1;
+                }
+                fprintf(stderr, "error: %s: %s\n", one_p, why);
+                return 1;
+            }
+            gguf_close(&ov_g);
+            n_ov++;
+            cur = end;
         }
-        gguf_close(&ov_g);
     }
 
     int n_ctx = n_ctx_want > 0 ? n_ctx_want : (mp && mp->n_ctx > 0 ? mp->n_ctx : 8192);

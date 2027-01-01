@@ -1593,29 +1593,35 @@ static void km_q2d_worker(void *arg, int r0, int r1) {
     km_ftz_restore(fps);
 }
 
-// Multi-threaded cold expert bundle quantization (+ optional lossless rANS) worker
+// Multi-threaded cold expert bundle quantization (+ optional lossless rANS & Hessian GPTQ) worker
 typedef struct {
-    const km_st_shard *sh;
-    const char        *layer_prefix;
-    const uint16_t    *perm_layer;
-    int                hot_count;
-    int                batch_start;
-    int                exp_in;
-    int                n_ff_exp;
-    int                cold_qtype;
-    bool               use_rans;
-    uint64_t           w1_bytes;
-    uint64_t           w3_bytes;
-    uint64_t           w2_bytes;
-    uint64_t           stride;
-    uint8_t           *dst_bundle;
-    size_t            *comp_sizes_4k; // [batch_count] exact 4096-aligned bytes when use_rans
-    atomic_int         failed;
+    const km_st_shard          *sh;
+    const char                 *layer_prefix;
+    const uint16_t             *perm_layer;
+    const uint8_t              *tail_p0_layer; // [n_expert] indexed by orig_e: 1 = 1-plane Single-E8 tail
+    const km_dual_e8_gptq_plan *gptq_in;       // optional rotated-Hessian GPTQ plan for w1/w3
+    const km_dual_e8_gptq_plan *gptq_ff;       // optional rotated-Hessian GPTQ plan for w2
+    int                         hot_count;
+    int                         batch_start;
+    int                         exp_in;
+    int                         n_ff_exp;
+    int                         cold_qtype;
+    bool                        use_rans;
+    uint64_t                    w1_bytes;
+    uint64_t                    w3_bytes;
+    uint64_t                    w2_bytes;
+    uint64_t                    stride;
+    uint8_t                    *dst_bundle;
+    size_t                     *comp_sizes_4k; // [batch_count] exact 4096-aligned bytes when use_rans
+    atomic_int                  failed;
 } km_cold_exp_ctx;
 
-static bool km_encode_one_expert_mat(const km_st_shard *sh, const char *prefix,
-                                     int orig_e, const char *wname,
-                                     int n_out, int n_in, int qtype, uint8_t *dst) {
+static bool km_encode_one_expert_mat_ex(const km_st_shard *sh, const char *prefix,
+                                        int orig_e, const char *wname,
+                                        int n_out, int n_in, int qtype,
+                                        const km_dual_e8_gptq_plan *gp,
+                                        bool single_stage_e8,
+                                        uint8_t *dst) {
     char kp[256], ks[256], kw[256];
     snprintf(kp, sizeof(kp), "%s.experts.%d.%s.weight_packed", prefix, orig_e, wname);
     snprintf(ks, sizeof(ks), "%s.experts.%d.%s.weight_scale",  prefix, orig_e, wname);
@@ -1641,7 +1647,10 @@ static bool km_encode_one_expert_mat(const km_st_shard *sh, const char *prefix,
             km_ct_mxfp4_row_to_f32(wp + (size_t)r * (size_t)(n_in / 2),
                                    ws + (size_t)r * (size_t)(n_in / 32),
                                    rf, n_in);
-            if (!km_encode_f32_row(qtype, rf, dst + (size_t)r * row_b, n_in)) {
+            bool rok = (qtype == KIMI_EXP_DUAL_E8 && (gp || single_stage_e8))
+                     ? km_dual_e8_encode_row_gptq(rf, gp, single_stage_e8, dst + (size_t)r * row_b, n_in)
+                     : km_encode_f32_row(qtype, rf, dst + (size_t)r * row_b, n_in);
+            if (!rok) {
                 free(rf);
                 return false;
             }
@@ -1661,13 +1670,22 @@ static bool km_encode_one_expert_mat(const km_st_shard *sh, const char *prefix,
     if (!rf) return false;
     for (int r = 0; r < n_out; r++) {
         km_read_elem_as_f32(raw + (size_t)r * (size_t)n_in * elem_b, ew->dtype, (size_t)n_in, rf);
-        if (!km_encode_f32_row(qtype, rf, dst + (size_t)r * row_b, n_in)) {
+        bool rok = (qtype == KIMI_EXP_DUAL_E8 && (gp || single_stage_e8))
+                 ? km_dual_e8_encode_row_gptq(rf, gp, single_stage_e8, dst + (size_t)r * row_b, n_in)
+                 : km_encode_f32_row(qtype, rf, dst + (size_t)r * row_b, n_in);
+        if (!rok) {
             free(rf);
             return false;
         }
     }
     free(rf);
     return true;
+}
+
+static bool km_encode_one_expert_mat(const km_st_shard *sh, const char *prefix,
+                                     int orig_e, const char *wname,
+                                     int n_out, int n_in, int qtype, uint8_t *dst) {
+    return km_encode_one_expert_mat_ex(sh, prefix, orig_e, wname, n_out, n_in, qtype, NULL, false, dst);
 }
 
 static void km_cold_exp_worker(void *arg, int e0, int e1) {
@@ -1684,22 +1702,26 @@ static void km_cold_exp_worker(void *arg, int e0, int e1) {
         if (atomic_load_explicit(&c->failed, memory_order_relaxed)) break;
         int ci = c->batch_start + bi;
         int orig_e = (int)c->perm_layer[c->hot_count + ci];
+        bool is_tail = (c->tail_p0_layer && c->use_rans &&
+                        c->cold_qtype == KIMI_EXP_DUAL_E8 && c->tail_p0_layer[orig_e] != 0u);
         uint8_t *slot_dst = c->dst_bundle + (uint64_t)bi * c->stride;
         uint8_t *enc_dst  = c->use_rans ? raw_tmp : slot_dst;
         if (!c->use_rans) memset(slot_dst, 0, (size_t)c->stride);
-        if (!km_encode_one_expert_mat(c->sh, c->layer_prefix, orig_e, "w1",
-                                      c->n_ff_exp, c->exp_in, c->cold_qtype, enc_dst) ||
-            !km_encode_one_expert_mat(c->sh, c->layer_prefix, orig_e, "w3",
-                                      c->n_ff_exp, c->exp_in, c->cold_qtype, enc_dst + c->w1_bytes) ||
-            !km_encode_one_expert_mat(c->sh, c->layer_prefix, orig_e, "w2",
-                                      c->exp_in, c->n_ff_exp, c->cold_qtype,
-                                      enc_dst + c->w1_bytes + c->w3_bytes)) {
+        if (!km_encode_one_expert_mat_ex(c->sh, c->layer_prefix, orig_e, "w1",
+                                         c->n_ff_exp, c->exp_in, c->cold_qtype,
+                                         c->gptq_in, is_tail, enc_dst) ||
+            !km_encode_one_expert_mat_ex(c->sh, c->layer_prefix, orig_e, "w3",
+                                         c->n_ff_exp, c->exp_in, c->cold_qtype,
+                                         c->gptq_in, is_tail, enc_dst + c->w1_bytes) ||
+            !km_encode_one_expert_mat_ex(c->sh, c->layer_prefix, orig_e, "w2",
+                                         c->exp_in, c->n_ff_exp, c->cold_qtype,
+                                         c->gptq_ff, is_tail, enc_dst + c->w1_bytes + c->w3_bytes)) {
             atomic_store_explicit(&c->failed, 1, memory_order_relaxed);
             break;
         }
         if (c->use_rans) {
-            size_t c4k = km_rans_encode_capsule(raw_tmp, raw_tot, c->cold_qtype,
-                                                slot_dst, (size_t)c->stride);
+            size_t c4k = km_rans_encode_capsule_ex(raw_tmp, raw_tot, c->cold_qtype,
+                                                   is_tail, slot_dst, (size_t)c->stride);
             if (c4k == 0 || (c4k % 4096u) != 0 || c4k > (size_t)c->stride) {
                 atomic_store_explicit(&c->failed, 1, memory_order_relaxed);
                 break;
@@ -1709,6 +1731,154 @@ static void km_cold_exp_worker(void *arg, int e0, int e1) {
     }
     free(raw_tmp);
     km_ftz_restore(fps);
+}
+
+typedef struct {
+    uint8_t *tail_p0; // [n_layers * n_expert]
+    float   *hess_in; // [n_layers * exp_in]
+    float   *hess_ff; // [n_layers * n_ff_exp]
+} km_clique_prof;
+
+static void km_clique_prof_free(km_clique_prof *cp) {
+    if (!cp) return;
+    free(cp->tail_p0);
+    free(cp->hess_in);
+    free(cp->hess_ff);
+    memset(cp, 0, sizeof(*cp));
+}
+
+// Build layer-l Dual-E8 GPTQ plans from KMC1 profile Hessians (or routed_expert_norm.weight^2 fallback)
+static void km_prepare_layer_e8_gptq(const km_st_shard *sh, const char *layer_prefix,
+                                     int layer_out, int exp_in, int n_ff_exp, int cold_qtype,
+                                     const km_clique_prof *cp,
+                                     km_dual_e8_gptq_plan *gp_in,
+                                     km_dual_e8_gptq_plan *gp_ff) {
+    memset(gp_in, 0, sizeof(*gp_in));
+    memset(gp_ff, 0, sizeof(*gp_ff));
+    if (cold_qtype != KIMI_EXP_DUAL_E8) return;
+
+    if (cp && cp->hess_in) {
+        (void)km_dual_e8_gptq_plan_init(gp_in, exp_in, cp->hess_in + (size_t)layer_out * (size_t)exp_in);
+    } else if (sh && layer_prefix) {
+        char nk[256];
+        snprintf(nk, sizeof(nk), "%s.routed_expert_norm.weight", layer_prefix);
+        const km_st_entry *en = km_st_find(sh, nk);
+        const uint8_t *raw = km_st_ptr(sh, en);
+        if (en && raw && en->n_dims == 1 && en->shape[0] == (int64_t)exp_in) {
+            float *nw = (float *)malloc((size_t)exp_in * sizeof(float));
+            if (nw) {
+                km_read_elem_as_f32(raw, en->dtype, (size_t)exp_in, nw);
+                for (int j = 0; j < exp_in; j++) nw[j] = nw[j] * nw[j] + 1e-6f;
+                (void)km_dual_e8_gptq_plan_init(gp_in, exp_in, nw);
+                free(nw);
+            }
+        }
+    }
+    if (cp && cp->hess_ff) {
+        (void)km_dual_e8_gptq_plan_init(gp_ff, n_ff_exp, cp->hess_ff + (size_t)layer_out * (size_t)n_ff_exp);
+    }
+}
+
+// Deterministic 1D Nearest-Neighbor + 2-Opt TSP Co-Activation Seriation over normalized router rows
+static void km_seriate_router_clique_tsp(const float *gate_f32, const float *bias_f32,
+                                         int n_expert, int n_embd, int hot_cnt,
+                                         uint16_t *perm_out) {
+    float *u_rows = (float *)calloc((size_t)n_expert * (size_t)n_embd, sizeof(float));
+    bool  *used   = (bool *)calloc((size_t)n_expert, sizeof(bool));
+    if (!u_rows || !used) {
+        free(u_rows); free(used);
+        for (int e = 0; e < n_expert; e++) perm_out[e] = (uint16_t)e;
+        return;
+    }
+    for (int e = 0; e < n_expert; e++) {
+        const float *gr = gate_f32 + (size_t)e * (size_t)n_embd;
+        float *ur = u_rows + (size_t)e * (size_t)n_embd;
+        double ss = 0.0;
+        for (int d = 0; d < n_embd; d++) ss += (double)gr[d] * (double)gr[d];
+        float inv = ss > 1e-20 ? (float)(1.0 / sqrt(ss)) : 0.0f;
+        for (int d = 0; d < n_embd; d++) ur[d] = gr[d] * inv;
+    }
+
+    // Place top-hot_cnt experts by router bias (or L2 norm) first so VRAM hot slots hold top priors
+    for (int s = 0; s < hot_cnt && s < n_expert; s++) {
+        int best_e = -1;
+        float best_b = -1e30f;
+        for (int e = 0; e < n_expert; e++) {
+            if (used[e]) continue;
+            float sc = bias_f32 ? bias_f32[e] : 0.0f;
+            if (sc > best_b) { best_b = sc; best_e = e; }
+        }
+        if (best_e < 0) break;
+        used[best_e] = true;
+        perm_out[s] = (uint16_t)best_e;
+    }
+
+    // Seed cold LBA chain with highest remaining router bias (lowest-ID tie-break)
+    int c0 = hot_cnt;
+    if (c0 < n_expert) {
+        int seed_e = -1;
+        float best_b = -1e30f;
+        for (int e = 0; e < n_expert; e++) {
+            if (used[e]) continue;
+            float sc = bias_f32 ? bias_f32[e] : 0.0f;
+            if (sc > best_b) { best_b = sc; seed_e = e; }
+        }
+        if (seed_e < 0) {
+            for (int e = 0; e < n_expert; e++) if (!used[e]) { seed_e = e; break; }
+        }
+        used[seed_e] = true;
+        perm_out[c0] = (uint16_t)seed_e;
+
+        // Greedy Nearest-Neighbor cosine chain: places co-activated experts in adjacent LBA capsules!
+        for (int s = c0 + 1; s < n_expert; s++) {
+            const float *uprev = u_rows + (size_t)perm_out[s - 1] * (size_t)n_embd;
+            int best_e = -1;
+            float best_sim = -1e30f;
+            for (int e = 0; e < n_expert; e++) {
+                if (used[e]) continue;
+                const float *ue = u_rows + (size_t)e * (size_t)n_embd;
+                float dot = 0.0f;
+                for (int d = 0; d < n_embd; d++) dot += uprev[d] * ue[d];
+                if (dot > best_sim) { best_sim = dot; best_e = e; }
+            }
+            used[best_e] = true;
+            perm_out[s] = (uint16_t)best_e;
+        }
+
+        // Local window-16 2-Opt refinement over cold chain [c0 .. n_expert - 1]
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = c0; i + 3 < n_expert; i++) {
+                int j_lim = i + 16 < n_expert - 1 ? i + 16 : (n_expert - 2);
+                const float *ui = u_rows + (size_t)perm_out[i] * (size_t)n_embd;
+                const float *ui1 = u_rows + (size_t)perm_out[i + 1] * (size_t)n_embd;
+                float cur_i = 0.0f;
+                for (int d = 0; d < n_embd; d++) cur_i += ui[d] * ui1[d];
+                for (int j = i + 2; j <= j_lim; j++) {
+                    const float *uj  = u_rows + (size_t)perm_out[j] * (size_t)n_embd;
+                    const float *uj1 = u_rows + (size_t)perm_out[j + 1] * (size_t)n_embd;
+                    float cur_j = 0.0f, alt_a = 0.0f, alt_b = 0.0f;
+                    for (int d = 0; d < n_embd; d++) {
+                        cur_j += uj[d]  * uj1[d];
+                        alt_a += ui[d]  * uj[d];
+                        alt_b += ui1[d] * uj1[d];
+                    }
+                    if (alt_a + alt_b > cur_i + cur_j + 1e-5f) {
+                        int lo = i + 1, hi = j;
+                        while (lo < hi) {
+                            uint16_t tmp = perm_out[lo];
+                            perm_out[lo] = perm_out[hi];
+                            perm_out[hi] = tmp;
+                            lo++; hi--;
+                        }
+                        ui1 = u_rows + (size_t)perm_out[i + 1] * (size_t)n_embd;
+                        cur_i = alt_a;
+                    }
+                }
+            }
+        }
+    }
+    free(u_rows);
+    free(used);
 }
 
 bool kimi_derive_is_checkpoint(const char *path) {
@@ -2246,6 +2416,7 @@ static int km_derive_mmproj(const kimi_derive_opts *opts) {
 }
 
 int kimi_derive_ingest(const kimi_derive_opts *opts) {
+    f16_init();
     if (!opts || !opts->src_path || !opts->out_path) {
         fprintf(stderr, "error: derive(kimi): need -m CHECKPOINT_DIR and -o OUT.gguf\n");
         return 1;
@@ -2869,33 +3040,148 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         }
     }
 
-    // Build router expert permutations (identity by default, or sorted by hot_profile / router bias)
+    // Build router expert permutations (identity by default, KMC1 co-activation clique + tail profile,
+    // "auto"/"clique" router-cosine 1D TSP seriation, or legacy float32 saliency ranking)
     uint16_t *perm_all = NULL;
+    km_clique_prof cprof = {0};
     if (n_expert > 0) {
         perm_all = (uint16_t *)calloc((size_t)n_layers * (size_t)n_expert, sizeof(uint16_t));
+        if (!perm_all) {
+            free(plan.list);
+            jv_free(idx_root);
+            return 1;
+        }
         for (int l = 0; l < n_layers; l++)
             for (int e = 0; e < n_expert; e++)
                 perm_all[l * n_expert + e] = (uint16_t)e;
 
         if (opts->hot_profile_path && *opts->hot_profile_path) {
-            size_t hlen = 0;
-            float *hprof = (float *)plat_read_file(opts->hot_profile_path,
-                                                   16ULL * 1024ULL * 1024ULL, &hlen);
-            if (hprof && hlen >= (size_t)n_layers * (size_t)n_expert * sizeof(float)) {
-                km_exp_rank *rk = (km_exp_rank *)malloc((size_t)n_expert * sizeof(km_exp_rank));
-                for (int l = 0; l < n_layers; l++) {
-                    if (block_ffn[l] != 2u) continue;
-                    for (int e = 0; e < n_expert; e++) {
-                        rk[e].orig_e = e;
-                        rk[e].score  = hprof[l * n_expert + e];
+            if (!strcmp(opts->hot_profile_path, "auto") || !strcmp(opts->hot_profile_path, "clique")) {
+                km_st_shard r_sh = {0};
+#if !defined(_WIN32)
+                r_sh.fd = -1;
+#endif
+                float *g_buf = (float *)malloc((size_t)n_expert * (size_t)n_embd * sizeof(float));
+                float *b_buf = (float *)calloc((size_t)n_expert, sizeof(float));
+                if (g_buf && b_buf) {
+                    for (int l = 0; l < n_layers; l++) {
+                        if (block_ffn[l] != 2u) continue;
+                        int ol = layer_map[l];
+                        char gk[256], bk[256], spath[1280];
+                        snprintf(gk, sizeof(gk), "%s.layers.%d.block_sparse_moe.gate.weight", lm_prefix, ol);
+                        snprintf(bk, sizeof(bk), "%s.layers.%d.block_sparse_moe.gate.e_score_correction_bias", lm_prefix, ol);
+                        const char *srel = km_index_shard_for(weight_map, gk);
+                        snprintf(spath, sizeof(spath), "%s/%s", opts->src_path, srel);
+                        if (!plat_file_readable(spath)) continue;
+                        if (!km_ensure_shard(&r_sh, opts->src_path, srel, NULL, NULL)) continue;
+                        const km_st_entry *ge = km_st_find(&r_sh, gk);
+                        const uint8_t *graw = km_st_ptr(&r_sh, ge);
+                        if (!ge || !graw || ge->n_dims != 2 ||
+                            ge->shape[0] != (int64_t)n_expert || ge->shape[1] != (int64_t)n_embd)
+                            continue;
+                        km_read_elem_as_f32(graw, ge->dtype, (size_t)n_expert * (size_t)n_embd, g_buf);
+                        memset(b_buf, 0, (size_t)n_expert * sizeof(float));
+                        const km_st_entry *be = km_st_find(&r_sh, bk);
+                        const uint8_t *braw = km_st_ptr(&r_sh, be);
+                        if (be && braw && be->n_dims == 1 && be->shape[0] == (int64_t)n_expert)
+                            km_read_elem_as_f32(braw, be->dtype, (size_t)n_expert, b_buf);
+                        km_seriate_router_clique_tsp(g_buf, b_buf, n_expert, n_embd,
+                                                     (int)hot_arr[l], &perm_all[l * n_expert]);
                     }
-                    qsort(rk, (size_t)n_expert, sizeof(km_exp_rank), km_cmp_exp_rank);
-                    for (int e = 0; e < n_expert; e++)
-                        perm_all[l * n_expert + e] = (uint16_t)rk[e].orig_e;
                 }
-                free(rk);
+                free(g_buf);
+                free(b_buf);
+                km_st_close(&r_sh);
+            } else {
+                size_t hlen = 0;
+                uint8_t *hbuf = (uint8_t *)plat_read_file(opts->hot_profile_path,
+                                                          64ULL * 1024ULL * 1024ULL, &hlen);
+                if (!hbuf) {
+                    fprintf(stderr, "error: derive(kimi): cannot read --hot-experts-profile '%s'\n",
+                            opts->hot_profile_path);
+                    free(perm_all);
+                    free(plan.list);
+                    jv_free(idx_root);
+                    return 1;
+                }
+                uint32_t hmagic = 0u;
+                if (hlen >= sizeof(kimi_clique_profile_hdr)) memcpy(&hmagic, hbuf, 4u);
+                if (hmagic == KIMI_CLIQUE_PROF_MAGIC) {
+                    kimi_clique_profile_hdr chdr;
+                    memcpy(&chdr, hbuf, sizeof(chdr));
+                    size_t perm_b = (size_t)n_layers * (size_t)n_expert * sizeof(uint16_t);
+                    size_t tail_b = (size_t)n_layers * (size_t)n_expert * sizeof(uint8_t);
+                    size_t hin_b  = (chdr.exp_in > 0u)
+                                  ? ((size_t)n_layers * (size_t)chdr.exp_in * sizeof(float)) : 0u;
+                    size_t hff_b  = (chdr.n_ff_exp > 0u)
+                                  ? ((size_t)n_layers * (size_t)chdr.n_ff_exp * sizeof(float)) : 0u;
+                    size_t need_b = sizeof(chdr) + perm_b + tail_b + hin_b + hff_b;
+                    bool bad = (chdr.version != 1u ||
+                                chdr.n_layers != (uint32_t)n_layers ||
+                                chdr.n_expert != (uint32_t)n_expert ||
+                                (chdr.exp_in > 0u && chdr.exp_in != (uint32_t)exp_in) ||
+                                (chdr.n_ff_exp > 0u && chdr.n_ff_exp != (uint32_t)n_ff_exp) ||
+                                hlen < need_b);
+                    if (!bad) {
+                        memcpy(perm_all, hbuf + sizeof(chdr), perm_b);
+                        uint8_t *seen = (uint8_t *)malloc((size_t)n_expert);
+                        if (!seen) bad = true;
+                        for (int l = 0; !bad && l < n_layers; l++) {
+                            memset(seen, 0, (size_t)n_expert);
+                            for (int s = 0; s < n_expert; s++) {
+                                uint16_t oe = perm_all[l * n_expert + s];
+                                if ((int)oe >= n_expert || seen[oe]) { bad = true; break; }
+                                seen[oe] = 1u;
+                            }
+                        }
+                        free(seen);
+                    }
+                    if (!bad) {
+                        cprof.tail_p0 = (uint8_t *)malloc(tail_b);
+                        if (!cprof.tail_p0) bad = true;
+                        else memcpy(cprof.tail_p0, hbuf + sizeof(chdr) + perm_b, tail_b);
+                    }
+                    if (!bad && hin_b > 0u) {
+                        cprof.hess_in = (float *)malloc(hin_b);
+                        if (!cprof.hess_in) bad = true;
+                        else memcpy(cprof.hess_in, hbuf + sizeof(chdr) + perm_b + tail_b, hin_b);
+                    }
+                    if (!bad && hff_b > 0u) {
+                        cprof.hess_ff = (float *)malloc(hff_b);
+                        if (!cprof.hess_ff) bad = true;
+                        else memcpy(cprof.hess_ff, hbuf + sizeof(chdr) + perm_b + tail_b + hin_b, hff_b);
+                    }
+                    free(hbuf);
+                    if (bad) {
+                        fprintf(stderr, "error: derive(kimi): invalid or non-bijective KMC1 --hot-experts-profile '%s'\n",
+                                opts->hot_profile_path);
+                        km_clique_prof_free(&cprof);
+                        free(perm_all);
+                        free(plan.list);
+                        jv_free(idx_root);
+                        return 1;
+                    }
+                } else if (hlen >= (size_t)n_layers * (size_t)n_expert * sizeof(float)) {
+                    const float *hprof = (const float *)hbuf;
+                    km_exp_rank *rk = (km_exp_rank *)malloc((size_t)n_expert * sizeof(km_exp_rank));
+                    if (rk) {
+                        for (int l = 0; l < n_layers; l++) {
+                            if (block_ffn[l] != 2u) continue;
+                            for (int e = 0; e < n_expert; e++) {
+                                rk[e].orig_e = e;
+                                rk[e].score  = hprof[l * n_expert + e];
+                            }
+                            qsort(rk, (size_t)n_expert, sizeof(km_exp_rank), km_cmp_exp_rank);
+                            for (int e = 0; e < n_expert; e++)
+                                perm_all[l * n_expert + e] = (uint16_t)rk[e].orig_e;
+                        }
+                        free(rk);
+                    }
+                    free(hbuf);
+                } else {
+                    free(hbuf);
+                }
             }
-            free(hprof);
         }
     }
 
@@ -2903,6 +3189,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     km_vocab vocab = {0};
     if (!km_load_tiktoken_vocab(opts->src_path, n_vocab, &vocab)) {
         fprintf(stderr, "error: derive(kimi): failed to construct %d-token vocabulary\n", n_vocab);
+        km_clique_prof_free(&cprof);
         free(perm_all);
         free(plan.list);
         jv_free(idx_root);
@@ -2929,6 +3216,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     if (!part_t0 || !part_t1) {
         free(part_t0); free(part_t1);
         km_vocab_free(&vocab);
+        km_clique_prof_free(&cprof);
         free(perm_all);
         free(plan.list);
         jv_free(idx_root);
@@ -3378,6 +3666,9 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                     if (batch_cap > n_cold_tot) batch_cap = n_cold_tot;
                     uint8_t *batch_buf = (uint8_t *)malloc((size_t)(batch_cap > 0 ? batch_cap : 1) * (size_t)cold_stride);
                     if (!batch_buf) { ok = false; break; }
+                    km_dual_e8_gptq_plan gp_in = {0}, gp_ff = {0};
+                    km_prepare_layer_e8_gptq(&cur_sh, t->st_key, t->layer_out, exp_in, n_ff_exp,
+                                             eff_warm_q, &cprof, &gp_in, &gp_ff);
                     for (int b0 = 0; ok && b0 < n_cold_tot; b0 += batch_cap) {
                         int bc = n_cold_tot - b0;
                         if (bc > batch_cap) bc = batch_cap;
@@ -3385,6 +3676,9 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                             .sh = &cur_sh,
                             .layer_prefix = t->st_key,
                             .perm_layer = &perm_all[t->layer_out * n_expert],
+                            .tail_p0_layer = cprof.tail_p0 ? &cprof.tail_p0[t->layer_out * n_expert] : NULL,
+                            .gptq_in = gp_in.has_aniso ? &gp_in : NULL,
+                            .gptq_ff = gp_ff.has_aniso ? &gp_ff : NULL,
                             .hot_count = (int)hot_arr[t->layer_out],
                             .batch_start = b0,
                             .exp_in = exp_in,
@@ -3405,6 +3699,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         part_sids[pi] ^= km_hash_chunk64(batch_buf, wb, target_abs + (uint64_t)b0 * cold_stride);
                         if (fwrite(batch_buf, 1, wb, fp) != wb) { ok = false; break; }
                     }
+                    km_dual_e8_gptq_plan_free(&gp_in);
+                    km_dual_e8_gptq_plan_free(&gp_ff);
                     free(batch_buf);
                 } else {
                     uint8_t *out_buf = (uint8_t *)malloc((size_t)(t->nbytes > 0 ? t->nbytes : 1));
@@ -3674,6 +3970,9 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                                 ? &cold_offs_4k[(size_t)t->layer_out * (size_t)(n_expert + 1)]
                                 : NULL;
                 if (loffs) loffs[0] = 0u;
+                km_dual_e8_gptq_plan gp_in = {0}, gp_ff = {0};
+                km_prepare_layer_e8_gptq(&cur_sh, t->st_key, t->layer_out, exp_in, n_ff_exp,
+                                         eff_warm_q, &cprof, &gp_in, &gp_ff);
 
                 for (int b0 = 0; ok && b0 < n_cold_tot; b0 += batch_cap) {
                     int bc = n_cold_tot - b0;
@@ -3682,6 +3981,9 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         .sh = &cur_sh,
                         .layer_prefix = t->st_key,
                         .perm_layer = &perm_all[t->layer_out * n_expert],
+                        .tail_p0_layer = cprof.tail_p0 ? &cprof.tail_p0[t->layer_out * n_expert] : NULL,
+                        .gptq_in = gp_in.has_aniso ? &gp_in : NULL,
+                        .gptq_ff = gp_ff.has_aniso ? &gp_ff : NULL,
                         .hot_count = (int)hot_arr[t->layer_out],
                         .batch_start = b0,
                         .exp_in = exp_in,
@@ -3718,6 +4020,8 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                         layer_written += (uint64_t)wb;
                     }
                 }
+                km_dual_e8_gptq_plan_free(&gp_in);
+                km_dual_e8_gptq_plan_free(&gp_ff);
                 if (ok && use_cold_rans) {
                     t->ne[0]  = 1024ULL;
                     t->ne[1]  = layer_written / 4096ULL;
@@ -3912,6 +4216,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         }
         free(part_t0); free(part_t1);
         km_vocab_free(&vocab);
+        km_clique_prof_free(&cprof);
         free(perm_all);
         free(plan.list);
         jv_free(idx_root);
@@ -3936,6 +4241,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
         }
         free(part_t0); free(part_t1);
         km_vocab_free(&vocab);
+        km_clique_prof_free(&cprof);
         free(perm_all);
         free(plan.list);
         jv_free(idx_root);
@@ -4028,6 +4334,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     }
 
     km_vocab_free(&vocab);
+    km_clique_prof_free(&cprof);
     free(perm_all);
     free(plan.list);
     jv_free(idx_root);

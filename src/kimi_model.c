@@ -143,8 +143,10 @@ typedef struct {
     uint64_t last_stamp;
 } km_lru_meta;
 
-#define KM_PSR_MAX_SLOTS 128
-#define KM_SEQMOE_SLOTS  8
+#define KM_PSR_MAX_SLOTS      128
+#define KM_SEQMOE_SLOTS       8
+#define KM_MAX_SPINE_SIDECARS 4
+#define KM_DSP_MAX_SENTINELS  4
 
 typedef struct {
     kimi_shape s;
@@ -160,7 +162,8 @@ typedef struct {
     float      apro_tau;
     float      pcie_frac;
     char       route_detail[384];
-    gguf_file  spine_gf;
+    gguf_file  spine_gfs[KM_MAX_SPINE_SIDECARS];
+    int        n_spine_gfs;
 
     int        n_ctx;
     int        n_batch;
@@ -196,6 +199,12 @@ typedef struct {
     int             dsp_chain_next_pos;// next query position for chained multi-block DSpark drafting (W <= 16)
     int             dsp_round_total;   // total tokens drafted in current verify round (<= KIMI_MAX_VERIFY_ROWS - 1)
     float           dsp_cum_conf;      // cumulative ConfidenceHead acceptance probability across chained blocks
+    float           dsp_bellman_E;     // cumulative expected committed tokens across current draft round
+    float           dsp_bellman_C;     // cumulative normalized sweep cost across current draft round
+    float           dsp_last_overlap;  // deterministic sentinel-router PSR+batch overlap of preceding draft
+    int             dsp_n_sentinels;   // 0..4 cold-bearing sentinel MoE layers for cache-steered drafting
+    int             dsp_sentinel_l[KM_DSP_MAX_SENTINELS];
+    uint8_t         dsp_batch_seen[KM_DSP_MAX_SENTINELS][KIMI_MAX_EXPERTS];
     int             dsp_last_acc;      // deterministic accepted draft count from preceding verify round (-1 = none)
     int             dsp_block_cap;     // max drafted steps cached in dsp_block_logits (1..15)
     float          *dsp_block_logits;  // [dsp_block_cap, n_vocab] real base + Markov logits per drafted step
@@ -287,6 +296,8 @@ typedef struct {
     size_t      scratch_floats;
 
     kimi_runtime_stats stats;
+    kimi_layer_probe_fn probe_fn;
+    void               *probe_ud;
 } km_rt;
 
 static inline km_rt *km_of(model_t *m) {
@@ -495,128 +506,199 @@ bool model_kimi_bind(model_t *m, const model_params *p) {
     }
 
     // Optional companion Zone-1 spine sidecar override (GPTQ asymmetric quants, Method B Head-Wise ASVD,
-    // Method C SVDP shared-expert sparsity predictors, and ReMoE router locality overrides);
+    // Method C SVDP shared-expert sparsity predictors, and ReMoE router locality overrides;
+    // supports up to 4 semicolon-separated stacked sidecars applied left-to-right);
     // removed once `--spine-override` is promoted to a first-class CLI option.
     const char *eso = getenv("RUNNER_KIMI_SPINE_OVERRIDE");
     if (eso && *eso) {
-        if (!gguf_open(&rt->spine_gf, eso)) {
-            fprintf(stderr, "error: kimi: failed to open spine override '%s'\n", eso);
-            free(rt);
-            return false;
-        }
-        rt->has_spine_override = true;
-        if (kimi_apply_spine_override_ledger(g, &rt->spine_gf, &rt->s, why, sizeof(why)) != 0) {
-            fprintf(stderr, "error: invalid kimi spine override '%s': %s\n", eso, why);
-            gguf_close(&rt->spine_gf);
-            free(rt);
-            return false;
-        }
-        gguf_file *og = &rt->spine_gf;
-        km_try_override_wt(og, "token_embd.weight",  &rt->tok_embd);
-        km_try_override_wt(og, "output_norm.weight", &rt->output_norm);
-        km_try_override_wt(og, "output.weight",      &rt->output);
-        if (rt->s.attn_res_block_size > 0) {
-            km_try_override_wt(og, "output_attn_res_norm.weight", &rt->out_attn_res_norm);
-            km_try_override_wt(og, "output_attn_res_proj.weight", &rt->out_attn_res_proj);
-        }
-        char unm[128], vnm[128];
-        for (int l = 0; l < rt->s.n_layers; l++) {
-            km_layer *ly = &rt->layers[l];
-            #define KM_OV(fld, suf) do { \
-                snprintf(nm, sizeof(nm), "blk.%d." suf, l); \
-                km_try_override_wt(og, nm, &ly->fld); \
-            } while (0)
-            KM_OV(attn_norm, "attn_norm.weight");
-            KM_OV(ffn_norm,  "ffn_norm.weight");
+        const char *cur = eso;
+        while (*cur) {
+            while (*cur == ';') cur++;
+            if (!*cur) break;
+            const char *end = cur;
+            while (*end && *end != ';') end++;
+            size_t plen = (size_t)(end - cur);
+            if (rt->n_spine_gfs >= KM_MAX_SPINE_SIDECARS || plen == 0u || plen >= 4096u) {
+                fprintf(stderr, "error: kimi: spine override list exceeds %d entries or path limit\n",
+                        KM_MAX_SPINE_SIDECARS);
+                for (int si = 0; si < rt->n_spine_gfs; si++) gguf_close(&rt->spine_gfs[si]);
+                free(rt);
+                return false;
+            }
+            char one_p[4096];
+            memcpy(one_p, cur, plen);
+            one_p[plen] = '\0';
+            gguf_file *og = &rt->spine_gfs[rt->n_spine_gfs];
+            if (!gguf_open(og, one_p)) {
+                fprintf(stderr, "error: kimi: failed to open spine override '%s'\n", one_p);
+                for (int si = 0; si < rt->n_spine_gfs; si++) gguf_close(&rt->spine_gfs[si]);
+                free(rt);
+                return false;
+            }
+            rt->n_spine_gfs++;
+            rt->has_spine_override = true;
+            if (kimi_apply_spine_override_ledger(g, og, &rt->s, why, sizeof(why)) != 0) {
+                fprintf(stderr, "error: invalid kimi spine override '%s': %s\n", one_p, why);
+                for (int si = 0; si < rt->n_spine_gfs; si++) gguf_close(&rt->spine_gfs[si]);
+                free(rt);
+                return false;
+            }
+            km_try_override_wt(og, "token_embd.weight",  &rt->tok_embd);
+            km_try_override_wt(og, "output_norm.weight", &rt->output_norm);
+            km_try_override_wt(og, "output.weight",      &rt->output);
             if (rt->s.attn_res_block_size > 0) {
-                KM_OV(attn_res_norm, "attn_res_norm.weight");
-                KM_OV(attn_res_proj, "attn_res_proj.weight");
-                KM_OV(ffn_res_norm,  "ffn_res_norm.weight");
-                KM_OV(ffn_res_proj,  "ffn_res_proj.weight");
+                km_try_override_wt(og, "output_attn_res_norm.weight", &rt->out_attn_res_norm);
+                km_try_override_wt(og, "output_attn_res_proj.weight", &rt->out_attn_res_proj);
             }
-            if (ly->mixer == 'K') {
-                KM_OV(kda_q, "kda_q.weight");
-                KM_OV(kda_k, "kda_k.weight");
-                KM_OV(kda_v, "kda_v.weight");
-                KM_OV(kda_q_conv, "kda_q_conv.weight");
-                KM_OV(kda_k_conv, "kda_k_conv.weight");
-                KM_OV(kda_v_conv, "kda_v_conv.weight");
-                KM_OV(kda_fa, "kda_fa.weight");
-                KM_OV(kda_fb, "kda_fb.weight");
-                KM_OV(kda_dt_bias, "kda_dt_bias.weight");
-                KM_OV(kda_a_log, "kda_a_log.weight");
-                KM_OV(kda_b, "kda_b.weight");
-                KM_OV(kda_g, "kda_g.weight");
-                KM_OV(kda_o_norm, "kda_o_norm.weight");
-                KM_OV(kda_o, "kda_o.weight");
+            char unm[128], vnm[128];
+            for (int l = 0; l < rt->s.n_layers; l++) {
+                km_layer *ly = &rt->layers[l];
+                #define KM_OV(fld, suf) do { \
+                    snprintf(nm, sizeof(nm), "blk.%d." suf, l); \
+                    km_try_override_wt(og, nm, &ly->fld); \
+                } while (0)
+                KM_OV(attn_norm, "attn_norm.weight");
+                KM_OV(ffn_norm,  "ffn_norm.weight");
+                if (rt->s.attn_res_block_size > 0) {
+                    KM_OV(attn_res_norm, "attn_res_norm.weight");
+                    KM_OV(attn_res_proj, "attn_res_proj.weight");
+                    KM_OV(ffn_res_norm,  "ffn_res_norm.weight");
+                    KM_OV(ffn_res_proj,  "ffn_res_proj.weight");
+                }
+                if (ly->mixer == 'K') {
+                    struct { const char *wname; km_wt *u; km_wt *v; int *r_out; } clr_asvd[3] = {
+                        { "kda_q.weight", &ly->kda_q_asvd_u, &ly->kda_q_asvd_v, &ly->kda_q_asvd_r },
+                        { "kda_k.weight", &ly->kda_k_asvd_u, &ly->kda_k_asvd_v, &ly->kda_k_asvd_r },
+                        { "kda_g.weight", &ly->kda_g_asvd_u, &ly->kda_g_asvd_v, &ly->kda_g_asvd_r },
+                    };
+                    for (int ai = 0; ai < 3; ai++) {
+                        snprintf(nm, sizeof(nm), "blk.%d.%s", l, clr_asvd[ai].wname);
+                        if (gguf_find_tensor(og, nm) && *clr_asvd[ai].r_out > 0) {
+                            *clr_asvd[ai].r_out = 0;
+                            memset(clr_asvd[ai].u, 0, sizeof(km_wt));
+                            memset(clr_asvd[ai].v, 0, sizeof(km_wt));
+                        }
+                    }
+                    KM_OV(kda_q, "kda_q.weight");
+                    KM_OV(kda_k, "kda_k.weight");
+                    KM_OV(kda_v, "kda_v.weight");
+                    KM_OV(kda_q_conv, "kda_q_conv.weight");
+                    KM_OV(kda_k_conv, "kda_k_conv.weight");
+                    KM_OV(kda_v_conv, "kda_v_conv.weight");
+                    KM_OV(kda_fa, "kda_fa.weight");
+                    KM_OV(kda_fb, "kda_fb.weight");
+                    KM_OV(kda_dt_bias, "kda_dt_bias.weight");
+                    KM_OV(kda_a_log, "kda_a_log.weight");
+                    KM_OV(kda_b, "kda_b.weight");
+                    KM_OV(kda_g, "kda_g.weight");
+                    KM_OV(kda_o_norm, "kda_o_norm.weight");
+                    KM_OV(kda_o, "kda_o.weight");
 
-                // Bind optional Head-Wise ASVD factor pairs [D -> H*r -> H*HD]
-                struct { const char *stem; km_wt *base; km_wt *u; km_wt *v; int *r_out; } asvds[3] = {
-                    { "kda_q", &ly->kda_q, &ly->kda_q_asvd_u, &ly->kda_q_asvd_v, &ly->kda_q_asvd_r },
-                    { "kda_k", &ly->kda_k, &ly->kda_k_asvd_u, &ly->kda_k_asvd_v, &ly->kda_k_asvd_r },
-                    { "kda_g", &ly->kda_g, &ly->kda_g_asvd_u, &ly->kda_g_asvd_v, &ly->kda_g_asvd_r },
-                };
-                for (int ai = 0; ai < 3; ai++) {
-                    snprintf(unm, sizeof(unm), "blk.%d.%s_asvd_u.weight", l, asvds[ai].stem);
-                    snprintf(vnm, sizeof(vnm), "blk.%d.%s_asvd_v.weight", l, asvds[ai].stem);
-                    if (km_bind_wt(og, unm, asvds[ai].u) && km_bind_wt(og, vnm, asvds[ai].v)) {
-                        *asvds[ai].r_out = (int)asvds[ai].v->t->ne[0];
-                        if (!(p && p->train) && asvds[ai].base->host && asvds[ai].base->nbytes >= 1048576u)
-                            plat_release_pages(asvds[ai].base->host, (size_t)asvds[ai].base->nbytes);
+                    // Bind optional Head-Wise ASVD factor pairs [D -> H*r -> H*HD]
+                    struct { const char *stem; km_wt *base; km_wt *u; km_wt *v; int *r_out; } asvds[3] = {
+                        { "kda_q", &ly->kda_q, &ly->kda_q_asvd_u, &ly->kda_q_asvd_v, &ly->kda_q_asvd_r },
+                        { "kda_k", &ly->kda_k, &ly->kda_k_asvd_u, &ly->kda_k_asvd_v, &ly->kda_k_asvd_r },
+                        { "kda_g", &ly->kda_g, &ly->kda_g_asvd_u, &ly->kda_g_asvd_v, &ly->kda_g_asvd_r },
+                    };
+                    for (int ai = 0; ai < 3; ai++) {
+                        snprintf(unm, sizeof(unm), "blk.%d.%s_asvd_u.weight", l, asvds[ai].stem);
+                        snprintf(vnm, sizeof(vnm), "blk.%d.%s_asvd_v.weight", l, asvds[ai].stem);
+                        if (km_bind_wt(og, unm, asvds[ai].u) && km_bind_wt(og, vnm, asvds[ai].v)) {
+                            *asvds[ai].r_out = (int)asvds[ai].v->t->ne[0];
+                            if (!(p && p->train) && asvds[ai].base->host && asvds[ai].base->nbytes >= 1048576u)
+                                plat_release_pages(asvds[ai].base->host, (size_t)asvds[ai].base->nbytes);
+                        }
+                    }
+                } else {
+                    KM_OV(attn_q_a,      "attn_q_a.weight");
+                    KM_OV(attn_q_a_norm, "attn_q_a_norm.weight");
+                    KM_OV(attn_q_b,      "attn_q_b.weight");
+                    KM_OV(attn_kv_a,     "attn_kv_a.weight");
+                    KM_OV(attn_kv_a_norm,"attn_kv_a_norm.weight");
+                    KM_OV(attn_kv_b,     "attn_kv_b.weight");
+                    KM_OV(attn_output,   "attn_output.weight");
+                    if (rt->s.mla_use_output_gate) KM_OV(attn_g, "attn_g.weight");
+                    if (rt->s.idx_heads > 0) {
+                        KM_OV(idx_wq_b,     "idx_wq_b.weight");
+                        KM_OV(idx_wk,       "idx_wk.weight");
+                        KM_OV(idx_k_norm_w, "idx_k_norm.weight");
+                        KM_OV(idx_k_norm_b, "idx_k_norm.bias");
+                        KM_OV(idx_weights,  "idx_weights.weight");
                     }
                 }
-            } else {
-                KM_OV(attn_q_a,      "attn_q_a.weight");
-                KM_OV(attn_q_a_norm, "attn_q_a_norm.weight");
-                KM_OV(attn_q_b,      "attn_q_b.weight");
-                KM_OV(attn_kv_a,     "attn_kv_a.weight");
-                KM_OV(attn_kv_a_norm,"attn_kv_a_norm.weight");
-                KM_OV(attn_kv_b,     "attn_kv_b.weight");
-                KM_OV(attn_output,   "attn_output.weight");
-                if (rt->s.mla_use_output_gate) KM_OV(attn_g, "attn_g.weight");
-                if (rt->s.idx_heads > 0) {
-                    KM_OV(idx_wq_b,     "idx_wq_b.weight");
-                    KM_OV(idx_wk,       "idx_wk.weight");
-                    KM_OV(idx_k_norm_w, "idx_k_norm.weight");
-                    KM_OV(idx_k_norm_b, "idx_k_norm.bias");
-                    KM_OV(idx_weights,  "idx_weights.weight");
-                }
-            }
-            if (ly->ffn == 'D') {
-                KM_OV(ffn_gate, "ffn_gate.weight");
-                KM_OV(ffn_up,   "ffn_up.weight");
-                KM_OV(ffn_down, "ffn_down.weight");
-            } else {
-                KM_OV(ffn_gate_inp, "ffn_gate_inp.weight");
-                KM_OV(exp_probs_b,  "exp_probs_b.bias");
-                if (rt->s.n_ff_shexp > 0) {
-                    KM_OV(ffn_gate_shexp, "ffn_gate_shexp.weight");
-                    KM_OV(ffn_up_shexp,   "ffn_up_shexp.weight");
-                    KM_OV(ffn_down_shexp, "ffn_down_shexp.weight");
-                    snprintf(unm, sizeof(unm), "blk.%d.shexp_svdp_u.weight", l);
-                    snprintf(vnm, sizeof(vnm), "blk.%d.shexp_svdp_v.weight", l);
-                    snprintf(nm,  sizeof(nm),  "blk.%d.shexp_svdp_thr.weight", l);
-                    if (km_bind_wt(og, unm, &ly->shexp_svdp_u) &&
-                        km_bind_wt(og, vnm, &ly->shexp_svdp_v) &&
-                        km_bind_wt(og, nm,  &ly->shexp_svdp_thr)) {
-                        ly->shexp_svdp_r = (int)ly->shexp_svdp_u.t->ne[1];
-                        snprintf(nm, sizeof(nm), "blk.%d.ffn_down_shexp_col.weight", l);
-                        (void)km_bind_wt(og, nm, &ly->ffn_down_shexp_col);
+                if (ly->ffn == 'D') {
+                    KM_OV(ffn_gate, "ffn_gate.weight");
+                    KM_OV(ffn_up,   "ffn_up.weight");
+                    KM_OV(ffn_down, "ffn_down.weight");
+                } else {
+                    KM_OV(ffn_gate_inp, "ffn_gate_inp.weight");
+                    KM_OV(exp_probs_b,  "exp_probs_b.bias");
+                    if (rt->s.n_ff_shexp > 0) {
+                        char g_nm[128], u_nm[128], d_nm[128], tnm[128], col_nm[128];
+                        snprintf(g_nm,   sizeof(g_nm),   "blk.%d.ffn_gate_shexp.weight", l);
+                        snprintf(u_nm,   sizeof(u_nm),   "blk.%d.ffn_up_shexp.weight", l);
+                        snprintf(d_nm,   sizeof(d_nm),   "blk.%d.ffn_down_shexp.weight", l);
+                        snprintf(unm,    sizeof(unm),    "blk.%d.shexp_svdp_u.weight", l);
+                        snprintf(vnm,    sizeof(vnm),    "blk.%d.shexp_svdp_v.weight", l);
+                        snprintf(tnm,    sizeof(tnm),    "blk.%d.shexp_svdp_thr.weight", l);
+                        snprintf(col_nm, sizeof(col_nm), "blk.%d.ffn_down_shexp_col.weight", l);
+                        if ((gguf_find_tensor(og, g_nm) || gguf_find_tensor(og, u_nm) ||
+                             gguf_find_tensor(og, d_nm) || gguf_find_tensor(og, unm)) &&
+                            ly->shexp_svdp_r > 0) {
+                            ly->shexp_svdp_r = 0;
+                            memset(&ly->shexp_svdp_u,       0, sizeof(km_wt));
+                            memset(&ly->shexp_svdp_v,       0, sizeof(km_wt));
+                            memset(&ly->shexp_svdp_thr,     0, sizeof(km_wt));
+                            memset(&ly->ffn_down_shexp_col, 0, sizeof(km_wt));
+                        }
+                        KM_OV(ffn_gate_shexp, "ffn_gate_shexp.weight");
+                        KM_OV(ffn_up_shexp,   "ffn_up_shexp.weight");
+                        KM_OV(ffn_down_shexp, "ffn_down_shexp.weight");
+                        if (km_bind_wt(og, unm, &ly->shexp_svdp_u) &&
+                            km_bind_wt(og, vnm, &ly->shexp_svdp_v) &&
+                            km_bind_wt(og, tnm, &ly->shexp_svdp_thr)) {
+                            ly->shexp_svdp_r = (int)ly->shexp_svdp_u.t->ne[1];
+                            (void)km_bind_wt(og, col_nm, &ly->ffn_down_shexp_col);
+                        }
+                    }
+                    if (rt->s.moe_latent > 0) {
+                        KM_OV(ffn_latent_down, "ffn_latent_down.weight");
+                        KM_OV(ffn_latent_up,   "ffn_latent_up.weight");
+                        if (rt->s.latent_use_norm)
+                            KM_OV(ffn_latent_norm, "ffn_latent_norm.weight");
                     }
                 }
-                if (rt->s.moe_latent > 0) {
-                    KM_OV(ffn_latent_down, "ffn_latent_down.weight");
-                    KM_OV(ffn_latent_up,   "ffn_latent_up.weight");
-                    if (rt->s.latent_use_norm)
-                        KM_OV(ffn_latent_norm, "ffn_latent_norm.weight");
-                }
+                #undef KM_OV
             }
-            #undef KM_OV
+            if (rt->dspark_bound) {
+                km_try_override_wt(og, "dspark.norm.weight",      &rt->dsp_norm);
+                km_try_override_wt(og, "dspark.conf_proj.weight", &rt->dsp_conf_w);
+                km_try_override_wt(og, "dspark.conf_proj.bias",   &rt->dsp_conf_b);
+            }
+            cur = end;
         }
-        if (rt->dspark_bound) {
-            km_try_override_wt(og, "dspark.norm.weight",      &rt->dsp_norm);
-            km_try_override_wt(og, "dspark.conf_proj.weight", &rt->dsp_conf_w);
-            km_try_override_wt(og, "dspark.conf_proj.bias",   &rt->dsp_conf_b);
+    }
+
+    // Select up to 4 evenly spaced cold-bearing sentinel MoE layers for deterministic
+    // PSR/batch cache-steered DSpark near-tie selection and Bellman overlap probing.
+    {
+        int cold_moe_l[KIMI_MAX_LAYERS];
+        int n_cm = 0;
+        for (int l = 0; l < rt->s.n_layers; l++) {
+            const km_layer *ly = &rt->layers[l];
+            if (ly->ffn == 'M' && ly->moe_idx >= 0 &&
+                (rt->s.n_expert - (int)rt->s.file_hot[l]) > 0 &&
+                ly->ffn_gate_inp.host && ly->ffn_norm.host && ly->exp_probs_b.host) {
+                cold_moe_l[n_cm++] = l;
+            }
+        }
+        rt->dsp_n_sentinels = 0;
+        if (n_cm > 0) {
+            int want_s = n_cm < KM_DSP_MAX_SENTINELS ? n_cm : KM_DSP_MAX_SENTINELS;
+            for (int si = 0; si < want_s; si++) {
+                int idx = (want_s == 1) ? 0 : (si * (n_cm - 1)) / (want_s - 1);
+                rt->dsp_sentinel_l[rt->dsp_n_sentinels++] = cold_moe_l[idx];
+            }
         }
     }
 
@@ -989,6 +1071,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
             rt->dev_spine_stage_bytes = (size_t)plan_stage_2d;
             size_t spine_cap = dev_ok ? (free_b - (size_t)(plan_base_res + plan_stage_2d)) : 0u;
 
+            uint64_t avail_pre_up = 0ULL, avail_post_up = 0ULL;
             if (dev_ok) {
                 km_packer dry = { .gpu = rt->gpu, .cap = spine_cap, .upload = false, .ok = true };
                 km_pack_vram_horizontal(&dry, rt, &vram_layers);
@@ -999,8 +1082,12 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
                         .gpu = rt->gpu, .base = rt->dev_spine_arena,
                         .cap = rt->dev_spine_bytes, .upload = true, .ok = true
                     };
+                    avail_pre_up = (g_kimi_test_avail_ram_override == 0ULL)
+                                 ? plat_ram_available_bytes() : 0ULL;
                     km_pack_vram_horizontal(&up, rt, NULL);
                     dev_ok = up.ok;
+                    avail_post_up = (dev_ok && g_kimi_test_avail_ram_override == 0ULL)
+                                  ? plat_ram_available_bytes() : 0ULL;
                 } else {
                     dev_ok = false;
                 }
@@ -1040,6 +1127,8 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
 
             if (dev_ok) {
                 rt->on_cuda = true;
+                if (avail_post_up > avail_pre_up)
+                    avail_ram_start += (avail_post_up - avail_pre_up);
                 if (rt->uring_stage_buf && rt->uring_ring_cap > 0 && rt->s.cold_bundle_stride > 0) {
                     rt->uring_stage_pinned = gpu_kimi_host_register(
                         rt->gpu, rt->uring_stage_buf,
@@ -1475,7 +1564,7 @@ void model_kimi_free(model_t *m) {
         }
         free(rt->urings);
     }
-    if (rt->has_spine_override) gguf_close(&rt->spine_gf);
+    for (int si = 0; si < rt->n_spine_gfs; si++) gguf_close(&rt->spine_gfs[si]);
     kimi_free_aligned4k(rt->seqmoe_buf);
     kimi_free_aligned4k(rt->rans_unpack_buf);
     kimi_free_aligned4k(rt->uring_stage_buf);
@@ -2283,6 +2372,33 @@ static bool km_gpu_decode_rans_capsule(km_rt *rt, const uint8_t *pkt, size_t pkt
         return gpu_kimi_launch(rt->gpu, GPU_KIMI_K_RANS_DECODE_PLANE,
                                (unsigned)((n_chunks + 127u) / 128u), 1u, 1u,
                                128u, 1u, 1u, 0u, 0, args) &&
+               gpu_kimi_dtoh(rt->gpu, &err_host, rt->dev_rans_err, sizeof(err_host)) &&
+               err_host == 0;
+    }
+    if (hdr.plane_mode == 2u && hdr.n_planes == 1u) {
+        if ((expect_raw_bytes % 25u) != 0) return false;
+        size_t n_blk = expect_raw_bytes / 25u;
+        if (hdr.plane0_len != (uint32_t)(n_blk * 17u) || hdr.plane1_len != 0u ||
+            hdr.plane0_off < 32u || hdr.plane0_off >= hdr.comp_bytes)
+            return false;
+        uint32_t nc0 = 0;
+        if (!km_rans_validate_plane_hdr(pkt + hdr.plane0_off,
+                                        (size_t)(hdr.comp_bytes - hdr.plane0_off),
+                                        hdr.plane0_len, &nc0))
+            return false;
+        if (!gpu_kimi_memset_zero(rt->gpu, rt->dev_rans_err, sizeof(int)) ||
+            !gpu_kimi_memset_zero(rt->gpu, dst_dev, expect_raw_bytes) ||
+            !gpu_kimi_htod_async(rt->gpu, rt->dev_rans_stage, pkt, (size_t)hdr.comp_bytes, 0))
+            return false;
+        uint64_t p0_dev = rt->dev_rans_stage + (uint64_t)hdr.plane0_off;
+        uint64_t e_dev  = rt->dev_rans_err;
+        uint32_t rl0 = hdr.plane0_len;
+        int sm0 = 3;
+        void *a0[] = { &p0_dev, &rl0, &nc0, &sm0, &dst_dev, &e_dev };
+        int err_host = -1;
+        return gpu_kimi_launch(rt->gpu, GPU_KIMI_K_RANS_DECODE_PLANE,
+                               (unsigned)((nc0 + 127u) / 128u), 1u, 1u,
+                               128u, 1u, 1u, 0u, 0, a0) &&
                gpu_kimi_dtoh(rt->gpu, &err_host, rt->dev_rans_err, sizeof(err_host)) &&
                err_host == 0;
     }
@@ -3366,6 +3482,13 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
             bool is_hot = slot < file_hot;
             int cold_idx = slot - file_hot;
             bool was_in_psr = !is_hot && cold_idx >= 0 && km_psr_contains(rt, ly->moe_idx, cold_idx);
+            if (rt->ced_theta > 0.0f && i > 0 && !is_hot && !was_in_psr) {
+                float share = prefix_mass > 1e-20f ? (wi / prefix_mass) : 0.0f;
+                if (share < rt->ced_theta) {
+                    rt->stats.ced_deferred_slots++;
+                    continue;
+                }
+            }
             uint32_t apro_p0_len = 0u;
             bool tok_p0 = !is_hot && km_apro_want_plane0(rt, s, ly, l, cold_idx, was_in_psr, wi, &apro_p0_len);
             // APRO-MoE (arXiv:2612.16084): rank DDR5 cache retention by cumulative router Gate-Mass!
@@ -3376,17 +3499,6 @@ static bool km_run_latent_moe_chunk(model_t *m, km_rt *rt, int l, km_layer *ly,
                 if (psr_rec && psr_rec[0] < 16) {
                     int pc = ++psr_rec[0];
                     psr_rec[pc] = (int16_t)cold_idx;
-                }
-            }
-            // Use readonly check during per-token routing; km_lru_lookup below updates timestamps
-            // once per unique hit in deterministic ui = 0 .. n_uniq - 1 order!
-            bool in_lru = !is_hot && (km_lru_find_readonly(rt, ly->moe_idx, cold_idx) >= 0);
-
-            if (rt->ced_theta > 0.0f && i > 0 && !is_hot && !in_lru) {
-                float share = prefix_mass > 1e-20f ? (wi / prefix_mass) : 0.0f;
-                if (share < rt->ced_theta) {
-                    rt->stats.ced_deferred_slots++;
-                    continue;
                 }
             }
 
@@ -5771,6 +5883,32 @@ static bool km_forward_layer_major(model_t *m, km_rt *rt, const int32_t *tokens,
         // Layer-wide Causal Mixer (KDA / Gated DSA): single-HtoD spine staging + once-per-layer MLA unpack
         ok = km_run_layer_mixer_batch(m, rt, l, ly, x_norm, sub_out, N, pos, mix_buf);
         if (!ok) break;
+        if (rt->probe_fn) {
+            int odim = 0;
+            const float *oin = NULL;
+            if (ly->mixer == 'K') {
+                int KD = s->kda_heads * s->kda_head_dim;
+                odim = KD;
+                oin  = mix_buf + (size_t)N * (size_t)(5 * KD + s->kda_gate_rank + s->kda_heads);
+            } else {
+                int VO = s->n_head * s->v_head_dim;
+                odim = VO;
+                oin  = mix_buf + (size_t)N * (size_t)(2 * s->q_lora_rank +
+                       s->n_head * (s->qk_nope_dim + s->qk_rope_dim) +
+                       (s->kv_lora_rank + s->qk_rope_dim) + s->kv_lora_rank + VO);
+            }
+            kimi_layer_probe_view pv;
+            memset(&pv, 0, sizeof(pv));
+            pv.phase           = 0;
+            pv.N               = N;
+            pv.D               = D;
+            pv.mixer           = ly->mixer;
+            pv.ffn             = ly->ffn;
+            pv.x_norm          = x_norm;
+            pv.proj_out_in     = oin;
+            pv.proj_out_in_dim = odim;
+            rt->probe_fn(l, &pv, rt->probe_ud);
+        }
         for (size_t i = 0; i < (size_t)N * (size_t)D; i++) prefix[i] += sub_out[i];
 
         // Post-attention AttnRes + RMSNorm
@@ -5793,6 +5931,19 @@ static bool km_forward_layer_major(model_t *m, km_rt *rt, const int32_t *tokens,
                 size_t tot_ff = (size_t)N * (size_t)s->n_ff_dense;
                 for (size_t i = 0; i < tot_ff; i++)
                     fg[i] = km_situ_elem(fg[i], fu[i], s->situ_beta, s->situ_linear_beta, NULL, NULL);
+                if (rt->probe_fn) {
+                    kimi_layer_probe_view pv;
+                    memset(&pv, 0, sizeof(pv));
+                    pv.phase           = 1;
+                    pv.N               = N;
+                    pv.D               = D;
+                    pv.mixer           = ly->mixer;
+                    pv.ffn             = ly->ffn;
+                    pv.x_norm          = x_norm;
+                    pv.proj_out_in     = fg;
+                    pv.proj_out_in_dim = s->n_ff_dense;
+                    rt->probe_fn(l, &pv, rt->probe_ud);
+                }
                 ok = km_matvec_batch(m, rt, &ly->ffn_down, fg, sub_out, s->n_ff_dense, D, N, 0.0f, l, LW_DOWN);
             }
         } else {
@@ -5882,21 +6033,19 @@ static bool km_forward_layer_major(model_t *m, km_rt *rt, const int32_t *tokens,
                         bool is_hot = slot < file_hot;
                         int cold_idx = slot - file_hot;
                         bool was_in_psr = !is_hot && cold_idx >= 0 && km_psr_contains(rt, ly->moe_idx, cold_idx);
-                        uint32_t apro_p0_len = 0u;
-                        bool tok_p0 = !is_hot && km_apro_want_plane0(rt, s, ly, l, cold_idx, was_in_psr, wi, &apro_p0_len);
-                        if (!is_hot && lm_freq_m && cold_idx >= 0 && cold_idx < KIMI_MAX_EXPERTS)
-                            lm_freq_m[cold_idx] += 10.0f * wi;
-                        if (!is_hot && cold_idx >= 0)
-                            km_psr_touch(rt, ly->moe_idx, cold_idx);
-                        bool in_lru = !is_hot && (km_lru_find_readonly(rt, ly->moe_idx, cold_idx) >= 0);
-
-                        if (rt->ced_theta > 0.0f && i > 0 && !is_hot && !in_lru) {
+                        if (rt->ced_theta > 0.0f && i > 0 && !is_hot && !was_in_psr) {
                             float share = prefix_mass > 1e-20f ? (wi / prefix_mass) : 0.0f;
                             if (share < rt->ced_theta) {
                                 rt->stats.ced_deferred_slots++;
                                 continue;
                             }
                         }
+                        uint32_t apro_p0_len = 0u;
+                        bool tok_p0 = !is_hot && km_apro_want_plane0(rt, s, ly, l, cold_idx, was_in_psr, wi, &apro_p0_len);
+                        if (!is_hot && lm_freq_m && cold_idx >= 0 && cold_idx < KIMI_MAX_EXPERTS)
+                            lm_freq_m[cold_idx] += 10.0f * wi;
+                        if (!is_hot && cold_idx >= 0)
+                            km_psr_touch(rt, ly->moe_idx, cold_idx);
                         int ukey = (slot << 1) | (tok_p0 ? 1 : 0);
                         uint8_t pk = tok_npicks[t]++;
                         tok_pick_slot[(size_t)t * 16u + (size_t)pk] = (int16_t)ukey;
@@ -6207,6 +6356,41 @@ static bool km_forward_layer_major(model_t *m, km_rt *rt, const int32_t *tokens,
                         if (!km_matvec_batch(m, rt, &ly->ffn_down_shexp, sg_all, sub_out, s->n_ff_shexp, D, N, 1.0f, l, LW_DOWN))
                             ok = false;
                     }
+                }
+                if (ok && rt->probe_fn) {
+                    // Ensure sg_all holds dense post-SiTU shared-expert hidden state even if SVDP was active
+                    if (s->n_ff_shexp > 0 && ly->shexp_svdp_r > 0 &&
+                        (ly->ffn_gate_shexp.dev == 0 || ly->ffn_up_shexp.dev == 0 || ly->ffn_down_shexp.dev == 0)) {
+                        if (km_matvec_batch(m, rt, &ly->ffn_gate_shexp, x_norm, sg_all, D, s->n_ff_shexp, N, 0.0f, l, LW_GATE) &&
+                            km_matvec_batch(m, rt, &ly->ffn_up_shexp,   x_norm, su_all, D, s->n_ff_shexp, N, 0.0f, l, LW_UP)) {
+                            size_t tot_sh = (size_t)N * (size_t)s->n_ff_shexp;
+                            for (size_t i = 0; i < tot_sh; i++)
+                                sg_all[i] = km_situ_elem(sg_all[i], su_all[i], s->situ_beta, s->situ_linear_beta, NULL, NULL);
+                        }
+                    }
+                    kimi_layer_probe_view pv;
+                    memset(&pv, 0, sizeof(pv));
+                    pv.phase           = 1;
+                    pv.N               = N;
+                    pv.D               = D;
+                    pv.mixer           = ly->mixer;
+                    pv.ffn             = ly->ffn;
+                    pv.x_norm          = x_norm;
+                    pv.proj_out_in     = (s->n_ff_shexp > 0) ? sg_all : NULL;
+                    pv.proj_out_in_dim = s->n_ff_shexp;
+                    pv.n_expert        = E;
+                    pv.exp_in          = exp_in;
+                    pv.file_hot        = file_hot;
+                    pv.perm_l          = pl;
+                    pv.z_lat_all       = z_lat_all;
+                    pv.lat_sum_all     = lat_sum_all;
+                    pv.tok_npicks      = tok_npicks;
+                    pv.tok_pick_slot   = tok_pick_slot;
+                    pv.tok_pick_pidx   = tok_pick_pidx;
+                    pv.tok_pick_w      = tok_pick_w;
+                    pv.lm_pairs_out    = lm_pairs_out;
+                    pv.total_pairs     = total_pairs;
+                    rt->probe_fn(l, &pv, rt->probe_ud);
                 }
             }
         }
@@ -6582,6 +6766,97 @@ static bool km_dspark_insert_context_pos(model_t *m, km_rt *rt, const float *aux
     return ok;
 }
 
+// Deterministic history-pure sentinel-router probe for Cache-Steered DSpark drafting
+// and Marginal-I/O Bellman sweep-cost estimation (reads ONLY PSR's fixed architectural
+// logical cache R_l + intra-round draft picks, preserving 0-ULP VERIFIED T1 replay!).
+static float km_dspark_probe_sentinel_overlap(km_rt *rt, const float *h_base,
+                                              int32_t cand_tok, bool commit_seen,
+                                              float *probe_scr) {
+    const kimi_shape *s = &rt->s;
+    if (!rt || rt->dsp_n_sentinels <= 0 || !h_base || !probe_scr || !rt->tok_embd.host)
+        return 0.0f;
+    int D = s->n_embd;
+    int E = s->n_expert;
+    int K = s->n_expert_used;
+    if (D <= 0 || E <= 0 || K <= 0) return 0.0f;
+    int kk = K <= 64 ? K : 64;
+
+    float *u_vec  = probe_scr;
+    float *u_norm = probe_scr + (size_t)D;
+    int32_t tid = (cand_tok >= 0 && cand_tok < s->n_vocab) ? cand_tok : 0;
+    size_t emb_rb = ggml_row_size(rt->tok_embd.type, (int64_t)D);
+    dequant_row(rt->tok_embd.type, rt->tok_embd.host + (size_t)tid * emb_rb, u_vec, D);
+    // Unit-RMS balance candidate token embedding (0.75) with DSpark contextual hidden state (0.25)
+    // so late-layer DSpark norm growth cannot drown out candidate-token router differentiation.
+    double ss_e = 0.0, ss_h = 0.0;
+    for (int d = 0; d < D; d++) {
+        ss_e += (double)u_vec[d]  * (double)u_vec[d];
+        ss_h += (double)h_base[d] * (double)h_base[d];
+    }
+    float sc_e = 0.75f / sqrtf((float)(ss_e / (double)D) + s->rms_eps);
+    float sc_h = 0.25f / sqrtf((float)(ss_h / (double)D) + s->rms_eps);
+    for (int d = 0; d < D; d++) u_vec[d] = sc_e * u_vec[d] + sc_h * h_base[d];
+
+    int tot_cold = 0;
+    int hit_cold = 0;
+    uint16_t inv_perm[KIMI_MAX_EXPERTS];
+
+    for (int si = 0; si < rt->dsp_n_sentinels; si++) {
+        int l = rt->dsp_sentinel_l[si];
+        const km_layer *ly = &rt->layers[l];
+        if (!ly->ffn_norm.host || !ly->ffn_gate_inp.host || !ly->exp_probs_b.host) continue;
+
+        km_rmsnorm_cpu(u_vec, (const float *)ly->ffn_norm.host, u_norm, s->rms_eps, D, 1);
+        const uint16_t *pl = &s->perm[l * E];
+        for (int slot = 0; slot < E; slot++) inv_perm[pl[slot]] = (uint16_t)slot;
+
+        int file_hot = (int)s->file_hot[l];
+        const float *bias = (const float *)ly->exp_probs_b.host;
+        size_t g_rb = ggml_row_size(ly->ffn_gate_inp.type, (int64_t)D);
+
+        int   top_e[64];
+        float top_sel[64];
+        for (int i = 0; i < kk; i++) { top_e[i] = -1; top_sel[i] = -1e30f; }
+
+        for (int e = 0; e < E; e++) {
+            float gl_e  = vec_dot(ly->ffn_gate_inp.type,
+                                  ly->ffn_gate_inp.host + (size_t)e * g_rb, u_norm, D);
+            float raw_p = km_sigmoid(gl_e);
+            float sel_p = raw_p + bias[e];
+            if (rt->psr_tau > 0.0f) {
+                int slot_e = (int)inv_perm[e];
+                if (slot_e < file_hot || km_psr_contains(rt, ly->moe_idx, slot_e - file_hot))
+                    sel_p += rt->psr_tau;
+            }
+            if (sel_p > top_sel[kk - 1]) {
+                int p_i = kk - 1;
+                while (p_i > 0 && sel_p > top_sel[p_i - 1]) {
+                    top_sel[p_i] = top_sel[p_i - 1];
+                    top_e[p_i]   = top_e[p_i - 1];
+                    p_i--;
+                }
+                top_sel[p_i] = sel_p;
+                top_e[p_i]   = e;
+            }
+        }
+
+        for (int i = 0; i < kk; i++) {
+            int orig_e = top_e[i];
+            if (orig_e < 0) continue;
+            int slot = (int)inv_perm[orig_e];
+            if (slot < file_hot) continue;
+            int cidx = slot - file_hot;
+            if (cidx < 0 || cidx >= KIMI_MAX_EXPERTS) continue;
+            tot_cold++;
+            if (rt->dsp_batch_seen[si][cidx] || km_psr_contains(rt, ly->moe_idx, cidx))
+                hit_cold++;
+            if (commit_seen)
+                rt->dsp_batch_seen[si][cidx] = 1u;
+        }
+    }
+    return tot_cold > 0 ? ((float)hit_cold / (float)tot_cold) : 1.0f;
+}
+
 static bool km_dspark_propose_block(model_t *m, km_rt *rt, int anchor_pos, int32_t anchor_tok) {
     const kimi_shape *s = &rt->s;
     int B   = s->dspark_block_size > 0 ? s->dspark_block_size : 7;
@@ -6709,27 +6984,42 @@ static bool km_dspark_propose_block(model_t *m, km_rt *rt, int anchor_pos, int32
     }
 
     if (ok) {
-        // DSpark ConfidenceHead & Bellman Cost-Aware early-stop threshold; removed once
-        // `--draft-conf-min` subsumes embedded DSpark cost-aware confidence gating directly.
+        // DSpark ConfidenceHead, Marginal-I/O Bellman Renewal-Reward Stopping & PSR Cache-Steered
+        // near-tie selection (`RUNNER_KIMI_DSPARK_CONF_MIN=auto`, `bellman`, `auto:steer=<margin>`,
+        // `auto:nosteer`, or explicit numeric floor `<P>`); removed once `--draft-conf-min` subsumes
+        // embedded DSpark cost-aware confidence gating directly.
         const char *econf = getenv("RUNNER_KIMI_DSPARK_CONF_MIN");
-        bool env_auto = (econf && !strcmp(econf, "auto"));
+        bool env_auto = (econf && (!strncmp(econf, "auto", 4) || !strncmp(econf, "bellman", 7)));
         bool bellman_auto = env_auto || (!econf && m->draft_conf_min > 0.0f);
+        float steer_margin = 0.0f;
+        if (env_auto) {
+            steer_margin = 0.25f;
+            if (strstr(econf, "nosteer")) {
+                steer_margin = 0.0f;
+            } else {
+                const char *sp = strstr(econf, "steer=");
+                if (sp) {
+                    float sv = strtof(sp + 6, NULL);
+                    steer_margin = (sv >= 0.0f && fp_isfinite(sv)) ? sv : 0.0f;
+                }
+            }
+        }
         float conf_min = (econf && *econf && !env_auto)
                        ? strtof(econf, NULL)
-                       : (m->draft_conf_min > 0.0f ? m->draft_conf_min : (bellman_auto ? 0.35f : 0.0f));
-        float step_min = 0.0f;
-        if (env_auto) {
-            // Read PSR's deterministic history-only Logical Cache R_l hit rate (0 timing jitter!)
-            uint64_t cache_h = rt->psr_hits[0];
-            uint64_t cache_t = rt->psr_total[0];
-            float hit_rate = cache_t > 0 ? (float)((double)cache_h / (double)cache_t) : 0.0f;
-            step_min = 0.56f * (1.0f - 0.60f * hit_rate);
-        } else if (bellman_auto) {
-            step_min = 0.50f;
-        }
+                       : (m->draft_conf_min > 0.0f ? m->draft_conf_min : (env_auto ? 0.12f : 0.0f));
+        float step_min = (!env_auto && bellman_auto) ? 0.50f : 0.0f;
+
+        uint64_t cache_h = rt->psr_hits[0];
+        uint64_t cache_t = rt->psr_total[0];
+        float psr_hit_rate = cache_t > 0 ? (float)((double)cache_h / (double)cache_t) : 0.0f;
+        if (psr_hit_rate < 0.0f) psr_hit_rate = 0.0f;
+        if (psr_hit_rate > 0.96f) psr_hit_rate = 0.96f;
+
+        float *probe_scr = (env_auto && rt->dsp_n_sentinels > 0)
+                         ? (float *)malloc(2u * (size_t)D * sizeof(float)) : NULL;
 
         float conf_logits[32];
-        bool have_conf = ((conf_min > 0.0f || step_min > 0.0f) && s->dspark_has_conf &&
+        bool have_conf = ((env_auto || conf_min > 0.0f || step_min > 0.0f) && s->dspark_has_conf &&
                           rt->dsp_conf_w.host && rt->dsp_conf_b.host &&
                           rt->dsp_conf_w.t && rt->dsp_conf_b.t);
         bool conf_1d = have_conf &&
@@ -6765,12 +7055,22 @@ static bool km_dspark_propose_block(model_t *m, km_rt *rt, int anchor_pos, int32
         const float *cb = have_conf ? (const float *)rt->dsp_conf_b.host : NULL;
         size_t w1_rb = ggml_row_size(rt->dsp_markov_w1.type, (int64_t)MR);
 
+        if (env_auto && rt->dsp_round_total == 0) {
+            rt->dsp_bellman_E    = 1.0f;
+            rt->dsp_bellman_C    = 0.68f + (1.0f - psr_hit_rate);
+            rt->dsp_last_overlap = psr_hit_rate;
+            if (probe_scr) {
+                float ov0 = km_dspark_probe_sentinel_overlap(rt, H_cur, anchor_tok, true, probe_scr);
+                rt->dsp_last_overlap = 0.50f * psr_hit_rate + 0.50f * ov0;
+            }
+        }
+
         int B_limit = B;
         if (bellman_auto && rt->dsp_last_acc == 0) {
             if (rt->dsp_round_total > 0) {
                 B_limit = 0;
             } else if (B_limit > 2) {
-                // Preceding sweep rejected draft 0: throttle speculative block to B=2 unless ConfidenceHead >= 0.92
+                // Preceding sweep rejected draft 0: throttle speculative block to B=2 only when anchor p0 < 0.62
                 float p0 = 0.0f;
                 if (conf_1d && cw1 && cb) {
                     int32_t t0 = (anchor_tok >= 0 && anchor_tok < s->n_vocab) ? anchor_tok : 0;
@@ -6785,20 +7085,29 @@ static bool km_dspark_propose_block(model_t *m, km_rt *rt, int anchor_pos, int32
                     float c1 = conf_logits[1] + cb[1];
                     p0 = 1.0f / (1.0f + p_expf(c0 - c1));
                 }
-                if (p0 < 0.92f) B_limit = 2;
+                if (p0 < 0.62f) B_limit = 2;
             }
         }
+
+        int e_pool = s->n_expert < 192 ? s->n_expert : 192;
+        if (e_pool < 6 * s->n_expert_used) e_pool = 6 * s->n_expert_used;
+        if (e_pool < 1) e_pool = 1;
+        float uniq_decay_base = 1.0f - ((float)s->n_expert_used / (float)e_pool);
+        if (uniq_decay_base < 0.35f) uniq_decay_base = 0.35f;
 
         int32_t prev_tok = anchor_tok;
         int eff_B = 0;
         float cum_conf = (rt->dsp_round_total > 0) ? rt->dsp_cum_conf : 1.0f;
         rt->dsp_cached_cursor = 0;
         for (int q = 0; q < B_limit; q++) {
+            int round_r = rt->dsp_round_total + q;
             if (prev_tok < 0 || prev_tok >= s->n_vocab) prev_tok = 0;
             dequant_row(rt->dsp_markov_w1.type,
                         rt->dsp_markov_w1.host + (size_t)prev_tok * w1_rb, M_emb, MR);
+
+            float p_acc = 1.0f;
+            float delta_C = 0.0f;
             if (have_conf) {
-                float p_acc = 1.0f;
                 if (conf_1d && cw1 && cb) {
                     const float *xnq = X_n + (size_t)q * (size_t)D;
                     double zq = (double)cb[0];
@@ -6810,24 +7119,98 @@ static bool km_dspark_propose_block(model_t *m, km_rt *rt, int anchor_pos, int32
                     float c1 = conf_logits[2 * q + 1] + cb[1];
                     p_acc = 1.0f / (1.0f + p_expf(c0 - c1));
                 }
-                if ((q > 0 || rt->dsp_round_total > 0) &&
-                    (p_acc < step_min || (cum_conf * p_acc) < conf_min))
+                if (env_auto) {
+                    float h_eff = 0.45f * psr_hit_rate + 0.55f * rt->dsp_last_overlap;
+                    if (h_eff < 0.0f) h_eff = 0.0f;
+                    if (h_eff > 0.96f) h_eff = 0.96f;
+                    if (round_r < B) {
+                        float alpha_r = 0.52f * uniq_decay_base * powf(0.80f, (float)round_r);
+                        delta_C = 0.025f + (1.0f - h_eff) * alpha_r;
+                    } else {
+                        float alpha_r = 0.85f * powf(uniq_decay_base, (float)(round_r - B + 1));
+                        delta_C = 0.140f + (1.0f - h_eff) * alpha_r;
+                    }
+                    float delta_E = cum_conf * p_acc;
+                    if (round_r > 0 &&
+                        ((delta_E * rt->dsp_bellman_C) < (rt->dsp_bellman_E * delta_C) ||
+                         delta_E < conf_min))
+                        break;
+                } else if ((q > 0 || rt->dsp_round_total > 0) &&
+                           (p_acc < step_min || (cum_conf * p_acc) < conf_min)) {
                     break;
-                cum_conf *= p_acc;
+                }
             }
+
             if (!km_matvec(m, rt, &rt->dsp_markov_w2, M_emb, M_bias,
                            MR, s->n_vocab, 1, 0.0f, -1, -1)) {
                 ok = false; break;
             }
             float *lq = Base_L + (size_t)q * (size_t)s->n_vocab;
-            int best_id = 0;
-            float best_v = lq[0] + M_bias[0];
-            lq[0] = best_v;
-            for (int v = 1; v < s->n_vocab; v++) {
+            int   top_id[4] = { 0, -1, -1, -1 };
+            float top_v[4]  = { -1e30f, -1e30f, -1e30f, -1e30f };
+            for (int v = 0; v < s->n_vocab; v++) {
                 float lv = lq[v] + M_bias[v];
                 lq[v] = lv;
-                if (lv > best_v) { best_v = lv; best_id = v; }
+                if (lv > top_v[3]) {
+                    int ti = 3;
+                    while (ti > 0 && lv > top_v[ti - 1]) {
+                        top_v[ti]  = top_v[ti - 1];
+                        top_id[ti] = top_id[ti - 1];
+                        ti--;
+                    }
+                    top_v[ti]  = lv;
+                    top_id[ti] = v;
+                }
             }
+
+            // Fallback Bellman probability from top-1 draft softmax when ConfidenceHead is absent
+            if (env_auto && !have_conf) {
+                double s_exp = 0.0;
+                for (int v = 0; v < s->n_vocab; v++)
+                    s_exp += exp((double)lq[v] - (double)top_v[0]);
+                p_acc = s_exp > 0.0 ? (float)(1.0 / s_exp) : 0.0f;
+                float h_eff = 0.45f * psr_hit_rate + 0.55f * rt->dsp_last_overlap;
+                if (h_eff > 0.96f) h_eff = 0.96f;
+                delta_C = 0.035f + (1.0f - h_eff) * powf(uniq_decay_base, (float)(round_r + 1));
+                float delta_E = cum_conf * p_acc;
+                if (round_r > 0 &&
+                    ((delta_E * rt->dsp_bellman_C) < (rt->dsp_bellman_E * delta_C) ||
+                     delta_E < conf_min))
+                    break;
+            }
+
+            int best_id = top_id[0];
+            if (probe_scr && steer_margin > 0.0f && top_id[1] >= 0 &&
+                (top_v[0] - top_v[1]) <= steer_margin) {
+                const float *hq = H_cur + (size_t)q * (size_t)D;
+                float best_sc = -1e30f;
+                int best_c = 0;
+                for (int c = 0; c < 4 && top_id[c] >= 0; c++) {
+                    if ((top_v[0] - top_v[c]) > steer_margin) break;
+                    float ov_c = km_dspark_probe_sentinel_overlap(rt, hq, top_id[c], false, probe_scr);
+                    float sc_c = top_v[c] + steer_margin * ov_c;
+                    if (sc_c > best_sc) {
+                        best_sc = sc_c;
+                        best_c  = c;
+                    }
+                }
+                if (best_c > 0) {
+                    best_id = top_id[best_c];
+                    lq[best_id] = top_v[0] + 1e-4f;
+                    rt->stats.dspark_cache_steered++;
+                }
+            }
+            if (probe_scr) {
+                rt->dsp_last_overlap = km_dspark_probe_sentinel_overlap(
+                    rt, H_cur + (size_t)q * (size_t)D, best_id, true, probe_scr);
+            }
+            if (env_auto) {
+                rt->dsp_bellman_E += cum_conf * p_acc;
+                rt->dsp_bellman_C += delta_C;
+            }
+            if (have_conf || env_auto)
+                cum_conf *= p_acc;
+
             rt->dsp_cached_drafts[q] = (int32_t)best_id;
             prev_tok = (int32_t)best_id;
             eff_B++;
@@ -6844,6 +7227,7 @@ static bool km_dspark_propose_block(model_t *m, km_rt *rt, int anchor_pos, int32
             rt->dsp_block_full = false;
         }
         free(conf_w1d_f32);
+        free(probe_scr);
     }
 
     free(H_cur); free(X_n); free(Q_all); free(K_all); free(V_all); free(A_out);
@@ -6919,7 +7303,10 @@ float *model_kimi_mtp_draft_logits(model_t *m) {
     if (anchor_pos < 0) anchor_pos = 0;
     rt->dsp_round_total = 0;
     rt->dsp_cum_conf = 1.0f;
+    rt->dsp_bellman_E = 1.0f;
+    rt->dsp_bellman_C = 0.0f;
     rt->dsp_block_full = false;
+    memset(rt->dsp_batch_seen, 0, sizeof(rt->dsp_batch_seen));
     if (m->tp) tpool_forward_begin(m->tp);
     bool ok = km_dspark_propose_block(m, rt, anchor_pos, rt->dsp_last_tok);
     if (m->tp) tpool_forward_end(m->tp);
@@ -6936,7 +7323,10 @@ int model_kimi_mtp_draft_token(model_t *m) {
     if (anchor_pos < 0) anchor_pos = 0;
     rt->dsp_round_total = 0;
     rt->dsp_cum_conf = 1.0f;
+    rt->dsp_bellman_E = 1.0f;
+    rt->dsp_bellman_C = 0.0f;
     rt->dsp_block_full = false;
+    memset(rt->dsp_batch_seen, 0, sizeof(rt->dsp_batch_seen));
     if (m->tp) tpool_forward_begin(m->tp);
     bool ok = km_dspark_propose_block(m, rt, anchor_pos, rt->dsp_last_tok);
     if (m->tp) tpool_forward_end(m->tp);
@@ -7057,6 +7447,15 @@ void model_kimi_get_stats(const model_t *m, kimi_runtime_stats *st) {
     if (!st) return;
     if (!rt) { memset(st, 0, sizeof(*st)); return; }
     *st = rt->stats;
+    uint64_t coal = 0ULL;
+    if (rt->urings && rt->n_urings > 0) {
+        for (uint32_t pi = 0; pi < rt->n_urings; pi++) {
+            if (rt->urings[pi]) coal += kimi_uring_coalesced_reads(rt->urings[pi]);
+        }
+    } else if (rt->uring) {
+        coal = kimi_uring_coalesced_reads(rt->uring);
+    }
+    st->uring_coalesced_reads = coal;
 }
 bool model_kimi_seqmoe_active(const model_t *m) {
     const km_rt *rt = km_cof(m);
@@ -8279,4 +8678,39 @@ bool model_kimi_train_logits(model_t *m, const int32_t *toks, int T, float *logi
 bool model_kimi_lora_backward(model_t *m, const int32_t *toks, int T,
                               const float *pos_w, double *loss_out) {
     return km_lora_fwd_bwd(m, toks, T, pos_w, loss_out, NULL, true);
+}
+
+void model_kimi_set_routing_knobs(model_t *m, float psr_tau, float ced_theta,
+                                  bool reset_lru_and_stats) {
+    km_rt *rt = km_of(m);
+    if (!rt) return;
+    rt->psr_tau   = (psr_tau   >= 0.0f && fp_isfinite(psr_tau))   ? psr_tau   : 0.0f;
+    rt->ced_theta = (ced_theta >= 0.0f && fp_isfinite(ced_theta)) ? ced_theta : 0.0f;
+    if (reset_lru_and_stats) {
+        if (rt->seqmoe_active) km_seqmoe_drain(rt, false);
+        if (rt->lru_meta && rt->lru_total_slots > 0) {
+            for (int i = 0; i < rt->lru_total_slots; i++) {
+                rt->lru_meta[i].cold_idx   = -1;
+                rt->lru_meta[i].last_stamp = 0ULL;
+            }
+        }
+        if (rt->lru_freq && rt->s.n_moe_blocks > 0) {
+            memset(rt->lru_freq, 0,
+                   (size_t)rt->s.n_moe_blocks * (size_t)KIMI_MAX_EXPERTS * sizeof(float));
+        }
+        memset(&rt->stats, 0, sizeof(rt->stats));
+        if (rt->urings && rt->n_urings > 0) {
+            for (uint32_t pi = 0; pi < rt->n_urings; pi++)
+                if (rt->urings[pi]) kimi_uring_reset_stats(rt->urings[pi]);
+        } else if (rt->uring) {
+            kimi_uring_reset_stats(rt->uring);
+        }
+    }
+}
+
+void model_kimi_set_layer_probe(model_t *m, kimi_layer_probe_fn fn, void *ud) {
+    km_rt *rt = km_of(m);
+    if (!rt) return;
+    rt->probe_fn = fn;
+    rt->probe_ud = ud;
 }

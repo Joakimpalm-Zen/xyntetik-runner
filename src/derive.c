@@ -24,6 +24,7 @@
 #include "gguf.h"
 #include "json.h"
 #include "envelope.h"
+#include "fp16.h"
 #include "fpclass.h"
 #include "quants.h"
 #include "ref_logits.h"
@@ -194,6 +195,7 @@ static void derive_usage(FILE *f) {
         "  --gate-quant q8_0|bf16 precision for KDA gates & Gated DSA indexers (default q8_0)\n"
         "  --warm-quant TYPE      cold O_DIRECT expert bundle codec (iq3_xxs[_rans]|dual_e8[_rans]|q3_k[_rans]|mxfp4[_rans]|q4_k[_rans]|q8_0|bf16)\n"
         "  --hot-experts N        VRAM hot routed experts/layer (default 0: full 31.5 GiB spine priority)\n"
+        "  --hot-experts-profile FILE|auto  KMC1 co-activation clique 1D-TSP LBA + Single-E8 tail profile, or 'auto'\n"
         "  --no-mtp               omit embedded Kimi-K3.1-Pro-DSpark speculative drafter\n"
         "  (streaming & DSpark env: RUNNER_KIMI_DSPARK_DIR, RUNNER_KIMI_STREAM_REPO, RUNNER_KIMI_SCRATCH_DIR)\n\n"
         "The parent must declare general.license: the card copies it.\n\n"
@@ -3052,6 +3054,7 @@ static void derive_release(derive_run *d) {
 }
 
 int derive_main(int argc, char **argv) {
+    f16_init();
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--card-from")) return card_only(argc, argv);
     derive_run d;

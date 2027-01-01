@@ -25,6 +25,26 @@ struct fj;
 // alongside standard GGUF types (T_MXFP4, T_IQ3_XXS, T_Q2_K, T_Q4_K, T_Q8_0, T_BF16).
 #define KIMI_EXP_DUAL_E8         251
 
+// Binary Co-Activation Clique 1D-TSP LBA Permutation + Heterogeneous Tail + Hessian Profile ("KMC1")
+// accepted by `--hot-profile`:
+//   [0..23] : kimi_clique_profile_hdr
+//   perm    : uint16_t [n_layers * n_expert] (per-layer physical slot -> orig_e bijection)
+//   tail_p0 : uint8_t  [n_layers * n_expert] (indexed by orig_e: 1 = 1-plane Single-E8 Hessian tail)
+//   hess_in : float    [n_layers * exp_in]   (optional when exp_in > 0: E[z_j^2] for w1/w3 GPTQ)
+//   hess_ff : float    [n_layers * n_ff_exp] (optional when n_ff_exp > 0: E[h_j^2] for w2 GPTQ)
+#define KIMI_CLIQUE_PROF_MAGIC   0x31434D4Bu // "KMC1"
+
+typedef struct {
+    uint32_t magic;       // KIMI_CLIQUE_PROF_MAGIC
+    uint32_t version;     // 1
+    uint32_t n_layers;
+    uint32_t n_expert;
+    uint32_t exp_in;
+    uint32_t n_ff_exp;
+} kimi_clique_profile_hdr;
+
+_Static_assert(sizeof(kimi_clique_profile_hdr) == 24, "kimi_clique_profile_hdr must be 24 bytes");
+
 typedef struct {
     const char *src_path;          // Kimi-K3.1-Pro checkpoint dir (or index/config dir for streaming)
     const char *out_path;          // destination .gguf path
@@ -150,9 +170,13 @@ typedef struct {
     int      n_dsp_pack;
     uint64_t dsp_pack_bytes[3 + KIMI_MAX_DSPARK_LAYERS * 7];
     uint64_t tier_a_spine_bytes[KIMI_MAX_LAYERS][3];
+    uint64_t tok_embd_bytes;
     uint64_t tier_a_hot_bytes[KIMI_MAX_LAYERS][2];
     uint64_t tier_b_ffn_bytes[KIMI_MAX_LAYERS][3];
     uint64_t tier_c_mix_bytes[KIMI_MAX_LAYERS][8];
+    uint64_t asvd_v_bytes[KIMI_MAX_LAYERS][3];
+    uint64_t attn_kv_b_bytes[KIMI_MAX_LAYERS];
+    uint64_t svdp_bytes[KIMI_MAX_LAYERS];
 } kimi_shape;
 
 typedef struct {

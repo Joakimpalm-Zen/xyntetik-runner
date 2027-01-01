@@ -1805,9 +1805,7 @@ silently dropped branch.
 | Provenance | Replay-verifiable transcripts; Ed25519- or ML-DSA-44-signed, chained receipts with a one-exit-code verifier; OpenSSF Model Signing verification of the loaded GGUF (key method, P-256/384/521). |
 
 Not implemented: Vulkan; TLS/auth; remote bind; remote/streamed GGUF parts; the
-`qwen2moe`/`kimi` architecture IDs (their shared-expert *layout* is
-implemented, as above - the architectures are not admitted; `deepseek2` and its
-multi-head latent attention are admitted, see its row);
+`qwen2moe` architecture ID;
 Prism ML's rotated-basis ternary files (`prism.hadamard.*`, the
 Ternary-Bonsai-2 GGUFs: refused at load, since they would run but answer with
 garbage without the runtime rotation); Mamba/Jamba; MTP/NextN draft-head consumption on a partial CUDA
@@ -1819,7 +1817,7 @@ counts where the head's work ran, the host's share and failures included; withou
 the flag the tensors load and are skipped, so dense decoding is unchanged);
 OMS model signatures by the certificate or keyless (Fulcio/Rekor) methods, or
 with shard or BLAKE serialization (reported as unsupported, never as
-verified); full GBNF; image/document inputs;
+verified); full GBNF; document inputs;
 hosted tools; response persistence; or parallel tool calls on the Responses and
 Messages surfaces (Chat Completions supports it, buffered and streaming).
 
@@ -2833,7 +2831,7 @@ the measurement read. [Design](docs/derive-design.md).
 | `runner derive --card-from OUT.derive.json [-o CARD.md]` | Write the card from a derive record alone, with no measurement: the card a newer runner words differently, for a file measured before. Every card derive writes comes from its record this way, so the two cannot disagree. The record names its files by base name with their sha256 (the corpus, the score files, the plan), never by host path, and finds them beside itself. |
 | `runner derive`: `-c N`, `-t N`, `--gpu X` | Passed to the sub-runs (`--gpu` defaults to `off` for the score runs; `-c` defaults to the window's span). |
 | `runner derive` (NemoChonk safetensors foundry): `--hot-experts N`, `--hot-experts-profile FILE`, `--embd-quant TYPE`, `--gate-quant TYPE`, `--warm-quant TYPE`, `--no-mtp` | When `-m` points to a NemoChonk safetensors checkpoint directory, ingest multi-shard weights directly into a GGUF: strip vision weights, quantize bulk dense/shared projections to `--quant` (`q8_0`, `bf16`, `q6_k`, `q5_k`, or `q4_k`), token embeddings and LM head to `--embd-quant` (default `q6_k` when `--quant` is `q4_k`/`q5_k`, else `--quant`), GDP/indexer gates to `--gate-quant` (`bf16` or `q8_0`), keep `N` hot routed experts per trunk layer in `MXFP4` (`--hot-experts`, ordered by `--hot-experts-profile` when given), and pack remaining warm routed experts in `mxfp4`, `iq3_xxs`, or `iq3_s` (`--warm-quant`). |
-| `runner derive` (`kimi` safetensors foundry): `--quant TYPE`, `--embd-quant TYPE`, `--gate-quant TYPE`, `--warm-quant TYPE`, `--hot-experts N`, `--hot-experts-profile FILE`, `--no-mtp` | When `-m` points to a `Kimi-K3.1-Pro` safetensors checkpoint directory, ingest single-shard, multi-shard, or shard-streamed weights into a single or multipart GGUF: quantize bulk Protected Spine projections to `--quant` (default `q4_k`; or `q6_k`, `q8_0`, `bf16`), token embeddings and output head to `--embd-quant` (default `q6_k` for `q4_k`, else `--quant`), KDA gates and Gated DSA indexers to `--gate-quant` (default `q8_0`; or `bf16`) while keeping norms, conv1d taps, AttnRes mixers, and routers in `F32`/`BF16`, place `N` hot routed experts per layer in Zone 1 (`--hot-experts`, default `0`), pack remaining cold routed experts into 4,096-byte aligned Zone-2 `O_DIRECT` bundles (`--warm-quant`: `iq3_xxs`, `dual_e8`, `q3_k`, `mxfp4`, `q4_k`, `q8_0`, `bf16`, with optional `_rans` / `+rans` lossless 12-bit rANS wire compression), record `general.size_label` and typed GGUF bundle dimensions when unpadded, embed `Kimi-K3.1-Pro-DSpark` unless `--no-mtp` is set, and propagate Moonshot AI's `kimi-k3.1-pro` license metadata and verbatim `.LICENSE.md` sidecar by default. |
+| `runner derive` (`kimi` safetensors foundry): `--quant TYPE`, `--embd-quant TYPE`, `--gate-quant TYPE`, `--warm-quant TYPE`, `--hot-experts N`, `--hot-experts-profile FILE\|auto`, `--no-mtp` | When `-m` points to a `Kimi-K3.1-Pro` safetensors checkpoint directory, ingest single-shard, multi-shard, or shard-streamed weights into a single or multipart GGUF: quantize bulk Protected Spine projections to `--quant` (default `q4_k`; or `q6_k`, `q8_0`, `bf16`), token embeddings and output head to `--embd-quant` (default `q6_k` for `q4_k`, else `--quant`), KDA gates and Gated DSA indexers to `--gate-quant` (default `q8_0`; or `bf16`) while keeping norms, conv1d taps, AttnRes mixers, and routers in `F32`/`BF16`, place `N` hot routed experts per layer in Zone 1 (`--hot-experts`, default `0`), order and tier Zone-2 capsules via `--hot-experts-profile` (`KMC1` co-activation clique 1D-TSP LBA permutation + optional 1-plane `Single-E8` Hessian-compensated tail mask + input/FFN Hessian diagonals, raw float table, or `auto` router-cosine 1D TSP seriation for `IORING_OP_READV` / `preadv` scatter-gather coalescing), pack cold routed experts into 4,096-byte aligned Zone-2 `O_DIRECT` bundles (`--warm-quant`: `iq3_xxs`, `dual_e8`, `q3_k`, `mxfp4`, `q4_k`, `q8_0`, `bf16`, with optional `_rans` / `+rans` lossless 12-bit rANS wire compression), record `general.size_label` and typed GGUF bundle dimensions when unpadded, embed `Kimi-K3.1-Pro-DSpark` unless `--no-mtp` is set, and propagate Moonshot AI's `kimi-k3.1-pro` license metadata and verbatim `.LICENSE.md` sidecar by default. |
 
 **Paired answers.** Supply a UTF-8 JSON object like this one. Pick answers
 that the model can emit in one token.
@@ -3742,7 +3740,11 @@ trains text `blk.*`, vision tower `v.blk.*` (`attn_qkv`/`q`/`k`/`v`, `attn_out`,
 `mm.2`) into one joint `adapter.gguf`; `--vision-lora projector` freezes `v.blk.*` and
 adapts text + `mm.*`; `--vision-lora off` freezes the entire vision tower and projector
 while still training text LoRA on multimodal contexts (when continuing from `--lora`,
-non-targeted vision sites remain frozen at their loaded weights). Adding `--train-gpu`
+non-targeted vision sites remain frozen at their loaded weights).
+
+Kimi LoRA training runs on CPU with frozen routers and experts. Use `--gpu off`,
+omit `--train-gpu` and leave `RUNNER_TRAIN_GPU` unset. For Inkling 2, Qwen4,
+NemoChonk and Muse, adding `--train-gpu`
 offloads base vision linear forward and backward-input GEMMs (`gpu_vision_linear_fwd`,
 `gpu_vision_linear_bwd_x`) to CUDA or Metal across all four families (on Metal, text
 backbone products also offload across all four families; on CUDA, dense/Muse text
@@ -4540,12 +4542,13 @@ engine's listener and security model unchanged.
 
 Chat history roles are `system`, `developer`, `user`, `assistant`, and `tool`;
 `developer` is rendered as a system instruction on local templates. Every turn
-must be an object with an explicit role and string or text-part-array content
+must be an object with an explicit role and a string or content-part array
 (assistant tool-call/reasoning turns may omit visible content). Malformed turns
 are rejected with HTTP 400 rather than defaulted or removed from the prompt.
-Chat Completions and Responses are text-only: image, file, and other
-unrenderable content parts receive HTTP 400 rather than being discarded while
-adjacent text is processed.
+With a matching vision projector loaded, Chat Completions accepts `image_url`
+parts and Responses accepts `input_image` parts. Use a base64 image data URI.
+Without a projector, image requests receive HTTP 400. Unsupported file and
+other unrenderable content parts also receive HTTP 400.
 
 Legacy Completions scores the prompt teacher-forced.
 `echo: true` returns the prompt in front of the completion in `text`, and with
@@ -5042,12 +5045,12 @@ Kernel knobs and A/B arms, and two environment controls:
 | `RUNNER_KIMI_FORCE_PREAD=1` | `kimi` cold-expert runtime: diagnostic fallback forcing `pread` instead of Linux `io_uring` + `O_DIRECT` (`0-ULP` bit-identical). Removed once `io_uring` and `pread` share a unified cold-cache CLI selector. |
 | `RUNNER_KIMI_CED_THETA=F` | Experimental `kimi` cold-expert routing: unnormalized prefix-mass deferral threshold (`0.0` default off) skipping low-mass non-resident cold tail experts without renormalizing surviving mixture weights. Removed when folded into a first-class CLI/request routing policy after real-checkpoint certification. |
 | `RUNNER_KIMI_ASYNC_IO=1` | Experimental `kimi` cold-expert scheduling: enables non-deterministic asynchronous `io_uring` completion ordering; refuses `--record` / `--receipts` and classifies `--verify` as `UNVERIFIABLE` (exit status 3). Removed when async cold-expert scheduling is controlled by a CLI flag. |
-| `RUNNER_KIMI_DSPARK_CONF_MIN=P` | `kimi` embedded DSpark speculative drafter: cumulative `[D + MR, 1]` ConfidenceHead probability floor (`0.0` default off; `auto` selects a Bellman cost-aware threshold from logical cache hit rate) truncating low-confidence draft suffixes early. Removed once `--draft-conf-min` subsumes embedded DSpark confidence gating directly. |
+| `RUNNER_KIMI_DSPARK_CONF_MIN=P` | `kimi` embedded DSpark speculative drafter: cumulative `[D + MR, 1]` ConfidenceHead probability floor (`0.0` default off; `auto` / `bellman` runs Marginal-I/O Bellman Renewal-Reward optimal stopping from logical PSR + intra-batch expert overlap with 4-sentinel-router cache-steered near-tie candidate selection; `auto:steer=MARGIN` overrides the near-tie logit window and `auto:nosteer` disables near-tie steering) truncating low-payoff draft suffixes early while preserving `VERIFIED (T1)` replay. Removed once `--draft-conf-min` subsumes embedded DSpark confidence gating directly. |
 | `RUNNER_KIMI_STRIPE_DIRS=DIRS` | `kimi` multipart and cold-expert runtime: colon/semicolon-separated alternate shard and `.kmstripe` directories for RAID-free multi-path `io_uring` / `pread` striping across independent NVMe drives (files `<= 64 MiB` verify full-file byte digests; shards `> 64 MiB` bind companions to `runner derive`'s full-payload `split.shard_id`, disabling unbound lanes; in-place binary edits retaining an un-updated large-file `split.shard_id` are unsupported). Removed once multi-directory shard striping is promoted to a CLI option. |
 | `RUNNER_KIMI_COLD_RANS=1` | `runner derive` (`kimi` foundry): enables lossless 12-bit static-table chunked rANS cold-capsule compression (`KMR1`/`KMR0`). Removed once the `+rans` / `_rans` suffix on `--warm-quant` is the sole foundry spelling. |
 | `RUNNER_KIMI_DSPARK_DIR=DIR`, `RUNNER_KIMI_STREAM_REPO=REPO`, `RUNNER_KIMI_SCRATCH_DIR=DIR` | `runner derive` (`kimi` foundry): path to the companion `Kimi-K3.1-Pro-DSpark` safetensors directory, optional Hugging Face repository ID for one-shard-at-a-time streaming ingestion, and scratch directory for streamed shards. Removed once `runner derive` exposes dedicated `--dspark-dir`, `--stream-repo`, and `--scratch-dir` CLI options. |
 | `RUNNER_KIMI_SPLIT_MAX_BYTES=BYTES`, `RUNNER_KIMI_SPLIT_MAX_GB=GB` | `runner derive` (`kimi` foundry): maximum per-shard byte or decimal-GB ceiling emitting multipart `<stem>-00001-of-000NN.gguf` archives in a single upstream-shard-grouped pass. Removed once `runner derive` exposes a first-class `--split-max-size` CLI flag. |
-| `RUNNER_KIMI_SPINE_OVERRIDE=PATH` | `kimi` 3-tier execution and `--info fit`: overlays a companion Zone-1 spine sidecar `.gguf` (supporting asymmetric GPTQ types, head-wise ASVD KDA factorizations, SVDP shared-expert contextual sparsity predictors, and router overrides), releasing replaced base `mmap` pages and reallocating saved DDR5 to the expert cache. Removed once `--spine-override` is exposed as a first-class CLI flag. |
+| `RUNNER_KIMI_SPINE_OVERRIDE=PATHS` | `kimi` 3-tier execution and `--info fit`: overlays up to 4 semicolon-separated companion Zone-1 spine sidecar `.gguf` files in order (supporting asymmetric Cholesky GPTQ types, head-wise ASVD KDA factorizations, SVDP shared-expert contextual sparsity predictors, and distilled domain router overrides), releasing replaced base `mmap` pages and reallocating saved DDR5 to the expert cache. Removed once `--spine-override` is exposed as a first-class CLI flag. |
 | `RUNNER_KIMI_PSR_TAU=TAU`, `RUNNER_KIMI_APRO_TAU=TAU`, `RUNNER_KIMI_SEQMOE=0\|1`, `RUNNER_KIMI_LR_ATTNRES=0\|1` | `kimi` 3-tier routing and offload tuning: deterministic Prefetch-Steered Routing (`arXiv:2610.34721`) logical-cache steering bonus, `APRO-MoE` (`arXiv:2612.16084`) progressive Plane-0 base threshold on 2-plane `Dual-E8` capsules, `SeqMoE` (`arXiv:2609.12978`) multi-layer cross-shard `io_uring` lookahead prefetching (`1` default), and `LR-AttnRes` (`arXiv:2607.09694v2`) depth-wise `r = D/8` key norm slicing. Removed once unified MoE routing/prefetch CLI flags land. |
 | `RUNNER_UNVERIFIED_LEASE_TTL=SECONDS` | How long a lease record whose owner can be neither proven alive nor dead is honoured (default 900). An older one ages out, so a crashed owner does not hold its instance for ever. The Python client reads it; the engine no longer takes the lease (R25.1). |
 
@@ -6114,7 +6117,7 @@ and the recipient guide in one system turn.
   named tool choices. A plain function may contain a dot. Namespace and
   member names must be nonempty and contain no dots. Runner rejects
   duplicate full names.
-- Runner supports text only. Image and video parts require a media encoder.
+- Image parts require the Muse vision projector. Video parts are unsupported.
 - Chat Completions returns `to=self` in `reasoning_content`. It returns
   `to=commentary` and the final answer in `content`, separated by blank lines.
   With tools enabled, the grammar accepts up to four successive commentary

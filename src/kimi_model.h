@@ -30,6 +30,8 @@ typedef struct {
     uint64_t ced_deferred_slots;
     uint64_t dspark_rounds;
     uint64_t dspark_drafted;
+    uint64_t dspark_cache_steered;
+    uint64_t uring_coalesced_reads;
 } kimi_runtime_stats;
 
 bool        model_kimi_bind(model_t *m, const model_params *p);
@@ -89,5 +91,36 @@ bool         model_kimi_train_logits(model_t *m, const int32_t *toks, int T, flo
 // Test-only CUDA expert fault-injection seam (<0 = disabled, 0 = fail z_lat HtoD,
 // N > 0 = fail on N-th GPU expert dispatch across the forward call).
 void         model_kimi_test_set_gpu_exp_fail(int fail_at);
+
+// Calibration & Pareto probe hooks (no-op unless explicitly registered by offline tools)
+void         model_kimi_set_routing_knobs(model_t *m, float psr_tau, float ced_theta,
+                                          bool reset_lru_and_stats);
+
+typedef struct {
+    int             phase;           // 0 = post-mixer, 1 = post-FFN / post-LatentMoE
+    int             N;
+    int             D;
+    char            mixer;           // 'K' or 'D'
+    char            ffn;             // 'D' or 'M'
+    const float    *x_norm;          // [N, D] pre-mixer norm (phase 0) or pre-FFN norm (phase 1)
+    const float    *proj_out_in;     // [N, proj_out_in_dim] input to kda_o/attn_output (phase 0) or ffn_down/shexp_down (phase 1)
+    int             proj_out_in_dim;
+    // Populated in phase == 1 when ffn == 'M' (LatentMoE):
+    int             n_expert;
+    int             exp_in;
+    int             file_hot;
+    const uint16_t *perm_l;          // [n_expert] slot -> original expert ID
+    const float    *z_lat_all;       // [N, exp_in]
+    const float    *lat_sum_all;     // [N, exp_in] ground-truth routed expert mixture
+    const uint8_t  *tok_npicks;      // [N]
+    const int16_t  *tok_pick_slot;   // [N * 16] ukey = (slot << 1) | apro_p0
+    const int32_t  *tok_pick_pidx;   // [N * 16] index into lm_pairs_out
+    const float    *tok_pick_w;      // [N * 16] gating weight wi
+    const float    *lm_pairs_out;    // [total_pairs, exp_in] individual expert outputs E_e(z_t)
+    int             total_pairs;
+} kimi_layer_probe_view;
+
+typedef void (*kimi_layer_probe_fn)(int layer, const kimi_layer_probe_view *v, void *ud);
+void         model_kimi_set_layer_probe(model_t *m, kimi_layer_probe_fn fn, void *ud);
 
 #endif // RUNNER_KIMI_MODEL_H

@@ -167,8 +167,9 @@ static inline size_t km_rans_encode_plane(const uint8_t *src, size_t len,
 // Encode a full expert capsule `{w1, w3, w2}` (`raw_bytes` bytes) into `dst` (capacity `max_stride`,
 // a multiple of 4096). Zero-pads up to the 4096-byte page boundary and returns the exact 4096-aligned
 // capsule byte size (`>= 4096`, `<= max_stride`), or 0 on error.
-static inline size_t km_rans_encode_capsule(const uint8_t *raw_src, size_t raw_bytes,
-                                            int qtype, uint8_t *dst, size_t max_stride) {
+static inline size_t km_rans_encode_capsule_ex(const uint8_t *raw_src, size_t raw_bytes,
+                                               int qtype, bool single_plane_e8,
+                                               uint8_t *dst, size_t max_stride) {
     size_t raw_need_4k = (32u + raw_bytes + 4095u) & ~(size_t)4095u;
     if (max_stride < raw_need_4k || raw_bytes == 0) return 0;
 
@@ -181,7 +182,37 @@ static inline size_t km_rans_encode_capsule(const uint8_t *raw_src, size_t raw_b
     size_t comp_tot = 0;
     bool comp_ok = false;
 
-    if (is_mxfp4 || is_dual_e8) {
+    if (is_dual_e8 && single_plane_e8) {
+        size_t n_blk  = raw_bytes / 25u;
+        size_t len0   = n_blk * 17u;
+        uint8_t *p0   = (uint8_t *)malloc(len0);
+        if (p0) {
+            for (size_t b = 0; b < n_blk; b++) {
+                memcpy(p0 + b * 17u, raw_src + b * 25u, 16u);
+                p0[b * 17u + 16u] = 0u;
+            }
+            size_t p0_off = 32u;
+            size_t p0_b = km_rans_encode_plane(p0, len0, comp_buf + p0_off, tmp_cap - p0_off);
+            if (p0_b > 0) {
+                comp_tot = p0_off + p0_b;
+                km_rans_hdr hdr;
+                memset(&hdr, 0, sizeof(hdr));
+                hdr.magic       = KM_RANS_MAGIC_COMP;
+                hdr.plane_mode  = 2u;
+                hdr.n_planes    = 1u;
+                hdr.chunk_shift = (uint16_t)KM_RANS_CHUNK_SHIFT;
+                hdr.raw_bytes   = (uint32_t)raw_bytes;
+                hdr.comp_bytes  = (uint32_t)comp_tot;
+                hdr.plane0_len  = (uint32_t)len0;
+                hdr.plane1_len  = 0u;
+                hdr.plane0_off  = (uint32_t)p0_off;
+                hdr.plane1_off  = 0u;
+                memcpy(comp_buf, &hdr, sizeof(hdr));
+                comp_ok = true;
+            }
+            free(p0);
+        }
+    } else if (is_mxfp4 || is_dual_e8) {
         size_t stride_sb = is_mxfp4 ? 17u : 25u;
         size_t p0_unit   = is_mxfp4 ? 1u  : 17u;
         size_t p1_unit   = is_mxfp4 ? 16u : 8u;
@@ -269,6 +300,11 @@ static inline size_t km_rans_encode_capsule(const uint8_t *raw_src, size_t raw_b
     if (raw_need_4k > 32u + raw_bytes)
         memset(dst + 32u + raw_bytes, 0, raw_need_4k - (32u + raw_bytes));
     return raw_need_4k;
+}
+
+static inline size_t km_rans_encode_capsule(const uint8_t *raw_src, size_t raw_bytes,
+                                            int qtype, uint8_t *dst, size_t max_stride) {
+    return km_rans_encode_capsule_ex(raw_src, raw_bytes, qtype, false, dst, max_stride);
 }
 
 typedef struct {
@@ -470,6 +506,20 @@ static inline bool km_rans_decode_capsule_cpu_ex(const uint8_t *pkt, size_t pkt_
         return km_rans_decode_plane_cpu(pkt + hdr.plane0_off,
                                         (size_t)(hdr.comp_bytes - hdr.plane0_off),
                                         hdr.plane0_len, 0, dst_raw, tp);
+    }
+    if (hdr.plane_mode == 2u && hdr.n_planes == 1u) {
+        if ((expect_raw_bytes % 25u) != 0) return false;
+        size_t n_blk = expect_raw_bytes / 25u;
+        if (hdr.plane0_len != (uint32_t)(n_blk * 17u) || hdr.plane1_len != 0u ||
+            hdr.plane0_off < 32u || hdr.plane0_off >= hdr.comp_bytes)
+            return false;
+        if (!km_rans_decode_plane_cpu(pkt + hdr.plane0_off,
+                                      (size_t)(hdr.comp_bytes - hdr.plane0_off),
+                                      hdr.plane0_len, 3, dst_raw, tp))
+            return false;
+        for (size_t b = 0; b < n_blk; b++)
+            memset(dst_raw + b * 25u + 16u, 0, 9u);
+        return true;
     }
     if ((hdr.plane_mode == 1u || hdr.plane_mode == 2u) && hdr.n_planes == 2u) {
         size_t stride_sb = (hdr.plane_mode == 1u) ? 17u : 25u;
@@ -877,7 +927,8 @@ static inline void km_dual_e8_encode_blk32(const km_e8_lut *lut, const float wb[
 static inline bool km_dual_e8_encode_row(const float *src, uint8_t *dst, int n_in) {
     if (!src || !dst || n_in < 32 || (n_in & 31) != 0) return false;
     const km_e8_lut *lut = km_e8_get_lut();
-    float *rot = (float *)malloc((size_t)n_in * sizeof(float));
+    float rot_stk[4096];
+    float *rot = (n_in <= 4096) ? rot_stk : (float *)malloc((size_t)n_in * sizeof(float));
     if (!rot) return false;
     km_dual_e8_hadamard32_row(src, rot, n_in);
 
@@ -896,7 +947,715 @@ static inline bool km_dual_e8_encode_row(const float *src, uint8_t *dst, int n_i
         km_dual_e8_encode_blk32(lut, rot + (size_t)(nb - 1) * 32u, tb + 0, &u0, tb + 9);
         tb[8] = (uint8_t)(u0 & 0x0Fu);
     }
-    free(rot);
+    if (rot != rot_stk) free(rot);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Block-32 Rotated Cholesky GPTQ Encoder for Hadamard Dual-E8 & 1-Plane Single-E8 Tail:
+//   Minimizes true activation-weighted output error (w - \hat{w})^T (Q_b diag(h_b) Q_b^T) (w - \hat{w})
+//   with exact Schur/Cholesky error feedback across the four 8D Gosset E8 sub-vectors m = 0..3.
+// -----------------------------------------------------------------------------
+typedef struct {
+    bool  is_aniso;
+    float G[32][32];
+    float S[4][8][8];   // Exact 8x8 Schur-complement subblock metrics S_m = G_{mm} - G_{m,>m} B_m
+    float s_inv_max[4]; // 1 / max_diag(S_m) for projected-gradient Babai proposals
+    float B0[24][8];    // G_{8..31, 8..31}^{-1}  * G_{8..31, 0..7}
+    float B1[16][8];    // G_{16..31, 16..31}^{-1}* G_{16..31, 8..15}
+    float B2[8][8];     // G_{24..31, 24..31}^{-1}* G_{24..31, 16..23}
+} km_dual_e8_blk_gptq;
+
+typedef struct {
+    int                  n_in;
+    int                  nb;
+    bool                 has_aniso;
+    km_dual_e8_blk_gptq *blks;
+} km_dual_e8_gptq_plan;
+
+static inline bool km_gptq_solve_spd(int n, const double *A, const double *Rhs, int nrhs, float *Out) {
+    double L[32 * 32];
+    memset(L, 0, sizeof(L));
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j <= i; j++) {
+            double s = A[i * n + j];
+            for (int k = 0; k < j; k++) s -= L[i * n + k] * L[j * n + k];
+            if (i == j) {
+                if (s <= 1e-12) return false;
+                L[i * n + j] = sqrt(s);
+            } else {
+                L[i * n + j] = s / L[j * n + j];
+            }
+        }
+    }
+    for (int col = 0; col < nrhs; col++) {
+        double y[32], x[32];
+        for (int i = 0; i < n; i++) {
+            double s = Rhs[i * nrhs + col];
+            for (int k = 0; k < i; k++) s -= L[i * n + k] * y[k];
+            y[i] = s / L[i * n + i];
+        }
+        for (int i = n - 1; i >= 0; i--) {
+            double s = y[i];
+            for (int k = i + 1; k < n; k++) s -= L[k * n + i] * x[k];
+            x[i] = s / L[i * n + i];
+        }
+        for (int i = 0; i < n; i++)
+            Out[i * nrhs + col] = (float)x[i];
+    }
+    return true;
+}
+
+static inline void km_dual_e8_gptq_plan_free(km_dual_e8_gptq_plan *p) {
+    if (!p) return;
+    free(p->blks);
+    memset(p, 0, sizeof(*p));
+}
+
+static inline bool km_dual_e8_gptq_plan_init(km_dual_e8_gptq_plan *p, int n_in,
+                                             const float *in_hess_diag) {
+    if (!p || n_in < 32 || (n_in & 31) != 0) return false;
+    memset(p, 0, sizeof(*p));
+    p->n_in = n_in;
+    p->nb   = n_in >> 5;
+    if (!in_hess_diag) return true;
+
+    bool any_aniso = false;
+    for (int b = 0; b < p->nb && !any_aniso; b++) {
+        float hmin = 1e30f, hmax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float v = in_hess_diag[b * 32 + j];
+            if (v > 0.0f && isfinite(v)) {
+                if (v < hmin) hmin = v;
+                if (v > hmax) hmax = v;
+            }
+        }
+        if (hmax > 1.25f * (hmin > 1e-30f ? hmin : 1e-30f))
+            any_aniso = true;
+    }
+    if (!any_aniso) return true;
+
+    p->blks = (km_dual_e8_blk_gptq *)calloc((size_t)p->nb, sizeof(km_dual_e8_blk_gptq));
+    if (!p->blks) return false;
+
+    const double inv32 = 1.0 / 32.0;
+    for (int b = 0; b < p->nb; b++) {
+        km_dual_e8_blk_gptq *gb = &p->blks[b];
+        const float *hb = in_hess_diag + (size_t)b * 32u;
+        double mean_h = 0.0;
+        for (int j = 0; j < 32; j++) {
+            double v = (hb[j] > 0.0f && isfinite(hb[j])) ? (double)hb[j] : 0.0;
+            mean_h += v;
+        }
+        mean_h *= inv32;
+        double d[32];
+        double dmin = 1e30, dmax = 0.0;
+        if (mean_h <= 1e-20) {
+            for (int j = 0; j < 32; j++) d[j] = 1.0;
+            dmin = dmax = 1.0;
+        } else {
+            for (int j = 0; j < 32; j++) {
+                double r = ((hb[j] > 0.0f && isfinite(hb[j])) ? (double)hb[j] : 0.0) / mean_h;
+                if (r < 1e-3) r = 1e-3;
+                if (r > 1e3)  r = 1e3;
+                d[j] = r;
+                if (r < dmin) dmin = r;
+                if (r > dmax) dmax = r;
+            }
+        }
+        gb->is_aniso = (dmax > 1.25 * dmin);
+        if (!gb->is_aniso) continue;
+
+        // Build Q_b[32][32] = (1/sqrt(32)) * H_32 * diag(sbits)
+        uint32_t sbits = km_dual_e8_block_signs32(b);
+        double Q[32][32];
+        for (int col = 0; col < 32; col++) {
+            double v[32];
+            memset(v, 0, sizeof(v));
+            v[col] = ((sbits >> col) & 1u) ? -1.0 : 1.0;
+            for (int stride = 1; stride < 32; stride <<= 1) {
+                for (int base = 0; base < 32; base += (stride << 1)) {
+                    for (int j = 0; j < stride; j++) {
+                        double a = v[base + j], c = v[base + j + stride];
+                        v[base + j]          = a + c;
+                        v[base + j + stride] = a - c;
+                    }
+                }
+            }
+            for (int row = 0; row < 32; row++)
+                Q[row][col] = v[row] * 0.17677669529663689;
+        }
+
+        double Gd[32][32];
+        for (int r = 0; r < 32; r++) {
+            for (int c = r; c < 32; c++) {
+                double s = 0.0;
+                for (int k = 0; k < 32; k++) s += Q[r][k] * d[k] * Q[c][k];
+                if (r == c) s += 0.02;
+                Gd[r][c] = Gd[c][r] = s;
+                gb->G[r][c] = gb->G[c][r] = (float)s;
+            }
+        }
+
+        // Precompute exact Schur/Cholesky feedback matrices B0 (24x8), B1 (16x8), B2 (8x8)
+        // and exact 8x8 intra-subblock Schur metrics S_m (so e^T G e == sum_m e_tilde_m^T S_m e_tilde_m)
+        for (int m = 0; m < 3; m++) {
+            int r0 = (m + 1) * 8;
+            int nr = 32 - r0;
+            int c0 = m * 8;
+            double SubA[24 * 24], SubRhs[24 * 8];
+            for (int i = 0; i < nr; i++) {
+                for (int j = 0; j < nr; j++)
+                    SubA[i * nr + j] = Gd[r0 + i][r0 + j];
+                for (int j = 0; j < 8; j++)
+                    SubRhs[i * 8 + j] = Gd[r0 + i][c0 + j];
+            }
+            float *dst_B = (m == 0) ? &gb->B0[0][0] : (m == 1) ? &gb->B1[0][0] : &gb->B2[0][0];
+            if (!km_gptq_solve_spd(nr, SubA, SubRhs, 8, dst_B)) {
+                memset(dst_B, 0, (size_t)nr * 8u * sizeof(float));
+            }
+            float smax = 1e-6f;
+            for (int i = 0; i < 8; i++) {
+                for (int j = 0; j < 8; j++) {
+                    double sc = Gd[c0 + i][c0 + j];
+                    for (int r = 0; r < nr; r++)
+                        sc -= Gd[c0 + i][r0 + r] * (double)dst_B[r * 8 + j];
+                    if (i == j && sc < 1e-6) sc = 1e-6;
+                    gb->S[m][i][j] = (float)sc;
+                    if (i == j && (float)sc > smax) smax = (float)sc;
+                }
+            }
+            gb->s_inv_max[m] = 1.0f / smax;
+        }
+        {
+            float smax = 1e-6f;
+            for (int i = 0; i < 8; i++) {
+                for (int j = 0; j < 8; j++) {
+                    float sc = (float)Gd[24 + i][24 + j];
+                    gb->S[3][i][j] = sc;
+                    if (i == j && sc > smax) smax = sc;
+                }
+            }
+            gb->s_inv_max[3] = 1.0f / smax;
+        }
+    }
+    p->has_aniso = true;
+    return true;
+}
+
+static inline uint16_t km_e8_lookup_coords2_bounded(const km_e8_lut *lut,
+                                                    const int8_t c2[8], int max_idx) {
+    uint64_t key = km_e8_pack_coords2(c2);
+    uint32_t sl  = km_e8_hash64(key) & KM_E8_HASH_MASK;
+    while (lut->hash_used[sl]) {
+        if (lut->hash_keys[sl] == key) {
+            uint16_t v = lut->hash_vals[sl];
+            return ((int)v < max_idx) ? v : UINT16_MAX;
+        }
+        sl = (sl + 1u) & KM_E8_HASH_MASK;
+    }
+    return UINT16_MAX;
+}
+
+static inline float km_e8_schur_quad8(const float S[8][8], const float r[8]) {
+    float tot = 0.0f;
+    for (int i = 0; i < 8; i++) {
+        float rs = 0.0f;
+        for (int j = 0; j < 8; j++) rs += S[i][j] * r[j];
+        tot += r[i] * rs;
+    }
+    return tot;
+}
+
+// Anisotropic 8D Gosset E8 quantizer under Schur metric S[8][8]:
+//   Minimizes (z - 0.5*c2)^T S (z - 0.5*c2) via Conway-Sloane anchor + projected-gradient
+//   Babai proposals + O(1)-delta E8 minimal-root (D8 + half-spinor) Voronoi neighbor descent.
+static inline uint16_t km_e8_nearest_schur_vec8(const km_e8_lut *lut, const float z[8],
+                                                int max_idx, const float S[8][8],
+                                                float inv_smax) {
+    uint16_t best_sym = km_e8_nearest_vec8(lut, z, max_idx);
+    float r[8];
+    for (int k = 0; k < 8; k++)
+        r[k] = z[k] - 0.5f * (float)lut->coords2[best_sym][k];
+    float best_q = km_e8_schur_quad8(S, r);
+    if (best_q <= 1e-16f) return best_sym;
+
+    float g[8];
+    for (int i = 0; i < 8; i++) {
+        float s = 0.0f;
+        for (int j = 0; j < 8; j++) s += S[i][j] * r[j];
+        g[i] = s;
+    }
+    static const float pg_alphas[2] = { 0.65f, 1.15f };
+    for (int ai = 0; ai < 2; ai++) {
+        float a = pg_alphas[ai];
+        float z_pg[8];
+        for (int k = 0; k < 8; k++)
+            z_pg[k] = 0.5f * (float)lut->coords2[best_sym][k] + (1.0f - a) * r[k] + (a * inv_smax) * g[k];
+        uint16_t csym = km_e8_nearest_vec8(lut, z_pg, max_idx);
+        if (csym != best_sym) {
+            float cr[8];
+            for (int k = 0; k < 8; k++)
+                cr[k] = z[k] - 0.5f * (float)lut->coords2[csym][k];
+            float cq = km_e8_schur_quad8(S, cr);
+            if (cq < best_q) {
+                best_q   = cq;
+                best_sym = csym;
+                memcpy(r, cr, sizeof(r));
+            }
+        }
+    }
+
+    // 2-pass O(1)-delta E8 minimal-root Voronoi neighbor descent
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < 8; i++) {
+            float s = 0.0f;
+            for (int j = 0; j < 8; j++) s += S[i][j] * r[j];
+            g[i] = s;
+        }
+        int i0 = 0, i_min = 0;
+        float amx = fabsf(g[0]), amn = amx;
+        for (int k = 1; k < 8; k++) {
+            float ak = fabsf(g[k]);
+            if (ak > amx) { amx = ak; i0 = k; }
+            if (ak < amn) { amn = ak; i_min = k; }
+        }
+        if (amx <= 1e-12f) break;
+
+        uint16_t step_sym = best_sym;
+        float    best_dq  = -1e-14f;
+        const int8_t *bc  = lut->coords2[best_sym];
+        int8_t s0  = (g[i0] >= 0.0f) ? (int8_t)2 : (int8_t)-2;
+        float  fs0 = (float)s0;
+        float  s_i0_i0 = S[i0][i0];
+
+        // 14 D8 roots touching dominant gradient coordinate i0, plus +/-4*e_{i0}:
+        // Exact delta_q = -(d^T g) + 0.25 * (d^T S d) computed in O(1) before hash lookup!
+        for (int j = 0; j < 8; j++) {
+            for (int sg = -1; sg <= 1; sg += 2) {
+                if (j == i0 && sg < 0) continue;
+                float dq;
+                if (j == i0) {
+                    float d0f = 2.0f * fs0;
+                    dq = -d0f * g[i0] + 0.25f * d0f * d0f * s_i0_i0;
+                } else {
+                    float djf = 2.0f * (float)sg;
+                    dq = -(fs0 * g[i0] + djf * g[j]) +
+                         0.25f * (fs0 * fs0 * s_i0_i0 + djf * djf * S[j][j] + 2.0f * fs0 * djf * S[i0][j]);
+                }
+                if (dq >= best_dq) continue;
+                int8_t cand[8];
+                memcpy(cand, bc, 8);
+                if (j == i0) {
+                    cand[i0] = (int8_t)(cand[i0] + 2 * s0);
+                } else {
+                    cand[i0] = (int8_t)(cand[i0] + s0);
+                    cand[j]  = (int8_t)(cand[j] + 2 * sg);
+                }
+                uint16_t csym = km_e8_lookup_coords2_bounded(lut, cand, max_idx);
+                if (csym != UINT16_MAX) {
+                    best_dq  = dq;
+                    step_sym = csym;
+                }
+            }
+        }
+        // Greedy sign-aligned half-spinor root (+/-1)^8 (sum divisible by 4)
+        {
+            int8_t hs[8];
+            int hsum = 0;
+            for (int k = 0; k < 8; k++) {
+                hs[k] = (g[k] >= 0.0f) ? (int8_t)1 : (int8_t)-1;
+                hsum += hs[k];
+            }
+            if ((hsum & 3) != 0) hs[i_min] = (int8_t)(-hs[i_min]);
+            float dg = 0.0f, dsd = 0.0f;
+            for (int i = 0; i < 8; i++) {
+                float hi = (float)hs[i];
+                dg += hi * g[i];
+                float rs = 0.0f;
+                for (int j = 0; j < 8; j++) rs += S[i][j] * (float)hs[j];
+                dsd += hi * rs;
+            }
+            float dq = -dg + 0.25f * dsd;
+            if (dq < best_dq) {
+                int8_t cand[8];
+                for (int k = 0; k < 8; k++) cand[k] = (int8_t)(bc[k] + hs[k]);
+                uint16_t csym = km_e8_lookup_coords2_bounded(lut, cand, max_idx);
+                if (csym != UINT16_MAX) {
+                    best_dq  = dq;
+                    step_sym = csym;
+                }
+            }
+        }
+        if (step_sym == best_sym) break;
+        best_sym = step_sym;
+        best_q  += best_dq;
+        for (int k = 0; k < 8; k++)
+            r[k] = z[k] - 0.5f * (float)lut->coords2[best_sym][k];
+    }
+    return best_sym;
+}
+
+static inline float km_dual_e8_quad_err32(const km_dual_e8_blk_gptq *gb, const float e[32]) {
+    if (!gb) {
+        float s = 0.0f;
+        for (int i = 0; i < 32; i++) s += e[i] * e[i];
+        return s;
+    }
+    float tot = 0.0f;
+    for (int i = 0; i < 32; i++) {
+        float row_s = 0.0f;
+        const float *gr = gb->G[i];
+        for (int j = 0; j < 32; j++) row_s += gr[j] * e[j];
+        tot += e[i] * row_s;
+    }
+    return tot;
+}
+
+static inline void km_dual_e8_encode_blk32_gptq(const km_e8_lut *lut, const float wb[32],
+                                                const km_dual_e8_blk_gptq *gb_in,
+                                                bool single_stage,
+                                                uint8_t s2_out8[8], uint8_t *u4_out, uint8_t s1_out4[4]) {
+    static const float mults[9] = {
+        0.52f, 0.64f, 0.76f, 0.88f, 1.00f, 1.13f, 1.28f, 1.46f, 1.68f
+    };
+    const km_dual_e8_blk_gptq *gb = (gb_in && gb_in->is_aniso) ? gb_in : NULL;
+    if (!gb && !single_stage) {
+        km_dual_e8_encode_blk32(lut, wb, s2_out8, u4_out, s1_out4);
+        return;
+    }
+
+    float amax = 0.0f;
+    for (int j = 0; j < 32; j++) {
+        float av = fabsf(wb[j]);
+        if (av > amax) amax = av;
+    }
+    if (amax == 0.0f) {
+        memset(s2_out8, 0, 8u);
+        *u4_out = 0u;
+        memset(s1_out4, 0, 4u);
+        return;
+    }
+
+    float d0 = amax / 1.75f;
+    float best_err = 1e30f;
+    f16_t best_h = 0u;
+    uint16_t best_s2[4] = {0u, 0u, 0u, 0u};
+
+    // Fast coarse Stage-1 scale scan using O(1) Conway-Sloane + exact Schur-complement sum_m delta_m^T S_m delta_m
+    int top_c[2] = { -1, -1 };
+    float top_ce[2] = { 1e30f, 1e30f };
+    for (int c = 0; c < 9; c++) {
+        f16_t hc = f32_to_f16(d0 * mults[c]);
+        float dc = f16_to_f32(hc);
+        if (dc <= 0.0f) continue;
+        float inv_dc = 1.0f / dc;
+        float hdt0 = 0.5f * dc;
+        float w_work[32];
+        memcpy(w_work, wb, sizeof(w_work));
+        uint16_t csyms[4];
+        float cerr = 0.0f;
+        for (int m = 0; m < 4; m++) {
+            float z[8];
+            for (int k = 0; k < 8; k++) z[k] = w_work[m * 8 + k] * inv_dc;
+            uint16_t sym = km_e8_nearest_vec8(lut, z, KM_E8_S2_COUNT);
+            csyms[m] = sym;
+            const int8_t *c2 = lut->coords2[sym];
+            float delta[8];
+            for (int k = 0; k < 8; k++) delta[k] = w_work[m * 8 + k] - (float)c2[k] * hdt0;
+            if (gb) {
+                cerr += km_e8_schur_quad8(gb->S[m], delta);
+                if (m < 3) {
+                    int r0 = (m + 1) * 8, nr = 32 - r0;
+                    const float *Bm = (m == 0) ? &gb->B0[0][0] : (m == 1) ? &gb->B1[0][0] : &gb->B2[0][0];
+                    for (int i = 0; i < nr; i++) {
+                        float fb = 0.0f;
+                        const float *br = Bm + i * 8;
+                        for (int k = 0; k < 8; k++) fb += br[k] * delta[k];
+                        w_work[r0 + i] += fb;
+                    }
+                }
+            } else {
+                for (int k = 0; k < 8; k++) cerr += delta[k] * delta[k];
+            }
+        }
+        if (cerr < best_err) {
+            best_err = cerr;
+            best_h   = hc;
+            memcpy(best_s2, csyms, sizeof(best_s2));
+        }
+        if (cerr < top_ce[0]) {
+            top_ce[1] = top_ce[0]; top_c[1] = top_c[0];
+            top_ce[0] = cerr;      top_c[0] = c;
+        } else if (cerr < top_ce[1]) {
+            top_ce[1] = cerr;      top_c[1] = c;
+        }
+    }
+
+    // Anisotropic Voronoi polish + closed-form WLS scale refinement ONLY on top-2 coarse winners!
+    for (int wi = 0; wi < 2; wi++) {
+        int c = top_c[wi];
+        if (c < 0) continue;
+        f16_t hc = f32_to_f16(d0 * mults[c]);
+        float dc = f16_to_f32(hc);
+        if (dc <= 0.0f) continue;
+        float inv_dc = 1.0f / dc;
+        float hdt0 = 0.5f * dc;
+        float w_work[32];
+        memcpy(w_work, wb, sizeof(w_work));
+        uint16_t csyms[4];
+        float cerr = 0.0f;
+        for (int m = 0; m < 4; m++) {
+            float z[8];
+            for (int k = 0; k < 8; k++) z[k] = w_work[m * 8 + k] * inv_dc;
+            uint16_t sym = gb
+                         ? km_e8_nearest_schur_vec8(lut, z, KM_E8_S2_COUNT, gb->S[m], gb->s_inv_max[m])
+                         : km_e8_nearest_vec8(lut, z, KM_E8_S2_COUNT);
+            csyms[m] = sym;
+            const int8_t *c2 = lut->coords2[sym];
+            float delta[8];
+            for (int k = 0; k < 8; k++) delta[k] = w_work[m * 8 + k] - (float)c2[k] * hdt0;
+            if (gb) {
+                cerr += km_e8_schur_quad8(gb->S[m], delta);
+                if (m < 3) {
+                    int r0 = (m + 1) * 8, nr = 32 - r0;
+                    const float *Bm = (m == 0) ? &gb->B0[0][0] : (m == 1) ? &gb->B1[0][0] : &gb->B2[0][0];
+                    for (int i = 0; i < nr; i++) {
+                        float fb = 0.0f;
+                        const float *br = Bm + i * 8;
+                        for (int k = 0; k < 8; k++) fb += br[k] * delta[k];
+                        w_work[r0 + i] += fb;
+                    }
+                }
+            } else {
+                for (int k = 0; k < 8; k++) cerr += delta[k] * delta[k];
+            }
+        }
+        if (cerr < best_err) {
+            best_err = cerr;
+            best_h   = hc;
+            memcpy(best_s2, csyms, sizeof(best_s2));
+        }
+
+        float p_vec[32];
+        for (int m = 0; m < 4; m++) {
+            const int8_t *c2 = lut->coords2[csyms[m]];
+            for (int k = 0; k < 8; k++) p_vec[m * 8 + k] = 0.5f * (float)c2[k];
+        }
+        float num = 0.0f, den = 0.0f;
+        if (gb) {
+            for (int i = 0; i < 32; i++) {
+                float gp = 0.0f;
+                const float *gr = gb->G[i];
+                for (int j = 0; j < 32; j++) gp += gr[j] * p_vec[j];
+                num += wb[i] * gp;
+                den += p_vec[i] * gp;
+            }
+        } else {
+            for (int i = 0; i < 32; i++) {
+                num += wb[i] * p_vec[i];
+                den += p_vec[i] * p_vec[i];
+            }
+        }
+        if (den > 1e-20f && num > 0.0f) {
+            f16_t hwls = f32_to_f16(num / den);
+            float hdt  = 0.5f * f16_to_f32(hwls);
+            if (hwls != hc && hdt > 0.0f) {
+                uint16_t eval_syms[4];
+                float werr = 0.0f;
+                if (gb) {
+                    float inv_t = 0.5f / hdt;
+                    memcpy(w_work, wb, sizeof(w_work));
+                    for (int m = 0; m < 4; m++) {
+                        float z[8];
+                        for (int k = 0; k < 8; k++) z[k] = w_work[m * 8 + k] * inv_t;
+                        eval_syms[m] = km_e8_nearest_schur_vec8(lut, z, KM_E8_S2_COUNT, gb->S[m], gb->s_inv_max[m]);
+                        const int8_t *c2 = lut->coords2[eval_syms[m]];
+                        float delta[8];
+                        for (int k = 0; k < 8; k++) delta[k] = w_work[m * 8 + k] - (float)c2[k] * hdt;
+                        werr += km_e8_schur_quad8(gb->S[m], delta);
+                        if (m < 3) {
+                            int r0 = (m + 1) * 8, nr = 32 - r0;
+                            const float *Bm = (m == 0) ? &gb->B0[0][0] : (m == 1) ? &gb->B1[0][0] : &gb->B2[0][0];
+                            for (int i = 0; i < nr; i++) {
+                                float fb = 0.0f;
+                                const float *br = Bm + i * 8;
+                                for (int k = 0; k < 8; k++) fb += br[k] * delta[k];
+                                w_work[r0 + i] += fb;
+                            }
+                        }
+                    }
+                } else {
+                    memcpy(eval_syms, csyms, sizeof(eval_syms));
+                    for (int m = 0; m < 4; m++) {
+                        const int8_t *c2 = lut->coords2[eval_syms[m]];
+                        for (int k = 0; k < 8; k++) {
+                            float df = wb[m * 8 + k] - (float)c2[k] * hdt;
+                            werr += df * df;
+                        }
+                    }
+                }
+                if (werr < best_err) {
+                    best_err = werr;
+                    best_h   = hwls;
+                    memcpy(best_s2, eval_syms, sizeof(best_s2));
+                }
+            }
+        }
+    }
+
+    s2_out8[0] = (uint8_t)(best_h & 0xFFu);
+    s2_out8[1] = (uint8_t)(best_h >> 8);
+    s2_out8[2] = (uint8_t)(best_s2[0] & 0xFFu);
+    s2_out8[3] = (uint8_t)(((best_s2[0] >> 8) & 0x0Fu) | ((best_s2[1] & 0x0Fu) << 4));
+    s2_out8[4] = (uint8_t)((best_s2[1] >> 4) & 0xFFu);
+    s2_out8[5] = (uint8_t)(best_s2[2] & 0xFFu);
+    s2_out8[6] = (uint8_t)(((best_s2[2] >> 8) & 0x0Fu) | ((best_s2[3] & 0x0Fu) << 4));
+    s2_out8[7] = (uint8_t)((best_s2[3] >> 4) & 0xFFu);
+
+    if (single_stage) {
+        *u4_out = 0u;
+        memset(s1_out4, 0, 4u);
+        return;
+    }
+
+    float s1_f = f16_to_f32(best_h);
+    float hs1  = 0.5f * s1_f;
+    float res[32];
+    for (int m = 0; m < 4; m++) {
+        const int8_t *c2 = lut->coords2[best_s2[m]];
+        for (int k = 0; k < 8; k++)
+            res[m * 8 + k] = wb[m * 8 + k] - (float)c2[k] * hs1;
+    }
+    float best_rerr = km_dual_e8_quad_err32(gb, res);
+    uint8_t best_u = 0u;
+    uint8_t best_s1[4] = {0u, 0u, 0u, 0u};
+    if (s1_f > 0.0f && best_rerr > 0.0f) {
+        uint8_t top_u[2] = { 0u, 0u };
+        float   top_ue[2] = { 1e30f, 1e30f };
+        for (uint8_t u = 1u; u <= 15u; u++) {
+            float sc2 = f16_to_f32(f32_to_f16(s1_f * ((float)u / 24.0f)));
+            if (sc2 <= 0.0f) continue;
+            float inv2 = 1.0f / sc2;
+            float hsc2 = 0.5f * sc2;
+            float r_work[32];
+            memcpy(r_work, res, sizeof(r_work));
+            uint8_t cand_s1[4];
+            float uerr = 0.0f;
+            for (int m = 0; m < 4; m++) {
+                float z[8];
+                for (int k = 0; k < 8; k++) z[k] = r_work[m * 8 + k] * inv2;
+                uint16_t sym = km_e8_nearest_vec8(lut, z, KM_E8_S1_COUNT);
+                cand_s1[m] = (uint8_t)sym;
+                const int8_t *c2 = lut->coords2[sym];
+                float delta[8];
+                for (int k = 0; k < 8; k++) delta[k] = r_work[m * 8 + k] - (float)c2[k] * hsc2;
+                if (gb) {
+                    uerr += km_e8_schur_quad8(gb->S[m], delta);
+                    if (m < 3) {
+                        int r0 = (m + 1) * 8, nr = 32 - r0;
+                        const float *Bm = (m == 0) ? &gb->B0[0][0] : (m == 1) ? &gb->B1[0][0] : &gb->B2[0][0];
+                        for (int i = 0; i < nr; i++) {
+                            float fb = 0.0f;
+                            const float *br = Bm + i * 8;
+                            for (int k = 0; k < 8; k++) fb += br[k] * delta[k];
+                            r_work[r0 + i] += fb;
+                        }
+                    }
+                } else {
+                    for (int k = 0; k < 8; k++) uerr += delta[k] * delta[k];
+                }
+            }
+            if (uerr < best_rerr) {
+                best_rerr = uerr;
+                best_u    = u;
+                memcpy(best_s1, cand_s1, 4u);
+            }
+            if (uerr < top_ue[0]) {
+                top_ue[1] = top_ue[0]; top_u[1] = top_u[0];
+                top_ue[0] = uerr;      top_u[0] = u;
+            } else if (uerr < top_ue[1]) {
+                top_ue[1] = uerr;      top_u[1] = u;
+            }
+        }
+        if (gb) {
+            for (int wi = 0; wi < 2; wi++) {
+                uint8_t u = top_u[wi];
+                if (u == 0u) continue;
+                float sc2 = f16_to_f32(f32_to_f16(s1_f * ((float)u / 24.0f)));
+                if (sc2 <= 0.0f) continue;
+                float inv2 = 1.0f / sc2;
+                float hsc2 = 0.5f * sc2;
+                float r_work[32];
+                memcpy(r_work, res, sizeof(r_work));
+                uint8_t cand_s1[4];
+                float uerr = 0.0f;
+                for (int m = 0; m < 4; m++) {
+                    float z[8];
+                    for (int k = 0; k < 8; k++) z[k] = r_work[m * 8 + k] * inv2;
+                    uint16_t sym = km_e8_nearest_schur_vec8(lut, z, KM_E8_S1_COUNT, gb->S[m], gb->s_inv_max[m]);
+                    cand_s1[m] = (uint8_t)sym;
+                    const int8_t *c2 = lut->coords2[sym];
+                    float delta[8];
+                    for (int k = 0; k < 8; k++) delta[k] = r_work[m * 8 + k] - (float)c2[k] * hsc2;
+                    uerr += km_e8_schur_quad8(gb->S[m], delta);
+                    if (m < 3) {
+                        int r0 = (m + 1) * 8, nr = 32 - r0;
+                        const float *Bm = (m == 0) ? &gb->B0[0][0] : (m == 1) ? &gb->B1[0][0] : &gb->B2[0][0];
+                        for (int i = 0; i < nr; i++) {
+                            float fb = 0.0f;
+                            const float *br = Bm + i * 8;
+                            for (int k = 0; k < 8; k++) fb += br[k] * delta[k];
+                            r_work[r0 + i] += fb;
+                        }
+                    }
+                }
+                if (uerr < best_rerr) {
+                    best_rerr = uerr;
+                    best_u    = u;
+                    memcpy(best_s1, cand_s1, 4u);
+                }
+            }
+        }
+    }
+    *u4_out = best_u;
+    memcpy(s1_out4, best_s1, 4u);
+}
+
+static inline bool km_dual_e8_encode_row_gptq(const float *src,
+                                              const km_dual_e8_gptq_plan *gp,
+                                              bool single_stage,
+                                              uint8_t *dst, int n_in) {
+    if (!src || !dst || n_in < 32 || (n_in & 31) != 0) return false;
+    bool use_aniso = (gp && gp->has_aniso && gp->blks && gp->n_in == n_in);
+    if (!use_aniso && !single_stage)
+        return km_dual_e8_encode_row(src, dst, n_in);
+
+    const km_e8_lut *lut = km_e8_get_lut();
+    float rot_stk[4096];
+    float *rot = (n_in <= 4096) ? rot_stk : (float *)malloc((size_t)n_in * sizeof(float));
+    if (!rot) return false;
+    km_dual_e8_hadamard32_row(src, rot, n_in);
+
+    int nb = n_in >> 5;
+    int n_pairs = nb >> 1;
+    for (int p = 0; p < n_pairs; p++) {
+        uint8_t *sb = dst + (size_t)p * 25u;
+        uint8_t u0 = 0u, u1 = 0u;
+        const km_dual_e8_blk_gptq *g0 = use_aniso ? &gp->blks[2 * p + 0] : NULL;
+        const km_dual_e8_blk_gptq *g1 = use_aniso ? &gp->blks[2 * p + 1] : NULL;
+        km_dual_e8_encode_blk32_gptq(lut, rot + (size_t)(2 * p + 0) * 32u, g0, single_stage, sb + 0, &u0, sb + 17);
+        km_dual_e8_encode_blk32_gptq(lut, rot + (size_t)(2 * p + 1) * 32u, g1, single_stage, sb + 8, &u1, sb + 21);
+        sb[16] = (uint8_t)((u0 & 0x0Fu) | ((u1 & 0x0Fu) << 4));
+    }
+    if (nb & 1) {
+        uint8_t *tb = dst + (size_t)n_pairs * 25u;
+        uint8_t u0 = 0u;
+        const km_dual_e8_blk_gptq *g0 = use_aniso ? &gp->blks[nb - 1] : NULL;
+        km_dual_e8_encode_blk32_gptq(lut, rot + (size_t)(nb - 1) * 32u, g0, single_stage, tb + 0, &u0, tb + 9);
+        tb[8] = (uint8_t)(u0 & 0x0Fu);
+    }
+    if (rot != rot_stk) free(rot);
     return true;
 }
 

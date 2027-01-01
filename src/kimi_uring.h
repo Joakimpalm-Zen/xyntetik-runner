@@ -72,6 +72,10 @@ int kimi_uring_harvest(kimi_uring *u, kimi_io_cqe *out, int max_out, int min_com
 // Total number of currently in-flight submitted requests across all lanes.
 int kimi_uring_inflight(const kimi_uring *u);
 
+// Total number of adjacent logical capsule reads merged into scatter-gather READV extents.
+uint64_t kimi_uring_coalesced_reads(const kimi_uring *u);
+void     kimi_uring_reset_stats(kimi_uring *u);
+
 // Allocate / free 4096-byte-aligned buffers suitable for O_DIRECT DMA and cuMemHostRegister.
 void *kimi_alloc_aligned4k(size_t bytes);
 void  kimi_free_aligned4k(void *p);
