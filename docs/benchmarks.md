@@ -5,6 +5,119 @@ new hardware backends, kernel routes and Tier 1 model families landed. Each
 section below records the exact Runner commit, hardware, file SHA-256 digests
 and command line used; older sections stay in place as historical records.
 
+<a id="runner-1310"></a>
+## Runner 1.31.0 model support · 2026-12-31
+
+[Runner 1.31.0](https://github.com/Joakimpalm-Zen/xyntetik-runner/releases/tag/v1.31.0)
+(`cf46eb203327b858676d36f9c876b0aaba515daa`) ships native support for both
+files below. These timings come from development builds. The commands show
+how to repeat the workloads with the release. The [1.30.0 chart](#runner-1300)
+uses a separate set of measurements.
+
+<a id="kimi-single-ssd"></a>
+### Kimi-K3.1-Pro on one Gen4 NVMe drive
+
+The [1,094.34 GB pack](https://huggingface.co/Joakimpalm-Zen/Kimi-K3.1-Pro-Q6K-IQ3XXS-DSpark-Runner/tree/adacc4ace50c21d27e00a29a11e5c9809e976863)
+keeps all 896 experts per routed layer. Each token selects 16 per layer.
+On Linux with a Ryzen 9 9900X, 64 GB DDR5, a GeForce RTX 5060 Ti 16 GB
+and one 2 TB Kingston KC3000, streaming the IQ3_XXS experts limited decode
+speed. The 2,048-token prefill alone read 969,682,710,528 bytes via
+`O_DIRECT` and `io_uring`.
+
+| Phase | Workload | Tokens/s |
+|---|---|---:|
+| Prefill | 662-token prompt, CLI timing | 2.47 |
+| Prefill | 2,048-token math input, one layer-major sweep in 640.376 s | 3.20 |
+| Decode | Cold expert cache, 16 generated tokens | 0.39 |
+| Decode | Saved expert working set, 64 generated tokens, two runs | 0.43 in each |
+
+The two decode lengths differ. These runs describe throughput under each
+condition and cannot isolate the speedup from caching. Both used the same
+33-token code prompt, 12 threads, 4,096 context, batch 2,048 and embedded
+DSpark. In the first warm run two verification sweeps advanced eight tokens
+each in 11.659 and 12.509 seconds (0.69 and 0.64 tok/s). The full 64-token
+run includes draft work and partial acceptance. The P3b figures in
+[evaluation.json](https://huggingface.co/Joakimpalm-Zen/Kimi-K3.1-Pro-Q6K-IQ3XXS-DSpark-Runner/blob/adacc4ace50c21d27e00a29a11e5c9809e976863/evaluation.json)
+are estimates. That file also records the separate MoonViT-V2 image check.
+CPU and CUDA each reached cosine similarity 1.000000 against PyTorch float32
+on 600 visual tokens. Maximum absolute differences were 0.0000252 and
+0.0000945 respectively.
+
+Place the 25 shards together. The BF16 projector is only needed for images.
+The prebuilt Linux binary contains both Kimi PTX modules, including the
+`sm_120a` kernel. Use a fresh working-set path and the same local
+code prompt for both runs. The first run saves expert frequencies for the
+second. Cold here means no saved expert history. The OS page cache may be warm.
+
+```sh
+model=Kimi-K3.1-Pro-Q6_K-IQ3_XXS-DSpark-00001-of-00025.gguf
+work=$(mktemp -d)
+for n in 16 64; do
+  RUNNER_KIMI_WORKSET="$work/code.kmws" ./runner -m "$model" \
+    --gpu auto -t 12 -c 4096 -b 2048 --temp 0 -s 1 --draft-conf-min 0.35 \
+    -f code.txt -n "$n" --record "$work/code-$n.json"
+done
+./runner -m "$model" --gpu auto -t 12 -c 4096 -b 2048 --temp 0 -s 1 \
+  -f math.txt -n 1
+```
+
+Check the prompt token count with the Kimi tokenizer, including BOS.
+Substitute your own inputs. The original prompts and working sets are
+external to this repository. Runner's CLI reports prompt and generation
+rates separately. CLI prompt timing can include work outside the profiled sweep.
+
+**Kimi SHA-256 records.** The [manifest](https://huggingface.co/Joakimpalm-Zen/Kimi-K3.1-Pro-Q6K-IQ3XXS-DSpark-Runner/blob/adacc4ace50c21d27e00a29a11e5c9809e976863/SHA256SUMS)
+covers each shard separately. The development receipts identify the
+executables by digest and report the pre-release version string 1.30.0.
+
+| Artifact | SHA-256 |
+|---|---|
+| First shard | `4cf35ea38c18f120ab35788931d4178d539507723780ec57b650d1aaddd364e1` |
+| MoonViT-V2 projector | `60417f8e0f9f0fe0bd896d569228d960d880181f59f4f67b584be7353cbe365d` |
+| Cold and first warm decode executable | `c8ef90b4f16f4547976ff438d170e223c5025dc1490534ceb247a51a3693f689` |
+| Second warm decode executable | `5bfadc97c6e264466321b35beaf55938d0d6e3662558074732672382d08dbed9` |
+| 2,048-token prefill profile | `d3db920c360e97e7dd46a2a5ed049f06d3f0b48f8ad6b88f0c5aebd0ff21a7da` |
+| Released `runner-linux-x86_64` for repeating the workload | `b83f99715d78b7ddd740d144f6d1d5ae9a1dec0dcbb59a53254b1ee94bc46f2b` |
+
+<a id="nano-h104-metal"></a>
+### NemoChonk Nano Compact H104 on Apple M5
+
+[H104](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Compact-GGUF/tree/352ac886b8b97b7aa8a6597858a355198d60a09c)
+uses 104 Metal experts and 408 CPU experts per routed layer.
+On an Apple M5 Mac with 128 GB unified memory, all 40 trunk layers used
+Metal. Each row is a fresh process with one slot, a 512-token prompt and
+64 generated tokens. The configured 250,000-token capacity is untested
+for full-window retrieval.
+
+| Run | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|
+| 1 | 21.844 | 16.857 |
+| 2 | 22.419 | 17.032 |
+| 3 | 22.327 | 16.840 |
+| **Median** | **22.327** | **16.857** |
+
+The [recorded trials](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Compact-GGUF/blob/352ac886b8b97b7aa8a6597858a355198d60a09c/evaluation.json)
+use the key `N3H104`. The prototype used the same weights before a one-byte
+GGUF type label correction. The native implementation reproduced the
+log probabilities, top-20 lists and argmax for all 2,047 scored positions
+on the distributed file. The [setup and limits](../MANUAL.md#nano-compact-on-apple-silicon)
+apply to the released binary. No engine patch is needed.
+
+```sh
+for run in 1 2 3; do
+  RUNNER_GPU_FALLBACK=fail ./runner --bench-json \
+    -m NemoChonk-Nano-95B-A7B-Preview-MXFP4-IQ3-H104.gguf \
+    --gpu auto -c 250000 -b 256 --hot-experts 104 --no-mtp \
+    --temp 0 -s 1 -n 64 > "h104-$run.json"
+done
+```
+
+| Artifact | SHA-256 |
+|---|---|
+| Distributed H104 GGUF | `434c6654b2ac26cc3971910ae77019d58b5abbd91e211192a89f74f80d73268b` |
+| Compact evaluation JSON | `862a46d5dcef6b02f3121a9f883319b953413af27352b08ecafc12cb0406d952` |
+| Released `runner-macos-arm64` for repeating the workload | `1a24a4c6fdcab411d8c24187320d0ee19e876224d889a5c68d9ca55e597c996e` |
+
 <a id="runner-1300"></a>
 ## Runner 1.30.0 on Apple M5 and GeForce RTX 5060 Ti
 

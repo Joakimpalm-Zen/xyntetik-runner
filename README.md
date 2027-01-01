@@ -47,8 +47,8 @@ daemon. Free forever under Apache 2.0, built in Sweden.
   (`1M`) contexts across all four flagship Tier 1 families.
   [Measured speed](#speed) · [Long contexts](#long-contexts)
 - **Native multimodal vision without Python.** Pass `--mmproj` and `--image`
-  (or OpenAI/Anthropic image blocks) for pure-C, CUDA and Metal 4 vision
-  matching `transformers` float32 at `cos = 1.0000`. [Vision](#vision)
+  or send OpenAI or Anthropic image blocks. Five encoders run on CPU, CUDA
+  and Metal. [Vision and reference checks](#vision)
 - **Leave it running.** A 63 GB model sitting idle holds 35 MB of wired memory
   under Runner versus 60.8 GB under llama-server on the same Mac.
   [Idle memory](#designed-to-stay-on)
@@ -70,7 +70,7 @@ It takes about a minute to try: [quick start](#quick-start).
   <a href="docs/community-results.md">Community results</a>
 </p>
 
-> **Published release: 1.31.0.** Runner adds 3-tier `Kimi-K3.1-Pro` (`kimi`) inference, `runner derive` conversion, embedded `DSpark` confidence-gated drafting, `MoonViT-V2` vision (`--mmproj` and `--vision-lora`) and CPU LoRA training across VRAM, DDR5 `W-TinyLFU` caches and `O_DIRECT` `io_uring` NVMe streaming (with dynamic NVIDIA Blackwell `sm_120a` Tensor Core kernels on `sm_120` GPUs, falling back to `sm_86` CUDA or CPU elsewhere; single-NVMe cold-expert streaming remains storage-bandwidth bound). This release also loads NemoChonk Nano Compact H104 directly on Apple Silicon with one Metal slot, adds `runner derive --protect-spine`, `--kld-mode full-vocab-f64` and `--task` paired evaluation, and supports `--draft-conf-min` draft truncation plus `O(1)` `LFM2` `ShortConv` speculative rollback. See the [CHANGELOG](CHANGELOG.md) for model limits and test results.
+> **Published release: 1.31.0.** Runner can split [Kimi-K3.1-Pro](#files) across VRAM, host RAM and NVMe. On a single SSD, expert reads limit generation speed. The release includes `runner derive` conversion, embedded DSpark drafting, MoonViT-V2 vision and CPU LoRA training. The Linux binary includes the `sm_120a` Tensor Core kernel alongside `sm_86` PTX. This release also loads NemoChonk Nano Compact H104 directly on Apple Silicon with one Metal slot, adds `runner derive --protect-spine`, `--kld-mode full-vocab-f64` and `--task` paired evaluation, and supports `--draft-conf-min` draft truncation plus `O(1)` `LFM2` `ShortConv` speculative rollback. See the [CHANGELOG](CHANGELOG.md) for model limits and test results.
 >
 > **Version `1.31.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
@@ -219,7 +219,17 @@ and measured float32 fidelity — including the experiments that missed the bar.
   [Nano Compact](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Compact-GGUF) offers N4B (keeping its MTP block, compatible back to Runner's 1.30.0 release) and H104 for
   lower host memory use on Apple Silicon; Runner 1.31.0 loads H104
   directly with one Metal slot and `--hot-experts 104 --no-mtp`.
-  [Setup and trade-offs](MANUAL.md#nano-compact-on-apple-silicon).
+  [Setup and trade-offs](MANUAL.md#nano-compact-on-apple-silicon) ·
+  [H104 measurements on Apple M5](docs/benchmarks.md#nano-h104-metal).
+- **Kimi-K3.1-Pro for local batch work on a single SSD.**
+  The [unpruned 2.8T pack](https://huggingface.co/Joakimpalm-Zen/Kimi-K3.1-Pro-Q6K-IQ3XXS-DSpark-Runner)
+  totals 1,094.34 GB across 25 shards with a five-layer DSpark drafter and a
+  separate BF16 MoonViT-V2 projector. Point `-m` at shard 1. Runner splits the
+  protected Q6_K/Q8_0/BF16 spine between VRAM and RAM and streams IQ3_XXS
+  experts from NVMe using `O_DIRECT` and `io_uring` on Linux.
+  Development runs on an RTX 5060 Ti 16 GB with 64 GB DDR5 and one 2 TB
+  Gen4 SSD reached 0.39 tok/s cold (16 tokens) and 0.43 tok/s warm (64 tokens).
+  [Prefill reached 3.20 tok/s for 2,048 tokens](docs/benchmarks.md#kimi-single-ssd).
 - **Muse Glimmer 1.5 30B, block-ranked by `runner derive`.**
   [`Muse-Glimmer-1.5-30B-derive-GGUF`](https://huggingface.co/Joakimpalm-Zen/Muse-Glimmer-1.5-30B-derive-GGUF)
   (`17.95 GB`) keeps early and tail blocks at `Q5_K` and interior blocks at
@@ -272,12 +282,11 @@ Use `./runner recommend` to list supported files that fit this machine offline,
 <a id="vision"></a>
 ## <img src="site/assets/readme-section.svg" width="8" height="24" alt=""> Native multimodal vision without Python
 
-On `main`, Runner decodes PNG, JPEG, PPM and BMP images in pure C and executes
-the native vision encoders and multimodal projectors for all four flagship
-families — `inkling2v` (Inkling 2), `qwen3vl_merger` (`2x2` spatial merger) with
-3D interleaved M-RoPE (Qwen4), `pixtral` 2D RoPE (NemoChonk), and
-`muse-glimmer-1.5` pairwise 2D RoPE + bicubic position embeddings — across
-SIMD CPU, CUDA Tensor Cores and Apple Silicon Metal 4 `mpp::tensor_ops`:
+Runner decodes PNG, JPEG, PPM and BMP in C. Five vision encoders run on CPU,
+CUDA and Metal. They cover Inkling 2 (`inkling2v`), Qwen4 (`qwen3vl_merger`
+with 3D M-RoPE), NemoChonk (Pixtral), Muse Glimmer 1.5 and Kimi-K3.1-Pro
+(`kimi-k3`, MoonViT-V2 with PatchMergerMLPV2). On Apple Silicon, Kimi
+processes images on Metal and runs its text layers on the CPU.
 
 ```sh
 # CLI image turn (auto-discovers a unique sibling *mmproj*.gguf beside -m or in -hf; --no-mmproj opts out)
@@ -288,11 +297,12 @@ SIMD CPU, CUDA Tensor Cores and Apple Silicon Metal 4 `mpp::tensor_ops`:
 ./runner -m model.gguf --mmproj mmproj.gguf --serve
 ```
 
-All four vision encoders match `transformers` float32 reference embeddings at
-**`cos >= 0.999999998`** (`16.6 ms` Inkling 2, `35.0 ms` Qwen4, `113.0 ms`
-Pixtral, `118.1 ms` Muse-1.5 on Apple M5 Metal 4), and CUDA automatically
-switches to a `< 40 MiB` layer-streamed vision workspace whenever the text
-backbone already fills a 16 GB card.
+On Apple M5, Inkling 2, Qwen4, Pixtral and Muse reached cosine similarity
+`>= 0.999999998` against float32 reference embeddings in 16.6, 35.0, 113.0
+and 118.1 ms respectively. In a separate [MoonViT-V2 check](docs/benchmarks.md#kimi-single-ssd),
+CPU and CUDA each scored `1.000000` against PyTorch float32 across 600 visual
+tokens. CUDA can stream vision layers in under 40 MiB of workspace when
+the text model fills a 16 GB card.
 
 <a id="models-and-conversion"></a>
 <a id="derive"></a>
@@ -344,7 +354,7 @@ runs standalone: `--type-plan` assigns per-tensor formats (building an
 [8.99 GB Mellum 2.1 file](https://huggingface.co/Joakimpalm-Zen/Mellum2.1-12B-A2.5B-Thinking-selective-Q8_0-expQ5_K-GGUF)
 at `0.0293` KLD / `98.74%` margin-qualified top-1 where upstream `Q4_K_M` reads
 `0.1172`), `--prune-experts` trims cold MoE experts, `--remove-sublayer` drops a
-block's attention or FFN branch, and on `main` `runner derive` converts
+block's attention or FFN branch, and `runner derive` converts
 NemoChonk safetensors directly into hot-`MXFP4` + warm-`IQ3_XXS` selective GGUFs:
 
 ```sh
@@ -368,7 +378,7 @@ Runner attacks KV memory on three levels so weights stay resident:
 2. **Sliding-window ring allocation (`--kv-ring`).** Hybrid models with local
    sliding layers allocate only each local layer's window instead of `n_ctx`
    rows, with identical output ([`--kv-ring`](MANUAL.md#cli-kv-ring)).
-3. **Paged QSA, elastic KV-to-MoE VRAM lending & zero-copy UVA global arenas (`main`).**
+3. **Paged QSA, elastic KV-to-MoE VRAM lending & zero-copy UVA global arenas.**
    When global attention arenas exceed remaining VRAM up to `-c 1048576` (`1M`),
    Runner automatically pages QSA indexes (keeping `40/40` Qwen4 layers on a
    16 GB GPU at `32K`–`1M`), maps Inkling 2 global KV rings into pinned
@@ -379,7 +389,7 @@ Runner attacks KV memory on three levels so weights stay resident:
 
 ```sh
 ./runner -m model.gguf --serve -c 64k --kv k8v4
-# 1,048,576-token (1M) context on a 16 GB GPU + 64 GB RAM (main):
+# 1,048,576-token (1M) context on a 16 GB GPU + 64 GB RAM:
 ./runner -m Qwen4-35B-A3B-Q4_0-PLE-Q4_K-IQ3-recovered.gguf --serve -c 1m --kv fp4
 ```
 
@@ -466,10 +476,15 @@ scores the resulting adapter at the same `1.00`.
 
 `--train-gpu` offloads weight products to CUDA (~10 s/step on a consumer NVIDIA
 GPU vs 90 s on CPU for a 7B model) or Apple Silicon Metal, covering dense
-models, Qwen3.5/Clef hybrids, attention adapters on sparse-MoE models, and base
-vision encoder GEMMs across all four multimodal families (`--vision-lora
-all|projector|off` with `"image"` / `"images"` JSONL rows). Fixed `--lora` and
-per-request `--adapter` deltas run directly on the GPU across dense models,
+models, Qwen3.5/Clef hybrids and attention adapters on supported sparse MoEs.
+**Kimi text LoRA runs on CPU.** Use `--gpu off` and omit `--train-gpu`.
+Its routers and experts stay frozen.
+
+All [five vision encoders](#vision) support `--vision-lora all|projector|off`
+with `"image"` or `"images"` in JSONL rows. Use `projector` to leave the
+vision tower frozen.
+
+Fixed `--lora` and per-request `--adapter` deltas run directly on the GPU across dense models,
 Inkling 2 (CUDA & Metal), NemoChonk (`sm_120+` CUDA & Metal) and Qwen4 (Metal),
 and `--merge-lora` folds joint or single-domain adapters into either `model.gguf`
 or `mmproj.gguf`:
@@ -477,7 +492,7 @@ or `mmproj.gguf`:
 ```sh
 ./runner train data.jsonl -m base-Q4_K_M.gguf --steps 200 \
   --lora-rank 8 --train-gpu --out adapter.gguf
-# Joint text + Vision LoRA across Inkling 2, Qwen4, NemoChonk (Pixtral) & Muse-1.5:
+# Joint text and vision training with GPU offload on a supported model:
 ./runner train vlm.jsonl -m model.gguf --mmproj mmproj.gguf \
   --vision-lora all --train-gpu --out vlm-adapter.gguf
 ./runner -m model.gguf --mmproj mmproj.gguf --lora vlm-adapter.gguf --serve
