@@ -3945,6 +3945,93 @@ int main(void) {
                                 strstr(fjw.b.s, "\"device\":null") != NULL;
             free(fjw.b.s);
             km_test_unsetenv("RUNNER_KIMI_VRAM_MIB");
+
+            // Verify model_kimi_fit_print JSON + text serialization when RAM probes are unavailable
+            // (KIMI_RAM_BUDGET_UNKNOWN: nulls in JSON, "unknown" in text, device-only spare when GPU active,
+            // never 18446744073709551615 or negative int64 overflow) vs explicit 0-byte known budget!
+            {
+                char fit_txt_p[576];
+                snprintf(fit_txt_p, sizeof(fit_txt_p), "%s/fit_txt_ser.txt", tmp_dir);
+                model_params mp_h = { .n_ctx = 256, .n_batch = 32, .n_threads = 4, .gpu_mode = GPU_OFF };
+
+                // (i) Unknown RAM probes (0, 0) on host: null host bytes/spare, "unknown" in text, rc == 0
+                kimi_fit_test_set_ram_probes(1, 0ULL, 0ULL);
+                fj fju;
+                fj_begin(&fju, gguf_dsp);
+                int rcu_j = model_kimi_fit_print(&gf_fit, gguf_dsp, 256, &mp_h, 1, &fju);
+                fj_finish(&fju);
+                bool unk_j_ok = (rcu_j == 0) && fju.b.s && !fju.b.failed &&
+                                strstr(fju.b.s, "\"available_ram_bytes\":null") != NULL &&
+                                strstr(fju.b.s, "\"available_host_bytes\":null") != NULL &&
+                                strstr(fju.b.s, "\"spare_host_bytes\":null") != NULL &&
+                                strstr(fju.b.s, "\"spare_bytes\":null") != NULL &&
+                                strstr(fju.b.s, "18446744073709551615") == NULL;
+                free(fju.b.s);
+
+                FILE *ftu = fopen(fit_txt_p, "wb");
+                if (!ftu) { kimi_fit_test_set_ram_probes(0, 0ULL, 0ULL); gguf_close(&gf_fit); return 1; }
+                int rcu_t = model_kimi_fit_print_to(&gf_fit, gguf_dsp, 256, &mp_h, 1, NULL, ftu);
+                fclose(ftu);
+                size_t tsz = 0;
+                char *tbuf = (char *)plat_read_file(fit_txt_p, 1ULL << 20, &tsz);
+                bool unk_t_ok = (rcu_t == 0) && tbuf &&
+                                strstr(tbuf, "GiB / unknown (") != NULL &&
+                                strstr(tbuf, "17179869184") == NULL;
+                free(tbuf);
+
+                // (ii) Explicit 0-byte known RAM budget on host: 0 available_host_bytes, negative spare, DOES NOT FIT
+                kimi_fit_test_set_ram_probes(2, 0ULL, 0ULL);
+                fj fjz;
+                fj_begin(&fjz, gguf_dsp);
+                int rcz_j = model_kimi_fit_print(&gf_fit, gguf_dsp, 256, &mp_h, 1, &fjz);
+                fj_finish(&fjz);
+                bool zero_j_ok = (rcz_j == 1) && fjz.b.s && !fjz.b.failed &&
+                                 strstr(fjz.b.s, "\"code\":\"pages\"") != NULL &&
+                                 strstr(fjz.b.s, "\"available_ram_bytes\":0") != NULL &&
+                                 strstr(fjz.b.s, "\"available_host_bytes\":0") != NULL &&
+                                 strstr(fjz.b.s, "\"spare_host_bytes\":-") != NULL &&
+                                 strstr(fjz.b.s, "\"spare_bytes\":-") != NULL;
+                free(fjz.b.s);
+
+                FILE *ftz = fopen(fit_txt_p, "wb");
+                if (!ftz) { kimi_fit_test_set_ram_probes(0, 0ULL, 0ULL); gguf_close(&gf_fit); return 1; }
+                int rcz_t = model_kimi_fit_print_to(&gf_fit, gguf_dsp, 256, &mp_h, 1, NULL, ftz);
+                fclose(ftz);
+                tbuf = (char *)plat_read_file(fit_txt_p, 1ULL << 20, &tsz);
+                bool zero_t_ok = (rcz_t == 1) && tbuf &&
+                                 strstr(tbuf, " / 0.00 GiB (") != NULL &&
+                                 strstr(tbuf, "DOES NOT FIT") != NULL;
+                free(tbuf);
+
+                // (iii) When CUDA device placement is active + unknown RAM probes: spare_bytes reports positive device spare!
+                bool unk_dev_ok = true;
+#ifdef RUNNER_GPU_CUDA
+                if (gpu_available(gname, sizeof(gname))) {
+                    kimi_fit_test_set_ram_probes(1, 0ULL, 0ULL);
+                    (void)plat_setenv("RUNNER_KIMI_VRAM_MIB", "2048");
+                    fj fjd;
+                    fj_begin(&fjd, gguf_dsp);
+                    int rcd = model_kimi_fit_print(&gf_fit, gguf_dsp, 256, &mp_fit, 1, &fjd);
+                    fj_finish(&fjd);
+                    km_test_unsetenv("RUNNER_KIMI_VRAM_MIB");
+                    unk_dev_ok = (rcd == 0) && fjd.b.s && !fjd.b.failed &&
+                                 strstr(fjd.b.s, "\"plan\":\"device\"") != NULL &&
+                                 strstr(fjd.b.s, "\"available_host_bytes\":null") != NULL &&
+                                 strstr(fjd.b.s, "\"spare_host_bytes\":null") != NULL &&
+                                 strstr(fjd.b.s, "\"spare_bytes\":null") == NULL &&
+                                 strstr(fjd.b.s, "\"spare_bytes\":-") == NULL &&
+                                 strstr(fjd.b.s, "18446744073709551615") == NULL;
+                    free(fjd.b.s);
+                }
+#endif
+                kimi_fit_test_set_ram_probes(0, 0ULL, 0ULL);
+                if (!unk_j_ok || !unk_t_ok || !zero_j_ok || !zero_t_ok || !unk_dev_ok) {
+                    fprintf(stderr, "FAIL: fit unknown/zero RAM serialization check failed (%d,%d,%d,%d,%d)\n",
+                            (int)unk_j_ok, (int)unk_t_ok, (int)zero_j_ok, (int)zero_t_ok, (int)unk_dev_ok);
+                    gguf_close(&gf_fit);
+                    return 1;
+                }
+            }
             gguf_close(&gf_fit);
 
             if (!json_host_ok) {

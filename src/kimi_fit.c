@@ -1367,8 +1367,19 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
     p->ram_total = fixed_ram + p->ram_exps_lru;
 }
 
-int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
-                         const model_params *mp, int slots, struct fj *w) {
+static int      g_kimi_fit_test_ram_mode  = 0;
+static uint64_t g_kimi_fit_test_ram_avail = 0ULL;
+static uint64_t g_kimi_fit_test_ram_total = 0ULL;
+
+void kimi_fit_test_set_ram_probes(int mode, uint64_t avail_b, uint64_t total_b) {
+    g_kimi_fit_test_ram_mode  = mode;
+    g_kimi_fit_test_ram_avail = avail_b;
+    g_kimi_fit_test_ram_total = total_b;
+}
+
+int model_kimi_fit_print_to(gguf_file *g, const char *path, int n_ctx_want,
+                            const model_params *mp, int slots, struct fj *w, FILE *txt_out) {
+    if (!txt_out) txt_out = stdout;
     kimi_shape s;
     char why[512] = "";
     int hot_ov = (mp && mp->hot_experts_given) ? mp->hot_experts : -1;
@@ -1442,8 +1453,10 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         vram_free = 15ULL * 1024ULL * 1024ULL * 1024ULL;
         vram_tot  = 16ULL * 1024ULL * 1024ULL * 1024ULL;
     }
-    uint64_t ram_avail = plat_ram_available_bytes();
-    uint64_t ram_total = plat_ram_bytes();
+    uint64_t ram_avail = (g_kimi_fit_test_ram_mode != 0)
+                       ? g_kimi_fit_test_ram_avail : plat_ram_available_bytes();
+    uint64_t ram_total = (g_kimi_fit_test_ram_mode != 0)
+                       ? g_kimi_fit_test_ram_total : plat_ram_bytes();
     uint64_t vram_budget = (uint64_t)vram_free;
     // Match runtime RUNNER_KIMI_VRAM_MIB cap; removed once `--reserve vram` governs ARCH_KIMI directly.
     const char *evram = getenv("RUNNER_KIMI_VRAM_MIB");
@@ -1451,8 +1464,12 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         uint64_t cap_b = (uint64_t)strtoull(evram, NULL, 10) * 1024ULL * 1024ULL;
         if (cap_b < vram_budget) vram_budget = cap_b;
     }
-    uint64_t ram_budget  = ram_avail > 0 ? ram_avail
-                         : (ram_total > 0 ? (ram_total * 85ULL / 100ULL) : KIMI_RAM_BUDGET_UNKNOWN);
+    uint64_t ram_budget  = (g_kimi_fit_test_ram_mode == 2)
+                         ? 0ULL
+                         : (ram_avail > 0 ? ram_avail
+                            : (ram_total > 0 ? (ram_total * 85ULL / 100ULL) : KIMI_RAM_BUDGET_UNKNOWN));
+    bool ram_known       = (ram_budget != KIMI_RAM_BUDGET_UNKNOWN);
+    bool avail_probe_ok  = (ram_avail > 0ULL) || (g_kimi_fit_test_ram_mode == 2);
 
     kimi_fit_plan plan;
     kimi_compute_fit_plan(&s, n_ctx, n_batch, n_threads, slots, dspark_on, has_gpu,
@@ -1464,7 +1481,7 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     // so an insufficient VRAM budget (e.g. RUNNER_KIMI_VRAM_MIB=0 or 128) reports host fallback!
     bool use_dev = plan.use_gpu;
     bool vram_ok = !use_dev || plan.vram_total <= vram_budget;
-    bool ram_ok  = (ram_budget == KIMI_RAM_BUDGET_UNKNOWN) || (plan.ram_total <= ram_budget);
+    bool ram_ok  = !ram_known || (plan.ram_total <= ram_budget);
     bool fits_3tier = vram_ok && ram_ok;
 
     if (w) {
@@ -1501,7 +1518,7 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         fj_end(w);
 
         fj_obj(w, "machine");
-        fj_u64_or_null(w, "available_ram_bytes", ram_avail > 0, ram_avail);
+        fj_u64_or_null(w, "available_ram_bytes", avail_probe_ok, ram_avail);
         fj_str(w, "gpu", has_gpu ? gpu_name : NULL);
         fj_end(w);
 
@@ -1525,13 +1542,14 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         fj_end(w);
         fj_end(w);
 
+        int64_t hspare = ram_known ? fj_spare(ram_budget, plan.ram_total) : 0;
         fj_obj(w, "plans");
         fj_obj(w, "host");
         fj_str(w, "code", fits_3tier ? "fits" : "pages");
         fj_str(w, "kv_format", "f16");
         fj_u64(w, "required_host_bytes", plan.ram_total);
-        fj_u64_or_null(w, "available_host_bytes", ram_budget > 0, ram_budget);
-        fj_i64_or_null(w, "spare_host_bytes", ram_budget > 0, fj_spare(ram_budget, plan.ram_total));
+        fj_u64_or_null(w, "available_host_bytes", ram_known, ram_known ? ram_budget : 0ULL);
+        fj_i64_or_null(w, "spare_host_bytes", ram_known, hspare);
         fj_end(w);
         if (!use_dev) {
             fj_null(w, "device");
@@ -1540,8 +1558,8 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
             fj_str(w, "code", fits_3tier ? "fits" : "pages");
             fj_str(w, "kv_format", "f16");
             fj_u64(w, "required_host_bytes", plan.ram_total);
-            fj_u64_or_null(w, "available_host_bytes", ram_budget > 0, ram_budget);
-            fj_i64_or_null(w, "spare_host_bytes", ram_budget > 0, fj_spare(ram_budget, plan.ram_total));
+            fj_u64_or_null(w, "available_host_bytes", ram_known, ram_known ? ram_budget : 0ULL);
+            fj_i64_or_null(w, "spare_host_bytes", ram_known, hspare);
             fj_obj(w, "placement");
             fj_str(w, "backend", "cuda");
             fj_str(w, "device", gpu_name);
@@ -1563,12 +1581,17 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         fj_str(w, "code", fits_3tier ? "fits" : "pages");
         fj_str(w, "plan", use_dev ? "device" : "host");
         fj_str(w, "kv_format", "f16");
-        int64_t spare = fj_spare(ram_budget, plan.ram_total);
-        if (use_dev) {
+        bool spare_known = use_dev || ram_known;
+        int64_t spare = 0;
+        if (use_dev && ram_known) {
             int64_t dspare = fj_spare(vram_budget, plan.vram_total);
-            if (dspare < spare) spare = dspare;
+            spare = (dspare < hspare) ? dspare : hspare;
+        } else if (use_dev) {
+            spare = fj_spare(vram_budget, plan.vram_total);
+        } else if (ram_known) {
+            spare = hspare;
         }
-        fj_i64_or_null(w, "spare_bytes", use_dev || ram_budget > 0, spare);
+        fj_i64_or_null(w, "spare_bytes", spare_known, spare);
         fj_end(w);
 
         fj_arr(w, "gates");
@@ -1582,42 +1605,57 @@ int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     }
 
     const char *cold_lbl = s.n_moe_blocks > 0 ? km_exp_type_label((int)s.cold_exp_type[s.n_layers - 1], s.cold_rans) : "none";
-    printf("fit: %s\n", path);
-    printf("  model         kimi (%d layers: %d KDA, %d Gated-DSA, %d AttnRes blocks; %d/%d active LatentMoE experts%s)\n",
-           s.n_layers, s.n_kda_blocks, s.n_dsa_blocks, s.n_attn_res_blocks,
-           s.n_expert_used, s.n_expert,
-           plan.dspark_on ? " + embedded 5L DSpark drafter" : "");
-    printf("  context       %d tokens (trained %d), %d slot%s\n",
-           plan.n_ctx, s.n_ctx_train, slots, slots == 1 ? "" : "s");
-    printf("  file weights  %.2f GiB (spine %.2f GiB, DSpark %.2f GiB, routed %.2f GiB in %s)\n",
-           (double)s.total_weight_bytes / 1073741824.0,
-           (double)s.spine_bytes / 1073741824.0,
-           (double)s.dspark_bytes / 1073741824.0,
-           (double)(s.routed_hot_bytes + s.routed_cold_bytes) / 1073741824.0,
-           cold_lbl);
+    fprintf(txt_out, "fit: %s\n", path);
+    fprintf(txt_out, "  model         kimi (%d layers: %d KDA, %d Gated-DSA, %d AttnRes blocks; %d/%d active LatentMoE experts%s)\n",
+            s.n_layers, s.n_kda_blocks, s.n_dsa_blocks, s.n_attn_res_blocks,
+            s.n_expert_used, s.n_expert,
+            plan.dspark_on ? " + embedded 5L DSpark drafter" : "");
+    fprintf(txt_out, "  context       %d tokens (trained %d), %d slot%s\n",
+            plan.n_ctx, s.n_ctx_train, slots, slots == 1 ? "" : "s");
+    fprintf(txt_out, "  file weights  %.2f GiB (spine %.2f GiB, DSpark %.2f GiB, routed %.2f GiB in %s)\n",
+            (double)s.total_weight_bytes / 1073741824.0,
+            (double)s.spine_bytes / 1073741824.0,
+            (double)s.dspark_bytes / 1073741824.0,
+            (double)(s.routed_hot_bytes + s.routed_cold_bytes) / 1073741824.0,
+            cold_lbl);
     if (use_dev) {
-        printf("  vram tier     %s (%.2f / %.2f GiB: %d spine layers, KDA state %.2f GiB, DSA KV %.2f GiB%s)\n",
-               gpu_name,
-               (double)plan.vram_total / 1073741824.0,
-               (double)vram_budget / 1073741824.0,
-               plan.vram_spine_layers,
-               (double)plan.vram_kda_rings / 1073741824.0,
-               (double)plan.vram_dsa_kv / 1073741824.0,
-               plan.dspark_on ? ", DSpark" : "");
+        fprintf(txt_out, "  vram tier     %s (%.2f / %.2f GiB: %d spine layers, KDA state %.2f GiB, DSA KV %.2f GiB%s)\n",
+                gpu_name,
+                (double)plan.vram_total / 1073741824.0,
+                (double)vram_budget / 1073741824.0,
+                plan.vram_spine_layers,
+                (double)plan.vram_kda_rings / 1073741824.0,
+                (double)plan.vram_dsa_kv / 1073741824.0,
+                plan.dspark_on ? ", DSpark" : "");
     }
-    printf("  ddr5 tier     %.2f / %.2f GiB (%d FreeToken spine layers = %.2f GiB, %d/%d warm/LRU experts/layer = %.2f GiB, io_uring ring = %.2f GiB)\n",
-           (double)plan.ram_total / 1073741824.0,
-           (double)ram_budget / 1073741824.0,
-           plan.ddr5_spine_layers,
-           (double)plan.ram_spine / 1073741824.0,
-           plan.ddr5_lru_per_layer, s.n_expert,
-           (double)plan.ram_exps_lru / 1073741824.0,
-           (double)plan.ram_uring_staging / 1073741824.0);
+    if (ram_known) {
+        fprintf(txt_out, "  ddr5 tier     %.2f / %.2f GiB (%d FreeToken spine layers = %.2f GiB, %d/%d warm/LRU experts/layer = %.2f GiB, io_uring ring = %.2f GiB)\n",
+                (double)plan.ram_total / 1073741824.0,
+                (double)ram_budget / 1073741824.0,
+                plan.ddr5_spine_layers,
+                (double)plan.ram_spine / 1073741824.0,
+                plan.ddr5_lru_per_layer, s.n_expert,
+                (double)plan.ram_exps_lru / 1073741824.0,
+                (double)plan.ram_uring_staging / 1073741824.0);
+    } else {
+        fprintf(txt_out, "  ddr5 tier     %.2f GiB / unknown (%d FreeToken spine layers = %.2f GiB, %d/%d warm/LRU experts/layer = %.2f GiB, io_uring ring = %.2f GiB)\n",
+                (double)plan.ram_total / 1073741824.0,
+                plan.ddr5_spine_layers,
+                (double)plan.ram_spine / 1073741824.0,
+                plan.ddr5_lru_per_layer, s.n_expert,
+                (double)plan.ram_exps_lru / 1073741824.0,
+                (double)plan.ram_uring_staging / 1073741824.0);
+    }
     if (plan.nvme_cold_per_layer > 0) {
-        printf("  nvme tier     %.2f GiB (%d/%d cold experts/layer @ %" PRIu64 " B 4K-aligned O_DIRECT io_uring bundle)\n",
-               (double)plan.nvme_cold_bytes / 1073741824.0,
-               plan.nvme_cold_per_layer, s.n_expert, s.cold_bundle_stride);
+        fprintf(txt_out, "  nvme tier     %.2f GiB (%d/%d cold experts/layer @ %" PRIu64 " B 4K-aligned O_DIRECT io_uring bundle)\n",
+                (double)plan.nvme_cold_bytes / 1073741824.0,
+                plan.nvme_cold_per_layer, s.n_expert, s.cold_bundle_stride);
     }
-    printf("  verdict       %s\n", fits_3tier ? "FITS (3-tier zero-SSD-spine)" : "DOES NOT FIT");
+    fprintf(txt_out, "  verdict       %s\n", fits_3tier ? "FITS (3-tier zero-SSD-spine)" : "DOES NOT FIT");
     return fits_3tier ? 0 : 1;
+}
+
+int model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
+                         const model_params *mp, int slots, struct fj *w) {
+    return model_kimi_fit_print_to(g, path, n_ctx_want, mp, slots, w, stdout);
 }

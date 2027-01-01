@@ -275,5 +275,8 @@ static inline int kimi_auto_lru_per_layer(uint64_t avail_ram_bytes, int n_moe_bl
 
 int  model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                           const model_params *mp, int slots, struct fj *w);
+int  model_kimi_fit_print_to(gguf_file *g, const char *path, int n_ctx_want,
+                             const model_params *mp, int slots, struct fj *w, FILE *txt_out);
+void kimi_fit_test_set_ram_probes(int mode, uint64_t avail_b, uint64_t total_b);
 
 #endif // RUNNER_KIMI_H
