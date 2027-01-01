@@ -3791,6 +3791,7 @@ static int feed_byte(sval *v, uint8_t c) {
 
     case P_RAW: {
         if (n->n_lits && n->n_alts) {
+            if (n->raw_ws_at && f->sub == n->raw_ws_at && json_is_ws(c)) return 0;
             int matched=raw_prefix(n->lits[0],f->sub,c);
             if ((size_t)matched==strlen(n->lits[0])) {
                 // Replace the raw frame in place; the marker was consumed,
@@ -3861,6 +3862,8 @@ bool sval_raw_marker_opens(const sval *v, const char *spelling, int n) {
         bool ok = true;
         for (int i = 0; i < n; i++) {
             if ((size_t)at >= ml) return true;   // the marker completed inside the spelling
+            if (f->node->raw_ws_at && at == f->node->raw_ws_at &&
+                json_is_ws((uint8_t)spelling[i])) continue;
             if ((unsigned char)spelling[i] != (unsigned char)marker[at]) { ok = false; break; }
             at++;
         }

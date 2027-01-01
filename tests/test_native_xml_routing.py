@@ -288,7 +288,8 @@ def test_qwen38_buffered_prose_and_three_calls(qwen38):
     assert len({c["id"] for c in calls}) == 3
 
 
-def test_qwen38_default_thinking_reasons_then_calls(qwen38):
+@pytest.mark.parametrize("conditional", [False, True])
+def test_qwen38_default_thinking_reasons_then_calls(qwen38, conditional):
     """At the family's default (thinking on, xhigh) the generation prompt
     opens the reasoning block, so the stream starts inside it: the reasoning
     goes to reasoning_content, the prose to content, the call to
@@ -298,6 +299,7 @@ def test_qwen38_default_thinking_reasons_then_calls(qwen38):
     body = {"model": qwen38.model_id, "max_tokens": 600,
             "messages": [{"role": "user", "content": "List the files."}],
             "tools": [BASH], "runner_test_reply": reply}
+    body["conditional_tool_calls"] = conditional
     events = _post(qwen38, "/v1/chat/completions", dict(body, stream=True),
                    stream=True)
     content, calls, finish = _chat_stream(events)
@@ -317,7 +319,8 @@ def test_qwen38_default_thinking_reasons_then_calls(qwen38):
     assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {"command": "ls"}
 
 
-def test_qwen38_budget_cut_inside_a_call_keeps_length(qwen38):
+@pytest.mark.parametrize("conditional", [False, True])
+def test_qwen38_budget_cut_inside_a_call_keeps_length(qwen38, conditional):
     """A token budget that cuts the third block: the two complete calls
     arrive, the partial one is dropped (never completed), and the turn says
     length on both paths."""
@@ -329,6 +332,7 @@ def test_qwen38_budget_cut_inside_a_call_keeps_length(qwen38):
     # reply a byte per token (it has spaces), so the count is the byte offset
     cut = len(THREE_CALLS) - len(_call("glob", pattern="**/boss.yaml")) + 25
     body["max_tokens"] = cut
+    body["conditional_tool_calls"] = conditional
     d = _post(qwen38, "/v1/chat/completions", body)
     ch = d["choices"][0]
     assert ch["finish_reason"] == "length", d
@@ -368,13 +372,14 @@ def test_qwen38_invalid_block_is_reported_not_served(qwen38):
     _no_framing(content)
 
 
-def test_qwen38_prose_mentioning_the_tag_is_content(qwen38):
+@pytest.mark.parametrize("conditional", [False, True])
+def test_qwen38_prose_mentioning_the_tag_is_content(qwen38, conditional):
     reply = "Wrap calls in a <tool_call> block, as the docs say."
     d = _post(qwen38, "/v1/chat/completions", {
         "model": qwen38.model_id, "max_tokens": 600,
         "messages": [{"role": "user", "content": "How do I call tools?"}],
         "tools": [BASH], "chat_template_kwargs": NO_THINK,
-        "runner_test_reply": reply})
+        "conditional_tool_calls": conditional, "runner_test_reply": reply})
     ch = d["choices"][0]
     assert ch["finish_reason"] == "stop", d
     assert ch["message"]["content"] == reply, d
@@ -383,7 +388,7 @@ def test_qwen38_prose_mentioning_the_tag_is_content(qwen38):
         "model": qwen38.model_id, "max_tokens": 600, "stream": True,
         "messages": [{"role": "user", "content": "How do I call tools?"}],
         "tools": [BASH], "chat_template_kwargs": NO_THINK,
-        "runner_test_reply": reply}, stream=True)
+        "conditional_tool_calls": conditional, "runner_test_reply": reply}, stream=True)
     content, calls, finish = _chat_stream(events)
     assert (finish, content, calls) == ("stop", reply, {})
 
@@ -660,3 +665,151 @@ def test_a_guard_ended_open_call_is_a_cut_turn_on_both_surfaces(qwen38):
     assert finish == "length", events
     assert not calls, calls
 
+
+
+def test_conditional_tool_calls_are_request_local(qwen38):
+    body = {"model": qwen38.model_id, "messages": [{"role": "user", "content": "?"}],
+            "tools": [GLOB], "max_tokens": 64, "chat_template_kwargs": NO_THINK,
+            "runner_test_reply": "No match."}
+    for enabled in (True, False):
+        d = _post(qwen38, "/v1/chat/completions",
+                  dict(body, conditional_tool_calls=enabled))
+        proto = d["runner_telemetry"]["tool_protocol"]
+        assert proto["constrained"] is enabled
+        assert proto["parse_only"] is not enabled
+        ch = d["choices"][0]
+        assert ch["finish_reason"] == "stop" and ch["message"]["content"] == "No match."
+        assert not ch["message"].get("tool_calls")
+
+
+@pytest.mark.parametrize("extra", [
+    {"conditional_tool_calls": "true"}, {"tools": []}, {"tool_choice": "none"},
+    {"tool_choice": "required"}, {"response_format": {"type": "json_object"}},
+    {"format": {"type": "object"}},
+])
+def test_conditional_rejects_conflicting_requests(qwen38, extra):
+    body = {"messages": [{"role": "user", "content": "?"}], "tools": [GLOB],
+            "conditional_tool_calls": True, "max_tokens": 2, **extra}
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _post(qwen38, "/v1/chat/completions", body)
+    assert err.value.code == 400
+    assert b"conditional_tool_calls" in err.value.read()
+
+
+@pytest.mark.parametrize("params", [
+    {"type": "string"}, {"type": "object", "required": ["missing"]},
+    {"type": "object", "properties": {"pattern": {"type": "string", "minLength": 2}}},
+    {"type": "object", "oneOf": [{"properties": {"x": {"type": "integer"}}}]},
+])
+def test_conditional_rejects_unrepresentable_parameters(qwen38, params):
+    tool = {"type": "function", "function": {"name": "glob", "parameters": params}}
+    body = {"messages": [{"role": "user", "content": "?"}], "tools": [tool],
+            "conditional_tool_calls": True, "max_tokens": 2}
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _post(qwen38, "/v1/chat/completions", body)
+    assert err.value.code == 400
+
+
+def _conditional_turn(srv, reply, **extra):
+    body = {"messages": [{"role": "user", "content": "?"}], "tools": [GLOB],
+            "conditional_tool_calls": True, "chat_template_kwargs": NO_THINK,
+            "runner_test_reply": reply, "max_tokens": 512, **extra}
+    path = "/v1/chat/completions"
+    d = _post(srv, path, body)
+    ch = d["choices"][0]
+    msg = ch["message"]
+    calls = [(c["function"]["name"], json.loads(c["function"]["arguments"]))
+             for c in msg.get("tool_calls", [])]
+    actual = msg.get("content") or "", calls, ch["finish_reason"]
+    content, scalls, finish = _chat_stream(_post(srv, path, dict(body, stream=True), stream=True))
+    assert sorted(scalls) == list(range(len(calls)))
+    assert actual == (content, [(c["name"], json.loads(c["args"])) for c in scalls.values()], finish)
+    return actual
+
+
+@pytest.mark.parametrize("reply", ["Tag <tool_call>", "Tag <tool_call>\nexample",
+                                   "Tag <tool_call>\n<func"])
+def test_conditional_requires_the_whole_opener(qwen38, reply):
+    assert _conditional_turn(qwen38, reply) == (reply, [], "stop")
+
+
+def test_conditional_preserves_tool_stop_rejection(qwen38):
+    body = {"messages": [{"role": "user", "content": "?"}], "tools": [GLOB],
+            "conditional_tool_calls": True, "stop": "cut-here"}
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _post(qwen38, "/v1/chat/completions", body)
+    assert err.value.code == 400
+    assert b"stop and stop_token_ids" in err.value.read()
+
+
+def test_conditional_referenced_string_keeps_its_type(qwen38):
+    params = {"type": "object", "$defs": {"path": {"type": "string"}},
+              "properties": {"pattern": {"$ref": "#/$defs/path"}}, "required": ["pattern"]}
+    tool = {"type": "function", "function": {"name": "glob", "parameters": params}}
+    assert _conditional_turn(qwen38, _call("glob", pattern="123"), tools=[tool]) == (
+        "", [("glob", {"pattern": "123"})], "tool_calls")
+
+
+@pytest.mark.parametrize("template", ["qwen4", "qwen38", "qwen3-coder"])
+def test_conditional_accepts_xml_after_prose(model, template):
+    with _server(model, template) as srv:
+        for gap in ["", "\r\n\t "]:
+            reply = "Checking. " + _call("glob", pattern="*.txt").replace(">\n<function=", ">" + gap + "<function=")
+            assert _conditional_turn(srv, reply) == (
+                "Checking. ", [("glob", {"pattern": "*.txt"})], "tool_calls")
+
+
+def test_conditional_answer_after_reasoning_cap(qwen38):
+    # The fixture spends the first half on reasoning, then ends the call
+    # with a stop token that decodes to zero bytes.
+    body = {"messages": [{"role": "user", "content": "?"}], "tools": [GLOB],
+            "conditional_tool_calls": True, "max_tokens": 320,
+            "runner_test_reply": "x" * 160 + _call("glob", pattern="a")}
+    d = _post(qwen38, "/v1/chat/completions", body)
+    assert d["runner_telemetry"].get("finish_detail") == "reasoning_limit"
+    ch = d["choices"][0]
+    assert ch["finish_reason"] == "tool_calls"
+    assert json.loads(ch["message"]["tool_calls"][0]["function"]["arguments"]) == {"pattern": "a"}
+
+
+@pytest.mark.parametrize("path, fields", [
+    ("/v1/completions", {"prompt": "?"}),
+    ("/v1/responses", {"input": "?"}),
+    ("/v1/messages", {"messages": [{"role": "user", "content": "?"}]}),
+])
+def test_conditional_requires_chat_completions(qwen38, path, fields):
+    body = {"model": qwen38.model_id, "conditional_tool_calls": True,
+            "max_tokens": 2, **fields}
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _post(qwen38, path, body)
+    assert err.value.code == 400
+    assert b"conditional_tool_calls" in err.value.read()
+
+
+def test_conditional_rejects_other_templates(model):
+    with _server(model, "granite42") as srv:
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _conditional_turn(srv, "Text.")
+        assert err.value.code == 400
+        assert b"conditional_tool_calls" in err.value.read()
+
+
+@pytest.mark.parametrize("invalid", [_call("missing"), _call("glob")])
+def test_conditional_masks_invalid_call_before_later_valid_one(qwen38, invalid):
+    reply = invalid + "\n" + _call("glob", pattern="later")
+    _, calls, finish = _conditional_turn(qwen38, reply)
+    assert not calls and finish == "error"
+
+
+def test_conditional_single_call_bound(qwen38):
+    reply = _call("glob", pattern="one") + "\n" + _call("glob", pattern="two")
+    content, calls, _ = _conditional_turn(qwen38, reply, parallel_tool_calls=False)
+    assert not content.strip()
+    assert calls == [("glob", {"pattern": "one"})]
+
+
+@pytest.mark.parametrize("parallel, count", [(False, 1), (True, 8)])
+def test_conditional_finishes_at_call_limit(qwen38, parallel, count):
+    reply = "\n".join(_call("glob", pattern=str(i)) for i in range(count))
+    assert _conditional_turn(qwen38, reply, parallel_tool_calls=parallel, max_tokens=1024) == (
+        "", [("glob", {"pattern": str(i)}) for i in range(count)], "tool_calls")

@@ -244,6 +244,7 @@ curl -L -o model.gguf https://huggingface.co/ibm-granite/granite-4.1-3b-GGUF/res
       <div class="card">
         <h3>Long agent turns stay on track</h3>
         <p>A reasoning budget closes an over-long reasoning turn with a short sentence in the model's own voice, so the answer keeps its whole budget; the loop guard closes a reasoning turn that has started repeating; a tool call cut short says which values the closer wrote rather than the model. Each is a serving control, named in the response telemetry when it fired.</p>
+        <p>For Qwen XML tools, <a href="{{repo}}/blob/main/MANUAL.md#conditional-tool-calls"><code>conditional_tool_calls</code></a> lets the model answer in prose and enforces the schema when a function opens. A cut call is discarded.</p>
       </div>
       <div class="card">
         <h3>Suspend, resume, fork</h3>

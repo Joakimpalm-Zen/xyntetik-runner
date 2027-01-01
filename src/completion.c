@@ -2339,7 +2339,7 @@ static int envelope_map_buffered(const tool_envelope *env, gen_ctx *g, sbuf *tc,
         doc = turn.s;
         doc_n = turn.n;
     }
-    if (env->parse_only) {
+    if (env->parse_only || env->conditional) {
         // The demultiplexer IS the parser here, run over the finished turn,
         // so the buffered response carries exactly the calls a streamed one
         // would have. A fault (an invalid block, a call left open) does not
@@ -2604,6 +2604,9 @@ static const char *unsupported_completion_field(jv *req, int api) {
     v = jv_get(req, "echo");
     if (api != API_TEXT && !absent(v) && (v->type != J_BOOL || v->b))
         return "echo";
+    v = jv_get(req, "conditional_tool_calls");
+    if (api != API_CHAT && !absent(v) && (v->type != J_BOOL || v->b))
+        return "conditional_tool_calls";
     v = jv_get(req, "prompt_logprobs");
     if (api != API_TEXT && !absent(v)) return "prompt_logprobs";
     // `user` is advisory rather than an inference control, but recognizing it
@@ -4052,6 +4055,10 @@ static bool creq_response_format(const creq_ctx *c, completion_req *q, creq_err 
         }
     }
     q->json_mode = request_json_mode(req);
+    if (c->env && c->env->conditional && (q->json_mode || request_schema(req))) {
+        creq_set(err, 400, "conditional_tool_calls requires a free-text answer branch");
+        return false;
+    }
     return true;
 }
 

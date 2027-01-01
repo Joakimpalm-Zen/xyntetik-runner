@@ -2492,7 +2492,12 @@ static bool constraint_done(const engine *e, bool schema) {
 }
 
 bool engine_constraint_complete(const engine *e) {
-    if (e->schema) return constraint_done(e, true);
+    // A decoded-empty stop token completes the free-text tail without
+    // sending the sentinel through the byte validator. Keep a finished
+    // call even if the earlier reasoning prelude reached its limit.
+    if (e->schema) return constraint_done(e, true) ||
+        (((const snode *)e->schema)->no_auto_close && e->hit_stop &&
+         e->constraint_phase == CP_OUTPUT && sval_at_raw_tail(&e->sv));
     return e->json_mode && constraint_done(e, false);
 }
 
@@ -3299,6 +3304,12 @@ static int grammar_draft(engine *e, int32_t *d, int max_d) {
 // budget expired mid-document: complete it so constrained output stays valid
 // JSON (the caller's finish_reason stays "length")
 static void constraint_close(engine *e, gen_cb cb, void *ud) {
+    // A cut conditional turn keeps completed calls only. Closing the
+    // grammar here could supply arguments the model never generated.
+    if (e->schema && ((const snode *)e->schema)->no_auto_close) {
+        cdoc_release(e);
+        return;
+    }
     e->constraint_closing = true;
     // A hard token ceiling may land inside the reasoning prelude. Preserve the
     // constrained-output contract by synthesizing the same minimal valid tail

@@ -1,0 +1,1 @@
+- Chat Completions accepts `conditional_tool_calls: true` for automatic Qwen4, Qwen 3.8 and Qwen3-Coder XML calls. The model can answer in prose. Once a function opens, Runner constrains its name and arguments and discards any unfinished call. The default stays unchanged.
