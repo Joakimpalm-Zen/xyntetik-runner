@@ -603,10 +603,15 @@ bool model_kimi_bind(model_t *m, const model_params *p) {
                     for (int ai = 0; ai < 3; ai++) {
                         snprintf(unm, sizeof(unm), "blk.%d.%s_asvd_u.weight", l, asvds[ai].stem);
                         snprintf(vnm, sizeof(vnm), "blk.%d.%s_asvd_v.weight", l, asvds[ai].stem);
-                        if (km_bind_wt(og, unm, asvds[ai].u) && km_bind_wt(og, vnm, asvds[ai].v)) {
-                            *asvds[ai].r_out = (int)asvds[ai].v->t->ne[0];
-                            if (!(p && p->train) && asvds[ai].base->host && asvds[ai].base->nbytes >= 1048576u)
-                                plat_release_pages(asvds[ai].base->host, (size_t)asvds[ai].base->nbytes);
+                        if (gguf_find_tensor(og, unm) && gguf_find_tensor(og, vnm)) {
+                            km_wt tmp_u = {0}, tmp_v = {0};
+                            if (km_bind_wt(og, unm, &tmp_u) && km_bind_wt(og, vnm, &tmp_v)) {
+                                *asvds[ai].u     = tmp_u;
+                                *asvds[ai].v     = tmp_v;
+                                *asvds[ai].r_out = (int)tmp_v.t->ne[0];
+                                if (!(p && p->train) && asvds[ai].base->host && asvds[ai].base->nbytes >= 1048576u)
+                                    plat_release_pages(asvds[ai].base->host, (size_t)asvds[ai].base->nbytes);
+                            }
                         }
                     }
                 } else {
@@ -642,8 +647,10 @@ bool model_kimi_bind(model_t *m, const model_params *p) {
                         snprintf(vnm,    sizeof(vnm),    "blk.%d.shexp_svdp_v.weight", l);
                         snprintf(tnm,    sizeof(tnm),    "blk.%d.shexp_svdp_thr.weight", l);
                         snprintf(col_nm, sizeof(col_nm), "blk.%d.ffn_down_shexp_col.weight", l);
+                        bool has_svdp_here = gguf_find_tensor(og, unm) || gguf_find_tensor(og, vnm) ||
+                                             gguf_find_tensor(og, tnm) || gguf_find_tensor(og, col_nm);
                         if ((gguf_find_tensor(og, g_nm) || gguf_find_tensor(og, u_nm) ||
-                             gguf_find_tensor(og, d_nm) || gguf_find_tensor(og, unm)) &&
+                             gguf_find_tensor(og, d_nm) || has_svdp_here) &&
                             ly->shexp_svdp_r > 0) {
                             ly->shexp_svdp_r = 0;
                             memset(&ly->shexp_svdp_u,       0, sizeof(km_wt));
@@ -654,11 +661,18 @@ bool model_kimi_bind(model_t *m, const model_params *p) {
                         KM_OV(ffn_gate_shexp, "ffn_gate_shexp.weight");
                         KM_OV(ffn_up_shexp,   "ffn_up_shexp.weight");
                         KM_OV(ffn_down_shexp, "ffn_down_shexp.weight");
-                        if (km_bind_wt(og, unm, &ly->shexp_svdp_u) &&
-                            km_bind_wt(og, vnm, &ly->shexp_svdp_v) &&
-                            km_bind_wt(og, tnm, &ly->shexp_svdp_thr)) {
-                            ly->shexp_svdp_r = (int)ly->shexp_svdp_u.t->ne[1];
-                            (void)km_bind_wt(og, col_nm, &ly->ffn_down_shexp_col);
+                        if (has_svdp_here) {
+                            km_wt tmp_su = {0}, tmp_sv = {0}, tmp_st = {0}, tmp_col = {0};
+                            if (km_bind_wt(og, unm, &tmp_su) &&
+                                km_bind_wt(og, vnm, &tmp_sv) &&
+                                km_bind_wt(og, tnm, &tmp_st)) {
+                                ly->shexp_svdp_u   = tmp_su;
+                                ly->shexp_svdp_v   = tmp_sv;
+                                ly->shexp_svdp_thr = tmp_st;
+                                ly->shexp_svdp_r   = (int)tmp_su.t->ne[1];
+                                if (km_bind_wt(og, col_nm, &tmp_col))
+                                    ly->ffn_down_shexp_col = tmp_col;
+                            }
                         }
                     }
                     if (rt->s.moe_latent > 0) {
@@ -727,6 +741,7 @@ typedef struct {
     uint64_t  base;
     size_t    cur;
     size_t    cap;
+    size_t    released_host_bytes;
     bool      upload;
     bool      ok;
 } km_packer;
@@ -757,6 +772,7 @@ static bool km_try_pack_wt(km_packer *pk, km_wt *w) {
         if (w->t->n_dims == 2 && w->nbytes >= 1048576u &&
             km_gpu_supports_matvec(w->type, (int)w->t->ne[0])) {
             plat_release_pages(w->host, (size_t)w->nbytes);
+            pk->released_host_bytes += (size_t)w->nbytes;
         }
     }
     return true;
@@ -859,6 +875,35 @@ void model_kimi_set_avail_ram_for_test(uint64_t bytes) {
     g_kimi_test_avail_ram_override = bytes;
 }
 
+uint64_t kimi_adjust_avail_ram_post_upload(uint64_t avail_start, uint64_t avail_pre_up,
+                                           uint64_t avail_post_up, uint64_t host_alloc_so_far,
+                                           uint64_t released_host_bytes) {
+    // 1) Subtract any external MemAvailable drop between entry (avail_start) and pre-upload
+    //    (avail_pre_up) that exceeds Runner's own persistent host buffer allocations so far.
+    uint64_t eff = avail_start;
+    uint64_t expected_floor = (avail_start > host_alloc_so_far) ? (avail_start - host_alloc_so_far) : 0ULL;
+    if (avail_pre_up < expected_floor) {
+        uint64_t ext_drop = expected_floor - avail_pre_up;
+        eff = (eff > ext_drop) ? (eff - ext_drop) : 0ULL;
+    }
+    // 2) Apply upload delta: credit clean mmap rebound up to released_host_bytes, or subtract
+    //    any further external drop observed during GPU upload.
+    if (avail_post_up >= avail_pre_up) {
+        uint64_t rebound = avail_post_up - avail_pre_up;
+        if (rebound > released_host_bytes) rebound = released_host_bytes;
+        if (eff <= UINT64_MAX - rebound) eff += rebound;
+    } else {
+        uint64_t up_drop = avail_pre_up - avail_post_up;
+        eff = (eff > up_drop) ? (eff - up_drop) : 0ULL;
+    }
+    // 3) Never exceed actual post-upload live MemAvailable + Runner's already-allocated host buffers
+    //    (which kimi_compute_fit_plan subtracts inside ram_fixed_total).
+    uint64_t live_ceil = (avail_post_up <= UINT64_MAX - host_alloc_so_far)
+                       ? (avail_post_up + host_alloc_so_far) : UINT64_MAX;
+    if (eff > live_ceil) eff = live_ceil;
+    return eff;
+}
+
 bool model_kimi_runtime(model_t *m, const model_params *p) {
     km_rt *rt = km_of(m);
     if (!rt) return false;
@@ -917,6 +962,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
     rt->pcie_frac = (p && p->pcie_frac > 0.0f) ? p->pcie_frac : 0.36f;
     if (rt->pcie_frac > 1.0f) rt->pcie_frac = 1.0f;
 
+    uint64_t host_alloc_so_far = 0ULL;
     // Allocate host KDA 3-slot recurrent + conv ring + compact 8-row input-replay buffer (+3.36 GiB freed!)
     if (rt->s.n_kda_blocks > 0) {
         rt->kda_state_floats_per_layer = (size_t)rt->s.kda_heads *
@@ -935,6 +981,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
         rt->kda_conv_host  = (float *)calloc(tot_c, sizeof(float));
         rt->kda_replay_in  = (float *)calloc(tot_r, sizeof(float));
         if (!rt->kda_state_host || !rt->kda_conv_host || !rt->kda_replay_in) return false;
+        host_alloc_so_far += ((uint64_t)tot_s + (uint64_t)tot_c + (uint64_t)tot_r) * sizeof(float);
     }
 
     // Allocate host Gated DSA Absorbed NoPE MLA KV + Indexer K caches
@@ -943,10 +990,12 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
         size_t kv_cnt = (size_t)rt->s.n_dsa_blocks * (size_t)rt->n_ctx * (size_t)rt->mla_kv_row_elems;
         rt->mla_kv_host = (f16_t *)calloc(kv_cnt, sizeof(f16_t));
         if (!rt->mla_kv_host) return false;
+        host_alloc_so_far += (uint64_t)kv_cnt * sizeof(f16_t);
         if (rt->s.idx_heads > 0) {
             size_t ik_cnt = (size_t)rt->s.n_dsa_blocks * (size_t)rt->n_ctx * (size_t)rt->s.idx_dim;
             rt->idx_k_host = (f16_t *)calloc(ik_cnt, sizeof(f16_t));
             if (!rt->idx_k_host) return false;
+            host_alloc_so_far += (uint64_t)ik_cnt * sizeof(f16_t);
         }
     }
 
@@ -968,6 +1017,10 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
         if (!rt->dsp_k_cache || !rt->dsp_v_cache || !rt->dsp_aux_ring ||
             !rt->dsp_pending_aux || !rt->dsp_block_logits || !rt->dsp_last_hidden)
             return false;
+        host_alloc_so_far += (2ULL * (uint64_t)kv_elems +
+                              (uint64_t)(rt->max_batch + 1) * (uint64_t)rt->s.n_dspark_aux * (uint64_t)rt->s.n_embd +
+                              (uint64_t)rt->dsp_block_cap * (uint64_t)rt->s.n_vocab +
+                              (uint64_t)rt->s.n_embd) * sizeof(float);
     }
 
     // Allocate output logits (eagerly 16 rows for decode/verify, lazily grown for --score) & host scratch
@@ -994,6 +1047,9 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
     if (exp_in_alloc < 64) exp_in_alloc = 64;
     rt->exp_pairs_host = (float *)calloc(256u * (size_t)exp_in_alloc, sizeof(float));
     if (!rt->logits_all || !m->logits || !rt->scratch_host || !rt->exp_pairs_host) return false;
+    host_alloc_so_far += ((uint64_t)(rt->logits_cap_rows + 1) * (uint64_t)rt->s.n_vocab +
+                          (uint64_t)rt->scratch_floats +
+                          256ULL * (uint64_t)exp_in_alloc) * sizeof(float);
 
     // Open 4 KB-aligned O_DIRECT io_uring cold expert streamer when cold bundles exist
     bool has_cold_bundles = rt->s.n_moe_blocks > 0 && rt->s.cold_bundle_stride > 0 &&
@@ -1071,7 +1127,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
             rt->dev_spine_stage_bytes = (size_t)plan_stage_2d;
             size_t spine_cap = dev_ok ? (free_b - (size_t)(plan_base_res + plan_stage_2d)) : 0u;
 
-            uint64_t avail_pre_up = 0ULL, avail_post_up = 0ULL;
+            uint64_t avail_pre_up = 0ULL, avail_post_up = 0ULL, released_up = 0ULL;
             if (dev_ok) {
                 km_packer dry = { .gpu = rt->gpu, .cap = spine_cap, .upload = false, .ok = true };
                 km_pack_vram_horizontal(&dry, rt, &vram_layers);
@@ -1086,6 +1142,7 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
                                  ? plat_ram_available_bytes() : 0ULL;
                     km_pack_vram_horizontal(&up, rt, NULL);
                     dev_ok = up.ok;
+                    released_up = (uint64_t)up.released_host_bytes;
                     avail_post_up = (dev_ok && g_kimi_test_avail_ram_override == 0ULL)
                                   ? plat_ram_available_bytes() : 0ULL;
                 } else {
@@ -1127,8 +1184,13 @@ bool model_kimi_runtime(model_t *m, const model_params *p) {
 
             if (dev_ok) {
                 rt->on_cuda = true;
-                if (avail_post_up > avail_pre_up)
-                    avail_ram_start += (avail_post_up - avail_pre_up);
+                if (g_kimi_test_avail_ram_override == 0ULL) {
+                    uint64_t staging_so_far = (rt->uring_stage_buf ? (uint64_t)rt->uring_ring_cap * rt->s.cold_bundle_stride : 0ULL) +
+                                              (rt->rans_unpack_buf ? (uint64_t)rt->uring_ring_cap * rt->s.cold_bundle_stride : 0ULL);
+                    avail_ram_start = kimi_adjust_avail_ram_post_upload(
+                        avail_ram_start, avail_pre_up, avail_post_up,
+                        host_alloc_so_far + staging_so_far, released_up);
+                }
                 if (rt->uring_stage_buf && rt->uring_ring_cap > 0 && rt->s.cold_bundle_stride > 0) {
                     rt->uring_stage_pinned = gpu_kimi_host_register(
                         rt->gpu, rt->uring_stage_buf,
@@ -6361,36 +6423,40 @@ static bool km_forward_layer_major(model_t *m, km_rt *rt, const int32_t *tokens,
                     // Ensure sg_all holds dense post-SiTU shared-expert hidden state even if SVDP was active
                     if (s->n_ff_shexp > 0 && ly->shexp_svdp_r > 0 &&
                         (ly->ffn_gate_shexp.dev == 0 || ly->ffn_up_shexp.dev == 0 || ly->ffn_down_shexp.dev == 0)) {
-                        if (km_matvec_batch(m, rt, &ly->ffn_gate_shexp, x_norm, sg_all, D, s->n_ff_shexp, N, 0.0f, l, LW_GATE) &&
-                            km_matvec_batch(m, rt, &ly->ffn_up_shexp,   x_norm, su_all, D, s->n_ff_shexp, N, 0.0f, l, LW_UP)) {
+                        if (!km_matvec_batch(m, rt, &ly->ffn_gate_shexp, x_norm, sg_all, D, s->n_ff_shexp, N, 0.0f, l, LW_GATE) ||
+                            !km_matvec_batch(m, rt, &ly->ffn_up_shexp,   x_norm, su_all, D, s->n_ff_shexp, N, 0.0f, l, LW_UP)) {
+                            ok = false;
+                        } else {
                             size_t tot_sh = (size_t)N * (size_t)s->n_ff_shexp;
                             for (size_t i = 0; i < tot_sh; i++)
                                 sg_all[i] = km_situ_elem(sg_all[i], su_all[i], s->situ_beta, s->situ_linear_beta, NULL, NULL);
                         }
                     }
-                    kimi_layer_probe_view pv;
-                    memset(&pv, 0, sizeof(pv));
-                    pv.phase           = 1;
-                    pv.N               = N;
-                    pv.D               = D;
-                    pv.mixer           = ly->mixer;
-                    pv.ffn             = ly->ffn;
-                    pv.x_norm          = x_norm;
-                    pv.proj_out_in     = (s->n_ff_shexp > 0) ? sg_all : NULL;
-                    pv.proj_out_in_dim = s->n_ff_shexp;
-                    pv.n_expert        = E;
-                    pv.exp_in          = exp_in;
-                    pv.file_hot        = file_hot;
-                    pv.perm_l          = pl;
-                    pv.z_lat_all       = z_lat_all;
-                    pv.lat_sum_all     = lat_sum_all;
-                    pv.tok_npicks      = tok_npicks;
-                    pv.tok_pick_slot   = tok_pick_slot;
-                    pv.tok_pick_pidx   = tok_pick_pidx;
-                    pv.tok_pick_w      = tok_pick_w;
-                    pv.lm_pairs_out    = lm_pairs_out;
-                    pv.total_pairs     = total_pairs;
-                    rt->probe_fn(l, &pv, rt->probe_ud);
+                    if (ok) {
+                        kimi_layer_probe_view pv;
+                        memset(&pv, 0, sizeof(pv));
+                        pv.phase           = 1;
+                        pv.N               = N;
+                        pv.D               = D;
+                        pv.mixer           = ly->mixer;
+                        pv.ffn             = ly->ffn;
+                        pv.x_norm          = x_norm;
+                        pv.proj_out_in     = (s->n_ff_shexp > 0) ? sg_all : NULL;
+                        pv.proj_out_in_dim = s->n_ff_shexp;
+                        pv.n_expert        = E;
+                        pv.exp_in          = exp_in;
+                        pv.file_hot        = file_hot;
+                        pv.perm_l          = pl;
+                        pv.z_lat_all       = z_lat_all;
+                        pv.lat_sum_all     = lat_sum_all;
+                        pv.tok_npicks      = tok_npicks;
+                        pv.tok_pick_slot   = tok_pick_slot;
+                        pv.tok_pick_pidx   = tok_pick_pidx;
+                        pv.tok_pick_w      = tok_pick_w;
+                        pv.lm_pairs_out    = lm_pairs_out;
+                        pv.total_pairs     = total_pairs;
+                        rt->probe_fn(l, &pv, rt->probe_ud);
+                    }
                 }
             }
         }

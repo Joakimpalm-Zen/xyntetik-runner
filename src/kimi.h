@@ -171,11 +171,14 @@ typedef struct {
     uint64_t dsp_pack_bytes[3 + KIMI_MAX_DSPARK_LAYERS * 7];
     uint64_t tier_a_spine_bytes[KIMI_MAX_LAYERS][3];
     uint64_t tok_embd_bytes;
+    uint64_t out_res_proj_bytes;
     uint64_t tier_a_hot_bytes[KIMI_MAX_LAYERS][2];
     uint64_t tier_b_ffn_bytes[KIMI_MAX_LAYERS][3];
     uint64_t tier_c_mix_bytes[KIMI_MAX_LAYERS][8];
     uint64_t asvd_v_bytes[KIMI_MAX_LAYERS][3];
     uint64_t attn_kv_b_bytes[KIMI_MAX_LAYERS];
+    uint64_t attn_res_proj_bytes[KIMI_MAX_LAYERS];
+    uint64_t ffn_res_proj_bytes[KIMI_MAX_LAYERS];
     uint64_t svdp_bytes[KIMI_MAX_LAYERS];
 } kimi_shape;
 

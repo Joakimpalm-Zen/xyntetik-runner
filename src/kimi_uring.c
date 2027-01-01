@@ -102,6 +102,12 @@ struct kimi_uring {
     int             total_inflight;
 };
 
+static int g_km_test_uring_enter_limit = -1;
+
+void kimi_uring_test_set_enter_limit(int ok_sqes_then_eio) {
+    g_km_test_uring_enter_limit = ok_sqes_then_eio;
+}
+
 #if defined(__linux__)
 static int km_sys_io_uring_setup(unsigned entries, struct io_uring_params *p) {
     return (int)syscall(__NR_io_uring_setup, entries, p);
@@ -109,6 +115,21 @@ static int km_sys_io_uring_setup(unsigned entries, struct io_uring_params *p) {
 
 static int km_sys_io_uring_enter(int ring_fd, unsigned to_submit,
                                  unsigned min_complete, unsigned flags) {
+    if (to_submit > 0u && flags == 0u && g_km_test_uring_enter_limit >= 0) {
+        if (g_km_test_uring_enter_limit == 0) {
+            errno = EIO;
+            return -1;
+        }
+        unsigned allow = (unsigned)g_km_test_uring_enter_limit < to_submit
+                       ? (unsigned)g_km_test_uring_enter_limit : to_submit;
+        int r = (int)syscall(__NR_io_uring_enter, ring_fd, allow,
+                             min_complete, flags, NULL, 0UL);
+        if (r > 0) {
+            if (r >= g_km_test_uring_enter_limit) g_km_test_uring_enter_limit = 0;
+            else g_km_test_uring_enter_limit -= r;
+        }
+        return r;
+    }
     return (int)syscall(__NR_io_uring_enter, ring_fd, to_submit,
                         min_complete, flags, NULL, 0UL);
 }

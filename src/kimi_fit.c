@@ -296,7 +296,10 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
         const gguf_tensor *arp = km_require_tensor(g, "output_attn_res_proj.weight", 2,
                                                    (uint64_t)s->n_embd, 1ULL, 0, why, why_cap);
         if (!arn || !arp) return -1;
-        s->spine_bytes += km_tensor_bytes_checked(arn) + km_tensor_bytes_checked(arp);
+        if (arp->type != T_F32 && arp->type != T_BF16 && arp->type != T_F16)
+            return km_fail(why, why_cap, "tensor 'output_attn_res_proj.weight' must be F32, BF16, or F16");
+        s->out_res_proj_bytes = km_tensor_bytes_checked(arp);
+        s->spine_bytes += km_tensor_bytes_checked(arn) + s->out_res_proj_bytes;
     }
 
     char tname[128];
@@ -318,8 +321,13 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
             snprintf(tname, sizeof(tname), "blk.%d.ffn_res_proj.weight", l);
             const gguf_tensor *rp2 = km_require_tensor(g, tname, 2, (uint64_t)s->n_embd, 1ULL, 0, why, why_cap);
             if (!rn1 || !rp1 || !rn2 || !rp2) return -1;
-            s->spine_bytes += km_tensor_bytes_checked(rn1) + km_tensor_bytes_checked(rp1) +
-                              km_tensor_bytes_checked(rn2) + km_tensor_bytes_checked(rp2);
+            if ((rp1->type != T_F32 && rp1->type != T_BF16 && rp1->type != T_F16) ||
+                (rp2->type != T_F32 && rp2->type != T_BF16 && rp2->type != T_F16))
+                return km_fail(why, why_cap, "AttnRes proj tensor at layer %d must be F32, BF16, or F16", l);
+            s->attn_res_proj_bytes[l] = km_tensor_bytes_checked(rp1);
+            s->ffn_res_proj_bytes[l]  = km_tensor_bytes_checked(rp2);
+            s->spine_bytes += km_tensor_bytes_checked(rn1) + s->attn_res_proj_bytes[l] +
+                              km_tensor_bytes_checked(rn2) + s->ffn_res_proj_bytes[l];
         }
 
         if (s->block_mixer[l] == 'K') {
@@ -356,6 +364,8 @@ int kimi_validate_gguf_header(gguf_file *g, kimi_shape *s,
             if (!tq || !tk || !tv || !tqc || !tkc || !tvc || !tfa || !tfb ||
                 !tdt || !tal || !tb || !tg || !ton || !to)
                 return -1;
+            if (tqc->type != T_F32 || tkc->type != T_F32 || tvc->type != T_F32)
+                return km_fail(why, why_cap, "KDA conv1d taps at layer %d must be F32", l);
             s->tier_c_mix_bytes[l][0] = km_tensor_bytes_checked(tq);
             s->tier_c_mix_bytes[l][1] = km_tensor_bytes_checked(tk);
             s->tier_c_mix_bytes[l][2] = km_tensor_bytes_checked(tv);
@@ -724,10 +734,11 @@ static bool km_ov_replace_1(gguf_file *base_g, gguf_file *ov_g, const char *tnam
                 (unsigned long long)bt->ne[0], (unsigned long long)bt->ne[1]);
         return false;
     }
-    if (bt->n_dims == 1 && ot->type != bt->type) {
+    if ((bt->n_dims == 1 || slot_io == NULL) && ot->type != bt->type) {
         const char *got_nm  = ggml_type_name(ot->type);
         const char *want_nm = ggml_type_name(bt->type);
-        km_fail(why, why_cap, "spine-override 1D tensor '%s' has type '%s', expected '%s'",
+        km_fail(why, why_cap, "spine-override %s tensor '%s' has type '%s', expected '%s'",
+                bt->n_dims == 1 ? "1D" : "fixed-dtype",
                 tname, got_nm ? got_nm : "unknown", want_nm ? want_nm : "f32");
         return false;
     }
@@ -751,8 +762,11 @@ int kimi_apply_spine_override_ledger(gguf_file *base_g, gguf_file *ov_g,
         !km_ov_replace_1(base_g, ov_g, "output.weight", &s->spine_bytes, &s->out_pack_bytes, why, why_cap))
         return -1;
     if (s->attn_res_block_size > 0) {
+        const gguf_tensor *orp = gguf_find_tensor(ov_g, "output_attn_res_proj.weight");
+        if (orp && orp->type != T_F32 && orp->type != T_BF16 && orp->type != T_F16)
+            return km_fail(why, why_cap, "spine-override 'output_attn_res_proj.weight' must be F32, BF16, or F16");
         if (!km_ov_replace_1(base_g, ov_g, "output_attn_res_norm.weight", &s->spine_bytes, NULL, why, why_cap) ||
-            !km_ov_replace_1(base_g, ov_g, "output_attn_res_proj.weight", &s->spine_bytes, NULL, why, why_cap))
+            !km_ov_replace_1(base_g, ov_g, "output_attn_res_proj.weight", &s->spine_bytes, &s->out_res_proj_bytes, why, why_cap))
             return -1;
     }
 
@@ -763,12 +777,20 @@ int kimi_apply_spine_override_ledger(gguf_file *base_g, gguf_file *ov_g,
         snprintf(tname, sizeof(tname), "blk.%d.ffn_norm.weight", l);
         if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, NULL, why, why_cap)) return -1;
         if (s->attn_res_block_size > 0) {
-            const char *rs[4] = { "attn_res_norm.weight", "attn_res_proj.weight",
-                                  "ffn_res_norm.weight",  "ffn_res_proj.weight" };
-            for (int ri = 0; ri < 4; ri++) {
-                snprintf(tname, sizeof(tname), "blk.%d.%s", l, rs[ri]);
-                if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, NULL, why, why_cap)) return -1;
-            }
+            snprintf(tname, sizeof(tname), "blk.%d.attn_res_norm.weight", l);
+            if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, NULL, why, why_cap)) return -1;
+            snprintf(tname, sizeof(tname), "blk.%d.attn_res_proj.weight", l);
+            const gguf_tensor *arp = gguf_find_tensor(ov_g, tname);
+            if (arp && arp->type != T_F32 && arp->type != T_BF16 && arp->type != T_F16)
+                return km_fail(why, why_cap, "spine-override '%s' must be F32, BF16, or F16", tname);
+            if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, &s->attn_res_proj_bytes[l], why, why_cap)) return -1;
+            snprintf(tname, sizeof(tname), "blk.%d.ffn_res_norm.weight", l);
+            if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, NULL, why, why_cap)) return -1;
+            snprintf(tname, sizeof(tname), "blk.%d.ffn_res_proj.weight", l);
+            const gguf_tensor *frp = gguf_find_tensor(ov_g, tname);
+            if (frp && frp->type != T_F32 && frp->type != T_BF16 && frp->type != T_F16)
+                return km_fail(why, why_cap, "spine-override '%s' must be F32, BF16, or F16", tname);
+            if (!km_ov_replace_1(base_g, ov_g, tname, &s->spine_bytes, &s->ffn_res_proj_bytes[l], why, why_cap)) return -1;
         }
 
         if (s->block_mixer[l] == 'K') {

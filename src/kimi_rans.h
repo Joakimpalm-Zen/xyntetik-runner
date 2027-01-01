@@ -14,6 +14,7 @@
 #define RUNNER_KIMI_RANS_H
 
 #include "fp16.h"
+#include "fpclass.h"
 #include "tpool.h"
 
 #include <math.h>
@@ -305,6 +306,21 @@ static inline size_t km_rans_encode_capsule_ex(const uint8_t *raw_src, size_t ra
 static inline size_t km_rans_encode_capsule(const uint8_t *raw_src, size_t raw_bytes,
                                             int qtype, uint8_t *dst, size_t max_stride) {
     return km_rans_encode_capsule_ex(raw_src, raw_bytes, qtype, false, dst, max_stride);
+}
+
+// Width-aware Dual-E8 / Single-E8 capsule encoder: only uses 25-byte pair splitting
+// (plane_mode 1 / 2) when both row widths are multiples of 64 (zero 13-byte half-pair
+// row tails); for 32-mod-64 row widths, falls back to lossless 1-plane byte rANS
+// (plane_mode 0) so single-stage and dual-stage row tails roundtrip bit-identically.
+static inline size_t km_rans_encode_capsule_dual_e8(const uint8_t *raw_src, size_t raw_bytes,
+                                                    int exp_in, int n_ff_exp,
+                                                    bool single_plane_e8,
+                                                    uint8_t *dst, size_t max_stride) {
+    bool pair_aligned = (exp_in > 0) && (n_ff_exp > 0) &&
+                        ((exp_in & 63) == 0) && ((n_ff_exp & 63) == 0);
+    if (!pair_aligned)
+        return km_rans_encode_capsule_ex(raw_src, raw_bytes, 0, false, dst, max_stride);
+    return km_rans_encode_capsule_ex(raw_src, raw_bytes, 251, single_plane_e8, dst, max_stride);
 }
 
 typedef struct {
@@ -1025,7 +1041,7 @@ static inline bool km_dual_e8_gptq_plan_init(km_dual_e8_gptq_plan *p, int n_in,
         float hmin = 1e30f, hmax = 0.0f;
         for (int j = 0; j < 32; j++) {
             float v = in_hess_diag[b * 32 + j];
-            if (v > 0.0f && isfinite(v)) {
+            if (v > 0.0f && fp_isfinite(v)) {
                 if (v < hmin) hmin = v;
                 if (v > hmax) hmax = v;
             }
@@ -1044,7 +1060,7 @@ static inline bool km_dual_e8_gptq_plan_init(km_dual_e8_gptq_plan *p, int n_in,
         const float *hb = in_hess_diag + (size_t)b * 32u;
         double mean_h = 0.0;
         for (int j = 0; j < 32; j++) {
-            double v = (hb[j] > 0.0f && isfinite(hb[j])) ? (double)hb[j] : 0.0;
+            double v = (hb[j] > 0.0f && fp_isfinite(hb[j])) ? (double)hb[j] : 0.0;
             mean_h += v;
         }
         mean_h *= inv32;
@@ -1055,7 +1071,7 @@ static inline bool km_dual_e8_gptq_plan_init(km_dual_e8_gptq_plan *p, int n_in,
             dmin = dmax = 1.0;
         } else {
             for (int j = 0; j < 32; j++) {
-                double r = ((hb[j] > 0.0f && isfinite(hb[j])) ? (double)hb[j] : 0.0) / mean_h;
+                double r = ((hb[j] > 0.0f && fp_isfinite(hb[j])) ? (double)hb[j] : 0.0) / mean_h;
                 if (r < 1e-3) r = 1e-3;
                 if (r > 1e3)  r = 1e3;
                 d[j] = r;

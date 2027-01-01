@@ -76,6 +76,10 @@ int kimi_uring_inflight(const kimi_uring *u);
 uint64_t kimi_uring_coalesced_reads(const kimi_uring *u);
 void     kimi_uring_reset_stats(kimi_uring *u);
 
+// Fault-injection hook for test-kimi (< 0 = disabled; >= 0 on Linux submits at most N
+// SQEs across km_sys_io_uring_enter submit calls before failing with -EIO).
+void     kimi_uring_test_set_enter_limit(int ok_sqes_then_eio);
+
 // Allocate / free 4096-byte-aligned buffers suitable for O_DIRECT DMA and cuMemHostRegister.
 void *kimi_alloc_aligned4k(size_t bytes);
 void  kimi_free_aligned4k(void *p);

@@ -91,6 +91,9 @@ bool         model_kimi_train_logits(model_t *m, const int32_t *toks, int T, flo
 // Test-only CUDA expert fault-injection seam (<0 = disabled, 0 = fail z_lat HtoD,
 // N > 0 = fail on N-th GPU expert dispatch across the forward call).
 void         model_kimi_test_set_gpu_exp_fail(int fail_at);
+uint64_t     kimi_adjust_avail_ram_post_upload(uint64_t avail_start, uint64_t avail_pre_up,
+                                               uint64_t avail_post_up, uint64_t host_alloc_so_far,
+                                               uint64_t released_host_bytes);
 
 // Calibration & Pareto probe hooks (no-op unless explicitly registered by offline tools)
 void         model_kimi_set_routing_knobs(model_t *m, float psr_tau, float ced_theta,
