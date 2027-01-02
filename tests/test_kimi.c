@@ -2767,6 +2767,331 @@ static int test_phase4b_frontier(const char *tmp_dir, const char *kimi_dir,
                 saw_real_uring ? "io_uring+preadv" : "preadv",
                 ran_cuda_w2 ? "CPU+CUDA" : "CPU");
     }
+
+    // -------------------------------------------------------------------------
+    // Test 15: Dual-E8 + KMR1 rANS Engine Acceleration & Resilience:
+    //   (a) 0-ULP bit-identical SIMD Dual-E8 dot & fused dual-row (w1+w3) dot vs scalar/unrot
+    //       across even & odd-32 row widths + .derive.json "dual_e8_rans" provenance label,
+    //   (b) KMWS0001 startup pre-warm + SeqMoE cross-shard lookahead on multipart cold_rans,
+    //   (c) Double-buffered async CUDA KMR1 decode + zero-DtoH selective DDR5 LRU admission +
+    //       sticky dev_rans_err corrupt-bitstream detection & CPU fallback refusal.
+    // -------------------------------------------------------------------------
+    {
+        bool ran_cuda_t15 = false;
+
+        // 15(a) 0-ULP bit-identity across scalar, AVX2/NEON prerot, fused dot2, and stack unrot
+        {
+            static const int widths[5] = { 64, 96, 160, 256, 3584 };
+            static const int ncs[3]    = { 1, 3, 8 };
+            uint64_t sr = 0x202701024455414CULL;
+            for (int wi = 0; wi < 5; wi++) {
+                int K = widths[wi];
+                size_t rb = km_dual_e8_row_bytes(K);
+                float   *wf1 = (float *)malloc((size_t)K * sizeof(float));
+                float   *wf3 = (float *)malloc((size_t)K * sizeof(float));
+                uint8_t *wq1 = (uint8_t *)malloc(rb);
+                uint8_t *wq3 = (uint8_t *)malloc(rb);
+                float   *xin = (float *)malloc(8u * (size_t)K * sizeof(float));
+                float   *xrt = (float *)malloc(8u * (size_t)K * sizeof(float));
+                if (!wf1 || !wf3 || !wq1 || !wq3 || !xin || !xrt) return 1;
+                for (int j = 0; j < K; j++) {
+                    wf1[j] = rand_uniform(&sr, 0.75f);
+                    wf3[j] = rand_uniform(&sr, 0.75f);
+                }
+                if (!km_dual_e8_encode_row(wf1, wq1, K) || !km_dual_e8_encode_row(wf3, wq3, K))
+                    return 1;
+                const float *xps[8], *rps[8];
+                float *xrt_sc = (float *)malloc((size_t)K * sizeof(float));
+                if (!xrt_sc) return 1;
+                for (int c = 0; c < 8; c++) {
+                    for (int j = 0; j < K; j++)
+                        xin[(size_t)c * (size_t)K + (size_t)j] = rand_uniform(&sr, 1.25f);
+                    km_dual_e8_hadamard32_row(xin + (size_t)c * (size_t)K,
+                                              xrt + (size_t)c * (size_t)K, K);
+                    km_dual_e8_hadamard32_row_scalar(xin + (size_t)c * (size_t)K, xrt_sc, K);
+                    if (memcmp(xrt + (size_t)c * (size_t)K, xrt_sc, (size_t)K * sizeof(float)) != 0) {
+                        fprintf(stderr, "FAIL: km_dual_e8_hadamard32_row SIMD != 0-ULP scalar at K=%d c=%d\n", K, c);
+                        free(xrt_sc);
+                        return 1;
+                    }
+                    xps[c] = xin + (size_t)c * (size_t)K;
+                    rps[c] = xrt + (size_t)c * (size_t)K;
+                }
+                free(xrt_sc);
+                for (int ni = 0; ni < 3; ni++) {
+                    int nc = ncs[ni];
+                    float ref1[8] = {0}, ref3[8] = {0};
+                    float sim1[8] = {0}, sim3[8] = {0};
+                    float fus1[8] = {0}, fus3[8] = {0};
+                    float unr1[8] = {0}, unr3[8] = {0};
+                    km_dual_e8_dot_prerot_multi_scalar(wq1, rps, nc, K, ref1);
+                    km_dual_e8_dot_prerot_multi_scalar(wq3, rps, nc, K, ref3);
+                    km_dual_e8_dot_prerot_multi(wq1, rps, nc, K, sim1);
+                    km_dual_e8_dot_prerot_multi(wq3, rps, nc, K, sim3);
+                    km_dual_e8_dot2_prerot_multi(wq1, wq3, rps, nc, K, fus1, fus3);
+                    km_dual_e8_dot_unrot_multi(wq1, xps, nc, K, unr1);
+                    km_dual_e8_dot_unrot_multi(wq3, xps, nc, K, unr3);
+                    if (memcmp(ref1, sim1, (size_t)nc * sizeof(float)) != 0 ||
+                        memcmp(ref3, sim3, (size_t)nc * sizeof(float)) != 0 ||
+                        memcmp(ref1, fus1, (size_t)nc * sizeof(float)) != 0 ||
+                        memcmp(ref3, fus3, (size_t)nc * sizeof(float)) != 0 ||
+                        memcmp(ref1, unr1, (size_t)nc * sizeof(float)) != 0 ||
+                        memcmp(ref3, unr3, (size_t)nc * sizeof(float)) != 0) {
+                        fprintf(stderr, "FAIL: Dual-E8 SIMD/dot2/unrot != 0-ULP scalar at K=%d nc=%d\n", K, nc);
+                        return 1;
+                    }
+                }
+                free(wf1); free(wf3); free(wq1); free(wq3); free(xin); free(xrt);
+            }
+
+            // Verify .derive.json records "dual_e8_rans" instead of "?"
+            char dj_path[640];
+            snprintf(dj_path, sizeof(dj_path), "%s.derive.json", gguf_e8_rans);
+            size_t djsz = 0;
+            char *djtxt = (char *)plat_read_file(dj_path, 1ULL << 20, &djsz);
+            bool dj_ok = djtxt && strstr(djtxt, "\"warm_quant\":\"dual_e8_rans\"") != NULL;
+            free(djtxt);
+            if (!dj_ok) {
+                fprintf(stderr, "FAIL: expected warm_quant=\"dual_e8_rans\" in %s\n", dj_path);
+                return 1;
+            }
+        }
+
+        // 15(b) Multipart cold_rans SeqMoE lookahead + KMWS0001 startup working-set pre-warm
+        {
+            char rseq_stem[576], rseq_p1[576] = "", rws_path[576];
+            snprintf(rseq_stem, sizeof(rseq_stem), "%s/e8_rans_seqmoe.gguf", tmp_dir);
+            snprintf(rws_path,  sizeof(rws_path),  "%s/e8_rans_ws.kmws",     tmp_dir);
+            (void)plat_remove(rws_path);
+            kimi_derive_opts orsq = {
+                .src_path = kimi_dir, .out_path = rseq_stem, .license = "Apache-2.0",
+                .dense_quant = T_BF16, .embd_quant = T_BF16, .gate_quant = T_BF16,
+                .warm_quant = KIMI_EXP_DUAL_E8, .hot_experts = 0, .n_threads = 2,
+                .no_dspark = true, .cold_rans = true, .split_max_bytes = 70000ULL
+            };
+            if (kimi_derive_ingest(&orsq) != 0) return 1;
+            for (int np = 2; np <= 64; np++) {
+                char cand[576];
+                snprintf(cand, sizeof(cand), "%s/e8_rans_seqmoe-00001-of-%05d.gguf", tmp_dir, np);
+                if (plat_file_readable(cand)) { snprintf(rseq_p1, sizeof(rseq_p1), "%s", cand); break; }
+            }
+            if (!rseq_p1[0]) {
+                fprintf(stderr, "FAIL: expected multipart Dual-E8+rANS shards for SeqMoE test\n");
+                return 1;
+            }
+
+            // Verify planner + runtime enable SeqMoE on multipart cold_rans at +9*stride and disable at +4*stride:
+            {
+                gguf_file g_rs = {0};
+                kimi_shape s_rs = {0};
+                char why_rs[256] = "";
+                if (!gguf_open_header(&g_rs, rseq_p1) ||
+                    kimi_validate_gguf_header(&g_rs, &s_rs, -1, false, why_rs, sizeof(why_rs)) != 0 ||
+                    !s_rs.cold_rans) {
+                    gguf_close(&g_rs);
+                    return 1;
+                }
+                gguf_close(&g_rs);
+
+                const uint64_t os_res = 8ULL << 30;
+                const uint64_t stride = s_rs.cold_bundle_stride;
+                km_test_unsetenv("RUNNER_KIMI_LRU_EXPERTS");
+                (void)plat_setenv("RUNNER_KIMI_SEQMOE", "1");
+
+                kimi_fit_plan fp0 = {0}, fp4 = {0}, fp9 = {0};
+                kimi_compute_fit_plan(&s_rs, 64, 16, 2, 1, false, false, 0ULL, os_res, &fp0);
+                uint64_t base_fixed = fp0.ram_spine + fp0.ram_worker_scratch + fp0.ram_uring_staging;
+                kimi_compute_fit_plan(&s_rs, 64, 16, 2, 1, false, false, 0ULL, os_res + base_fixed + 4ULL * stride, &fp4);
+                kimi_compute_fit_plan(&s_rs, 64, 16, 2, 1, false, false, 0ULL, os_res + base_fixed + 9ULL * stride, &fp9);
+                if (fp4.seqmoe_active || !fp9.seqmoe_active || fp9.ram_exps_lru != 1ULL * stride) {
+                    fprintf(stderr, "FAIL: multipart cold_rans SeqMoE planner check failed\n");
+                    return 1;
+                }
+                model_params mp_rs = { .n_ctx = 64, .n_batch = 16, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+                model_t m_rs9 = {0};
+                model_kimi_set_avail_ram_for_test(os_res + base_fixed + 9ULL * stride);
+                bool rs9_ok = model_load(&m_rs9, rseq_p1, &mp_rs) &&
+                              model_kimi_seqmoe_active(&m_rs9) &&
+                              model_kimi_lru_total_slots(&m_rs9) == 1;
+                model_free(&m_rs9);
+                model_kimi_set_avail_ram_for_test(0ULL);
+                if (!rs9_ok) {
+                    fprintf(stderr, "FAIL: multipart cold_rans runtime did not activate SeqMoE at +9*stride\n");
+                    return 1;
+                }
+            }
+
+            // Run 6 steps with SeqMoE=0 (reference) vs SeqMoE=1 (recording KMWS0001 workset on close) -> 0-ULP!
+            float ref_rsq[6][264];
+            for (int sm = 0; sm < 2; sm++) {
+                (void)plat_setenv("RUNNER_KIMI_SEQMOE", sm ? "1" : "0");
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "3");
+                if (sm == 1) (void)plat_setenv("RUNNER_KIMI_WORKSET", rws_path);
+                model_t msq = {0};
+                model_params mp = { .n_ctx = 64, .n_batch = 16, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&msq, rseq_p1, &mp)) return 1;
+                if (sm == 1 && !model_kimi_seqmoe_active(&msq)) {
+                    fprintf(stderr, "FAIL: expected SeqMoE active on multipart cold_rans\n");
+                    model_free(&msq);
+                    return 1;
+                }
+                for (int t = 0; t < 6; t++) {
+                    float *lg = model_forward(&msq, seq[t], t);
+                    if (!lg) { model_free(&msq); return 1; }
+                    if (sm == 0) memcpy(ref_rsq[t], lg, sizeof(ref_rsq[t]));
+                    else if (max_abs_diff(lg, ref_rsq[t], V) != 0.0f) {
+                        fprintf(stderr, "FAIL: multipart cold_rans SeqMoE=1 != SeqMoE=0 at step %d\n", t);
+                        model_free(&msq);
+                        return 1;
+                    }
+                }
+                model_free(&msq);
+            }
+
+            // Reload cold_rans model with saved KMWS0001 workset -> token 0 must hit pre-warmed DDR5 LRU at 0 ULP!
+            {
+                (void)plat_setenv("RUNNER_KIMI_SEQMOE", "0");
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "3");
+                (void)plat_setenv("RUNNER_KIMI_WORKSET", rws_path);
+                model_t mws_r = {0};
+                model_params mp = { .n_ctx = 64, .n_batch = 16, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+                if (!model_load(&mws_r, rseq_p1, &mp)) return 1;
+                float *lg0 = model_forward(&mws_r, seq[0], 0);
+                kimi_runtime_stats wst_r = {0};
+                model_kimi_get_stats(&mws_r, &wst_r);
+                bool prewarm_ok = lg0 && max_abs_diff(lg0, ref_rsq[0], V) == 0.0f && wst_r.ddr5_lru_hits > 0;
+                model_free(&mws_r);
+                km_test_unsetenv("RUNNER_KIMI_WORKSET");
+                km_test_unsetenv("RUNNER_KIMI_SEQMOE");
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+                if (!prewarm_ok) {
+                    fprintf(stderr, "FAIL: KMWS0001 startup pre-warm on cold_rans did not populate DDR5 LRU (hits=%llu)\n",
+                            (unsigned long long)wst_r.ddr5_lru_hits);
+                    return 1;
+                }
+            }
+        }
+
+#ifdef RUNNER_GPU_CUDA
+        // 15(c) Double-buffered async CUDA KMR1 decode + zero-DtoH selective LRU admission +
+        //       sticky dev_rans_err corrupt-bitstream detection on multi-page KMR1 (e8_multipage256.gguf)
+        {
+            char gname_t15[128] = "";
+            if (gpu_available(gname_t15, sizeof(gname_t15))) {
+                char e8_mp[576], e8_cor[576];
+                snprintf(e8_mp,  sizeof(e8_mp),  "%s/e8_multipage256.gguf", tmp_dir);
+                snprintf(e8_cor, sizeof(e8_cor), "%s/e8_corrupt256.gguf",   tmp_dir);
+
+                float cpu_ref_mp[264];
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
+                {
+                    model_t mc = {0};
+                    model_params mpc = { .n_ctx = 64, .n_batch = 16, .n_threads = 2, .gpu_mode = GPU_OFF, .no_mtp = true };
+                    if (!model_load(&mc, e8_mp, &mpc)) return 1;
+                    float *lc = model_forward(&mc, seq[0], 0);
+                    if (!lc) { model_free(&mc); return 1; }
+                    memcpy(cpu_ref_mp, lc, sizeof(cpu_ref_mp));
+                    model_free(&mc);
+                }
+
+                // 100% GPU routed-expert evaluation (pcie_frac=1.0) on multi-page KMR1 with LRU=8:
+                // First pass decodes asynchronously on GPU without DtoH unpack; end-of-layer selective CPU
+                // unpack admits experts into DDR5 LRU; second pass must hit DDR5 LRU and match CPU!
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "8");
+                {
+                    model_t mg = {0};
+                    model_params mpg = {
+                        .n_ctx = 64, .n_batch = 16, .n_threads = 2,
+                        .gpu_mode = GPU_AUTO, .pcie_frac = 1.0f, .no_mtp = true
+                    };
+                    if (!model_load(&mg, e8_mp, &mpg) || !model_kimi_cuda(&mg)) return 1;
+                    float *lg1 = model_forward(&mg, seq[0], 0);
+                    kimi_runtime_stats sg1 = {0}, sg2 = {0};
+                    model_kimi_get_stats(&mg, &sg1);
+                    bool ok1 = lg1 && max_abs_diff(lg1, cpu_ref_mp, V) <= 1e-4f &&
+                               argmax_f32(lg1, V) == argmax_f32(cpu_ref_mp, V) &&
+                               sg1.ddr5_gpu_split > 0 && sg1.ddr5_cpu_split == 0;
+                    model_kimi_recurrent_reset(&mg);
+                    float *lg2 = ok1 ? model_forward(&mg, seq[0], 0) : NULL;
+                    model_kimi_get_stats(&mg, &sg2);
+                    bool ok2 = ok1 && lg2 && max_abs_diff(lg2, cpu_ref_mp, V) <= 1e-4f &&
+                               argmax_f32(lg2, V) == argmax_f32(cpu_ref_mp, V) &&
+                               sg2.ddr5_lru_hits > sg1.ddr5_lru_hits;
+                    model_free(&mg);
+                    if (!ok2) {
+                        fprintf(stderr, "FAIL: CUDA async KMR1 decode / zero-DtoH LRU admission check failed (ok1=%d hits=%llu->%llu)\n",
+                                (int)ok1, (unsigned long long)sg1.ddr5_lru_hits, (unsigned long long)sg2.ddr5_lru_hits);
+                        return 1;
+                    }
+                }
+
+                // Corrupt interior rANS bitstream bytes (leaving 32-B km_rans_hdr & both plane headers intact!)
+                // -> GPU km_rans_decode_plane sets sticky dev_rans_err != 0, triggers CPU fallback, and fails cleanly!
+                {
+                    size_t mpsz = 0;
+                    uint8_t *mpb = (uint8_t *)plat_read_file(e8_mp, 64ULL << 20, &mpsz);
+                    if (!mpb) return 1;
+                    gguf_file g_mp = {0};
+                    kimi_shape s_mp = {0};
+                    char why_mp[256] = "";
+                    bool mutated_all = false;
+                    if (gguf_open(&g_mp, e8_mp) &&
+                        kimi_validate_gguf_header(&g_mp, &s_mp, -1, false, why_mp, sizeof(why_mp)) == 0) {
+                        const gguf_tensor *cb = gguf_find_tensor(&g_mp, "blk.1.ffn_exps_cold.bundle");
+                        size_t p0_sz = 0;
+                        const uint8_t *p0_base = (const uint8_t *)gguf_map_part(&g_mp, 0, &p0_sz);
+                        if (cb && cb->data && p0_base && (const uint8_t *)cb->data >= p0_base && s_mp.cold_offs_4k) {
+                            size_t bundle_file_off = (size_t)((const uint8_t *)cb->data - p0_base);
+                            const uint32_t *loffs = &s_mp.cold_offs_4k[1 * (s_mp.n_expert + 1)];
+                            int n_mut = 0;
+                            for (int e = 0; e < s_mp.n_expert; e++) {
+                                size_t cap_off = bundle_file_off + (size_t)loffs[e] * 4096u;
+                                if (cap_off + 32u > mpsz) break;
+                                km_rans_hdr rh;
+                                memcpy(&rh, mpb + cap_off, 32u);
+                                if (rh.magic == KM_RANS_MAGIC_COMP && rh.plane1_off > rh.plane0_off + 600u &&
+                                    cap_off + (size_t)rh.plane1_off <= mpsz) {
+                                    for (size_t k = 0; k < 8u; k++)
+                                        mpb[cap_off + (size_t)rh.plane1_off - 8u + k] ^= 0xFFu;
+                                    n_mut++;
+                                }
+                            }
+                            mutated_all = (n_mut == s_mp.n_expert);
+                        }
+                    }
+                    gguf_close(&g_mp);
+                    FILE *fcor = fopen(e8_cor, "wb");
+                    bool wcor_ok = mutated_all && fcor && fwrite(mpb, 1, mpsz, fcor) == mpsz;
+                    if (fcor) fclose(fcor);
+                    free(mpb);
+                    if (!wcor_ok) {
+                        fprintf(stderr, "FAIL: could not construct interior-corrupted KMR1 fixture\n");
+                        return 1;
+                    }
+
+                    (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "0");
+                    model_t mcor = {0};
+                    model_params mpg = {
+                        .n_ctx = 64, .n_batch = 16, .n_threads = 2,
+                        .gpu_mode = GPU_AUTO, .pcie_frac = 1.0f, .no_mtp = true
+                    };
+                    if (!model_load(&mcor, e8_cor, &mpg) || !model_kimi_cuda(&mcor)) return 1;
+                    float *lg_bad = model_forward(&mcor, seq[0], 0);
+                    model_free(&mcor);
+                    (void)plat_remove(e8_cor);
+                    if (lg_bad != NULL) {
+                        fprintf(stderr, "FAIL: expected sticky dev_rans_err to reject interior-corrupted KMR1 capsule on CUDA\n");
+                        return 1;
+                    }
+                }
+                (void)plat_setenv("RUNNER_KIMI_LRU_EXPERTS", "2");
+                ran_cuda_t15 = true;
+            }
+        }
+#endif
+        fprintf(stderr, "ok: 0-ULP Dual-E8 SIMD/dot2 + KMWS0001/SeqMoE on cold_rans + async double-buffered GPU rANS (%s)\n",
+                ran_cuda_t15 ? "CPU+CUDA" : "CPU");
+    }
     return 0;
 }
 

@@ -25,6 +25,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #define KM_RANS_MAGIC_COMP   0x31524D4Bu // "KMR1"
 #define KM_RANS_MAGIC_RAW    0x30524D4Bu // "KMR0"
 #define KM_RANS_PROB_BITS    12u
@@ -387,13 +393,18 @@ static inline void km_rans_dec_worker(void *arg, int c0, int c1) {
                 ctx->dst[(idx >> 4) * 17u + 1u + (idx & 15u)] = sym;
             }
         } else if (ctx->scatter_mode == 3) {
+            size_t dst_off = (s0 / 17u) * 25u;
+            size_t rem17   = s0 % 17u;
             for (size_t i = 0; i < clen; i++) {
                 uint32_t slot = x & 4095u;
                 uint8_t sym = ctx->sym_lut[slot];
                 x = (uint32_t)ctx->freq[sym] * (x >> 12) + slot - (uint32_t)ctx->cum[sym];
                 while (x < KM_RANS_BYTE_L && p < pend) x = (x << 8) | (*p++);
-                size_t idx = s0 + i;
-                ctx->dst[(idx / 17u) * 25u + (idx % 17u)] = sym;
+                ctx->dst[dst_off + rem17] = sym;
+                if (++rem17 == 17u) {
+                    rem17 = 0u;
+                    dst_off += 25u;
+                }
             }
         } else {
             for (size_t i = 0; i < clen; i++) {
@@ -620,7 +631,7 @@ static inline uint32_t km_dual_e8_block_signs32(int blk32_idx) {
 
 // Orthonormal block-32 signed Walsh-Hadamard transform Q_b * v_b:
 // <Q_b w_b, Q_b x_b> == <w_b, x_b> with zero output inverse-Hadamard needed!
-static inline void km_dual_e8_hadamard32_row(const float *src, float *dst, int n_cols) {
+static inline void km_dual_e8_hadamard32_row_scalar(const float *src, float *dst, int n_cols) {
     const float inv_sqrt32 = 0.17677669529663689f;
     int nb = n_cols >> 5;
     for (int b = 0; b < nb; b++) {
@@ -644,6 +655,121 @@ static inline void km_dual_e8_hadamard32_row(const float *src, float *dst, int n
         for (int j = 0; j < 32; j++) dv[j] *= inv_sqrt32;
     }
 }
+
+#if defined(__AVX2__)
+// 0-ULP IEEE-754 bit-identical in-register 4-YMM AVX2 block-32 signed Walsh-Hadamard transform
+// (executes the exact sign-mul, 5 butterfly add/sub stages, and final inv_sqrt32 mul without FMA).
+static inline __m256 km_had32_avx2_stage123(__m256 v) {
+    // Stage 1 (stride 1): (0,1), (2,3), (4,5), (6,7)
+    __m256 ev1 = _mm256_moveldup_ps(v);
+    __m256 od1 = _mm256_movehdup_ps(v);
+    v = _mm256_blend_ps(_mm256_add_ps(ev1, od1), _mm256_sub_ps(ev1, od1), 0xAA);
+    // Stage 2 (stride 2): (0,2), (1,3), (4,6), (5,7)
+    __m256 lo2 = _mm256_permute_ps(v, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 hi2 = _mm256_permute_ps(v, _MM_SHUFFLE(3, 2, 3, 2));
+    v = _mm256_blend_ps(_mm256_add_ps(lo2, hi2), _mm256_sub_ps(lo2, hi2), 0xCC);
+    // Stage 3 (stride 4): (0,4), (1,5), (2,6), (3,7)
+    __m256 lo4 = _mm256_permute2f128_ps(v, v, 0x00);
+    __m256 hi4 = _mm256_permute2f128_ps(v, v, 0x11);
+    return _mm256_blend_ps(_mm256_add_ps(lo4, hi4), _mm256_sub_ps(lo4, hi4), 0xF0);
+}
+
+static inline void km_dual_e8_hadamard32_row(const float *src, float *dst, int n_cols) {
+    const __m256  scale    = _mm256_set1_ps(0.17677669529663689f);
+    const __m256  pos_one  = _mm256_set1_ps(1.0f);
+    const __m256  neg_one  = _mm256_set1_ps(-1.0f);
+    const __m256i bit_mask = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    int nb = n_cols >> 5;
+    for (int b = 0; b < nb; b++) {
+        uint32_t sbits = km_dual_e8_block_signs32(b);
+        const float *sv = src + (size_t)b * 32u;
+        float *dv = dst + (size_t)b * 32u;
+
+        __m256i m0 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32((int)(sbits & 0xFFu)), bit_mask), bit_mask);
+        __m256i m1 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32((int)((sbits >> 8) & 0xFFu)), bit_mask), bit_mask);
+        __m256i m2 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32((int)((sbits >> 16) & 0xFFu)), bit_mask), bit_mask);
+        __m256i m3 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32((int)((sbits >> 24) & 0xFFu)), bit_mask), bit_mask);
+
+        __m256 v0 = km_had32_avx2_stage123(_mm256_mul_ps(_mm256_loadu_ps(sv +  0), _mm256_blendv_ps(pos_one, neg_one, _mm256_castsi256_ps(m0))));
+        __m256 v1 = km_had32_avx2_stage123(_mm256_mul_ps(_mm256_loadu_ps(sv +  8), _mm256_blendv_ps(pos_one, neg_one, _mm256_castsi256_ps(m1))));
+        __m256 v2 = km_had32_avx2_stage123(_mm256_mul_ps(_mm256_loadu_ps(sv + 16), _mm256_blendv_ps(pos_one, neg_one, _mm256_castsi256_ps(m2))));
+        __m256 v3 = km_had32_avx2_stage123(_mm256_mul_ps(_mm256_loadu_ps(sv + 24), _mm256_blendv_ps(pos_one, neg_one, _mm256_castsi256_ps(m3))));
+
+        // Stage 4 (stride 8)
+        __m256 t0 = _mm256_add_ps(v0, v1);
+        __m256 t1 = _mm256_sub_ps(v0, v1);
+        __m256 t2 = _mm256_add_ps(v2, v3);
+        __m256 t3 = _mm256_sub_ps(v2, v3);
+
+        // Stage 5 (stride 16) + orthonormal scale
+        _mm256_storeu_ps(dv +  0, _mm256_mul_ps(_mm256_add_ps(t0, t2), scale));
+        _mm256_storeu_ps(dv +  8, _mm256_mul_ps(_mm256_add_ps(t1, t3), scale));
+        _mm256_storeu_ps(dv + 16, _mm256_mul_ps(_mm256_sub_ps(t0, t2), scale));
+        _mm256_storeu_ps(dv + 24, _mm256_mul_ps(_mm256_sub_ps(t1, t3), scale));
+    }
+}
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+static inline float32x4_t km_had32_neon_stage12(float32x4_t q, uint32_t sb4) {
+    static const uint32_t bmask_arr[4] = { 1u, 2u, 4u, 8u };
+    uint32x4_t bmask = vld1q_u32(bmask_arr);
+    uint32x4_t tst   = vceqq_u32(vandq_u32(vdupq_n_u32(sb4), bmask), bmask);
+    float32x4_t sgn  = vbslq_f32(tst, vdupq_n_f32(-1.0f), vdupq_n_f32(1.0f));
+    q = vmulq_f32(q, sgn);
+    // Stage 1 (stride 1)
+    float32x4_t ev = vtrn1q_f32(q, q);
+    float32x4_t od = vtrn2q_f32(q, q);
+    q = vtrn1q_f32(vaddq_f32(ev, od), vsubq_f32(ev, od));
+    // Stage 2 (stride 2)
+    float32x2_t lo = vget_low_f32(q);
+    float32x2_t hi = vget_high_f32(q);
+    return vcombine_f32(vadd_f32(lo, hi), vsub_f32(lo, hi));
+}
+
+static inline void km_dual_e8_hadamard32_row(const float *src, float *dst, int n_cols) {
+    const float inv_sqrt32 = 0.17677669529663689f;
+    int nb = n_cols >> 5;
+    for (int b = 0; b < nb; b++) {
+        uint32_t sbits = km_dual_e8_block_signs32(b);
+        const float *sv = src + (size_t)b * 32u;
+        float *dv = dst + (size_t)b * 32u;
+
+        float32x4_t q0 = km_had32_neon_stage12(vld1q_f32(sv +  0), (sbits >>  0) & 0xFu);
+        float32x4_t q1 = km_had32_neon_stage12(vld1q_f32(sv +  4), (sbits >>  4) & 0xFu);
+        float32x4_t q2 = km_had32_neon_stage12(vld1q_f32(sv +  8), (sbits >>  8) & 0xFu);
+        float32x4_t q3 = km_had32_neon_stage12(vld1q_f32(sv + 12), (sbits >> 12) & 0xFu);
+        float32x4_t q4 = km_had32_neon_stage12(vld1q_f32(sv + 16), (sbits >> 16) & 0xFu);
+        float32x4_t q5 = km_had32_neon_stage12(vld1q_f32(sv + 20), (sbits >> 20) & 0xFu);
+        float32x4_t q6 = km_had32_neon_stage12(vld1q_f32(sv + 24), (sbits >> 24) & 0xFu);
+        float32x4_t q7 = km_had32_neon_stage12(vld1q_f32(sv + 28), (sbits >> 28) & 0xFu);
+
+        // Stage 3 (stride 4)
+        float32x4_t a0 = vaddq_f32(q0, q1), a1 = vsubq_f32(q0, q1);
+        float32x4_t a2 = vaddq_f32(q2, q3), a3 = vsubq_f32(q2, q3);
+        float32x4_t a4 = vaddq_f32(q4, q5), a5 = vsubq_f32(q4, q5);
+        float32x4_t a6 = vaddq_f32(q6, q7), a7 = vsubq_f32(q6, q7);
+
+        // Stage 4 (stride 8)
+        float32x4_t b0 = vaddq_f32(a0, a2), b1 = vaddq_f32(a1, a3);
+        float32x4_t b2 = vsubq_f32(a0, a2), b3 = vsubq_f32(a1, a3);
+        float32x4_t b4 = vaddq_f32(a4, a6), b5 = vaddq_f32(a5, a7);
+        float32x4_t b6 = vsubq_f32(a4, a6), b7 = vsubq_f32(a5, a7);
+
+        // Stage 5 (stride 16) + orthonormal scale
+        vst1q_f32(dv +  0, vmulq_n_f32(vaddq_f32(b0, b4), inv_sqrt32));
+        vst1q_f32(dv +  4, vmulq_n_f32(vaddq_f32(b1, b5), inv_sqrt32));
+        vst1q_f32(dv +  8, vmulq_n_f32(vaddq_f32(b2, b6), inv_sqrt32));
+        vst1q_f32(dv + 12, vmulq_n_f32(vaddq_f32(b3, b7), inv_sqrt32));
+        vst1q_f32(dv + 16, vmulq_n_f32(vsubq_f32(b0, b4), inv_sqrt32));
+        vst1q_f32(dv + 20, vmulq_n_f32(vsubq_f32(b1, b5), inv_sqrt32));
+        vst1q_f32(dv + 24, vmulq_n_f32(vsubq_f32(b2, b6), inv_sqrt32));
+        vst1q_f32(dv + 28, vmulq_n_f32(vsubq_f32(b3, b7), inv_sqrt32));
+    }
+}
+#else
+static inline void km_dual_e8_hadamard32_row(const float *src, float *dst, int n_cols) {
+    km_dual_e8_hadamard32_row_scalar(src, dst, n_cols);
+}
+#endif
 
 static inline uint64_t km_e8_pack_coords2(const int8_t c[8]) {
     uint64_t k = 0ULL;
@@ -1675,11 +1801,11 @@ static inline bool km_dual_e8_encode_row_gptq(const float *src,
     return true;
 }
 
-// Multi-column dot product against pre-rotated activation rows `x_rot[0..nc-1][0..n_in-1]`,
-// matching CUDA km_matvec_universal lane reduction order!
-static inline void km_dual_e8_dot_prerot_multi(const uint8_t *w_row,
-                                               const float *const *x_rot,
-                                               int nc, int n_in, float *out) {
+// Scalar reference multi-column dot product against pre-rotated activation rows
+// `x_rot[0..nc-1][0..n_in-1]`, matching CUDA km_matvec_universal lane reduction order!
+static inline void km_dual_e8_dot_prerot_multi_scalar(const uint8_t *w_row,
+                                                      const float *const *x_rot,
+                                                      int nc, int n_in, float *out) {
     const km_e8_lut *lut = km_e8_get_lut();
     float lane_acc[8][32];
     for (int c = 0; c < nc; c++)
@@ -1737,6 +1863,250 @@ static inline void km_dual_e8_dot_prerot_multi(const uint8_t *w_row,
             for (int l = 0; l < off; l++) v[l] += v[l + off];
         out[c] = v[0];
     }
+}
+
+// 0-ULP bit-identical SIMD Dual-E8 dot product (unfused mul+add & exact 32->16->8->4->2->1 tree reduction!)
+static inline void km_dual_e8_dot_prerot_multi(const uint8_t *w_row,
+                                               const float *const *x_rot,
+                                               int nc, int n_in, float *out) {
+#if defined(__AVX2__)
+    const km_e8_lut *lut = km_e8_get_lut();
+    __m256 acc[8][4];
+    for (int c = 0; c < nc; c++) {
+        acc[c][0] = _mm256_setzero_ps();
+        acc[c][1] = _mm256_setzero_ps();
+        acc[c][2] = _mm256_setzero_ps();
+        acc[c][3] = _mm256_setzero_ps();
+    }
+    int nb = n_in >> 5;
+    int n_pairs = nb >> 1;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *s2p;
+        const uint8_t *s1p;
+        uint8_t u_nib;
+        if (b < (n_pairs << 1)) {
+            const uint8_t *sb = w_row + (size_t)(b >> 1) * 25u;
+            int odd = b & 1;
+            s2p   = sb + (size_t)odd * 8u;
+            u_nib = odd ? (sb[16] >> 4) : (sb[16] & 0x0Fu);
+            s1p   = sb + 17u + (size_t)odd * 4u;
+        } else {
+            const uint8_t *tb = w_row + (size_t)n_pairs * 25u;
+            s2p   = tb;
+            u_nib = tb[8] & 0x0Fu;
+            s1p   = tb + 9u;
+        }
+        f16_t h1 = (f16_t)((uint16_t)s2p[0] | ((uint16_t)s2p[1] << 8));
+        float s1 = f16_to_f32(h1);
+        __m256 v_hs1 = _mm256_set1_ps(0.5f * s1);
+        float hs2 = (u_nib > 0u) ? (0.5f * f16_to_f32(f32_to_f16(s1 * ((float)u_nib / 24.0f)))) : 0.0f;
+        __m256 v_hs2 = _mm256_set1_ps(hs2);
+
+        uint16_t sym2[4];
+        sym2[0] = (uint16_t)s2p[2] | (((uint16_t)s2p[3] & 0x0Fu) << 8);
+        sym2[1] = ((uint16_t)s2p[3] >> 4) | ((uint16_t)s2p[4] << 4);
+        sym2[2] = (uint16_t)s2p[5] | (((uint16_t)s2p[6] & 0x0Fu) << 8);
+        sym2[3] = ((uint16_t)s2p[6] >> 4) | ((uint16_t)s2p[7] << 4);
+
+        __m256 vw[4];
+        for (int m = 0; m < 4; m++) {
+            uint16_t id2 = sym2[m] < KM_E8_S2_COUNT ? sym2[m] : 0u;
+            uint8_t  id1 = s1p[m]  < KM_E8_S1_COUNT ? s1p[m]  : 0u;
+            __m256 va = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)lut->coords2[id2])));
+            __m256 vb = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)lut->coords2[id1])));
+            vw[m] = _mm256_add_ps(_mm256_mul_ps(va, v_hs1), _mm256_mul_ps(vb, v_hs2));
+        }
+        int col0 = b << 5;
+        for (int c = 0; c < nc; c++) {
+            const float *xr = x_rot[c] + col0;
+            acc[c][0] = _mm256_add_ps(acc[c][0], _mm256_mul_ps(vw[0], _mm256_loadu_ps(xr + 0)));
+            acc[c][1] = _mm256_add_ps(acc[c][1], _mm256_mul_ps(vw[1], _mm256_loadu_ps(xr + 8)));
+            acc[c][2] = _mm256_add_ps(acc[c][2], _mm256_mul_ps(vw[2], _mm256_loadu_ps(xr + 16)));
+            acc[c][3] = _mm256_add_ps(acc[c][3], _mm256_mul_ps(vw[3], _mm256_loadu_ps(xr + 24)));
+        }
+    }
+    for (int c = 0; c < nc; c++) {
+        __m256 s16_0 = _mm256_add_ps(acc[c][0], acc[c][2]);
+        __m256 s16_1 = _mm256_add_ps(acc[c][1], acc[c][3]);
+        __m256 s8    = _mm256_add_ps(s16_0, s16_1);
+        __m128 s4    = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+        __m128 s2    = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        __m128 s1    = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        out[c] = _mm_cvtss_f32(s1);
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    const km_e8_lut *lut = km_e8_get_lut();
+    float32x4_t acc[8][8];
+    for (int c = 0; c < nc; c++)
+        for (int g = 0; g < 8; g++) acc[c][g] = vdupq_n_f32(0.0f);
+
+    int nb = n_in >> 5;
+    int n_pairs = nb >> 1;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *s2p;
+        const uint8_t *s1p;
+        uint8_t u_nib;
+        if (b < (n_pairs << 1)) {
+            const uint8_t *sb = w_row + (size_t)(b >> 1) * 25u;
+            int odd = b & 1;
+            s2p   = sb + (size_t)odd * 8u;
+            u_nib = odd ? (sb[16] >> 4) : (sb[16] & 0x0Fu);
+            s1p   = sb + 17u + (size_t)odd * 4u;
+        } else {
+            const uint8_t *tb = w_row + (size_t)n_pairs * 25u;
+            s2p   = tb;
+            u_nib = tb[8] & 0x0Fu;
+            s1p   = tb + 9u;
+        }
+        f16_t h1 = (f16_t)((uint16_t)s2p[0] | ((uint16_t)s2p[1] << 8));
+        float s1 = f16_to_f32(h1);
+        float32x4_t v_hs1 = vdupq_n_f32(0.5f * s1);
+        float hs2 = (u_nib > 0u) ? (0.5f * f16_to_f32(f32_to_f16(s1 * ((float)u_nib / 24.0f)))) : 0.0f;
+        float32x4_t v_hs2 = vdupq_n_f32(hs2);
+
+        uint16_t sym2[4];
+        sym2[0] = (uint16_t)s2p[2] | (((uint16_t)s2p[3] & 0x0Fu) << 8);
+        sym2[1] = ((uint16_t)s2p[3] >> 4) | ((uint16_t)s2p[4] << 4);
+        sym2[2] = (uint16_t)s2p[5] | (((uint16_t)s2p[6] & 0x0Fu) << 8);
+        sym2[3] = ((uint16_t)s2p[6] >> 4) | ((uint16_t)s2p[7] << 4);
+
+        float32x4_t vw[8];
+        for (int m = 0; m < 4; m++) {
+            uint16_t id2 = sym2[m] < KM_E8_S2_COUNT ? sym2[m] : 0u;
+            uint8_t  id1 = s1p[m]  < KM_E8_S1_COUNT ? s1p[m]  : 0u;
+            int16x8_t a16 = vmovl_s8(vld1_s8(lut->coords2[id2]));
+            int16x8_t b16 = vmovl_s8(vld1_s8(lut->coords2[id1]));
+            float32x4_t alo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(a16)));
+            float32x4_t ahi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(a16)));
+            float32x4_t blo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(b16)));
+            float32x4_t bhi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(b16)));
+            vw[2 * m + 0] = vaddq_f32(vmulq_f32(alo, v_hs1), vmulq_f32(blo, v_hs2));
+            vw[2 * m + 1] = vaddq_f32(vmulq_f32(ahi, v_hs1), vmulq_f32(bhi, v_hs2));
+        }
+        int col0 = b << 5;
+        for (int c = 0; c < nc; c++) {
+            const float *xr = x_rot[c] + col0;
+            for (int g = 0; g < 8; g++)
+                acc[c][g] = vaddq_f32(acc[c][g], vmulq_f32(vw[g], vld1q_f32(xr + g * 4)));
+        }
+    }
+    for (int c = 0; c < nc; c++) {
+        float32x4_t s16_0 = vaddq_f32(acc[c][0], acc[c][4]);
+        float32x4_t s16_1 = vaddq_f32(acc[c][1], acc[c][5]);
+        float32x4_t s16_2 = vaddq_f32(acc[c][2], acc[c][6]);
+        float32x4_t s16_3 = vaddq_f32(acc[c][3], acc[c][7]);
+        float32x4_t s8_0  = vaddq_f32(s16_0, s16_2);
+        float32x4_t s8_1  = vaddq_f32(s16_1, s16_3);
+        float32x4_t s4    = vaddq_f32(s8_0, s8_1);
+        float32x2_t s2    = vadd_f32(vget_low_f32(s4), vget_high_f32(s4));
+        out[c] = vget_lane_f32(s2, 0) + vget_lane_f32(s2, 1);
+    }
+#else
+    km_dual_e8_dot_prerot_multi_scalar(w_row, x_rot, nc, n_in, out);
+#endif
+}
+
+// Fused Dual-Row (Gate w1 + Up w3) 0-ULP SIMD dot product sharing activation loads across both projections!
+static inline void km_dual_e8_dot2_prerot_multi(const uint8_t *w1_row, const uint8_t *w3_row,
+                                                const float *const *x_rot,
+                                                int nc, int n_in,
+                                                float *out1, float *out3) {
+#if defined(__AVX2__)
+    const km_e8_lut *lut = km_e8_get_lut();
+    __m256 acc1[8][4], acc3[8][4];
+    for (int c = 0; c < nc; c++) {
+        for (int m = 0; m < 4; m++) {
+            acc1[c][m] = _mm256_setzero_ps();
+            acc3[c][m] = _mm256_setzero_ps();
+        }
+    }
+    int nb = n_in >> 5;
+    int n_pairs = nb >> 1;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *s2p1, *s1p1, *s2p3, *s1p3;
+        uint8_t u1, u3;
+        if (b < (n_pairs << 1)) {
+            size_t poff = (size_t)(b >> 1) * 25u;
+            int odd = b & 1;
+            const uint8_t *sb1 = w1_row + poff, *sb3 = w3_row + poff;
+            s2p1 = sb1 + (size_t)odd * 8u;
+            u1   = odd ? (sb1[16] >> 4) : (sb1[16] & 0x0Fu);
+            s1p1 = sb1 + 17u + (size_t)odd * 4u;
+            s2p3 = sb3 + (size_t)odd * 8u;
+            u3   = odd ? (sb3[16] >> 4) : (sb3[16] & 0x0Fu);
+            s1p3 = sb3 + 17u + (size_t)odd * 4u;
+        } else {
+            size_t toff = (size_t)n_pairs * 25u;
+            const uint8_t *tb1 = w1_row + toff, *tb3 = w3_row + toff;
+            s2p1 = tb1; u1 = tb1[8] & 0x0Fu; s1p1 = tb1 + 9u;
+            s2p3 = tb3; u3 = tb3[8] & 0x0Fu; s1p3 = tb3 + 9u;
+        }
+        float s1_1 = f16_to_f32((f16_t)((uint16_t)s2p1[0] | ((uint16_t)s2p1[1] << 8)));
+        float s1_3 = f16_to_f32((f16_t)((uint16_t)s2p3[0] | ((uint16_t)s2p3[1] << 8)));
+        __m256 v_hs1_1 = _mm256_set1_ps(0.5f * s1_1);
+        __m256 v_hs2_1 = _mm256_set1_ps((u1 > 0u) ? (0.5f * f16_to_f32(f32_to_f16(s1_1 * ((float)u1 / 24.0f)))) : 0.0f);
+        __m256 v_hs1_3 = _mm256_set1_ps(0.5f * s1_3);
+        __m256 v_hs2_3 = _mm256_set1_ps((u3 > 0u) ? (0.5f * f16_to_f32(f32_to_f16(s1_3 * ((float)u3 / 24.0f)))) : 0.0f);
+
+        uint16_t sym2_1[4] = {
+            (uint16_t)s2p1[2] | (((uint16_t)s2p1[3] & 0x0Fu) << 8),
+            ((uint16_t)s2p1[3] >> 4) | ((uint16_t)s2p1[4] << 4),
+            (uint16_t)s2p1[5] | (((uint16_t)s2p1[6] & 0x0Fu) << 8),
+            ((uint16_t)s2p1[6] >> 4) | ((uint16_t)s2p1[7] << 4)
+        };
+        uint16_t sym2_3[4] = {
+            (uint16_t)s2p3[2] | (((uint16_t)s2p3[3] & 0x0Fu) << 8),
+            ((uint16_t)s2p3[3] >> 4) | ((uint16_t)s2p3[4] << 4),
+            (uint16_t)s2p3[5] | (((uint16_t)s2p3[6] & 0x0Fu) << 8),
+            ((uint16_t)s2p3[6] >> 4) | ((uint16_t)s2p3[7] << 4)
+        };
+
+        __m256 vw1[4], vw3[4];
+        for (int m = 0; m < 4; m++) {
+            uint16_t id2_1 = sym2_1[m] < KM_E8_S2_COUNT ? sym2_1[m] : 0u;
+            uint8_t  id1_1 = s1p1[m]   < KM_E8_S1_COUNT ? s1p1[m]   : 0u;
+            __m256 va1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)lut->coords2[id2_1])));
+            __m256 vb1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)lut->coords2[id1_1])));
+            vw1[m] = _mm256_add_ps(_mm256_mul_ps(va1, v_hs1_1), _mm256_mul_ps(vb1, v_hs2_1));
+
+            uint16_t id2_3 = sym2_3[m] < KM_E8_S2_COUNT ? sym2_3[m] : 0u;
+            uint8_t  id1_3 = s1p3[m]   < KM_E8_S1_COUNT ? s1p3[m]   : 0u;
+            __m256 va3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)lut->coords2[id2_3])));
+            __m256 vb3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)lut->coords2[id1_3])));
+            vw3[m] = _mm256_add_ps(_mm256_mul_ps(va3, v_hs1_3), _mm256_mul_ps(vb3, v_hs2_3));
+        }
+        int col0 = b << 5;
+        for (int c = 0; c < nc; c++) {
+            const float *xr = x_rot[c] + col0;
+            __m256 x0 = _mm256_loadu_ps(xr + 0);
+            __m256 x1 = _mm256_loadu_ps(xr + 8);
+            __m256 x2 = _mm256_loadu_ps(xr + 16);
+            __m256 x3 = _mm256_loadu_ps(xr + 24);
+            acc1[c][0] = _mm256_add_ps(acc1[c][0], _mm256_mul_ps(vw1[0], x0));
+            acc1[c][1] = _mm256_add_ps(acc1[c][1], _mm256_mul_ps(vw1[1], x1));
+            acc1[c][2] = _mm256_add_ps(acc1[c][2], _mm256_mul_ps(vw1[2], x2));
+            acc1[c][3] = _mm256_add_ps(acc1[c][3], _mm256_mul_ps(vw1[3], x3));
+            acc3[c][0] = _mm256_add_ps(acc3[c][0], _mm256_mul_ps(vw3[0], x0));
+            acc3[c][1] = _mm256_add_ps(acc3[c][1], _mm256_mul_ps(vw3[1], x1));
+            acc3[c][2] = _mm256_add_ps(acc3[c][2], _mm256_mul_ps(vw3[2], x2));
+            acc3[c][3] = _mm256_add_ps(acc3[c][3], _mm256_mul_ps(vw3[3], x3));
+        }
+    }
+    for (int c = 0; c < nc; c++) {
+        __m256 s8_1 = _mm256_add_ps(_mm256_add_ps(acc1[c][0], acc1[c][2]), _mm256_add_ps(acc1[c][1], acc1[c][3]));
+        __m128 s4_1 = _mm_add_ps(_mm256_castps256_ps128(s8_1), _mm256_extractf128_ps(s8_1, 1));
+        __m128 s2_1 = _mm_add_ps(s4_1, _mm_movehl_ps(s4_1, s4_1));
+        out1[c] = _mm_cvtss_f32(_mm_add_ss(s2_1, _mm_shuffle_ps(s2_1, s2_1, 1)));
+
+        __m256 s8_3 = _mm256_add_ps(_mm256_add_ps(acc3[c][0], acc3[c][2]), _mm256_add_ps(acc3[c][1], acc3[c][3]));
+        __m128 s4_3 = _mm_add_ps(_mm256_castps256_ps128(s8_3), _mm256_extractf128_ps(s8_3, 1));
+        __m128 s2_3 = _mm_add_ps(s4_3, _mm_movehl_ps(s4_3, s4_3));
+        out3[c] = _mm_cvtss_f32(_mm_add_ss(s2_3, _mm_shuffle_ps(s2_3, s2_3, 1)));
+    }
+#else
+    km_dual_e8_dot_prerot_multi(w1_row, x_rot, nc, n_in, out1);
+    km_dual_e8_dot_prerot_multi(w3_row, x_rot, nc, n_in, out3);
+#endif
 }
 
 // Allocation-free block-32 stack-rotated Dual-E8 dot product (0-ULP identical to

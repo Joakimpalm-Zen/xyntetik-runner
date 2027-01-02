@@ -1093,7 +1093,7 @@ bool kimi_plan_vram_horizontal(const kimi_shape *s, bool dspark_on, uint64_t fre
 
     uint64_t base_reserve = 6ULL * scr_vec + blk_b + pairs_b + 2ULL * zgath_b + shexp_b +
                             16ULL * (uint64_t)s->n_vocab * 4ULL +
-                            (s->cold_rans ? 3ULL : 2ULL) * stage_b +
+                            (s->cold_rans ? 4ULL : 2ULL) * stage_b +
                             384ULL * 1024ULL * 1024ULL;
     if (base_reserve_out) *base_reserve_out = base_reserve;
     if (free_b <= base_reserve) return false;
@@ -1232,6 +1232,7 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
 
     uint64_t persist_scr = kda_rollback_host +
         ((uint64_t)16 * (uint64_t)max_dim * 16ULL + (uint64_t)n_ctx * 16ULL + 65536ULL) * 4ULL +
+        (uint64_t)kimi_chunk_work_floats(s) * 4ULL +
         256ULL * (uint64_t)exp_in_alloc * 4ULL +
         ((uint64_t)max_batch + 1ULL) * (uint64_t)s->n_vocab * 4ULL +
         (uint64_t)s->n_moe_blocks * (uint64_t)KIMI_MAX_EXPERTS * 4ULL;
@@ -1240,11 +1241,13 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
         if (dsp_bcap > 15) dsp_bcap = 15;
         persist_scr += ((uint64_t)(max_batch + 1) * (uint64_t)s->n_dspark_aux * (uint64_t)s->n_embd +
                         (uint64_t)dsp_bcap * (uint64_t)s->n_vocab +
-                        (uint64_t)s->n_embd) * 4ULL;
+                        (uint64_t)s->n_embd +
+                        (uint64_t)kimi_dspark_work_floats(s, dsp_bcap)) * 4ULL;
     }
     if (gpu_placed) {
         uint64_t pair_cap = (eff_vram_cap >= 4ULL * 1024ULL * 1024ULL * 1024ULL) ? 8192ULL : 2048ULL;
-        persist_scr += (2ULL * 2048ULL + pair_cap) * (uint64_t)exp_in_alloc * 4ULL;
+        persist_scr += (2ULL * 2048ULL + pair_cap) * (uint64_t)exp_in_alloc * 4ULL +
+                       2ULL * 16ULL * (uint64_t)max_dim * 4ULL;
     }
 
     uint64_t kvtot = (uint64_t)(s->kv_lora_rank + s->qk_rope_dim);
@@ -1321,7 +1324,7 @@ void kimi_compute_fit_plan(const kimi_shape *s, int n_ctx, int n_batch,
                         ? (ring_mult * ring_slots * s->cold_bundle_stride)
                         : (64ULL * 1024ULL * 1024ULL);
     int rem_exp = s->n_moe_blocks > 0 ? (s->n_expert - hot_pl) : 0;
-    bool can_seqmoe = (seqmoe_on && s->n_parts > 1 && !s->cold_rans && !async_io &&
+    bool can_seqmoe = (seqmoe_on && s->n_parts > 1 && !async_io &&
                        s->cold_bundle_stride > 0 && rem_exp > 0);
     uint64_t eff_ram_cap = (ram_budget != KIMI_RAM_BUDGET_UNKNOWN)
                          ? ram_budget

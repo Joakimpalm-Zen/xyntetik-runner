@@ -1289,6 +1289,14 @@ extern "C" __global__ void km_rans_decode_plane(
     size_t s0 = (size_t)chunk_id << 12;
     size_t clen = (s0 + 4096u <= (size_t)raw_len) ? 4096u : ((size_t)raw_len - s0);
 
+    size_t dst_off3 = 0u;
+    uint32_t rem17 = 0u;
+    if (scatter_mode == 3) {
+        uint32_t q0 = (uint32_t)s0 / 17u;
+        rem17       = (uint32_t)s0 - q0 * 17u;
+        dst_off3    = (size_t)q0 * 25u + (size_t)rem17;
+    }
+
     for (size_t i = 0; i < clen; i++) {
         uint32_t slot = x & 4095u;
         uint8_t sym = s_lut[slot];
@@ -1302,7 +1310,14 @@ extern "C" __global__ void km_rans_decode_plane(
         } else if (scatter_mode == 2) {
             dst[(idx >> 4) * 17u + 1u + (idx & 15u)] = sym;
         } else if (scatter_mode == 3) {
-            dst[(idx / 17u) * 25u + (idx % 17u)] = sym;
+            dst[dst_off3] = sym;
+            rem17++;
+            if (rem17 == 17u) {
+                rem17 = 0u;
+                dst_off3 += 9u;
+            } else {
+                dst_off3 += 1u;
+            }
         } else {
             dst[(idx >> 3) * 25u + 17u + (idx & 7u)] = sym;
         }
