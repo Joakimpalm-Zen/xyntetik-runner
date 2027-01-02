@@ -273,6 +273,26 @@ static inline int kimi_auto_lru_per_layer(uint64_t avail_ram_bytes, int n_moe_bl
                                      cold_bundle_stride, max_rem_exp) / n_moe_blocks;
 }
 
+static inline size_t kimi_chunk_work_floats(const kimi_shape *s) {
+    if (!s || s->n_embd <= 0) return 0u;
+    size_t max_blk = (size_t)(s->n_attn_res_blocks > 0 ? s->n_attn_res_blocks : 1);
+    return 16u * (4u + max_blk) * (size_t)s->n_embd;
+}
+
+static inline size_t kimi_dspark_work_floats(const kimi_shape *s, int dsp_bcap) {
+    if (!s || s->n_embd <= 0 || dsp_bcap <= 0) return 0u;
+    size_t D   = (size_t)s->n_embd;
+    size_t QD  = (size_t)s->dspark_heads * (size_t)s->dspark_head_dim;
+    size_t KVD = (size_t)s->dspark_kv_heads * (size_t)s->dspark_head_dim;
+    size_t FF  = (size_t)s->dspark_ff;
+    size_t MR  = (size_t)s->dspark_markov_rank;
+    size_t V   = (size_t)s->n_vocab;
+    size_t prop_fl = (size_t)dsp_bcap * (3u * D + 2u * QD + 2u * KVD + 2u * FF) +
+                     MR + V + 2u * D;
+    size_t ins_fl  = 2u * D + 2u * KVD;
+    return prop_fl > ins_fl ? prop_fl : ins_fl;
+}
+
 int  model_kimi_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                           const model_params *mp, int slots, struct fj *w);
 int  model_kimi_fit_print_to(gguf_file *g, const char *path, int n_ctx_want,

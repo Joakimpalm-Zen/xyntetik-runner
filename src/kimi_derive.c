@@ -4366,6 +4366,9 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
     free(part_t1);
 
     // Emit OUT.derive.json, OUT.README.md, and verbatim OUT.LICENSE.md provenance receipts
+    const char *warm_lbl = (eff_warm_q == KIMI_EXP_DUAL_E8)
+                         ? (vs.cold_rans ? "dual_e8_rans" : "dual_e8")
+                         : (ggml_type_name(eff_warm_q) ? ggml_type_name(eff_warm_q) : "unknown");
     char json_p[1200], md_p[1200], lic_out_p[1200], lic_src_p[1024];
     snprintf(json_p,    sizeof(json_p),    "%s.derive.json", first_final);
     snprintf(md_p,      sizeof(md_p),      "%s.README.md",   first_final);
@@ -4413,7 +4416,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 n_parts, total_written_bytes,
                 vs.n_layers, vs.n_kda_blocks, vs.n_dsa_blocks,
                 vs.n_moe_blocks, vs.n_dspark_layers,
-                ggml_type_name(dense_q), ggml_type_name(gate_q), ggml_type_name(eff_warm_q),
+                ggml_type_name(dense_q), ggml_type_name(gate_q), warm_lbl,
                 vs.cold_rans ? "true" : "false",
                 vs.cold_bundle_stride, vs.cold_region_offset, vs.total_weight_bytes,
                 vocab.n_vocab, vocab.n_merges);
@@ -4442,7 +4445,7 @@ int kimi_derive_ingest(const kimi_derive_opts *opts) {
                 vs.n_dspark_layers, vs.dspark_block_size,
                 ggml_type_name(dense_q), ggml_type_name(gate_q),
                 (double)vs.spine_bytes / 1073741824.0,
-                ggml_type_name(eff_warm_q), vs.cold_bundle_stride,
+                warm_lbl, vs.cold_bundle_stride,
                 (double)(vs.routed_hot_bytes + vs.routed_cold_bytes) / 1073741824.0);
         fclose(mf);
     }
